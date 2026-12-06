@@ -16,7 +16,8 @@ mod common;
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
@@ -27,6 +28,7 @@ const OPEN_ORDER_LIMIT: u16 = 32;
 const STEP_LIMIT: u32 = 32;
 const DEEP_POCKETS: u64 = 1_000_000_000_000;
 const MODEL_VARIABLE: &str = "NOIRWIRE_LEAN_MODEL";
+const REGRESSIONS_FILE: &str = "proptest-regressions/lean_model.txt";
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -255,7 +257,84 @@ fn account_lines(w: &World, traders: &[u32]) -> Vec<String> {
     lines
 }
 
-fn run_stream(binary: &str, ops: &[Op]) -> Result<(), String> {
+/// One resting order as the engine holds it: its seat, sequence number and size left.
+struct Resting {
+    trader: usize,
+    sequence: u64,
+    remaining: u64,
+}
+
+fn remainders(w: &World, m: usize, traders: &[u32]) -> Vec<Resting> {
+    [Side::Bid, Side::Ask]
+        .into_iter()
+        .flat_map(|side| w.markets[m].resting(side))
+        .map(|order| Resting {
+            trader: traders.iter().position(|seat| *seat == order.seat).unwrap(),
+            sequence: order.sequence,
+            remaining: order.remaining,
+        })
+        .collect()
+}
+
+/// How many operations took each branch of the matching core, over the whole run. The
+/// test fails if any stays at zero, so a generator that stops reaching a branch cannot
+/// pass quietly.
+#[derive(Default)]
+struct Coverage {
+    filled: u64,
+    maker_partly_filled: u64,
+    filled_then_rested: u64,
+    immediate_remainder_dropped: u64,
+    own_order_cancelled_by_self_trade: u64,
+    cancel_ok: u64,
+    cancel_refused_other_seat: u64,
+    cancel_refused_nothing_rests: u64,
+}
+
+impl Coverage {
+    fn counters(&self) -> [(&'static str, u64); 8] {
+        [
+            ("place with a fill", self.filled),
+            ("maker partly filled", self.maker_partly_filled),
+            ("fill then rest", self.filled_then_rested),
+            (
+                "immediate remainder dropped",
+                self.immediate_remainder_dropped,
+            ),
+            (
+                "own order cancelled by self-trade",
+                self.own_order_cancelled_by_self_trade,
+            ),
+            ("cancel ok", self.cancel_ok),
+            (
+                "cancel refused, another seat owns it",
+                self.cancel_refused_other_seat,
+            ),
+            (
+                "cancel refused, nothing rests there",
+                self.cancel_refused_nothing_rests,
+            ),
+        ]
+    }
+
+    fn report_and_require_all(&self) {
+        for (name, count) in self.counters() {
+            eprintln!("lean_model coverage: {name}: {count}");
+        }
+        let missing: Vec<&str> = self
+            .counters()
+            .into_iter()
+            .filter(|(_, count)| *count == 0)
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the generator never reached: {missing:?}"
+        );
+    }
+}
+
+fn run_stream(binary: &str, ops: &[Op], coverage: &mut Coverage) -> Result<(), String> {
     let mut model = Model::start(binary)?;
     let (mut w, m, traders) = world();
     let mut seen = Seen::default();
@@ -277,9 +356,26 @@ fn run_stream(binary: &str, ops: &[Op]) -> Result<(), String> {
                 } else {
                     limit(*side, *price, *size)
                 };
+                let before = remainders(&w, m, &traders);
                 let outcome = w
                     .place(m, traders[*trader], new_order)
                     .map_err(|error| format!("the engine refused op {index}: {error:?}"))?;
+                let after = remainders(&w, m, &traders);
+                let survives = |sequence: u64| after.iter().find(|a| a.sequence == sequence);
+                coverage.filled += u64::from(outcome.filled > 0);
+                coverage.filled_then_rested += u64::from(outcome.filled > 0 && outcome.rested > 0);
+                coverage.immediate_remainder_dropped +=
+                    u64::from(*immediate && outcome.cancelled > 0);
+                coverage.maker_partly_filled += u64::from(
+                    before
+                        .iter()
+                        .any(|b| survives(b.sequence).is_some_and(|a| a.remaining < b.remaining)),
+                );
+                coverage.own_order_cancelled_by_self_trade += u64::from(
+                    before
+                        .iter()
+                        .any(|b| b.trader == *trader && survives(b.sequence).is_none()),
+                );
                 expected.push(format!(
                     "placed {} {} {}",
                     outcome.filled, outcome.rested, outcome.cancelled
@@ -292,7 +388,16 @@ fn run_stream(binary: &str, ops: &[Op]) -> Result<(), String> {
             }
             Op::Cancel { trader, target } => {
                 let (trader, sequence) = cancel_target(*trader, target, &seen);
+                let held_by_another = seen
+                    .resting
+                    .iter()
+                    .any(|(owner, held)| *held == sequence && *owner != trader);
                 let result = w.cancel(m, traders[trader], sequence);
+                match (result.is_ok(), held_by_another) {
+                    (true, _) => coverage.cancel_ok += 1,
+                    (false, true) => coverage.cancel_refused_other_seat += 1,
+                    (false, false) => coverage.cancel_refused_nothing_rests += 1,
+                }
                 let word = if result.is_ok() { "ok" } else { "err" };
                 expected.push(format!("cancelled {word}"));
             }
@@ -318,13 +423,15 @@ fn run_stream(binary: &str, ops: &[Op]) -> Result<(), String> {
 fn the_engine_agrees_with_the_lean_model() {
     let binary = model_binary();
     let config = Config {
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS_FILE))),
         ..Config::default()
     };
+    let coverage = RefCell::new(Coverage::default());
     let streams = prop::collection::vec(any_op(), 1..MAX_OPS);
     TestRunner::new(config)
         .run(&streams, |ops| {
-            run_stream(&binary, &ops).map_err(TestCaseError::fail)
+            run_stream(&binary, &ops, &mut coverage.borrow_mut()).map_err(TestCaseError::fail)
         })
         .unwrap_or_else(|failure| panic!("{failure}"));
+    coverage.borrow().report_and_require_all();
 }

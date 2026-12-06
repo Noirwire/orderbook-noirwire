@@ -17,6 +17,7 @@ order's outcome, every fill, any line of the book, or any seat's cash and base.
 - `NoirWire/Settlement.lean`: who pays and receives what in each fill.
 - `NoirWire/Valid.lean`: the invariant of every reachable state, and the promises that
   follow from it.
+- `NoirWire/Fairness.lean`: renaming seats changes nothing about matching or settlement.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   engine test.
 
@@ -49,6 +50,7 @@ and base each summing to zero.
 | `place_bystander` | a seat that is neither the taker nor the maker of any fill keeps exactly its cash and base | [4](../docs/RULES.md#4-matching) |
 | `cancel_owner` | only the seat that placed an order can cancel it | [4](../docs/RULES.md#4-matching) |
 | `cancel_keeps`, `cancel_ledger` | a cancel removes that one order and touches no other order and no account | [4](../docs/RULES.md#4-matching) |
+| `place_rename`, `cancel_rename`, `reachable_rename` | who you are never changes how an order matches or settles, only which seat owns which order does (through the self-trade rule): renaming seats by any one-to-one function, in the book and the accounts, gives the renamed result of every place and cancel, and keeps a state reachable | [4](../docs/RULES.md#4-matching) |
 
 `place_priority`, `place_best_execution` and `place_makers` together say an order
 trades against every crossing maker it can reach, and nothing else leaves the book.
