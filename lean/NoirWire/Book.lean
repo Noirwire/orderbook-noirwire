@@ -158,16 +158,28 @@ def place (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif) :
     ({ book := Book.assemble s (st.book.own s) w.book, ledger := w.ledger },
      ⟨w.fills, w.selfCancelled, 0, w.left⟩)
 
-/-- Cancel every resting order with this sequence number. -/
-def cancel (st : State) (n : Nat) : State :=
-  { st with
-    book := ⟨st.book.bids.filter (fun o => o.seq != n), st.book.asks.filter (fun o => o.seq != n)⟩ }
+/-- Is this the resting order with sequence number `n` that `seat` owns? -/
+def owns (seat n : Nat) (o : Order) : Bool := o.seq == n && o.seat == seat
+
+/-- Cancel the resting order with this sequence number. Only its owner can: any other
+seat, or an unknown sequence number, gets `none`. -/
+def cancel (st : State) (seat n : Nat) : Option State :=
+  if st.book.bids.any (owns seat n) || st.book.asks.any (owns seat n) then
+    some { st with
+      book := ⟨st.book.bids.filter (fun o => !owns seat n o),
+        st.book.asks.filter (fun o => !owns seat n o)⟩ }
+  else none
 
 /-- A buy of 4 lots at 11 sweeps 3 lots at 10, takes 1 lot at 11 and leaves 1 lot
-resting; the buyer pays 41 and the sellers receive 30 and 11. -/
+of that ask on the book; the buyer pays 41 and the sellers receive 30 and 11. -/
 example :
     place ⟨⟨[], [⟨10, 3, 0, 1⟩, ⟨11, 2, 1, 2⟩]⟩, []⟩ .bid 11 4 3 2 .gtc =
       (⟨⟨[], [⟨11, 1, 1, 2⟩]⟩, [(3, ⟨-41, 4⟩), (1, ⟨30, -3⟩), (2, ⟨11, -1⟩)]⟩,
        ⟨[⟨10, 3, 1, 0⟩, ⟨11, 1, 2, 1⟩], [], 0, 0⟩) := by decide
+
+/-- Seat 1 owns the bid with sequence number 0: seat 2 cannot cancel it, seat 1 can. -/
+example :
+    cancel ⟨⟨[⟨10, 3, 0, 1⟩], []⟩, []⟩ 2 0 = none ∧
+      cancel ⟨⟨[⟨10, 3, 0, 1⟩], []⟩, []⟩ 1 0 = some ⟨⟨[], []⟩, []⟩ := by decide
 
 end NoirWire

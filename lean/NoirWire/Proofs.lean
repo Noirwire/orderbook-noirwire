@@ -351,11 +351,44 @@ theorem place_ordered (st : State) (s : Side) (limit size seat seq : Nat) (tif :
   · exact ordered_assemble (sorted_insertOrder s _ _ (h.own s)) hw
   · exact ordered_assemble (h.own s) hw
 
+/-- A successful `cancel` found an order of `seat` with sequence number `n` and removed
+exactly that from both sides of the book. -/
+theorem cancel_some {st st' : State} {seat n : Nat} (h : cancel st seat n = some st') :
+    (st.book.bids.any (owns seat n) || st.book.asks.any (owns seat n)) = true ∧
+      st' = { st with
+        book := ⟨st.book.bids.filter (fun o => !owns seat n o),
+          st.book.asks.filter (fun o => !owns seat n o)⟩ } := by
+  unfold cancel at h
+  split at h
+  · rename_i hc
+    cases h
+    exact ⟨hc, rfl⟩
+  · cases h
+
 /-- Book order is preserved by `cancel`. -/
-theorem cancel_ordered (st : State) (n : Nat) (h : st.book.Ordered) :
-    (cancel st n).book.Ordered :=
-  ⟨List.Pairwise.sublist (List.filter_sublist ..) h.1,
-   List.Pairwise.sublist (List.filter_sublist ..) h.2⟩
+theorem cancel_ordered (st st' : State) (seat n : Nat) (h : st.book.Ordered)
+    (hc : cancel st seat n = some st') : st'.book.Ordered := by
+  obtain ⟨-, rfl⟩ := cancel_some hc
+  exact ⟨List.Pairwise.sublist (List.filter_sublist ..) h.1,
+    List.Pairwise.sublist (List.filter_sublist ..) h.2⟩
+
+/-- Only the owner can cancel: a successful `cancel` means `seat` had a resting order
+with sequence number `n`. -/
+theorem cancel_owner (st st' : State) (seat n : Nat) (hc : cancel st seat n = some st') :
+    ∃ s, ∃ o ∈ st.book.own s, o.seq = n ∧ o.seat = seat := by
+  obtain ⟨h, -⟩ := cancel_some hc
+  simp only [Bool.or_eq_true, List.any_eq_true, owns, Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with ⟨o, ho, h1, h2⟩ | ⟨o, ho, h1, h2⟩
+  · exact ⟨.bid, o, ho, h1, h2⟩
+  · exact ⟨.ask, o, ho, h1, h2⟩
+
+/-- `cancel` touches nothing else: every resting order with another sequence number
+is still resting afterwards. -/
+theorem cancel_keeps (st st' : State) (seat n : Nat) (hc : cancel st seat n = some st')
+    (s : Side) (o : Order) (ho : o ∈ st.book.own s) (hn : o.seq ≠ n) :
+    o ∈ st'.book.own s := by
+  obtain ⟨-, rfl⟩ := cancel_some hc
+  cases s <;> simp_all [Book.own, owns]
 
 /-- Money conservation: the sum of cash over all seats is unchanged by `place`. -/
 theorem place_cash (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif) :
@@ -363,9 +396,16 @@ theorem place_cash (st : State) (s : Side) (limit size seat seq : Nat) (tif : Ti
   rw [place_ledger]
   exact walk_cash s limit seat _ _ _
 
+/-- No account moves on a cancel. -/
+theorem cancel_ledger (st st' : State) (seat n : Nat) (hc : cancel st seat n = some st') :
+    st'.ledger = st.ledger := by
+  obtain ⟨-, rfl⟩ := cancel_some hc
+  rfl
+
 /-- Money conservation: the sum of cash over all seats is unchanged by `cancel`. -/
-theorem cancel_cash (st : State) (n : Nat) :
-    totalCash (cancel st n).ledger = totalCash st.ledger := rfl
+theorem cancel_cash (st st' : State) (seat n : Nat) (hc : cancel st seat n = some st') :
+    totalCash st'.ledger = totalCash st.ledger := by
+  rw [cancel_ledger st st' seat n hc]
 
 /-- Long equals short: the sum of base positions over all seats is unchanged by `place`. -/
 theorem place_base (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif) :
@@ -374,8 +414,9 @@ theorem place_base (st : State) (s : Side) (limit size seat seq : Nat) (tif : Ti
   exact walk_base s limit seat _ _ _
 
 /-- Long equals short: the sum of base positions over all seats is unchanged by `cancel`. -/
-theorem cancel_base (st : State) (n : Nat) :
-    totalBase (cancel st n).ledger = totalBase st.ledger := rfl
+theorem cancel_base (st st' : State) (seat n : Nat) (hc : cancel st seat n = some st') :
+    totalBase st'.ledger = totalBase st.ledger := by
+  rw [cancel_ledger st st' seat n hc]
 
 /-- No order on the bid side is priced at or above any order on the ask side. -/
 def Uncrossed (b : Book) : Prop := ∀ x ∈ b.bids, ∀ y ∈ b.asks, x.price < y.price
@@ -456,5 +497,15 @@ theorem place_notCrossed (st : State) (s : Side) (limit size seat seq : Nat) (ti
       obtain ⟨z, hz, hzx⟩ := hp x hx
       have := hu z hz y hy
       omega
+
+/-- No crossed book: if the best bid was strictly below the best ask before `cancel`,
+it still is afterwards. -/
+theorem cancel_notCrossed (st st' : State) (seat n : Nat) (ho : st.book.Ordered)
+    (hn : NotCrossed st.book) (hc : cancel st seat n = some st') : NotCrossed st'.book := by
+  have hu := uncrossed_of_notCrossed ho hn
+  obtain ⟨-, rfl⟩ := cancel_some hc
+  apply Uncrossed.notCrossed
+  intro x hx y hy
+  exact hu x (List.mem_filter.mp hx).1 y (List.mem_filter.mp hy).1
 
 end NoirWire

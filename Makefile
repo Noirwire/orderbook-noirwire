@@ -21,6 +21,8 @@
 #   make check          format, lint and type checks, as CI runs them
 #   make format         fix formatting
 #   make audit          check the Rust dependencies against known advisories
+#   make lean           build the Lean model of the matching core, then run the engine
+#                       against it on random order streams (needs Lean and lake)
 #   make sdk            build the client and pack it into its one release file
 #   make mcp            build the client, then the MCP server for AI agents (devnet only)
 #   make image-amd64    build the operator image (crank and keeper, docs/LAUNCH.md) for
@@ -257,7 +259,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor fresh up down test test-audit test-upgrade unit check format audit sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor fresh up down test test-audit test-upgrade unit check format audit lean sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -428,6 +430,12 @@ format:
 # Needs cargo-audit (cargo install cargo-audit --locked).
 audit:
 	cargo audit
+
+LEAN_MODEL = $(abspath lean/.lake/build/bin/noirwire-model)
+
+lean:
+	cd lean && lake build
+	NOIRWIRE_LEAN_MODEL=$(LEAN_MODEL) cargo test --locked -p noirwire-orderbook-engine --test lean_model -- --ignored
 
 sdk-build:
 	npm run build --workspace sdk

@@ -1,5 +1,9 @@
 name = "NoirWire"
-defaultTargets = ["NoirWire"]
+defaultTargets = ["NoirWire", "noirwire-model"]
 
 [[lean_lib]]
 name = "NoirWire"
+
+[[lean_exe]]
+name = "noirwire-model"
+root = "Main"
