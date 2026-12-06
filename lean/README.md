@@ -18,6 +18,13 @@ order's outcome, every fill, any line of the book, or any seat's cash and base.
 - `NoirWire/Valid.lean`: the invariant of every reachable state, and the promises that
   follow from it.
 - `NoirWire/Fairness.lean`: renaming seats changes nothing about matching or settlement.
+- `NoirWire/Trace.lean`: what any number of operations by other seats can do to one
+  seat's orders and account.
+- `NoirWire/Liveness.lean`: an owner can always cancel, and a crossing order always fills.
+- `NoirWire/Witness.lean`: concrete states built by real orders from an empty book,
+  showing the hypotheses of the theorems above can hold and every matching branch
+  occurs: fills across two makers, a partial fill, a self-trade cancel, a dropped ioc
+  remainder, refused cancels, and traces that fill an order partly and in full.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   engine test.
 
@@ -51,6 +58,10 @@ and base each summing to zero.
 | `cancel_owner` | only the seat that placed an order can cancel it | [4](../docs/RULES.md#4-matching) |
 | `cancel_keeps`, `cancel_ledger` | a cancel removes that one order and touches no other order and no account | [4](../docs/RULES.md#4-matching) |
 | `place_rename`, `cancel_rename`, `reachable_rename` | who you are never changes how an order matches or settles, only which seat owns which order does (through the self-trade rule): renaming seats by any one-to-one function, in the book and the accounts, gives the renamed result of every place and cancel, and keeps a state reachable | [4](../docs/RULES.md#4-matching) |
+| `trace_own_order` | whatever any number of other seats do, a resting order still rests at its price, smaller by exactly what was filled against it, or was filled in full | [4](../docs/RULES.md#4-matching) |
+| `trace_maker` | whatever any number of other seats do, a seat's cash and base move only by the fills it made as maker, at their prices | [4](../docs/RULES.md#4-matching) |
+| `trace_can_cancel`, `cancel_resting` | an owner can always cancel its order while it rests, whatever other seats did before | [4](../docs/RULES.md#4-matching) |
+| `place_first_fill` | in a reachable state, an order of positive size whose limit reaches the best order of another seat fills first against that order, at its price | [4](../docs/RULES.md#4-matching) |
 
 `place_priority`, `place_best_execution` and `place_makers` together say an order
 trades against every crossing maker it can reach, and nothing else leaves the book.
