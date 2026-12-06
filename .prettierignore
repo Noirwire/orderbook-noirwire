@@ -7,3 +7,4 @@ mcp/dist
 sdk/*.tgz
 .localnet
 tests/fixtures
+lean/lake-manifest.json
