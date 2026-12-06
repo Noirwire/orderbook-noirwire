@@ -11,4 +11,9 @@ ignore = [
     # comes in through k256 under solana-secp256k1-recover, which leaves k256
     # out of a build for the chain, and this program never recovers a key.
     "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1: wrong scalar multiplication in its AVX-512 backend. It
+    # comes in through solana-address, and the backend is compiled only by a
+    # nightly compiler (`cfg(nightly)` in its build script); this repository pins a
+    # stable one and the chain build has no AVX-512.
+    "RUSTSEC-2026-0620",
 ]

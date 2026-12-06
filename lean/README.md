@@ -1,0 +1,323 @@
+# Lean model of the order book (experimental)
+
+This directory holds a small Lean 4 model of the order book's matching rules and of its
+perpetuals margin arithmetic, with machine-checked proofs of the promises a trader relies
+on. The rules are proven on the model. The Rust engine is not proven: it is checked
+against the model by tests that feed both the same random streams and the same random
+seats and fail on the first answer that differs. That is evidence, not proof. Plain Lean
+core only, no Mathlib, no other packages.
+
+## Check it
+
+`make lean` from the repository root (Lean v4.36.0, pinned in `lean-toolchain`). It runs
+four steps:
+
+1. `lake build` builds the model and checks every proof.
+2. `lake env lean Hygiene.lean` fails if any declaration uses an axiom beyond Lean's
+   standard three, or if a theorem name cited in a table below does not exist.
+3. `crates/engine/tests/lean_model.rs` sends the engine and the model the same random
+   streams of orders and cancels, and fails on the first difference in an order's outcome,
+   any fill, any line of the book, or any seat's cash and base.
+4. `crates/engine/tests/lean_margin.rs` sends both the same random seats and fails on the
+   first difference in equity, initial margin, maintenance margin, or the liquidatable
+   answer.
+
+## Read this first
+
+- **Trust base.** The Lean kernel, and three standard axioms (`propext`,
+  `Classical.choice`, `Quot.sound`). No `sorry`, no `native_decide`. `Hygiene.lean` audits
+  this for every declaration. It does not check that the prose in this file matches a
+  theorem; read the theorem statement for that.
+- **The model is not the engine.** The Lean code is a second, smaller implementation of
+  the rules. A theorem is about the model. The tests compare the engine with the model on
+  random inputs (matching: 4 seats, up to 27 operations, 7 price levels; margin: random
+  seats with up to 4 positions). Random testing can miss a case.
+- **Unbounded integers.** The model uses unbounded integers. The engine uses fixed-width
+  integers and refuses on overflow. Every promise is about the path where nothing
+  overflows. The margin test accepts an engine refusal only where the model says an
+  intermediate step left `i128` or a needed mark is zero.
+- **What is not modelled.** Matching: fees, locked funds, price bands, expiry, fill
+  checks, the step limit, book capacity, access lists, post-only, reduce-only. The engine
+  test uses a spot market with no fee and limits no stream can reach, so none of these can
+  bind there. Perpetuals: the funding index update, settling a whole seat, fees and
+  pending-order exposure, position and open-interest caps, closing to flat, the
+  liquidation price and its worst-price check, cancelling the target's orders, the
+  liquidator's margin, the insurance split and the payment of a shortfall.
+- **Outside every theorem.** The on-chain program, the price oracle, the Solana runtime,
+  who orders the transactions (the model takes the order of operations as given), and the
+  custody of funds.
+
+A state is _reachable_ if it is the empty state, or comes from a reachable state by
+`place` or by a successful `cancel`. `Reachable.valid` proves every reachable state is
+valid: both sides ordered, the book uncrossed, every resting order of positive size with
+a sequence number below the counter, no two orders sharing a sequence number, and cash
+and base each summing to zero. Most matching promises below are stated for a reachable
+state and say nothing about a state reached any other way.
+
+## Promises
+
+Each block says what is promised, what it rules out, which theorems carry it, how the
+engine is checked on it, and the one caveat to keep in mind. Rule numbers refer to
+[`docs/RULES.md`](../docs/RULES.md).
+
+### Matching and priority
+
+**1. Nobody jumps the queue.**
+Orders are served best price first, then earliest arrival, and an order that reaches the
+best order of another seat trades with it first.
+Rules out: a bot placing a worse-priced or later order and being filled ahead of an
+older, better-priced one; a crossing order that is ignored and leaves the book crossed.
+Theorems: `reachable_ordered`, `reachable_sequences`, `place_next`, `cancel_next`,
+`place_priority`, `place_fills_shape`, `place_first_fill`.
+Engine: `lean_model.rs` compares every fill and every line of the book after each
+operation.
+Caveat: "earliest" means earliest in the order the operations reach the model, which
+hands out the sequence numbers itself; who orders the transactions on chain is outside
+it. Orders of the taker's own seat in front are skipped by the self-trade rule.
+
+**2. You never trade worse than your limit, and the book never crosses.**
+Every fill is at the taker's limit or better, no bid rests at or above an ask, and if any
+of an order is left over, nothing at its limit or better is left on the other side.
+Rules out: a buyer paying above its stated limit; an order resting while a better
+opposite order sits untouched; the sizes of an order not adding up.
+Theorems: `reachable_uncrossed`, `place_price_limit`, `place_best_execution`,
+`place_size`.
+Engine: `lean_model.rs`, as above.
+Caveat: fills are at the maker's price by the model's definition, not by a theorem;
+`place_price_limit` only bounds them by the limit. Price bands are not modelled.
+
+### Your orders and account versus other seats
+
+**3. Nobody else can shrink or remove your resting order.**
+Whatever other seats do, your resting order only gets smaller by what was filled against
+it, at your price, or is filled in full; and your cash and base move only by fills you
+made as a maker.
+Rules out: another seat placing a flood of orders to push your order out, shrink it
+silently, or move your account without a fill against you.
+Theorems: `place_makers`, `place_own_side`, `trace_own_order`, `trace_maker`.
+Engine: `lean_model.rs` compares book and accounts after every single operation; the
+many-step theorems themselves are model only.
+Caveat: `place_makers` and `trace_own_order` need a reachable state, and
+`trace_own_order` and `trace_maker` only cover operations by other seats. Your own trades
+can cancel your own orders (see 5).
+
+**4. Only the owner can cancel an order.**
+A cancel succeeds only for the seat that owns a resting order with that sequence number,
+removes only that order, and moves no money.
+Rules out: a seat guessing or copying a sequence number and cancelling someone else's
+order; a cancel quietly removing a second order or touching an account.
+Theorems: `cancel_owner`, `cancel_keeps`, `cancel_ledger`.
+Engine: `lean_model.rs` streams cancels by the owner, by other seats, of orders already
+gone, and of numbers never issued, and compares the answer.
+Caveat: `cancel_keeps` speaks of orders with a different sequence number; that no two
+orders share one is a property of reachable states (promise 1).
+
+### Order lifecycle and cancel
+
+**5. An order ends in exactly one way, and the owner can always take back one that
+rests.**
+After any number of operations by anyone, an order still rests (smaller by exactly what
+was filled), or was filled in full, or its owner took it off the book (by cancelling or by
+trading against it) with filled plus removed equal to its size. A number that has left
+the book never comes back. Only the taker's own orders are cancelled by self-trade.
+Rules out: an order that vanishes without being filled or cancelled by its owner; a
+cancelled order reappearing; an owner locked out of an order that rests.
+Theorems: `trace_lifecycle`, `seq_never_returns`, `place_self_cancel`,
+`trace_can_cancel`, `cancel_resting`.
+Engine: per step by `lean_model.rs`; the trace theorems are model only.
+Caveat: `trace_can_cancel` and `cancel_resting` are about the model's `cancel`; they do
+not say the live engine accepts the cancel in time (step limit, access lists, and
+ordering are outside the model). `trace_lifecycle` needs a reachable start.
+
+### Settlement and conservation
+
+**6. Money is conserved and settles exactly.**
+Cash sums to zero and total long equals total short in every reachable state. A buyer pays
+exactly price times size over its fills and gains exactly the filled size; a seller the
+mirror image; each maker seat gets exactly the opposite over the fills it made; a seat in
+no fill is untouched.
+Rules out: cash or position created or lost in a fill; a maker paid at the wrong price; a
+bystander's account changing.
+Theorems: `reachable_cash`, `reachable_base`, `place_cash`, `place_base`,
+`place_buy_taker`, `place_sell_taker`, `place_buy_maker`, `place_sell_maker`,
+`place_bystander`.
+Engine: `lean_model.rs` compares every seat's cash and base (available plus locked)
+against the starting deposit after each operation.
+Caveat: one quote and base pair per seat, no fees, no collateral or position split. The
+maker rows need the maker to differ from the taker, which the self-trade rule ensures.
+
+### Fairness
+
+**7. Who you are does not change how you are matched.**
+Renaming seats by any one-to-one function, in the book and the accounts, gives the
+renamed result of every place and cancel, and keeps a state reachable.
+Rules out: a rule in the model that treats a particular seat better, or a result that
+depends on a seat's number.
+Theorems: `place_rename`, `cancel_rename`, `reachable_rename`.
+Engine: model only.
+Caveat: seat identity matters only through the self-trade rule (two orders of one seat).
+Engine features outside the model, such as blocked seats, access lists and fee tiers, are
+not covered.
+
+### Perpetuals money
+
+**8. Funding is zero-sum and settles once.**
+Settling a slot at index `F` leaves its claim at `F` unchanged and sets its checkpoint to
+`F`; settling again changes nothing; when the bases sum to zero, moving the funding index
+leaves the total claim unchanged.
+Rules out: funding paid twice by settling twice; funding that creates or destroys money
+across a market's positions.
+Theorems: `settle_claim`, `settle_checkpoint`, `settle_idempotent`, `sumClaims_shift`,
+`funding_zero_sum`, `funding_zero_sum_settled`.
+Engine: model only; the funding update and whole-seat settling are not modelled.
+Caveat: zero-sum needs the bases to sum to zero.
+
+**9. Margin behaves sensibly, and a healthy seat cannot be liquidated.**
+More collateral never makes a seat less healthy; reducing positions at the same marks
+never raises maintenance; meeting initial margin implies being at or above maintenance. A
+seat at or above maintenance is never liquidatable, and a liquidation needs a held
+position, usable markets and equity strictly below maintenance.
+Rules out: a liquidator picking off a seat that is healthy, a seat whose market has no
+usable price, or a seat that holds nothing on the target market.
+Theorems: `initial_implies_maintenance`, `collateral_monotone`,
+`collateral_monotone_initial`, `maintenance_reduce`, `holdsPosition_iff`,
+`healthy_not_liquidatable`, `unusable_held_blocks`, `unusable_target_blocks`,
+`canLiquidate_sound`.
+Engine: `lean_margin.rs` compares equity, initial margin, maintenance margin and
+`is_liquidatable` on random seats. The held-position check is model only.
+Caveat: `initial_implies_maintenance` needs `mm_bps <= im_bps` and nonnegative marks on
+every position; `holdsPosition_iff` needs a well-formed seat (distinct market ids that fit
+the four slots).
+
+**10. A liquidation takes no more than needed, and the penalty is capped.**
+A liquidation never takes more than the position, and (unless the minimum-size rule takes
+the whole position) never more than requested. Taking `n` lots costs the target exactly
+`n` times the penalty in equity. When the lots that restore margin are taken, the target
+reaches maintenance plus the buffer and any fewer lots would not. The per-lot penalty is
+at most the full penalty, the target never pays more than its positive equity, and at the
+restoring size it can pay the full penalty.
+Rules out: a liquidator taking more than the position or the request; a target charged
+more than it has; a partial liquidation that leaves it still below the line.
+Theorems: `liquidationSize_le`, `liquidationSize_le_requested`, `equity_afterTakeover`,
+`maintenance_afterTakeover`, `liquidationSize_restores`, `penalty_uncapped_at_restore`,
+`penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`,
+`penalty_full_of_affordable`.
+Engine: model only. The engine's `lots_that_restore_margin` is private, so these sizing
+and penalty theorems are not compared against it.
+Caveat: the takeover and restore theorems need a well-formed seat and a position settled
+to the current funding index; `liquidationSize_restores` also needs the restoring size to
+be within the request, within the position, and not cut by the minimum-size rule.
+`penalty_uncapped_at_restore` needs nonnegative marks and rates.
+
+## Theorem index
+
+Every theorem the promises above rest on, with the rule it supports. The build checks that
+each name in the first column exists.
+
+| Theorem                                             | Promise                                                                                                                                                                                                                                                                                                                                       | Rule                             |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `reachable_ordered`                                 | in every reachable state each side of the book is best price first, then lowest sequence                                                                                                                                                                                                                                                      | [4](../docs/RULES.md#4-matching) |
+| `reachable_uncrossed`                               | in every reachable state no bid is priced at or above any ask                                                                                                                                                                                                                                                                                 | [4](../docs/RULES.md#4-matching) |
+| `reachable_sequences`, `place_next`, `cancel_next`  | every placed order takes the next sequence number and a cancel takes none; resting orders have positive size, sequence numbers below the counter, and no two share one                                                                                                                                                                        | [4](../docs/RULES.md#4-matching) |
+| `reachable_cash`, `reachable_base`                  | in every reachable state cash sums to zero and total long equals total short                                                                                                                                                                                                                                                                  | [4](../docs/RULES.md#4-matching) |
+| `place_size`                                        | filled + rested + cancelled = order size                                                                                                                                                                                                                                                                                                      | [4](../docs/RULES.md#4-matching) |
+| `place_price_limit`                                 | every fill is at the taker's limit or better                                                                                                                                                                                                                                                                                                  | [4](../docs/RULES.md#4-matching) |
+| `place_priority`                                    | in a reachable state, every maker that was hit is served no later than every other order that is not the taker's own and was not hit                                                                                                                                                                                                          | [4](../docs/RULES.md#4-matching) |
+| `place_fills_shape`                                 | fills take the makers in book order, all in full but at most the last                                                                                                                                                                                                                                                                         | [4](../docs/RULES.md#4-matching) |
+| `place_best_execution`                              | in a reachable state, if any of the order is left over, no order left on the opposite side is at the taker's limit or better                                                                                                                                                                                                                  | [4](../docs/RULES.md#4-matching) |
+| `place_makers`                                      | in a reachable state, no resting order of another seat disappears or shrinks except by being filled: the size filled against it plus the size left under its sequence number is its size                                                                                                                                                      | [4](../docs/RULES.md#4-matching) |
+| `place_self_cancel`                                 | only the taker's own resting orders are cancelled by self-trade, and each of them either still rests or was cancelled                                                                                                                                                                                                                         | [4](../docs/RULES.md#4-matching) |
+| `place_own_side`                                    | the taker's own side changes only by the one new order, with this order's sequence number, if something rests                                                                                                                                                                                                                                 | [4](../docs/RULES.md#4-matching) |
+| `place_cash`, `place_base`                          | fills move cash and base between seats; neither total changes                                                                                                                                                                                                                                                                                 | [4](../docs/RULES.md#4-matching) |
+| `place_buy_taker`, `place_sell_taker`               | a buyer pays (a seller receives) exactly price times size over its fills, and its base moves by exactly the filled size                                                                                                                                                                                                                       | [4](../docs/RULES.md#4-matching) |
+| `place_buy_maker`, `place_sell_maker`               | each maker seat gets exactly the opposite of what the taker got, over the fills that seat made                                                                                                                                                                                                                                                | [4](../docs/RULES.md#4-matching) |
+| `place_bystander`                                   | a seat that is neither the taker nor the maker of any fill keeps exactly its cash and base                                                                                                                                                                                                                                                    | [4](../docs/RULES.md#4-matching) |
+| `cancel_owner`                                      | only the seat that placed an order can cancel it                                                                                                                                                                                                                                                                                              | [4](../docs/RULES.md#4-matching) |
+| `cancel_keeps`, `cancel_ledger`                     | a cancel removes that one order and touches no other order and no account                                                                                                                                                                                                                                                                     | [4](../docs/RULES.md#4-matching) |
+| `place_rename`, `cancel_rename`, `reachable_rename` | who you are never changes how an order matches or settles, only which seat owns which order does (through the self-trade rule): renaming seats by any one-to-one function, in the book and the accounts, gives the renamed result of every place and cancel, and keeps a state reachable                                                      | [4](../docs/RULES.md#4-matching) |
+| `trace_own_order`                                   | whatever any number of other seats do, a resting order still rests at its price, smaller by exactly what was filled against it, or was filled in full                                                                                                                                                                                         | [4](../docs/RULES.md#4-matching) |
+| `trace_maker`                                       | whatever any number of other seats do, a seat's cash and base move only by the fills it made as maker, at their prices                                                                                                                                                                                                                        | [4](../docs/RULES.md#4-matching) |
+| `trace_lifecycle`                                   | after any trace, by anyone including the order's owner, a resting order ends in exactly one way: still resting, smaller by exactly what was filled against it; or filled in full and gone; or taken off the book by its owner (a cancel, or the owner's own trade against it) with filled plus the size it had when it went equal to its size | [4](../docs/RULES.md#4-matching) |
+| `seq_never_returns`                                 | a sequence number that has been issued and is not resting never rests again, whatever anyone does                                                                                                                                                                                                                                             | [4](../docs/RULES.md#4-matching) |
+| `trace_can_cancel`, `cancel_resting`                | cancel availability in the model: while an order rests, after any trace, `cancel` by its owner returns a new state; this does not say the live engine includes the cancel                                                                                                                                                                     | [4](../docs/RULES.md#4-matching) |
+| `place_first_fill`                                  | in a reachable state, an order of positive size whose limit reaches the best order of another seat, with only its own orders in front of that one, fills first against that order, at its price, for the smaller of its size and that order's size; the order keeps the rest under its sequence number, or is gone if it was filled in full   | [4](../docs/RULES.md#4-matching) |
+
+`place_priority`, `place_best_execution` and `place_makers` together say an order
+trades against every crossing maker it can reach, and nothing else leaves the book.
+The ordering, uncrossing and conservation lemmas (`place_ordered`, `cancel_ordered`,
+`place_uncrossed`, `cancel_uncrossed`) are what `Reachable.valid` is built from.
+
+The accounts are a single quote and base pair per seat, with no fees and no collateral
+or position quote split: the settlement rows speak of that pair only.
+
+### Perpetuals money (`Perp.lean`)
+
+Pure functions over unbounded integers, with the engine's public `equity`,
+`initial_margin`, `maintenance_margin` and `is_liquidatable` checked against them by
+`crates/engine/tests/lean_margin.rs`. The engine fails on overflow where the model does
+not, so every promise is about the successful, non-overflowing path. A position carries
+its market id and is looked up by it, as the engine looks a slot up by its tag; a seat is
+well formed (`Seat.Wf`) when its market ids are distinct and fit the engine's four slots.
+The engine's `lots_that_restore_margin` is private, so the sizing theorems are proofs
+about the model only, not compared against the engine.
+
+| Theorem                                                                                                   | Promise                                                                                                                                                                                 | Rule                                     |
+| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `settle_claim`, `settle_checkpoint`, `settle_idempotent`                                                  | settling a slot at index `F` leaves its claim at `F` unchanged, sets its checkpoint to `F`, and a second settling at `F` changes nothing                                                | [7](../docs/RULES.md#7-funding)          |
+| `sumClaims_shift`, `funding_zero_sum`, `funding_zero_sum_settled`                                         | when the bases sum to zero, moving the funding index leaves the total claim unchanged, settled or not                                                                                   | [7](../docs/RULES.md#7-funding)          |
+| `initial_implies_maintenance`                                                                             | a seat that meets initial margin is not below maintenance, when every position has `mm_bps <= im_bps` and nonnegative marks                                                             | [6](../docs/RULES.md#6-perpetuals-money) |
+| `collateral_monotone`, `collateral_monotone_initial`                                                      | more collateral never turns a healthy seat unhealthy or one meeting initial margin into one that does not                                                                               | [6](../docs/RULES.md#6-perpetuals-money) |
+| `maintenance_reduce`                                                                                      | reducing every position's size at the same marks never raises the maintenance requirement                                                                                               | [6](../docs/RULES.md#6-perpetuals-money) |
+| `holdsPosition_iff`                                                                                       | on a well-formed seat, a position is found by market id, wherever it sits in the list                                                                                                   | [6](../docs/RULES.md#6-perpetuals-money) |
+| `healthy_not_liquidatable`                                                                                | a seat at or above maintenance is never liquidatable, whatever the marks                                                                                                                | [8](../docs/RULES.md#8-liquidation)      |
+| `unusable_held_blocks`, `unusable_target_blocks`                                                          | a market that is not usable blocks liquidation, whether it is the target or one the seat holds a position on                                                                            | [8](../docs/RULES.md#8-liquidation)      |
+| `canLiquidate_sound`                                                                                      | a target that can be liquidated holds a nonzero position on the market, every market it needs is usable, and its equity is strictly below maintenance                                   | [8](../docs/RULES.md#8-liquidation)      |
+| `liquidationSize_le`, `liquidationSize_le_requested`                                                      | a liquidation never takes more than the position, and, unless the minimum-size rule takes the whole position, never more than requested                                                 | [8](../docs/RULES.md#8-liquidation)      |
+| `equity_afterTakeover`, `maintenance_afterTakeover`                                                       | taking `n` lots at the liquidation price costs the target exactly `n` times the penalty in equity and lowers its maintenance requirement by `n` times `mark * mm_bps`                   | [8](../docs/RULES.md#8-liquidation)      |
+| `liquidationSize_restores`                                                                                | when the lots that restore margin are the size taken, taking them at the full penalty brings the target to maintenance plus the buffer, and taking any fewer does not                   | [8](../docs/RULES.md#8-liquidation)      |
+| `penalty_uncapped_at_restore`                                                                             | at that size the target can pay the full penalty on every lot, so the cap does not bind                                                                                                 | [8](../docs/RULES.md#8-liquidation)      |
+| `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`, `penalty_full_of_affordable` | the penalty per lot is at most the full penalty, the target never pays more than its positive equity, a target with none pays nothing, and one that can afford the full penalty pays it | [8](../docs/RULES.md#8-liquidation)      |
+
+## What this does not prove
+
+- The Rust engine is not proven. The engine tests check it against the model on random
+  streams and seats, which is evidence, not proof. The on-chain program, the oracle and
+  the Solana runtime are outside every theorem.
+- Matching does not model fees, locked funds, price bands, expiry, fill checks, the step
+  limit, book capacity, access lists, post-only and reduce-only. The engine test runs a
+  spot market with no fee and limits no stream can reach, so none of these can bind
+  there. Perpetuals margin, liquidation and funding settlement are modelled separately in
+  `Perp.lean`, with the gaps listed under "Read this first".
+- Market orders are immediate-or-cancel limit orders at their worst price.
+- Theorems stated for a reachable state say nothing about states reached any other way.
+- Unbounded integers in the model against checked fixed-width integers in the engine:
+  overflow behaviour is not proven equal.
+
+## Files
+
+- `NoirWire/Book.lean`: the model (limit orders, price-time priority, fills at the
+  maker's price, own resting order cancelled on self-trade, cancel by the owner only,
+  one sequence counter that every placed order takes, cash and base movements).
+- `NoirWire/Proofs.lean`: the sizing, ordering, cancel and conservation lemmas.
+- `NoirWire/Settlement.lean`: who pays and receives what in each fill.
+- `NoirWire/Valid.lean`: the invariant of every reachable state, and the promises that
+  follow from it.
+- `NoirWire/Fairness.lean`: renaming seats changes nothing about matching or settlement.
+- `NoirWire/Perp.lean`: the perpetuals money arithmetic: funding settlement, margin, the
+  liquidation gate, liquidation size and penalty. `MarginMain.lean` runs it as a program.
+- `NoirWire/Trace.lean`: what any number of operations, by anyone or by the owner itself,
+  can do to one resting order, and what other seats' operations can do to one seat's
+  account.
+- `NoirWire/Liveness.lean`: in the model, an owner can always cancel an order that rests,
+  and a crossing order fills.
+- `NoirWire/Witness.lean`: concrete states built by real orders from an empty book,
+  showing the hypotheses of the theorems above can hold. The branches shown: fills across
+  two makers, a partial fill of a maker, a taker that stops at a best maker that does not
+  cross, a sell taker filling against a bid, a good-till-cancelled remainder resting after
+  a partial fill, a self-trade cancel, a dropped ioc remainder, refused and successful
+  cancels (with the resulting book), traces that fill an order partly and in full, and one
+  trace for each way an order can end: still resting, filled, cancelled by its owner,
+  cancelled by its owner's own trade.
+- `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
+  matching test.
+- `Hygiene.lean`: the axiom audit and the check that every cited name exists.

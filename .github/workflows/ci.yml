@@ -57,6 +57,26 @@ jobs:
           cargo test --locked -p noirwire-orderbook
           cargo test --locked -p noirwire-orderbook --features test-oracle
 
+  lean:
+    name: Engine against the Lean model
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Builds the model and fails if any proof rests on `sorry`, `native_decide`
+      # or an axiom beyond Lean's standard three.
+      - name: Build the Lean model and audit its axioms
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1
+        with:
+          lake-package-directory: lean
+          auto-config: false
+          build: true
+          axiom-audit: true
+
+      - name: Build the model and check the engine against it
+        run: make lean
+
   audit:
     name: Dependency advisories
     runs-on: ubuntu-latest
