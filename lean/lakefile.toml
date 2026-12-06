@@ -1,5 +1,5 @@
 name = "NoirWire"
-defaultTargets = ["NoirWire", "noirwire-model"]
+defaultTargets = ["NoirWire", "noirwire-model", "noirwire-margin"]
 
 [[lean_lib]]
 name = "NoirWire"
@@ -7,3 +7,7 @@ name = "NoirWire"
 [[lean_exe]]
 name = "noirwire-model"
 root = "Main"
+
+[[lean_exe]]
+name = "noirwire-margin"
+root = "MarginMain"

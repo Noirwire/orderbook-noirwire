@@ -18,6 +18,8 @@ order's outcome, every fill, any line of the book, or any seat's cash and base.
 - `NoirWire/Valid.lean`: the invariant of every reachable state, and the promises that
   follow from it.
 - `NoirWire/Fairness.lean`: renaming seats changes nothing about matching or settlement.
+- `NoirWire/Perp.lean`: the perpetuals money arithmetic: funding settlement, margin, the
+  liquidation gate, liquidation size and penalty. `MarginMain.lean` runs it as a program.
 - `NoirWire/Trace.lean`: what any number of operations by other seats can do to one
   seat's orders and account.
 - `NoirWire/Liveness.lean`: an owner can always cancel, and a crossing order always fills.
@@ -29,7 +31,9 @@ order's outcome, every fill, any line of the book, or any seat's cash and base.
   engine test.
 
 No `sorry`, no `native_decide`, and no axioms beyond Lean's standard three
-(`propext`, `Classical.choice`, `Quot.sound`).
+(`propext`, `Classical.choice`, `Quot.sound`). `Hygiene.lean`, run by `make lean`, checks
+this for every declaration in the library and fails if any theorem the tables below cite
+no longer exists.
 
 A state is *reachable* if it is the empty state, or comes from a reachable state by
 `place` or by a successful `cancel`. `Reachable.valid` proves every reachable state is
@@ -71,14 +75,48 @@ The ordering, uncrossing and conservation lemmas (`place_ordered`, `cancel_order
 The accounts are a single quote and base pair per seat, with no fees and no collateral
 or position quote split: the settlement rows speak of that pair only.
 
+## Perpetuals money (`Perp.lean`)
+
+Pure functions over unbounded integers, with the engine's public `equity`,
+`initial_margin`, `maintenance_margin` and `is_liquidatable` checked against them by
+`crates/engine/tests/lean_margin.rs`. The engine fails on overflow where the model does
+not, so every promise below is about the successful, non-overflowing path. A position
+carries its market id and is looked up by it, as the engine looks a slot up by its tag; a
+seat is well formed (`Seat.Wf`) when its market ids are distinct and fit the engine's four
+slots. The engine's `lots_that_restore_margin` is private, so the sizing theorems are
+proofs about the model only, not compared against the engine.
+
+| Theorem | Promise | Rule |
+| --- | --- | --- |
+| `settle_claim`, `settle_checkpoint`, `settle_idempotent` | settling a slot at index `F` leaves its claim at `F` unchanged, sets its checkpoint to `F`, and a second settling at `F` changes nothing | [7](../docs/RULES.md#7-funding) |
+| `sumClaims_shift`, `funding_zero_sum`, `funding_zero_sum_settled` | when the bases sum to zero, moving the funding index leaves the total claim unchanged, settled or not | [7](../docs/RULES.md#7-funding) |
+| `initial_implies_maintenance` | a seat that meets initial margin is not below maintenance, when every position has `mm_bps <= im_bps` and nonnegative marks | [6](../docs/RULES.md#6-perpetuals-money) |
+| `collateral_monotone`, `collateral_monotone_initial` | more collateral never turns a healthy seat unhealthy or one meeting initial margin into one that does not | [6](../docs/RULES.md#6-perpetuals-money) |
+| `maintenance_reduce` | reducing every position's size at the same marks never raises the maintenance requirement | [6](../docs/RULES.md#6-perpetuals-money) |
+| `holdsPosition_iff` | on a well-formed seat, a position is found by market id, wherever it sits in the list | [6](../docs/RULES.md#6-perpetuals-money) |
+| `healthy_not_liquidatable` | a seat at or above maintenance is never liquidatable, whatever the marks | [8](../docs/RULES.md#8-liquidation) |
+| `unusable_held_blocks`, `unusable_target_blocks` | a market that is not usable blocks liquidation, whether it is the target or one the seat holds a position on | [8](../docs/RULES.md#8-liquidation) |
+| `canLiquidate_sound` | a target that can be liquidated holds a nonzero position on the market, every market it needs is usable, and its equity is strictly below maintenance | [8](../docs/RULES.md#8-liquidation) |
+| `liquidationSize_le`, `liquidationSize_le_requested` | a liquidation never takes more than the position, and, unless the minimum-size rule takes the whole position, never more than requested | [8](../docs/RULES.md#8-liquidation) |
+| `equity_afterTakeover`, `maintenance_afterTakeover` | taking `n` lots at the liquidation price costs the target exactly `n` times the penalty in equity and lowers its maintenance requirement by `n` times `mark * mm_bps` | [8](../docs/RULES.md#8-liquidation) |
+| `liquidationSize_restores` | when the lots that restore margin are the size taken, taking them at the full penalty brings the target to maintenance plus the buffer, and taking any fewer does not | [8](../docs/RULES.md#8-liquidation) |
+| `penalty_uncapped_at_restore` | at that size the target can pay the full penalty on every lot, so the cap does not bind | [8](../docs/RULES.md#8-liquidation) |
+| `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`, `penalty_full_of_affordable` | the penalty per lot is at most the full penalty, the target never pays more than its positive equity, a target with none pays nothing, and one that can afford the full penalty pays it | [8](../docs/RULES.md#8-liquidation) |
+
+Not modelled: the funding index update, settling a whole seat, fees and the exposure of a
+pending order, position and open-interest caps, closing to flat, the liquidation price and
+its worst-price check, cancelling the target's orders, the liquidator's margin, the
+insurance split and the payment of a shortfall.
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine test checks it against the model on
   random streams (4 seats, up to 27 operations, 7 price levels, most cancels naming an
   order that rests), which is evidence, not proof.
-- Not modelled yet: fees, collateral and margin, locked funds, price bands, expiry,
-  fill checks, liquidation, funding, the step limit, book capacity, access lists,
-  post-only and reduce-only. The engine test runs a spot market with no fee and
-  limits no stream can reach, so none of these can bind there.
+- Not modelled in the matching model: fees, locked funds, price bands, expiry, fill
+  checks, the step limit, book capacity, access lists, post-only and reduce-only. The
+  engine test runs a spot market with no fee and limits no stream can reach, so none of
+  these can bind there. Perpetuals margin, liquidation and funding settlement are
+  modelled separately in `Perp.lean`, with the gaps listed in its section above.
 - Market orders are immediate-or-cancel limit orders at their worst price.
 - Theorems stated for a reachable state say nothing about states reached any other way.
