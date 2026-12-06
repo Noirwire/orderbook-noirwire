@@ -299,6 +299,30 @@ describe("authority", () => {
     );
   });
 
+  it("refuses an order-key instruction signed before the owner replaced the keys, and obeys the fresh keys", async () => {
+    const trader = await openedTrader();
+    const stale = trader.keys.take();
+    const staleSync = instructions.syncView(
+      call(trader, stale, SPOT, 21n, soon()),
+    );
+    const fresh = OrderKeyManager.fresh(orderKeySeed());
+    await send(
+      rollup,
+      instructions.setOrderKeys(trader.owner.publicKey, fresh.publicKeys),
+      trader.owner,
+    );
+    await refuses(send(rollup, staleSync, stale.keypair), "NotOrderKey");
+    expect(
+      (await trader.client.view()).orderKeys.map((key) => key.toBase58()),
+    ).to.deep.equal(fresh.publicKeys.map((key) => key.toBase58()));
+    const live = fresh.take();
+    await send(
+      rollup,
+      instructions.syncView(call(trader, live, SPOT, 22n, soon())),
+      live.keypair,
+    );
+  });
+
   it("opens no more seats in a day than the exchange allows, and lets the admin close a seat nobody ever used", async () => {
     const { alice } = cast;
     const cap = (maxSeatsPerDay: number) =>
