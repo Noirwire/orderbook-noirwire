@@ -20,13 +20,19 @@ order's outcome, every fill, any line of the book, or any seat's cash and base.
 - `NoirWire/Fairness.lean`: renaming seats changes nothing about matching or settlement.
 - `NoirWire/Perp.lean`: the perpetuals money arithmetic: funding settlement, margin, the
   liquidation gate, liquidation size and penalty. `MarginMain.lean` runs it as a program.
-- `NoirWire/Trace.lean`: what any number of operations by other seats can do to one
-  seat's orders and account.
-- `NoirWire/Liveness.lean`: an owner can always cancel, and a crossing order always fills.
+- `NoirWire/Trace.lean`: what any number of operations, by anyone or by the owner itself,
+  can do to one resting order, and what other seats' operations can do to one seat's
+  account.
+- `NoirWire/Liveness.lean`: in the model, an owner can always cancel an order that rests,
+  and a crossing order fills.
 - `NoirWire/Witness.lean`: concrete states built by real orders from an empty book,
-  showing the hypotheses of the theorems above can hold and every matching branch
-  occurs: fills across two makers, a partial fill, a self-trade cancel, a dropped ioc
-  remainder, refused cancels, and traces that fill an order partly and in full.
+  showing the hypotheses of the theorems above can hold. The branches shown: fills across
+  two makers, a partial fill of a maker, a taker that stops at a best maker that does not
+  cross, a sell taker filling against a bid, a good-till-cancelled remainder resting after
+  a partial fill, a self-trade cancel, a dropped ioc remainder, refused and successful
+  cancels (with the resulting book), traces that fill an order partly and in full, and one
+  trace for each way an order can end: still resting, filled, cancelled by its owner,
+  cancelled by its owner's own trade.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   engine test.
 
@@ -64,8 +70,10 @@ and base each summing to zero.
 | `place_rename`, `cancel_rename`, `reachable_rename` | who you are never changes how an order matches or settles, only which seat owns which order does (through the self-trade rule): renaming seats by any one-to-one function, in the book and the accounts, gives the renamed result of every place and cancel, and keeps a state reachable | [4](../docs/RULES.md#4-matching) |
 | `trace_own_order` | whatever any number of other seats do, a resting order still rests at its price, smaller by exactly what was filled against it, or was filled in full | [4](../docs/RULES.md#4-matching) |
 | `trace_maker` | whatever any number of other seats do, a seat's cash and base move only by the fills it made as maker, at their prices | [4](../docs/RULES.md#4-matching) |
-| `trace_can_cancel`, `cancel_resting` | an owner can always cancel its order while it rests, whatever other seats did before | [4](../docs/RULES.md#4-matching) |
-| `place_first_fill` | in a reachable state, an order of positive size whose limit reaches the best order of another seat fills first against that order, at its price | [4](../docs/RULES.md#4-matching) |
+| `trace_lifecycle` | after any trace, by anyone including the order's owner, a resting order ends in exactly one way: still resting, smaller by exactly what was filled against it; or filled in full and gone; or taken off the book by its owner (a cancel, or the owner's own trade against it) with filled plus the size it had when it went equal to its size | [4](../docs/RULES.md#4-matching) |
+| `seq_never_returns` | a sequence number that has been issued and is not resting never rests again, whatever anyone does | [4](../docs/RULES.md#4-matching) |
+| `trace_can_cancel`, `cancel_resting` | cancel availability in the model: while an order rests, after any trace, `cancel` by its owner returns a new state; this does not say the live engine includes the cancel | [4](../docs/RULES.md#4-matching) |
+| `place_first_fill` | in a reachable state, an order of positive size whose limit reaches the best order of another seat, with only its own orders in front of that one, fills first against that order, at its price, for the smaller of its size and that order's size; the order keeps the rest under its sequence number, or is gone if it was filled in full | [4](../docs/RULES.md#4-matching) |
 
 `place_priority`, `place_best_execution` and `place_makers` together say an order
 trades against every crossing maker it can reach, and nothing else leaves the book.
