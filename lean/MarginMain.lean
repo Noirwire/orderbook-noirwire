@@ -83,15 +83,14 @@ def roundUpAtoms (t : Int) : Int × List Int :=
 def seatOf (collateral : Int) (rows : List Row) : Seat :=
   ⟨collateral, rows.map (·.pos)⟩
 
-def equityUnpriced (rows : List Row) : Bool :=
-  rows.any fun r => active r.pos.slot && r.pos.mkt.mark == 0
+def unpriced (needed : Position → Bool) (rows : List Row) : Bool :=
+  rows.any fun r => needed r.pos && r.pos.mkt.mark == 0
+
+def equityUnpriced : List Row → Bool := unpriced (active ·.slot)
 
 /-- A market is usable when its row says healthy and fresh and its mark is priced. -/
 def usableMarket (rows : List Row) (market : Nat) : Bool :=
   rows.any fun r => r.pos.market == market && r.usable && r.pos.mkt.mark != 0
-
-def sizeUnpriced(size : Position → Int) (rows : List Row) : Bool :=
-  rows.any fun r => size r.pos != 0 && r.pos.mkt.mark == 0
 
 def flag (b : Bool) : String := if b then "1" else "0"
 
@@ -124,22 +123,19 @@ def answer (collateral : Int) (target : Option Nat) (rows : List Row) : List Str
     else if equityV * bps == maintenanceTimesBps seat then "eq" else "gt"
   let base := [
     s!"equity {equityV} {equityM} {flag (equityUnpriced rows)}",
-    s!"initial {initV} {maxMag (initSteps ++ initR)} {flag (sizeUnpriced initialSize rows)}",
-    s!"maintenance {maintV} {maxMag (maintSteps ++ maintR)} {flag (sizeUnpriced maintenanceSize rows)}",
+    s!"initial {initV} {maxMag (initSteps ++ initR)} {flag (unpriced (initialSize · != 0) rows)}",
+    s!"maintenance {maintV} {maxMag (maintSteps ++ maintR)} {flag (unpriced (maintenanceSize · != 0) rows)}",
     s!"compare {cmp}"]
   match target with
   | none => base
   | some t =>
-    match rows.find? (·.pos.market == t) with
-    | none => base ++ ["liquidatable 0 0 1"]
-    | some tr =>
-      let targetUnpriced := tr.pos.mkt.mark == 0
-      if targetUnpriced then base ++ ["liquidatable 0 0 1"]
-      else if !usableEverywhere (usableMarket rows) seat t then base ++ ["liquidatable 0 0 0"]
-      else
-        let steps := equitySteps collateral rows ++ marginSteps maintenanceSize (·.mmBps) rows
-          ++ [equityV * bps]
-        base ++ [s!"liquidatable {flag (isLiquidatable (usableMarket rows) seat t)} {maxMag steps} {flag (equityUnpriced rows)}"]
+    if (rows.find? (·.pos.market == t)).all (·.pos.mkt.mark == 0) then
+      base ++ ["liquidatable 0 0 1"]
+    else if !usableEverywhere (usableMarket rows) seat t then base ++ ["liquidatable 0 0 0"]
+    else
+      let steps := equitySteps collateral rows ++ marginSteps maintenanceSize (·.mmBps) rows
+        ++ [equityV * bps]
+      base ++ [s!"liquidatable {flag (isLiquidatable (usableMarket rows) seat t)} {maxMag steps} {flag (equityUnpriced rows)}"]
 
 def parseQuery (line : String) : Option (Int × Option Nat × List Row) :=
   match line.splitOn " " with

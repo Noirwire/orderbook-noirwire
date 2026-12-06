@@ -12,8 +12,6 @@
 //! zero. The test is ignored so a plain `cargo test` needs no Lean; `make lean` builds
 //! the model and runs it with `NOIRWIRE_LEAN_MARGIN` set to the executable.
 
-mod common;
-
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -319,6 +317,10 @@ fn assemble(
     .tuned()
 }
 
+fn untuned((collateral, positions, order, pick): (i64, Vec<Pos>, Vec<usize>, usize)) -> Case {
+    assemble(collateral, positions, order, pick, None)
+}
+
 fn any_case() -> impl Strategy<Value = Case> {
     let wild = (
         any_i64(),
@@ -326,14 +328,14 @@ fn any_case() -> impl Strategy<Value = Case> {
         markets(),
         any::<usize>(),
     )
-        .prop_map(|(c, ps, order, pick)| assemble(c, ps, order, pick, None));
+        .prop_map(untuned);
     let plain = (
         -10_000_000i64..10_000_000,
         prop::collection::vec(plain_pos(), 0..=4),
         markets(),
         any::<usize>(),
     )
-        .prop_map(|(c, ps, order, pick)| assemble(c, ps, order, pick, None));
+        .prop_map(untuned);
     let boundary = (
         prop::collection::vec(boundary_pos(), 1..=4),
         markets(),
@@ -438,7 +440,6 @@ fn answer(block: &[String], name: &str) -> Result<Answer, String> {
     }
 }
 
-/// An `Ok` must equal the model; an `Err` must be one the model explains.
 fn judge(name: &str, got: Result<String, EngineError>, lean: &Answer) -> Result<(), String> {
     let fits = lean.magnitude <= i128::MAX as u128;
     match got {
@@ -515,24 +516,13 @@ fn run_case(model: &mut Model, case: &Case) -> Result<(), String> {
         )
     };
     let text = |r: EngineResult<i128>| r.map(|v| v.to_string());
-    judge(
-        "equity",
-        text(equity(&seat, &risks)),
-        &answer(&block, "equity")?,
-    )
-    .map_err(failure)?;
-    judge(
-        "initial",
-        text(initial_margin(&seat, &risks)),
-        &answer(&block, "initial")?,
-    )
-    .map_err(failure)?;
-    judge(
-        "maintenance",
-        text(maintenance_margin(&seat, &risks)),
-        &answer(&block, "maintenance")?,
-    )
-    .map_err(failure)?;
+    for (name, got) in [
+        ("equity", text(equity(&seat, &risks))),
+        ("initial", text(initial_margin(&seat, &risks))),
+        ("maintenance", text(maintenance_margin(&seat, &risks))),
+    ] {
+        judge(name, got, &answer(&block, name)?).map_err(failure)?;
+    }
     compare(case, &block).map_err(failure)?;
     if let Some(target) = case.target {
         let lean = answer(&block, "liquidatable")?;

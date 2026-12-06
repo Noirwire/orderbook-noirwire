@@ -85,12 +85,8 @@ theorem nodup_unique (l : List Position) (h : (l.map (·.market)).Nodup) (p q : 
     · exact ih h2 hp hq
 
 /-- A list whose market ids are distinct has no repeated position. -/
-theorem nodup_of_markets (l : List Position) (h : (l.map (·.market)).Nodup) : l.Nodup := by
-  induction l with
-  | nil => exact List.nodup_nil
-  | cons a t ih =>
-    simp only [List.map_cons, List.nodup_cons] at h
-    refine List.nodup_cons.mpr ⟨fun ha => h.1 (List.mem_map.mpr ⟨a, ha, rfl⟩), ih h.2⟩
+theorem nodup_of_markets (l : List Position) (h : (l.map (·.market)).Nodup) : l.Nodup :=
+  List.Pairwise.of_map (·.market) (fun _ _ h e => h (by rw [e])) h
 
 /-! ## Funding -/
 
@@ -246,19 +242,20 @@ theorem unusable_target_blocks (usable : Nat → Bool) (s : Seat) (target : Nat)
     (hu : usable target = false) : isLiquidatable usable s target = false := by
   simp [isLiquidatable, usableEverywhere, hu]
 
+theorem exists_of_holdsPosition (s : Seat) (market : Nat) (h : holdsPosition s market = true) :
+    ∃ p ∈ s.positions, p.market = market ∧ p.slot.base ≠ 0 := by
+  simp only [holdsPosition, Seat.find] at h
+  split at h
+  · rename_i p hp
+    exact ⟨p, List.mem_of_find?_eq_some hp, by simpa using List.find?_some hp, by simpa using h⟩
+  · simp at h
+
 /-- On a seat the engine can hold, a position on the market is found exactly when some
 position there is nonzero. -/
 theorem holdsPosition_iff (s : Seat) (hwf : s.Wf) (market : Nat) :
     holdsPosition s market = true ↔ ∃ p ∈ s.positions, p.market = market ∧ p.slot.base ≠ 0 := by
   constructor
-  · intro h
-    simp only [holdsPosition] at h
-    split at h
-    · rename_i p hp
-      have h1 := List.find?_some hp
-      have h2 := List.mem_of_find?_eq_some hp
-      exact ⟨p, h2, by simpa using h1, by simpa using h⟩
-    · simp at h
+  · exact exists_of_holdsPosition s market
   · rintro ⟨p, hp, hm, hb⟩
     simp only [holdsPosition, Seat.find]
     cases hf : s.positions.find? (·.market == market) with
@@ -282,17 +279,7 @@ theorem canLiquidate_sound (usable : Nat → Bool) (s : Seat) (market : Nat)
   simp only [canLiquidate, isLiquidatable, usableEverywhere, belowMaintenance,
     Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
   obtain ⟨h1, ⟨h2, h3⟩, h4⟩ := h
-  refine ⟨?_, h2, fun p hp hb => ?_, h4⟩
-  · simp only [holdsPosition, Seat.find] at h1
-    split at h1
-    · rename_i p hp
-      have e1 := List.find?_some hp
-      have e2 := List.mem_of_find?_eq_some hp
-      exact ⟨p, e2, by simpa using e1, by simpa using h1⟩
-    · simp at h1
-  · rcases h3 p hp with h | h
-    · exact absurd h hb
-    · exact h
+  exact ⟨exists_of_holdsPosition s market h1, h2, fun p hp hb => (h3 p hp).resolve_left hb, h4⟩
 
 /-- A position is well formed when marks and rates are not negative, open lots are
 not negative and maintenance rate is at most the initial rate. -/
@@ -321,6 +308,15 @@ theorem sumOver_le (f g : Position → Int) (l : List Position)
     have := h p (by simp)
     have := ih (fun q hq => h q (by simp [hq]))
     omega
+
+/-- A sum of nonnegative terms is nonnegative. -/
+theorem sumOver_nonneg (f : Position → Int) (l : List Position) (h : ∀ p ∈ l, 0 ≤ f p) :
+    0 ≤ sumOver f l := by
+  have z : ∀ l : List Position, sumOver (fun _ => 0) l = 0 := by
+    intro l; induction l <;> simp_all [sumOver]
+  have := sumOver_le (fun _ => 0) f l h
+  have := z l
+  omega
 
 /-- Initial margin implies maintenance margin when every position is well formed
 (`mm_bps <= im_bps`). -/
@@ -415,16 +411,23 @@ theorem ceilDiv_spec (a b : Nat) (hb : 0 < b) :
       · have : k * b ≤ a / b * b := Nat.mul_le_mul_right b h1
         omega
 
+/-- Margin, times 10,000, one taken lot frees: its maintenance and buffer rate on the mark,
+less its full penalty. -/
+def freedPerLot (p : Position) (bufferBps penaltyBps : Nat) : Int :=
+  p.mkt.mark * (p.mkt.mmBps + bufferBps) - (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000
+
+/-- How far the seat is below maintenance plus the buffer on the target's whole position,
+times 10,000. -/
+def shortfall (s : Seat) (p : Position) (bufferBps : Nat) : Int :=
+  maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps - equity s * 10000
+
 /-- liquidation.rs: `lots_that_restore_margin` for the target position `p` of seat `s`:
 the fewest lots whose takeover brings the seat back to maintenance plus the buffer,
 counting each lot's full penalty. `none` when a lot frees no margin, so no number of
 lots restores it. -/
 def restoreLots (s : Seat) (p : Position) (bufferBps penaltyBps : Nat) : Option Nat :=
-  let mark := p.mkt.mark
-  let buffer := absLots p.slot * mark * bufferBps
-  let shortage := max (maintenanceTimesBps s + buffer - equity s * 10000) 0
-  let freed := mark * (p.mkt.mmBps + bufferBps) - (fullPenalty mark.toNat penaltyBps : Int) * 10000
-  if freed ≤ 0 then none else some (ceilDiv shortage.toNat freed.toNat)
+  if freedPerLot p bufferBps penaltyBps ≤ 0 then none
+  else some (ceilDiv (max (shortfall s p bufferBps) 0).toNat (freedPerLot p bufferBps penaltyBps).toNat)
 
 /-- liquidation.rs: `liquidation_size` before the minimum-size rule: the smallest of the
 requested size, the position and the lots that restore margin. -/
@@ -500,24 +503,27 @@ theorem sumOver_map_one (f : Position → Int) (g : Position → Position) (l : 
       have := ih hnd.2 hpt (fun q hq => hg q (by simp [hq]))
       omega
 
+/-- A takeover changes a sum over the seat by the change in the target's own term. -/
+theorem sumOver_takeover (f : Position → Int) (s : Seat) (hwf : s.Wf) (p : Position)
+    (hp : p ∈ s.positions) (n pen : Int) :
+    sumOver f (s.positions.map fun q => if q.market = p.market then takeLots q n pen else q) =
+      sumOver f s.positions + (f (takeLots p n pen) - f p) := by
+  have := sumOver_map_one f
+    (fun q => if q.market = p.market then takeLots q n pen else q) s.positions
+    (nodup_of_markets _ hwf.1) p hp (fun q hq hne => by
+      have : q.market ≠ p.market := fun e => hne (nodup_unique _ hwf.1 q p hq hp e)
+      simp [this])
+  simpa using this
+
 /-- Taking `n` lots of a settled position at `pen` per lot costs the seat exactly `n * pen`
 of equity: the trade is at the mark less the penalty. -/
 theorem equity_afterTakeover (s : Seat) (hwf : s.Wf) (p : Position) (hp : p ∈ s.positions)
     (hsettled : p.slot.checkpoint = p.mkt.index) (n pen : Int) :
     equity (afterTakeover s p.market n pen) = equity s - n * pen := by
-  have key : sumOver positionValue (s.positions.map fun q =>
-        if q.market = p.market then takeLots q n pen else q) =
-      sumOver positionValue s.positions + (positionValue (takeLots p n pen) - positionValue p) := by
-    have := sumOver_map_one positionValue
-      (fun q => if q.market = p.market then takeLots q n pen else q) s.positions
-      (nodup_of_markets _ hwf.1) p hp (fun q hq hne => by
-        have : q.market ≠ p.market := fun e => hne (nodup_unique _ hwf.1 q p hq hp e)
-        simp [this])
-    simpa using this
   have hv : positionValue (takeLots p n pen) = positionValue p - n * pen := by
     simp only [positionValue, claim, pendingFunding, takeLots, hsettled, direction]
     split <;> grind
-  simp only [equity, afterTakeover, key, hv]
+  simp only [equity, afterTakeover, sumOver_takeover positionValue s hwf p hp n pen, hv]
   omega
 
 /-- Taking `n` lots of a position, no more than it holds, lowers the maintenance
@@ -526,16 +532,6 @@ theorem maintenance_afterTakeover (s : Seat) (hwf : s.Wf) (p : Position) (hp : p
     (n pen : Nat) (hn : n ≤ p.slot.base.natAbs) :
     maintenanceTimesBps (afterTakeover s p.market n pen) =
       maintenanceTimesBps s - n * p.mkt.mark * p.mkt.mmBps := by
-  have key : sumOver maintenanceSlot (s.positions.map fun q =>
-        if q.market = p.market then takeLots q n pen else q) =
-      sumOver maintenanceSlot s.positions +
-        (maintenanceSlot (takeLots p n pen) - maintenanceSlot p) := by
-    have := sumOver_map_one maintenanceSlot
-      (fun q => if q.market = p.market then takeLots q n pen else q) s.positions
-      (nodup_of_markets _ hwf.1) p hp (fun q hq hne => by
-        have : q.market ≠ p.market := fun e => hne (nodup_unique _ hwf.1 q p hq hp e)
-        simp [this])
-    simpa using this
   have hv : maintenanceSlot (takeLots p n pen) = maintenanceSlot p - n * p.mkt.mark * p.mkt.mmBps := by
     have habs : absLots (takeLots p n pen).slot = absLots p.slot - n := by
       simp only [absLots, takeLots, direction]
@@ -543,35 +539,26 @@ theorem maintenance_afterTakeover (s : Seat) (hwf : s.Wf) (p : Position) (hp : p
     simp only [maintenanceSlot, takeLots] at habs ⊢
     rw [habs]
     grind
-  simp only [maintenanceTimesBps, afterTakeover, key, hv]
+  simp only [maintenanceTimesBps, afterTakeover, sumOver_takeover maintenanceSlot s hwf p hp n pen,
+    hv]
   omega
 
 /-- When `restoreLots` gives `n`, a lot frees margin, `n` lots cover the shortage and no
 fewer do. -/
 theorem restoreLots_spec (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat)
     (h : restoreLots s p bufferBps penaltyBps = some n) :
-    0 < p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-        (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000 ∧
-    max (maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps -
-        equity s * 10000) 0 ≤
-      n * (p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-        (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000) ∧
-    ∀ k : Nat, max (maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps -
-        equity s * 10000) 0 ≤
-      k * (p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-        (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000) → n ≤ k := by
+    0 < freedPerLot p bufferBps penaltyBps ∧
+    max (shortfall s p bufferBps) 0 ≤ n * freedPerLot p bufferBps penaltyBps ∧
+    ∀ k : Nat, max (shortfall s p bufferBps) 0 ≤ k * freedPerLot p bufferBps penaltyBps →
+      n ≤ k := by
   simp only [restoreLots] at h
   split at h
   · simp at h
   · rename_i hf
-    have hfr : 0 < p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-        (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000 := by omega
-    generalize p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-        (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000 = F at *
-    have hS : 0 ≤ max (maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps -
-        equity s * 10000) 0 := by omega
-    generalize max (maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps -
-        equity s * 10000) 0 = S at *
+    have hfr : 0 < freedPerLot p bufferBps penaltyBps := by omega
+    generalize freedPerLot p bufferBps penaltyBps = F at *
+    have hS : 0 ≤ max (shortfall s p bufferBps) 0 := by omega
+    generalize max (shortfall s p bufferBps) 0 = S at *
     have hspec := ceilDiv_spec S.toNat F.toNat (by omega)
     have hn := Option.some.inj h
     rw [hn] at hspec
@@ -609,13 +596,12 @@ theorem liquidationSize_restores (s : Seat) (hwf : s.Wf) (p : Position) (hp : p 
   obtain ⟨hfr, hle, hmin⟩ := restoreLots_spec s p bufferBps penaltyBps n hn
   have restored : ∀ k : Nat, k ≤ p.slot.base.natAbs →
       (Restored s p bufferBps penaltyBps k ↔
-        maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps - equity s * 10000 ≤
-          k * (p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-            (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000)) := by
+        shortfall s p bufferBps ≤ k * freedPerLot p bufferBps penaltyBps) := by
     intro k hk
     simp only [Restored]
     rw [maintenance_afterTakeover s hwf p hp _ _ hk,
       equity_afterTakeover s hwf p hp hsettled]
+    unfold shortfall freedPerLot
     constructor <;> intro h <;> grind
   refine ⟨?_, ?_, ?_⟩
   · simp only [liquidationSize, hchosen]
@@ -624,8 +610,7 @@ theorem liquidationSize_restores (s : Seat) (hwf : s.Wf) (p : Position) (hp : p 
     omega
   · intro k hk hr
     rw [restored k (by omega)] at hr
-    have h0 : 0 ≤ (k : Int) * (p.mkt.mark * (p.mkt.mmBps + bufferBps) -
-        (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000) :=
+    have h0 : 0 ≤ (k : Int) * freedPerLot p bufferBps penaltyBps :=
       Int.mul_nonneg (Int.natCast_nonneg k) (by omega)
     have := hmin k (by omega)
     omega
@@ -662,22 +647,6 @@ theorem penalty_full_of_affordable (equity : Int) (mark penaltyBps lots : Nat) (
     penaltyPerLot equity mark penaltyBps lots = fullPenalty mark penaltyBps :=
   Nat.min_eq_left ((Nat.le_div_iff_mul_le hl).mpr h)
 
-/-- A sum of nonnegative terms is nonnegative. -/
-theorem sumOver_nonneg (f : Position → Int) (l : List Position) (h : ∀ p ∈ l, 0 ≤ f p) :
-    0 ≤ sumOver f l := by
-  induction l with
-  | nil => simp [sumOver]
-  | cons p t ih =>
-    simp only [sumOver]
-    have := h p (by simp)
-    have := ih (fun q hq => h q (by simp [hq]))
-    omega
-
-/-- A position with a nonnegative mark and maintenance rate has a nonnegative requirement. -/
-theorem maintenanceSlot_nonneg (q : Position) (hm : 0 ≤ q.mkt.mark) (hmm : 0 ≤ q.mkt.mmBps) :
-    0 ≤ maintenanceSlot q :=
-  Int.mul_nonneg (Int.mul_nonneg (Int.natCast_nonneg _) hm) hmm
-
 /-- When every mark and maintenance rate is nonnegative, the seat's requirement is at least
 that of any one of its positions. -/
 theorem maintenance_ge_position (s : Seat) (hwf : s.Wf) (p : Position) (hp : p ∈ s.positions)
@@ -692,9 +661,7 @@ theorem maintenance_ge_position (s : Seat) (hwf : s.Wf) (p : Position) (hp : p �
     obtain ⟨r, hr, hrq⟩ := hq
     have hr' := hnn r hr
     subst hrq
-    split
-    · exact maintenanceSlot_nonneg _ hr'.1 hr'.2
-    · exact maintenanceSlot_nonneg _ hr'.1 hr'.2
+    split <;> exact Int.mul_nonneg (Int.mul_nonneg (Int.natCast_nonneg _) hr'.1) hr'.2
   omega
 
 /-- RULES 8: at the size that restores margin, the target can pay the full penalty on every
@@ -706,6 +673,8 @@ theorem penalty_uncapped_at_restore (s : Seat) (hwf : s.Wf) (p : Position)
     penaltyPerLot (equity s) p.mkt.mark.toNat penaltyBps n =
       fullPenalty p.mkt.mark.toNat penaltyBps := by
   obtain ⟨hfr, hle, _⟩ := restoreLots_spec s p bufferBps penaltyBps n hn
+  unfold shortfall freedPerLot at hle
+  unfold freedPerLot at hfr
   have hM := maintenance_ge_position s hwf p hp hnn
   have hmk := (hnn p hp).1
   have hmm := (hnn p hp).2
