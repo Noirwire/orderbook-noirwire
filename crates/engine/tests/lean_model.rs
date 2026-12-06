@@ -1,8 +1,10 @@
 //! The matching core against the Lean model of it. The model is an executable that reads
 //! one order or cancel per line from stdin and answers each with a block of lines ending
-//! in `end`: what the order did, its fills, then the whole book, best first on each
-//! side. Both are fed the same random streams and must answer identically after every
-//! operation. The test is ignored so a plain `cargo test` needs no Lean; `make lean`
+//! in `end`: what the order did, its fills, the whole book (best first on each side),
+//! then one `account <seat> <cash> <base>` line per seat whose quote or base holdings
+//! (available plus locked) differ from the starting deposit, by ascending seat. Cancels
+//! mostly name a sequence number issued earlier in the stream. Both are fed the same
+//! random streams and must answer identically after every operation. The test is ignored so a plain `cargo test` needs no Lean; `make lean`
 //! builds the model and runs it with `NOIRWIRE_LEAN_MODEL` set to the executable.
 //!
 //! What the model leaves out cannot bind here: a spot market with no fee and a wide
@@ -37,12 +39,43 @@ enum Op {
     },
     Cancel {
         trader: usize,
-        sequence: u64,
+        target: Target,
     },
 }
 
+/// Which sequence number a cancel names. Orders take sequence numbers 0, 1, 2, ... in
+/// the order they are placed, so the n-th placed order so far is found by index.
+#[derive(Clone, Debug)]
+enum Target {
+    /// A resting order, cancelled by the seat that owns it.
+    Resting(usize),
+    /// An order placed earlier, which may be gone already, cancelled by whichever seat
+    /// the op names.
+    Issued(usize),
+    /// Any number at all, which mostly names no resting order.
+    Guess(u64),
+}
+
+/// What an earlier part of the stream left behind: the seat of every order placed so
+/// far, and the seat and sequence number of every order resting now.
+#[derive(Default)]
+struct Seen {
+    placed: Vec<usize>,
+    resting: Vec<(usize, u64)>,
+}
+
+/// The seat and sequence number a cancel names.
+fn cancel_target(trader: usize, target: &Target, seen: &Seen) -> (usize, u64) {
+    match target {
+        Target::Resting(n) if !seen.resting.is_empty() => seen.resting[n % seen.resting.len()],
+        Target::Issued(n) if !seen.placed.is_empty() => (trader, (n % seen.placed.len()) as u64),
+        Target::Resting(n) | Target::Issued(n) => (trader, *n as u64),
+        Target::Guess(sequence) => (trader, *sequence),
+    }
+}
+
 impl Op {
-    fn line(&self) -> String {
+    fn line(&self, seen: &Seen) -> String {
         match self {
             Op::Place {
                 trader,
@@ -54,7 +87,10 @@ impl Op {
                 let kind = if *immediate { "ioc" } else { "limit" };
                 format!("place {trader} {} {price} {size} {kind}", side_word(*side))
             }
-            Op::Cancel { trader, sequence } => format!("cancel {trader} {sequence}"),
+            Op::Cancel { trader, target } => {
+                let (trader, sequence) = cancel_target(*trader, target, seen);
+                format!("cancel {trader} {sequence}")
+            }
         }
     }
 }
@@ -77,8 +113,12 @@ fn any_op() -> impl Strategy<Value = Op> {
             immediate,
         },
     );
-    let cancel = (0..TRADERS, 0..MAX_OPS as u64)
-        .prop_map(|(trader, sequence)| Op::Cancel { trader, sequence });
+    let target = prop_oneof![
+        5 => (0..MAX_OPS).prop_map(Target::Resting),
+        2 => (0..MAX_OPS).prop_map(Target::Issued),
+        1 => (0..MAX_OPS as u64).prop_map(Target::Guess),
+    ];
+    let cancel = (0..TRADERS, target).prop_map(|(trader, target)| Op::Cancel { trader, target });
     prop_oneof![4 => place, 1 => cancel]
 }
 
@@ -166,6 +206,17 @@ fn world() -> (World, usize, Vec<u32>) {
     (w, m, traders)
 }
 
+fn resting_orders(w: &World, m: usize, traders: &[u32]) -> Vec<(usize, u64)> {
+    [Side::Bid, Side::Ask]
+        .into_iter()
+        .flat_map(|side| w.markets[m].resting(side))
+        .map(|order| {
+            let trader = traders.iter().position(|seat| *seat == order.seat).unwrap();
+            (trader, order.sequence)
+        })
+        .collect()
+}
+
 fn book_lines(w: &World, m: usize, traders: &[u32]) -> Vec<String> {
     let mut lines = Vec::new();
     for side in [Side::Bid, Side::Ask] {
@@ -183,10 +234,35 @@ fn book_lines(w: &World, m: usize, traders: &[u32]) -> Vec<String> {
     lines
 }
 
+/// One line per trader whose quote or base holdings (available plus locked) differ from
+/// the starting deposit, by ascending trader. Quote is in atoms; base is in lots, as the
+/// model counts it.
+fn account_lines(w: &World, traders: &[u32]) -> Vec<String> {
+    let lot = i128::from(model_params().base_lot);
+    let moved = |seat: u32, token: u8| {
+        let balance = w.spot(seat, token);
+        i128::from(balance.available) + i128::from(balance.locked) - i128::from(DEEP_POCKETS)
+    };
+    let mut lines = Vec::new();
+    for (trader, seat) in traders.iter().enumerate() {
+        let (cash, atoms) = (moved(*seat, QUOTE), moved(*seat, BASE));
+        assert_eq!(atoms % lot, 0, "base moved by a fraction of a lot");
+        let base = atoms / lot;
+        if cash != 0 || base != 0 {
+            lines.push(format!("account {trader} {cash} {base}"));
+        }
+    }
+    lines
+}
+
 fn run_stream(binary: &str, ops: &[Op]) -> Result<(), String> {
     let mut model = Model::start(binary)?;
     let (mut w, m, traders) = world();
+    let mut seen = Seen::default();
+    let mut sent: Vec<String> = Vec::new();
     for (index, op) in ops.iter().enumerate() {
+        let line = op.line(&seen);
+        sent.push(line.clone());
         let mut expected = Vec::new();
         match op {
             Op::Place {
@@ -212,20 +288,23 @@ fn run_stream(binary: &str, ops: &[Op]) -> Result<(), String> {
                     let maker = traders.iter().position(|s| *s == fill.maker_seat).unwrap();
                     expected.push(format!("fill {} {} {maker}", fill.price, fill.size));
                 }
+                seen.placed.push(*trader);
             }
-            Op::Cancel { trader, sequence } => {
-                let result = w.cancel(m, traders[*trader], *sequence);
+            Op::Cancel { trader, target } => {
+                let (trader, sequence) = cancel_target(*trader, target, &seen);
+                let result = w.cancel(m, traders[trader], sequence);
                 let word = if result.is_ok() { "ok" } else { "err" };
                 expected.push(format!("cancelled {word}"));
             }
         }
+        seen.resting = resting_orders(&w, m, &traders);
         expected.extend(book_lines(&w, m, &traders));
-        let actual = model.ask(&op.line())?;
+        expected.extend(account_lines(&w, &traders));
+        let actual = model.ask(&line)?;
         if actual != expected {
-            let stream: Vec<String> = ops[..=index].iter().map(Op::line).collect();
             return Err(format!(
                 "model and engine disagree at op {index}\nops so far:\n  {}\nengine:\n  {}\nmodel:\n  {}",
-                stream.join("\n  "),
+                sent.join("\n  "),
                 expected.join("\n  "),
                 actual.join("\n  ")
             ));

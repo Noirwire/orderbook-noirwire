@@ -1,12 +1,11 @@
 import NoirWire.Proofs
 
 /-!
-# Exact settlement and best execution
+# Exact settlement
 
 Conservation says money is neither created nor destroyed. These theorems say where it
 goes: the taker pays or receives exactly the notional of its fills, each maker gets the
-opposite of what it made, no other seat is touched, and an order that is not fully
-filled has taken everything it could.
+opposite of what it made, no other seat is touched.
 -/
 
 namespace NoirWire
@@ -147,12 +146,12 @@ theorem walk_maker (s : Side) (limit taker j : Nat) (hj : j ≠ taker) :
 
 /-- A buyer pays exactly price times size over its fills and receives exactly the
 filled size. -/
-theorem place_buy_taker (st : State) (limit size seat seq : Nat) (tif : Tif) :
-    (accountOf seat (place st .bid limit size seat seq tif).1.ledger).cash
-        = (accountOf seat st.ledger).cash - notional (place st .bid limit size seat seq tif).2.fills ∧
-    (accountOf seat (place st .bid limit size seat seq tif).1.ledger).base
+theorem place_buy_taker (st : State) (limit size seat : Nat) (tif : Tif) :
+    (accountOf seat (place st .bid limit size seat tif).1.ledger).cash
+        = (accountOf seat st.ledger).cash - notional (place st .bid limit size seat tif).2.fills ∧
+    (accountOf seat (place st .bid limit size seat tif).1.ledger).base
         = (accountOf seat st.ledger).base
-          + (totalSize (place st .bid limit size seat seq tif).2.fills : Int) := by
+          + (totalSize (place st .bid limit size seat tif).2.fills : Int) := by
   rw [place_ledger, place_fills]
   have h := walk_taker .bid limit seat (st.book.opp .bid) size st.ledger
   simp only [Side.sign] at h
@@ -160,12 +159,12 @@ theorem place_buy_taker (st : State) (limit size seat seq : Nat) (tif : Tif) :
 
 /-- A seller receives exactly price times size over its fills and gives up exactly the
 filled size. -/
-theorem place_sell_taker (st : State) (limit size seat seq : Nat) (tif : Tif) :
-    (accountOf seat (place st .ask limit size seat seq tif).1.ledger).cash
-        = (accountOf seat st.ledger).cash + notional (place st .ask limit size seat seq tif).2.fills ∧
-    (accountOf seat (place st .ask limit size seat seq tif).1.ledger).base
+theorem place_sell_taker (st : State) (limit size seat : Nat) (tif : Tif) :
+    (accountOf seat (place st .ask limit size seat tif).1.ledger).cash
+        = (accountOf seat st.ledger).cash + notional (place st .ask limit size seat tif).2.fills ∧
+    (accountOf seat (place st .ask limit size seat tif).1.ledger).base
         = (accountOf seat st.ledger).base
-          - (totalSize (place st .ask limit size seat seq tif).2.fills : Int) := by
+          - (totalSize (place st .ask limit size seat tif).2.fills : Int) := by
   rw [place_ledger, place_fills]
   have h := walk_taker .ask limit seat (st.book.opp .ask) size st.ledger
   simp only [Side.sign] at h
@@ -173,14 +172,14 @@ theorem place_sell_taker (st : State) (limit size seat seq : Nat) (tif : Tif) :
 
 /-- Against a buyer, each maker seat receives exactly price times size over the fills it
 made and gives up exactly their size. -/
-theorem place_buy_maker (st : State) (limit size seat seq : Nat) (tif : Tif) (j : Nat)
+theorem place_buy_maker (st : State) (limit size seat : Nat) (tif : Tif) (j : Nat)
     (hj : j ≠ seat) :
-    (accountOf j (place st .bid limit size seat seq tif).1.ledger).cash
+    (accountOf j (place st .bid limit size seat tif).1.ledger).cash
         = (accountOf j st.ledger).cash
-          + notional (fillsBy j (place st .bid limit size seat seq tif).2.fills) ∧
-    (accountOf j (place st .bid limit size seat seq tif).1.ledger).base
+          + notional (fillsBy j (place st .bid limit size seat tif).2.fills) ∧
+    (accountOf j (place st .bid limit size seat tif).1.ledger).base
         = (accountOf j st.ledger).base
-          - (totalSize (fillsBy j (place st .bid limit size seat seq tif).2.fills) : Int) := by
+          - (totalSize (fillsBy j (place st .bid limit size seat tif).2.fills) : Int) := by
   rw [place_ledger, place_fills]
   have h := walk_maker .bid limit seat j hj (st.book.opp .bid) size st.ledger
   simp only [Side.sign] at h
@@ -188,14 +187,14 @@ theorem place_buy_maker (st : State) (limit size seat seq : Nat) (tif : Tif) (j 
 
 /-- Against a seller, each maker seat pays exactly price times size over the fills it
 made and receives exactly their size. -/
-theorem place_sell_maker (st : State) (limit size seat seq : Nat) (tif : Tif) (j : Nat)
+theorem place_sell_maker (st : State) (limit size seat : Nat) (tif : Tif) (j : Nat)
     (hj : j ≠ seat) :
-    (accountOf j (place st .ask limit size seat seq tif).1.ledger).cash
+    (accountOf j (place st .ask limit size seat tif).1.ledger).cash
         = (accountOf j st.ledger).cash
-          - notional (fillsBy j (place st .ask limit size seat seq tif).2.fills) ∧
-    (accountOf j (place st .ask limit size seat seq tif).1.ledger).base
+          - notional (fillsBy j (place st .ask limit size seat tif).2.fills) ∧
+    (accountOf j (place st .ask limit size seat tif).1.ledger).base
         = (accountOf j st.ledger).base
-          + (totalSize (fillsBy j (place st .ask limit size seat seq tif).2.fills) : Int) := by
+          + (totalSize (fillsBy j (place st .ask limit size seat tif).2.fills) : Int) := by
   rw [place_ledger, place_fills]
   have h := walk_maker .ask limit seat j hj (st.book.opp .ask) size st.ledger
   simp only [Side.sign] at h
@@ -203,13 +202,13 @@ theorem place_sell_maker (st : State) (limit size seat seq : Nat) (tif : Tif) (j
 
 /-- A seat that is neither the taker nor the maker of any fill keeps exactly its cash
 and base. -/
-theorem place_bystander (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif)
+theorem place_bystander (st : State) (s : Side) (limit size seat : Nat) (tif : Tif)
     (j : Nat) (hj : j ≠ seat)
-    (hf : ∀ f ∈ (place st s limit size seat seq tif).2.fills, f.makerSeat ≠ j) :
-    (accountOf j (place st s limit size seat seq tif).1.ledger).cash = (accountOf j st.ledger).cash ∧
-    (accountOf j (place st s limit size seat seq tif).1.ledger).base
+    (hf : ∀ f ∈ (place st s limit size seat tif).2.fills, f.makerSeat ≠ j) :
+    (accountOf j (place st s limit size seat tif).1.ledger).cash = (accountOf j st.ledger).cash ∧
+    (accountOf j (place st s limit size seat tif).1.ledger).base
       = (accountOf j st.ledger).base := by
-  have hnil : fillsBy j (place st s limit size seat seq tif).2.fills = [] := by
+  have hnil : fillsBy j (place st s limit size seat tif).2.fills = [] := by
     simp only [fillsBy, List.filter_eq_nil_iff, beq_iff_eq]
     exact hf
   rw [place_ledger]
@@ -218,25 +217,9 @@ theorem place_bystander (st : State) (s : Side) (limit size seat seq : Nat) (tif
   rw [hnil] at h
   simpa [notional, totalSize] using h
 
-theorem place_rested_cancelled (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif) :
-    (place st s limit size seat seq tif).2.rested + (place st s limit size seat seq tif).2.cancelled
+theorem place_rested_cancelled (st : State) (s : Side) (limit size seat : Nat) (tif : Tif) :
+    (place st s limit size seat tif).2.rested + (place st s limit size seat tif).2.cancelled
       = (walk s limit seat (st.book.opp s) size st.ledger).left := by
   unfold place; dsimp only; split <;> simp
-
-/-- Best execution: if any of the order is left over, resting or cancelled, no order
-remaining on the opposite side of the new book is at the taker's limit or better. -/
-theorem place_best_execution (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif)
-    (ho : st.book.Ordered)
-    (h : 0 < (place st s limit size seat seq tif).2.rested
-      + (place st s limit size seat seq tif).2.cancelled) :
-    ∀ o ∈ (place st s limit size seat seq tif).1.book.opp s, atLimit s limit o.price = false := by
-  rw [place_rested_cancelled] at h
-  have hw := walk_uncrossed s limit seat (st.book.opp s) size st.ledger (ho.opp s) h
-  have hb : (place st s limit size seat seq tif).1.book.opp s
-      = (walk s limit seat (st.book.opp s) size st.ledger).book := by
-    rw [place_book]
-    split <;> cases s <;> rfl
-  rw [hb]
-  exact hw
 
 end NoirWire

@@ -8,29 +8,41 @@ Check it: `make lean` from the repository root (Lean v4.36.0, pinned in
 `lean-toolchain`). It builds and checks the proofs, then feeds the Rust engine and the
 model the same random streams of orders and cancels
 (`crates/engine/tests/lean_model.rs`) and fails on the first answer that differs: the
-order's outcome, every fill, or any line of the book.
+order's outcome, every fill, any line of the book, or any seat's cash and base.
 
 - `NoirWire/Book.lean`: the model (limit orders, price-time priority, fills at the
   maker's price, own resting order cancelled on self-trade, cancel by the owner only,
-  cash and base movements).
-- `NoirWire/Proofs.lean`: the sizing, priority, ordering, cancel and conservation
-  theorems below.
-- `NoirWire/Settlement.lean`: who pays and receives what in each fill, and best
-  execution.
+  one sequence counter that every placed order takes, cash and base movements).
+- `NoirWire/Proofs.lean`: the sizing, ordering, cancel and conservation lemmas.
+- `NoirWire/Settlement.lean`: who pays and receives what in each fill.
+- `NoirWire/Valid.lean`: the invariant of every reachable state, and the promises that
+  follow from it.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   engine test.
 
 No `sorry`, no `native_decide`, and no axioms beyond Lean's standard three
 (`propext`, `Classical.choice`, `Quot.sound`).
 
+A state is *reachable* if it is the empty state, or comes from a reachable state by
+`place` or by a successful `cancel`. `Reachable.valid` proves every reachable state is
+valid: both sides ordered, the book uncrossed, every resting order of positive size with
+a sequence number below the counter, no two orders sharing a sequence number, and cash
+and base each summing to zero.
+
 | Theorem | Promise | Rule |
 | --- | --- | --- |
+| `reachable_ordered` | in every reachable state each side of the book is best price first, then lowest sequence | [4](../docs/RULES.md#4-matching) |
+| `reachable_uncrossed` | in every reachable state no bid is priced at or above any ask | [4](../docs/RULES.md#4-matching) |
+| `reachable_sequences`, `place_next`, `cancel_next` | every placed order takes the next sequence number and a cancel takes none; resting orders have positive size, sequence numbers below the counter, and no two share one | [4](../docs/RULES.md#4-matching) |
+| `reachable_cash`, `reachable_base` | in every reachable state cash sums to zero and total long equals total short | [4](../docs/RULES.md#4-matching) |
 | `place_size` | filled + rested + cancelled = order size | [4](../docs/RULES.md#4-matching) |
 | `place_price_limit` | every fill is at the taker's limit or better | [4](../docs/RULES.md#4-matching) |
-| `place_priority` | fills take the makers in book order, all in full but at most the last | [4](../docs/RULES.md#4-matching) |
-| `place_ordered`, `cancel_ordered` | book stays best price first, then lowest sequence | [4](../docs/RULES.md#4-matching) |
-| `place_notCrossed`, `cancel_notCrossed` | best bid stays strictly below best ask | [4](../docs/RULES.md#4-matching) |
-| `place_best_execution` | if any of the order is left over, no order left on the opposite side is at the taker's limit or better | [4](../docs/RULES.md#4-matching) |
+| `place_priority` | in a reachable state, every maker that was hit is served no later than every other order that is not the taker's own and was not hit | [4](../docs/RULES.md#4-matching) |
+| `place_fills_shape` | fills take the makers in book order, all in full but at most the last | [4](../docs/RULES.md#4-matching) |
+| `place_best_execution` | in a reachable state, if any of the order is left over, no order left on the opposite side is at the taker's limit or better | [4](../docs/RULES.md#4-matching) |
+| `place_makers` | in a reachable state, no resting order of another seat disappears or shrinks except by being filled: the size filled against it plus the size left under its sequence number is its size | [4](../docs/RULES.md#4-matching) |
+| `place_self_cancel` | only the taker's own resting orders are cancelled by self-trade, and each of them either still rests or was cancelled | [4](../docs/RULES.md#4-matching) |
+| `place_own_side` | the taker's own side changes only by the one new order, with this order's sequence number, if something rests | [4](../docs/RULES.md#4-matching) |
 | `place_cash`, `place_base` | fills move cash and base between seats; neither total changes | [4](../docs/RULES.md#4-matching) |
 | `place_buy_taker`, `place_sell_taker` | a buyer pays (a seller receives) exactly price times size over its fills, and its base moves by exactly the filled size | [4](../docs/RULES.md#4-matching) |
 | `place_buy_maker`, `place_sell_maker` | each maker seat gets exactly the opposite of what the taker got, over the fills that seat made | [4](../docs/RULES.md#4-matching) |
@@ -38,18 +50,22 @@ No `sorry`, no `native_decide`, and no axioms beyond Lean's standard three
 | `cancel_owner` | only the seat that placed an order can cancel it | [4](../docs/RULES.md#4-matching) |
 | `cancel_keeps`, `cancel_ledger` | a cancel removes that one order and touches no other order and no account | [4](../docs/RULES.md#4-matching) |
 
+`place_priority`, `place_best_execution` and `place_makers` together say an order
+trades against every crossing maker it can reach, and nothing else leaves the book.
+The ordering, uncrossing and conservation lemmas (`place_ordered`, `cancel_ordered`,
+`place_uncrossed`, `cancel_uncrossed`) are what `Reachable.valid` is built from.
+
+The accounts are a single quote and base pair per seat, with no fees and no collateral
+or position quote split: the settlement rows speak of that pair only.
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine test checks it against the model on
-  random streams (4 seats, up to 27 operations, 7 price levels), which is evidence,
-  not proof.
+  random streams (4 seats, up to 27 operations, 7 price levels, most cancels naming an
+  order that rests), which is evidence, not proof.
 - Not modelled yet: fees, collateral and margin, locked funds, price bands, expiry,
   fill checks, liquidation, funding, the step limit, book capacity, access lists,
   post-only and reduce-only. The engine test runs a spot market with no fee and
   limits no stream can reach, so none of these can bind there.
-- Sequence numbers are passed in to `place`; `Main.lean` hands them out in order, as
-  the engine does.
 - Market orders are immediate-or-cancel limit orders at their worst price.
-- `place_ordered`, `cancel_ordered` and `place_best_execution` assume the book was
-  ordered before; `place_notCrossed` and `cancel_notCrossed` assume it was ordered
-  and uncrossed.
+- Theorems stated for a reachable state say nothing about states reached any other way.

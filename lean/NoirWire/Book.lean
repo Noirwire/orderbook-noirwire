@@ -77,10 +77,15 @@ def Book.assemble : Side → List Order → List Order → Book
   | .bid, own, opp => ⟨own, opp⟩
   | .ask, own, opp => ⟨opp, own⟩
 
+/-- The book, the accounts and the sequence number the next placed order will take. -/
 structure State where
   book : Book
   ledger : Ledger
+  next : Nat
   deriving DecidableEq, Repr
+
+/-- Nothing resting, no accounts, the first order will take sequence number 0. -/
+def State.empty : State := ⟨⟨[], []⟩, [], 0⟩
 
 /-- `prio s a b`: `a` is served no later than `b` on side `s`. Bids: highest price
 first; asks: lowest price first; ties by lowest sequence number. -/
@@ -146,16 +151,19 @@ def totalSize : List Fill → Nat
   | [] => 0
   | f :: fs => f.size + totalSize fs
 
-/-- Place a limit order. -/
-def place (st : State) (s : Side) (limit size seat seq : Nat) (tif : Tif) :
+/-- Place a limit order. Every placed order takes the next sequence number, whether it
+rests, fills or is dropped. -/
+def place (st : State) (s : Side) (limit size seat : Nat) (tif : Tif) :
     State × PlaceResult :=
   let w := walk s limit seat (st.book.opp s) size st.ledger
   if tif = Tif.gtc ∧ 0 < w.left then
-    ({ book := Book.assemble s (insertOrder s ⟨limit, w.left, seq, seat⟩ (st.book.own s)) w.book
-       ledger := w.ledger },
+    ({ book := Book.assemble s (insertOrder s ⟨limit, w.left, st.next, seat⟩ (st.book.own s)) w.book
+       ledger := w.ledger
+       next := st.next + 1 },
      ⟨w.fills, w.selfCancelled, w.left, 0⟩)
   else
-    ({ book := Book.assemble s (st.book.own s) w.book, ledger := w.ledger },
+    ({ book := Book.assemble s (st.book.own s) w.book, ledger := w.ledger,
+       next := st.next + 1 },
      ⟨w.fills, w.selfCancelled, 0, w.left⟩)
 
 /-- Is this the resting order with sequence number `n` that `seat` owns? -/
@@ -173,13 +181,13 @@ def cancel (st : State) (seat n : Nat) : Option State :=
 /-- A buy of 4 lots at 11 sweeps 3 lots at 10, takes 1 lot at 11 and leaves 1 lot
 of that ask on the book; the buyer pays 41 and the sellers receive 30 and 11. -/
 example :
-    place ⟨⟨[], [⟨10, 3, 0, 1⟩, ⟨11, 2, 1, 2⟩]⟩, []⟩ .bid 11 4 3 2 .gtc =
-      (⟨⟨[], [⟨11, 1, 1, 2⟩]⟩, [(3, ⟨-41, 4⟩), (1, ⟨30, -3⟩), (2, ⟨11, -1⟩)]⟩,
+    place ⟨⟨[], [⟨10, 3, 0, 1⟩, ⟨11, 2, 1, 2⟩]⟩, [], 2⟩ .bid 11 4 3 .gtc =
+      (⟨⟨[], [⟨11, 1, 1, 2⟩]⟩, [(3, ⟨-41, 4⟩), (1, ⟨30, -3⟩), (2, ⟨11, -1⟩)], 3⟩,
        ⟨[⟨10, 3, 1, 0⟩, ⟨11, 1, 2, 1⟩], [], 0, 0⟩) := by decide
 
 /-- Seat 1 owns the bid with sequence number 0: seat 2 cannot cancel it, seat 1 can. -/
 example :
-    cancel ⟨⟨[⟨10, 3, 0, 1⟩], []⟩, []⟩ 2 0 = none ∧
-      cancel ⟨⟨[⟨10, 3, 0, 1⟩], []⟩, []⟩ 1 0 = some ⟨⟨[], []⟩, []⟩ := by decide
+    cancel ⟨⟨[⟨10, 3, 0, 1⟩], []⟩, [], 1⟩ 2 0 = none ∧
+      cancel ⟨⟨[⟨10, 3, 0, 1⟩], []⟩, [], 1⟩ 1 0 = some ⟨⟨[], []⟩, [], 1⟩ := by decide
 
 end NoirWire
