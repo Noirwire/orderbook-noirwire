@@ -1,0 +1,5 @@
+name = "NoirWire"
+defaultTargets = ["NoirWire"]
+
+[[lean_lib]]
+name = "NoirWire"

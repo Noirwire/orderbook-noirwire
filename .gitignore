@@ -25,3 +25,6 @@ sdk/*.tgz
 
 # The MCP server's build output.
 mcp/dist
+
+# The Lean model's build output.
+lean/.lake/
