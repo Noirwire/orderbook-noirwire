@@ -42,7 +42,7 @@ How to read it:
 | Resting orders and depth | Public | Public | Public | Hidden |
 | Balances and positions | Public | Public | Public | Hidden |
 | Each trade's price, size and time | Public | Public | Public | Public |
-| Who placed an order | Public (the account) | Public | Public | A key used once per order |
+| Who placed an order | Public (the account) | Public | Public | An order key from a reused pool, not the account |
 | Refusals that reveal the book (for example "post only would cross") | Public errors | Public errors | Public errors | Recorded privately, never an error |
 
 Checked on the hosted test network on 2026-10-09: an anonymous caller and a signed-in

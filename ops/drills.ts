@@ -182,14 +182,16 @@ async function trader(on: Target, name: string): Promise<Trader> {
   if (!view) {
     throw new Error(`Trader ${name} has no seat. Run the smoke first.`);
   }
+  const keys = OrderKeyManager.fromView(
+    owner.secretKey.subarray(0, 32),
+    decodeView(view.data),
+  );
+  await keys.waitUntilReady();
   const client = new TraderClient(
     await sendingAs(on, owner),
     reader,
     owner.publicKey,
-    OrderKeyManager.fromView(
-      owner.secretKey.subarray(0, 32),
-      decodeView(view.data),
-    ),
+    keys,
     on.instructions.programId,
     { push: false },
   );

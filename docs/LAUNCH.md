@@ -424,7 +424,7 @@ A position the keeper holds that is under the market's minimum order size or not
 2. Offset it by hand. There is no one-command tool for this. With the keeper stopped (`make k3s-remove SERVICE=keeper` in the infra repository, so nothing else rotates its order keys; it deletes the Deployment, and `make k3s-deploy` creates it again), the market active, and the keeper's seat listed as a taker for market 0 if the taker list is on (`make mainnet-access ... ACCESS=seat SEAT_OWNER=<keeper> TAKER_MARKETS=0 ...`), use the SDK's `TraderClient` with `.keys/mainnet-keeper.json` (as `signedIn` in `ops/keeper.ts` does) to send a market order on the opposite side of size `position + minimum order size`, so the seat ends on the other side with at least the minimum, then a reduce-only market order for what is left, which closes it. Start the keeper again with `make k3s-deploy` and check the alert is gone. A market in reduce-only status or paused takes only reduce-only orders, which cannot do this.
 3. If neither is possible, tell the invited users, keep the maker off the side that would grow it, and keep the alert standing: do not silence it.
 
-A keeper that cannot save its order key checkpoint (the keeper-state folder is not writable) fails its sweeps, prints `ALERT: could not save the order key checkpoint ...` with how far the keys' index is from the 100,000 a restart's search gives up at, and exits after `KEEPER_GIVE_UP` failed sweeps: make the folder writable at once.
+A keeper that cannot save its order key checkpoint (the keeper-state folder is not writable) fails its sweeps, prints `ALERT: could not save the order key checkpoint ...` with how far the keys' index is from the 100,000 a restart's search gives up at (reused keys keep the index near 100 for a keeper that rotates once a second), and exits after `KEEPER_GIVE_UP` failed sweeps: make the folder writable at once.
 
 The keeper keeps no seat count. Each sweep it reads the exchange's seat capacity and sweeps every seat below it, so a table that grows is covered from the next sweep (the log says by how much it grew), and there is no value to set, lose or re-derive. Beside the sweep, and never holding it up, it sends `release_empty_seats` over the table every `RELEASE_EVERY_MS` in ranges of `RELEASE_RANGE` seats. Anyone may send that instruction, so a keeper that is down delays the recycling of empty seats and nothing else.
 
@@ -546,7 +546,7 @@ The keeper is the same with `keeper`, its own key file, and one more thing: it w
   -v /srv/noirwire/mainnet-keeper.json:/keys/mainnet-keeper.json:ro \
 ```
 
-Keep that folder across restarts: without it the keeper starts its search for its order keys from index 0, which stops working after about 100,000 rotations.
+Keep that folder across restarts: without it the keeper starts its search for its order keys from index 0, and treats every earlier key as cooling for 90 seconds, so its pool grows for that long.
 
 The base image is pinned by digest in the Dockerfile (`NODE_DIGEST`), so a build that will hold mainnet keys never takes a base nobody looked at. `make image-digest` prints the digest the tag names now; to take a newer base, read what changed, put the new digest in the Dockerfile and rebuild.
 

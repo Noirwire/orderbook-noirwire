@@ -1,8 +1,8 @@
 # @noirwire/orderbook
 
-The TypeScript client for NoirWire's private order book, which runs inside MagicBlock's Private Ephemeral Rollup: addresses, instruction builders, account decoders, one-time order keys, receipts, sign-in to the private endpoint, and a `TraderClient` whose `placeOrder` confirms from the trader's own view.
+The TypeScript client for NoirWire's private order book, which runs inside MagicBlock's Private Ephemeral Rollup: addresses, instruction builders, account decoders, reusable order keys, receipts, sign-in to the private endpoint, and a `TraderClient` whose `placeOrder` confirms from the trader's own view.
 
-Orders rest and match inside a private rollup. Other traders and the public cannot read the book, the ledger of seats or another trader's view, except that a trader can find each side's best price inside the crossing band with a few post-only orders ([DESIGN.md](../docs/DESIGN.md) section 1, limit 4); the rollup operator can see, order, delay or drop transactions inside the rollup. The tape of fills, the mark prices, the market settings and the lifetime counters are public. Every trading instruction is signed by a one-time key, so an observer who lists signatures cannot link two orders to each other or to a wallet by their signer; fills, timing, deposits and withdrawals can still link activity ([DESIGN.md](../docs/DESIGN.md) section 1).
+Orders rest and match inside a private rollup. Other traders and the public cannot read the book, the ledger of seats or another trader's view, except that a trader can find each side's best price inside the crossing band with a few post-only orders ([DESIGN.md](../docs/DESIGN.md) section 1, limit 4); the rollup operator can see, order, delay or drop transactions inside the rollup. The tape of fills, the mark prices, the market settings and the lifetime counters are public. Every trading instruction is signed by an order key from a pool the trader's seed derives, and a key comes back only after every instruction it signed has expired. An observer who learns one order key can list the signatures of that key, so the order book, positions and balances stay hidden, but orders signed by the same key can be tied together; fills, timing, deposits and withdrawals can link activity too ([DESIGN.md](../docs/DESIGN.md) section 1).
 
 ## Install
 
@@ -78,6 +78,19 @@ client.close();
 Every call reads the exchange's perp markets, at most every 30 seconds, and names all of them whatever market it is for, so that the public accounts a call names do not tell what kind of call it is. No call asks the compute budget program for compute: `cancelAll` and `liquidate` are sent with the program's `extend_compute` instead, for 400,000 units.
 
 Save `keys.checkpoint` after every call and pass it to `OrderKeyManager.restore` to start a later session without searching the derivation from the start.
+
+## 0.12.0
+
+Order keys are reused. No program change: the program refuses a replacement only if it is one of the four live keys, the owner or the default key, and keeps no history of earlier keys. The rollup looks up every signer it has not seen before against Solana, and a fresh key on every instruction missed its cache every time.
+
+- `OrderKeyManager.take()` picks the replacement as the lowest derivation index that is not a live key, not the replacement of a call in flight and not cooling; it derives a new index only when none qualifies. The pool settles at about the peak send rate times `REUSE_COOLDOWN_MS` plus four keys.
+- A key that stops being live (`confirm`, `settle`, `resync`) is retired and comes back only `REUSE_COOLDOWN_MS` later (90 seconds: `MAX_EXPIRY_AHEAD` plus a 30 second margin for clock skew). Until then an instruction it signed could still run, and a resend of its signed bytes is safe only while the key is not live again. A replacement that never became live (`release`, or a `settle` that shows the old key still there) signed nothing and is ready at once.
+- `OrderKeyCheckpoint` gains `cooling` (`[index, readyAtMs][]`) and `coolingFloor` (`[below, readyAtMs]`); `restore` reads them and `checkpoint` writes them. A checkpoint that matches the view but has no `cooling` (from 0.11 or earlier) reads every non-live index below its `nextIndex` as cooling for one cooldown from the start; its keys only ever grew, so nothing above it was used, and `take` works at once.
+- `fromView`, and a `restore` whose checkpoint no longer matches the view (another client moved the keys), have no history, and a key retired moments ago can sit above every live key. So a recovered manager waits one cooldown, 90 s, before its first instruction: until then `take` throws `OrderKeysRecovering` (message "the order keys are recovering; try again in a moment", with `readyAtMs`), and `await keys.waitUntilReady()` waits it out. `keys.recovering` says whether it is waiting, and the wait is kept in the checkpoint (`recoveringUntil`) so a restart does not shorten it.
+- One seed, one client at a time. A checkpoint that matches the view is trusted as this client's own history; if another process signs with the same seed meanwhile, it can rotate through the saved keys and back, and the checkpoint would then miss keys that process retired. Give each device or process its own seed, or stop every other one before starting with a shared seed and use `fromView`.
+- `restore` finds a live key anywhere below `nextIndex` plus the window, not only near `nextIndex`, because reused keys sit low. It searches only `[0, nextIndex + window)` and throws ("use fromView") quickly when a key is not there; `fromView` is the full search.
+- `OrderKeyManager.fresh`, `fromView` and `restore` take `{ nowMs }` to replace the clock in tests. `REUSE_COOLDOWN_MS` and `parseOrderKeyCheckpoint` are exported.
+- An observer who learns one order key can now list the signatures of that key and tie together the orders it signed; the order book, positions and balances stay hidden.
 
 ## 0.11.0
 

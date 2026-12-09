@@ -304,7 +304,7 @@ describe("audit: availability and privacy of a full book", () => {
     const linked = own.filter((signature) => listed.has(signature));
     expect(
       linked.length,
-      "privacy (DESIGN 4): a stranger links a trader's one-time keys through the view's signature list",
+      "privacy (DESIGN 4): a stranger links a trader's order key signatures through the view's signature list",
     ).to.equal(0);
   });
 

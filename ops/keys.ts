@@ -18,6 +18,7 @@ import { Connection, Keypair } from "@solana/web3.js";
 import nacl from "tweetnacl";
 import {
   OrderKeyManager,
+  parseOrderKeyCheckpoint,
   privateConnection,
   type OrderKeyCheckpoint,
   type View,
@@ -123,11 +124,7 @@ export function loadOrderKeyCheckpoint(
 ): OrderKeyCheckpoint | null {
   if (!existsSync(path)) return null;
   try {
-    const { indices, nextIndex } = JSON.parse(readFileSync(path, "utf8"));
-    const isIndex = (each: unknown) =>
-      Number.isSafeInteger(each) && (each as number) >= 0;
-    if (!Array.isArray(indices) || !indices.every(isIndex)) return null;
-    return isIndex(nextIndex) ? { indices, nextIndex } : null;
+    return parseOrderKeyCheckpoint(JSON.parse(readFileSync(path, "utf8")));
   } catch {
     return null;
   }

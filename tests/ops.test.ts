@@ -3243,7 +3243,12 @@ describe("what the ops scripts decide and report, without a network", () => {
           Date.now() - began,
           "250,000 derivations would take tens of seconds",
         ).to.be.below(2_000);
-        expect(restored.checkpoint).to.deep.equal(checkpoint);
+        expect(restored.checkpoint.indices).to.deep.equal(indices);
+        expect(restored.checkpoint.nextIndex).to.equal(far + 4);
+        expect(
+          restored.checkpoint.coolingFloor?.[0],
+          "a checkpoint without cooling entries cools everything below it",
+        ).to.equal(far + 4);
         expect(restored.take().replacementIndex).to.equal(far + 4);
 
         const moved = [far + 5, far + 1, far + 4, far];
@@ -3264,6 +3269,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         expect(statSync(path).mode & 0o777).to.equal(0o600);
         const text = readFileSync(path, "utf8");
         expect(Object.keys(JSON.parse(text)).sort()).to.deep.equal([
+          "cooling",
           "indices",
           "nextIndex",
         ]);

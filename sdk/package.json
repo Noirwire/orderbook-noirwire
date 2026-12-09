@@ -1,7 +1,7 @@
 {
   "name": "@noirwire/orderbook",
-  "version": "0.11.0",
-  "description": "The client for NoirWire's private order book: addresses, instructions, account decoders, one-time order keys and receipts.",
+  "version": "0.12.0",
+  "description": "The client for NoirWire's private order book: addresses, instructions, account decoders, reusable order keys and receipts.",
   "license": "UNLICENSED",
   "keywords": [
     "solana",

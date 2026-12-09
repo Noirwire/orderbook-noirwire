@@ -28,7 +28,7 @@ Five limits, stated plainly:
    private is what has not traded yet, and who holds what.
 3. **Timing is visible.** Anyone can list the signatures that touched the program,
    with their time. So an observer sees that an order arrived when a fill printed.
-   One-time order keys (section 4) remove the reusable key that would otherwise tie a trader's orders together. They do not make a trader unlinkable: fills, timing, deposits and withdrawals, and whatever the rollup's operator can see, can still link activity.
+   Order keys (section 4) are a pool the trader's seed derives, and a key signs again only after every instruction it signed has expired. An observer who learns one order key can list the signatures of that key and tie together the orders it signed; the order book, positions and balances stay hidden. A trader is not unlinkable either way: fills, timing, deposits and withdrawals, and whatever the rollup's operator can see, can link activity.
 4. **A trader can find the best price of each side.** A post-only order that would
    match is refused as an outcome only its sender reads (`RULES.md` section 3), so a
    seat that sends real orders can halve the crossing band with each one: about
@@ -159,10 +159,20 @@ and calls `sync_view`.
   before from being named again, by a replacement or by `set_order_keys`. Nor does it
   look at other signers: the client sends each of these with the order key as its only
   signer and fee payer, and that is the client's choice, not something the program
-  enforces. A client that derives each key from its seed at a new index, as ours
-  does, never names one twice, so an observer who lists signatures sees a different,
-  never-seen key on every order and cannot link two orders to each other or to an owner. That
-  is about linkability, not about limiting a thief: whoever holds a leaked order key
+  enforces. Our client reuses keys, because the rollup looks up every signer it has
+  not seen before against Solana, and a never-seen key on every instruction misses
+  that cache every time. The keys are a pool derived from the trader's seed. A key
+  may be named as a replacement only after every instruction it signed has expired
+  on the rollup's clock: instructions expire at most 60 seconds ahead, and the client
+  resends the same signed bytes until then, which is safe only while the key that
+  signed them is not live again. So the client waits 90 seconds (the 60 and a
+  30 second margin for the clock of the device against the rollup's) from when a key
+  stops being live, and a replacement that never became live signed nothing and is
+  free at once. The pool settles at about the peak send rate times those 90 seconds,
+  plus four. A key that was reused does not hide anything the signature list shows:
+  an observer who learns one order key can list the signatures of that key and tie
+  its orders together, while the book, positions and balances stay hidden. That is
+  about linkability, not about limiting a thief: whoever holds a leaked order key
   names the next key, so the exposure lasts until the owner replaces all four with
   `set_order_keys`.
 - An order key that was used is replaced in the same instruction, so the same signed

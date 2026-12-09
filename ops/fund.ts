@@ -65,14 +65,16 @@ async function collateralOf(
     on.instructions.addresses.view(owner),
   );
   if (!view) return null;
+  const keys = OrderKeyManager.fromView(
+    held.secretKey.subarray(0, 32),
+    decodeView(view.data),
+  );
+  await keys.waitUntilReady();
   const client = new TraderClient(
     await sendingAs(on, held),
     reader,
     owner,
-    OrderKeyManager.fromView(
-      held.secretKey.subarray(0, 32),
-      decodeView(view.data),
-    ),
+    keys,
     on.instructions.programId,
     { push: false },
   );

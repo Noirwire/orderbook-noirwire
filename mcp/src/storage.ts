@@ -1,7 +1,10 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { Keypair } from "@solana/web3.js";
-import type { OrderKeyCheckpoint } from "@noirwire/orderbook";
+import {
+  parseOrderKeyCheckpoint,
+  type OrderKeyCheckpoint,
+} from "@noirwire/orderbook";
 
 /** A Solana CLI keypair file: a JSON array of the 64 secret key bytes. */
 export function parseKeypair(text: string): Keypair {
@@ -19,19 +22,7 @@ export function parseKeypair(text: string): Keypair {
 /** A saved checkpoint, or null when the text is not one. */
 export function parseCheckpoint(text: string): OrderKeyCheckpoint | null {
   try {
-    const value: unknown = JSON.parse(text);
-    if (typeof value !== "object" || value === null) return null;
-    const { indices, nextIndex } = value as Record<string, unknown>;
-    const isIndex = (n: unknown): n is number =>
-      Number.isSafeInteger(n) && (n as number) >= 0;
-    if (
-      !Array.isArray(indices) ||
-      !indices.every(isIndex) ||
-      !isIndex(nextIndex)
-    ) {
-      return null;
-    }
-    return { indices, nextIndex };
+    return parseOrderKeyCheckpoint(JSON.parse(text));
   } catch {
     return null;
   }
