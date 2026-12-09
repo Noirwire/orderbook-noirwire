@@ -16,4 +16,12 @@ ignore = [
     # nightly compiler (`cfg(nightly)` in its build script); this repository pins a
     # stable one and the chain build has no AVX-512.
     "RUSTSEC-2026-0620",
+    # serde_json 1.0.151: a deep Value can overflow the stack, RawValue from a map
+    # skips validation, and a bool map key gives a non-UTF-8 error. It comes in
+    # through anchor-lang-idl and solana-instruction, and no code here parses JSON.
+    # 1.0.157 changes the program build, so it moves with the next program upgrade
+    # (cargo update -p serde_json --precise 1.0.157) and these come off the list.
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0650",
+    "RUSTSEC-2026-0659",
 ]
