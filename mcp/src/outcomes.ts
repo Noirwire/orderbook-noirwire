@@ -1,5 +1,6 @@
 import {
   OrderInvalid,
+  OrderKeysRecovering,
   OutcomeUnknown,
   RESULT_STATUS,
   TransactionFailed,
@@ -243,6 +244,7 @@ export function worthRetrying(error: unknown): boolean {
     error instanceof TransactionFailed ||
     error instanceof InvalidInput ||
     error instanceof UnsafeDeployment ||
+    error instanceof OrderKeysRecovering ||
     isAllKeysBusy(error) ||
     isNoView(error) ||
     error instanceof OutcomeUnknown
@@ -292,8 +294,15 @@ export function explainError(error: unknown): string {
     const code = error.code === null ? "" : ` (program error ${error.code})`;
     return `The program refused the transaction${code}. Nothing changed. Check the market, size and price, then try again.`;
   }
+  if (error instanceof OrderKeysRecovering) {
+    const seconds = Math.max(
+      1,
+      Math.ceil((error.readyAtMs - Date.now()) / 1000),
+    );
+    return `This trader's order keys were just picked up with no history, so no call can be signed for about ${seconds} seconds. Nothing was sent. Try again after that.`;
+  }
   if (isAllKeysBusy(error)) {
-    return "All four of this trader's one-time order keys are busy with calls in flight. Wait a few seconds and try again.";
+    return "All four of this trader's order keys are busy with calls in flight. Wait a few seconds and try again.";
   }
   if (isNoView(error)) {
     return "This trader has no account on the book yet. Call fund_account to open one and receive the test grant, then try again.";

@@ -345,6 +345,12 @@ async function signedIn(
     held.manager,
   );
   held.manager = keys;
+  if (keys.recovering) {
+    console.log(
+      "The keeper's order keys have no history yet: waiting one cooldown before the first call.",
+    );
+    await keys.waitUntilReady(signal);
+  }
   const client = new TraderClient(
     await sendingAs(on, owner),
     reader,

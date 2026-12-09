@@ -1544,11 +1544,13 @@ describe("the client, against a fake rollup", () => {
       keys.publicKeys.map(String),
     );
     expect(
-      restored
-        .take()
-        .replacement.publicKey.equals(keys.take().replacement.publicKey),
+      restored.checkpoint.nextIndex,
       "and continues the derivation where it stopped",
-    ).to.equal(true);
+    ).to.equal(keys.checkpoint.nextIndex);
+    expect(
+      () => restored.take(),
+      "but waits a cooldown, since another device moved the keys",
+    ).to.throw("recovering");
     expect(() =>
       OrderKeyManager.restore(
         secret,

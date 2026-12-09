@@ -155,6 +155,7 @@ async function opened(on: Target, gate: Keypair, name: string) {
   const keys = existing
     ? OrderKeyManager.fromView(orderKeySeed, decodeView(existing.data))
     : OrderKeyManager.fresh(orderKeySeed);
+  await keys.waitUntilReady();
   if (!existing) {
     await send(
       await sendingAs(on, gate),

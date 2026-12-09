@@ -6,7 +6,7 @@ An MCP server that lets an AI agent (Claude Desktop, Claude Code, Cursor, any MC
 
 **Devnet only. Test money only.** The server trades on the Solana devnet test network, with a free test grant that has no real value. Before it signs in or signs anything it checks the deployment: the network must be `devnet`, the program must be the NoirWire order book, and the Solana chain behind it must have devnet's genesis hash. Anything else is refused. It also checks the funding transaction the service hands it (the service pays the fee, `open_trader` plus a deposit into the collateral, nothing else) before the owner key signs it.
 
-Orders rest and match inside a private rollup. Other traders and the public cannot read the book or another trader's account; the rollup operator can see, order, delay or drop transactions inside the rollup. The agent trades through its own signed-in connection, with one-time order keys.
+Orders rest and match inside a private rollup. Other traders and the public cannot read the book or another trader's account; the rollup operator can see, order, delay or drop transactions inside the rollup. The agent trades through its own signed-in connection, with order keys from a reused pool.
 
 ## Install and run
 
@@ -52,7 +52,7 @@ Environment variables only.
 | `NOIRWIRE_SIM_URL` | `https://sim-noirwire-production.up.railway.app` | The public simulation service: market data, the deployment description and the test grant.             |
 | `NOIRWIRE_KEYPAIR` | `~/.config/noirwire/devnet-trader.json`          | A Solana CLI keypair file (a JSON array of 64 numbers): the trader. Created with mode 0600 if missing. |
 
-The trader's one-time order keys are derived from the keypair. Their position in that derivation is saved beside it, in `<keypair path>.checkpoint.json`. It holds no secret. The derivation is the trading terminal's, so the same keypair is the same trader in the terminal and here.
+The trader's order keys are a pool derived from the keypair, and a key is used again only after every instruction it signed has expired. Their position in that derivation, and which keys wait before their next use, is saved beside it, in `<keypair path>.checkpoint.json`. It holds no secret. The derivation is the trading terminal's, so the same keypair is the same trader in the terminal and here.
 
 The keypair is a devnet key. Do not point `NOIRWIRE_KEYPAIR` at a key that holds real funds.
 

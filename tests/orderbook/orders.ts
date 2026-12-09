@@ -34,7 +34,7 @@ import {
   soon,
 } from "./world";
 
-describe("orders, signed by one-time keys", () => {
+describe("orders, signed by order keys", () => {
   const ioc = (price = 140_000n, size = 10n) =>
     order(SIDE.bid, ORDER_TYPE.immediateOrCancel, price, size);
 

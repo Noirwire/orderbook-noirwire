@@ -6,7 +6,7 @@ import type { PublicKey } from "@solana/web3.js";
 export class KeypairInUse extends Error {
   constructor(lockPath: string, pid: number) {
     super(
-      `another noirwire-orderbook-mcp process (pid ${pid}) is already using this keypair (${lockPath}). Two processes would fight over the trader's one-time order keys. Set NOIRWIRE_KEYPAIR to a different file for this one.`,
+      `another noirwire-orderbook-mcp process (pid ${pid}) is already using this keypair (${lockPath}). Two processes would fight over the trader's order keys. Set NOIRWIRE_KEYPAIR to a different file for this one.`,
     );
     this.name = "KeypairInUse";
   }

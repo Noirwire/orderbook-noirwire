@@ -52,7 +52,7 @@ twenty seconds late. The design answers it with an expiry time on every order.
 2. A trader's only feedback is state, so every instruction writes its outcome to the
    trader's own view.
 3. A refusal that depends on the book is an outcome, not an error.
-4. Signature lists leak who transacted and when, so trading is signed by one-time keys.
+4. Signature lists leak who transacted and when, so trading is signed by order keys that the owner can replace; the first design used one-time keys, and the client now reuses a pool (`DESIGN.md` section 4).
 5. Token accounts are public unless each has a permission, so custody is private.
 6. An accepted send is not an executed order, and may execute late. Every order
    carries an expiry time the program enforces; clients confirm from state.
