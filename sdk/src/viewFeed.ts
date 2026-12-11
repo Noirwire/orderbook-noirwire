@@ -213,10 +213,15 @@ export class ViewFeed {
     const result = message.params?.result;
     const encoded = result?.value?.data?.[0];
     if (message.method !== "accountNotification" || !encoded) return;
-    this.accept(
-      decodeView(Buffer.from(encoded, "base64")),
-      result.context?.slot ?? this.slot,
-    );
+    let view: View;
+    try {
+      view = decodeView(Buffer.from(encoded, "base64"));
+    } catch {
+      this.lost(socket);
+      return;
+    }
+    this.accept(view, result.context?.slot ?? this.slot);
+    this.retryMs = RECONNECT_MS.first;
   }
 
   /**
@@ -232,7 +237,6 @@ export class ViewFeed {
       if (!value) throw new Error("the view is not readable");
       this.accept(decodeView(value.data), context.slot);
       this.live = true;
-      this.retryMs = RECONNECT_MS.first;
       this.wake();
     } catch {
       this.lost(socket);

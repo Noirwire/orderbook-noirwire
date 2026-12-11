@@ -79,6 +79,10 @@ Every call reads the exchange's perp markets, at most every 30 seconds, and name
 
 Save `keys.checkpoint` after every call and pass it to `OrderKeyManager.restore` to start a later session without searching the derivation from the start.
 
+## 0.12.1
+
+A subscription notification that is not a well-formed view no longer throws out of the websocket's message handler: the feed drops it and connects afresh, which reads the view again once the new subscription is confirmed.
+
 ## 0.12.0
 
 Order keys are reused. No program change: the program refuses a replacement only if it is one of the four live keys, the owner or the default key, and keeps no history of earlier keys. The rollup looks up every signer it has not seen before against Solana, and a fresh key on every instruction missed its cache every time.
