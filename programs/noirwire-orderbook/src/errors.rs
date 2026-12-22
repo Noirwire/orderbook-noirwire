@@ -302,6 +302,12 @@ pub enum OrderbookError {
     VaultTableFull = 182,
     #[msg("A vault setting is outside the range its arithmetic is exact for")]
     VaultOutOfBounds = 183,
+    #[msg("The trigger heap has no room for another conditional record")]
+    HeapFull = 188,
+    #[msg("The trigger heap's bytes contradict each other")]
+    HeapCorrupt = 189,
+    #[msg("The trigger heap's capacity or byte length does not fit its layout")]
+    HeapCapacity = 190,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -388,6 +394,9 @@ engine_errors!(
     PoolCapacity,
     VaultTableFull,
     VaultOutOfBounds,
+    HeapFull,
+    HeapCorrupt,
+    HeapCapacity,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.

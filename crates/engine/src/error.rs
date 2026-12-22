@@ -95,6 +95,14 @@ pub enum EngineError {
     VaultTableFull = 182,
     /// A vault setting is outside the range its arithmetic is exact for.
     VaultOutOfBounds = 183,
+
+    /// The trigger heap has no room for another conditional record.
+    HeapFull = 188,
+    /// The trigger heap's bytes contradict each other, or an id does not name the
+    /// entry it should.
+    HeapCorrupt = 189,
+    /// The capacity would shrink, or the byte slice does not fit the layout.
+    HeapCapacity = 190,
 }
 
 impl EngineError {

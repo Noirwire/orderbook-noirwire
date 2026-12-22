@@ -28,8 +28,11 @@ mod orders;
 mod pool;
 mod price;
 mod seats;
+mod session;
+mod shared_fill;
 mod snapshot;
 mod state;
+mod trigger_heap;
 mod triggers;
 mod vault;
 
@@ -66,6 +69,16 @@ pub use seats::{
     release_empty_seats, release_if_empty, reset_seat_epoch, resume_market, set_market_access,
     set_seat_access, take_seat, withdraw, Asset, Env, SeatAccess, Sha256,
 };
+pub use session::{
+    answer, effective_session, funding_stale, guarded_initial_margin, initial_margin_bps, mark_age,
+    reduces_without_flip, unwind_fill_allowed, Answer, MarketState, PriceFields, Purpose,
+    ReopenPath, ReopenRequest, Row, Session, SessionFields, SessionRefusal, Special,
+    CLOSED_VALUATION_MAX, FUNDING_GRACE, PURPOSE_TABLE, SESSION_CLOSED, SESSION_OPEN,
+    SESSION_REOPENING,
+};
+pub use shared_fill::{
+    max_fill_interval, shared_clip, shared_fill_passes, FillInterval, SharedFillState,
+};
 pub use snapshot::{
     clear_trigger_status, snapshot_seat, write_trigger_status, OrderView, SeatSnapshot,
     TriggerStatusBlock, SNAPSHOT_LAYOUT_IDENTITY, SNAPSHOT_LAYOUT_SLOTS, TRIGGER_STATUS_ARMED,
@@ -73,6 +86,10 @@ pub use snapshot::{
     TRIGGER_STATUS_UNFILLABLE,
 };
 pub use state::*;
+pub use trigger_heap::{
+    HeapEntry, HeapOwner, HeapRegion, TriggerHeap, HEAP_BYTES_PER_CAP, HEAP_ENTRY_SIZE,
+    HEAP_HEADER_SIZE, HEAP_REGIONS, TIE_NEW_BASE,
+};
 pub use triggers::*;
 pub use vault::{
     Vault, VaultHolder, VaultMode, VaultOutcome, VaultRefusal, VaultSeal, VAULT_HOLDERS,
