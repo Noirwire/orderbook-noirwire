@@ -20,6 +20,8 @@
 #   make up             start the local network in the background, wait until it is ready
 #   make down           stop a network started with `make up`
 #   make check          format, lint and type checks, as CI runs them
+#   make check-engine   the engine crate alone: format, lints and every test
+#   make gate           everything that needs no network, in one command
 #   make format         fix formatting
 #   make audit          check the Rust dependencies against known advisories
 #   make lean           build the Lean model and its proofs, check every proof uses only
@@ -269,7 +271,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire test-upgrade unit check format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -442,6 +444,17 @@ check: mcp
 	npx tsc --noEmit -p sdk/tsconfig.json
 	npx tsc --noEmit -p mcp/tsconfig.json
 	npx tsc --noEmit -p tsconfig.json
+
+# The engine crate on its own: format, lints and every test.
+check-engine:
+	cargo fmt -p noirwire-orderbook-engine -- --check
+	cargo clippy --locked -p noirwire-orderbook-engine --all-targets -- -D warnings
+	cargo test --locked -p noirwire-orderbook-engine
+
+# Everything that needs no network, in one command: both crates, the
+# TypeScript and the unit tests. A change is not done until this passes.
+gate: check-engine check unit
+	cargo test --locked -p noirwire-orderbook
 
 format:
 	cargo fmt -p noirwire-orderbook
