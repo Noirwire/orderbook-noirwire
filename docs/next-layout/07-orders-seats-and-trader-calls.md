@@ -320,6 +320,8 @@ Result: `RESULT_CANCEL_ALL` 3, `cancelled` = count released, status 0.
 
 Compute: about 165,000 units (estimate: scan 51,200, 32 releases at about 2,000, one list walk 28,800, fixed 20,000).
 
+As built (`instructions/v4_exits.rs`), before the sidecar, the heap and the seat pages exist: both cancels list order_key (s), view (w), exchange, ledger (w), market (w), book (w), price_feed, and no root4. `cancel_all_v4` takes `max_cancels u32` as the live `cancel_all` does (61 bytes of arguments), with no `CancelLimitInvalid`. Both run the live cancel paths (`cancel_one`, `cancel_seat_orders` in `instructions/trading.rs`) on the next layout's ledger.
+
 ---
 
 ## 6. No batch call across markets

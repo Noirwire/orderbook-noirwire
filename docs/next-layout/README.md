@@ -62,7 +62,7 @@ Retired at activation: old trigger book `["trigger", id]`, old `["stats"]`, `["l
 
 | Bit | Name | Enables |
 | --- | --- | --- |
-| 0 | `core4` | everything not listed below; latched at activation (never cleared once set) |
+| 0 | `core4` | everything not listed below; set and cleared by `set_features_v4` |
 | 1 | `new_claims` | any instruction that claims a pool slot |
 | 2 | `attached_exits` | exits attached to orders or positions |
 | 3 | `stop_entries` | stop and stop-limit entries |
@@ -232,7 +232,7 @@ Grouped by who can close them. Each carries its recommendation and where it come
 10. **Market policy.** Ids of the ten new markets are the lowest free ids in table order; session authority is the admin plus one keeper key at Root4 offset 96; stock thresholds start at the stated defaults; closed-market funding stays suspended; `FUNDING_GRACE` and `close_age_max` 900 s; stock leverage 5x only with a sized `open_interest_cap`; the vault stays stricter than ordinary seats in a closed market; the reopening valuation branch stays; a leverage change grandfathers existing positions and resting orders. Recommendation: as written (05 14.1, 14.3 to 14.10).
 11. **Cutover policy.** Wait for the old funding interval and settle it before the pause (F1); keep the new funding rule on (it cannot be gated); keep 56 market ids; the same-transaction rule for a cap change and a feature change is tooling, not program; the pool size at the freeze (one home page carries at most 2,168 migrated positions at launch size). Recommendation: as written (06 18.4, 18.6, 18.9 to 18.11).
 12. **Order details.** A zero trigger expiry on a stop entry must be valid in file 01, or `expiry` must be required non-zero for stop entries (07 16.4); `InsufficientMargin` 24 for a too-small isolated fund with 191 kept for an empty bucket (07 16.5; 02 4.1). Recommendation: confirm both with the owner files as written.
-13. **Core gate latch.** `core4` is latched at activation in files 01, 05 and 06 (once set it is never cleared; `set_paused` stops admission). Recommendation: keep; the optional bits 1 to 8 stay the per-feature kill switches (06 3.2).
+13. **Core gate latch.** Settled: `core4` is not latched. `set_features_v4` sets and clears it like any bit, clearing it stops admission and never an exit, and `set_paused` stays the second stop (06 3.2).
 
 ### 8.2 Needs a measurement on the local network
 
