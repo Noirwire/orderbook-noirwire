@@ -94,7 +94,7 @@ fn unchanged<T>(
 }
 
 #[test]
-fn the_layout_sizes_are_the_contracts() {
+fn the_inbox_and_cursor_sizes_are_fixed() {
     assert_eq!(INBOX_LEN, 224 + 128 * INBOX_RECORD_LEN);
     assert_eq!(INBOX_RECORD_LEN, 48);
     assert_eq!(INBOX_CAPACITY, 128);
@@ -242,7 +242,7 @@ const STATE_CREDITED: u8 = 1;
 const STATE_REFUNDABLE: u8 = 2;
 
 #[test]
-fn the_ring_vectors_of_the_contract() {
+fn the_worked_ring_vectors() {
     let mut bytes = fresh_inbox();
     open(&mut bytes).configure(true, 1).unwrap();
     fill(&mut bytes, 128, 10, 0);
@@ -307,7 +307,7 @@ fn disposition_and_sweep_vector() {
 }
 
 #[test]
-fn the_old_text_paid_twice_vector_pays_once() {
+fn a_deposit_after_a_full_ring_of_refunds_is_paid_once() {
     let mut bytes = fresh_inbox();
     open(&mut bytes).configure(true, 1).unwrap();
     fill(&mut bytes, 128, 10, 0);
@@ -1002,7 +1002,7 @@ fn a_cursor_lap_overwrites_its_disposition_slot_only_after_the_ack() {
 }
 
 #[test]
-fn the_swapped_acknowledgment_passes_every_check_as_the_contract_says() {
+fn the_swapped_acknowledgment_passes_every_check_as_written() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
     deposit(&mut bytes, 2, 10 * UNIT, 0).unwrap();

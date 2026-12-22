@@ -12,13 +12,13 @@
 //! zero. The test is ignored so a plain `cargo test` needs no Lean; `make lean` builds
 //! the model and runs it with `NOIRWIRE_LEAN_MARGIN` set to the executable.
 
+mod common;
+
 use bytemuck::Zeroable;
+use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use proptest::test_runner::TestRunner;
 
 const MARGIN_VARIABLE: &str = "NOIRWIRE_LEAN_MARGIN";
 const REGRESSIONS_FILE: &str = "proptest-regressions/lean_margin.txt";
@@ -36,14 +36,14 @@ const LIQUIDATABLE: usize = 6;
 const NOT_LIQUIDATABLE: usize = 7;
 const UNUSABLE: usize = 8;
 const ROUNDED_UP: usize = 9;
-static COUNTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static COUNTS: ClassCounts<10> = ClassCounts::new();
 
 fn count(class: usize) {
-    COUNTS[class].fetch_add(1, Ordering::Relaxed);
+    COUNTS.count(class);
 }
 
 fn counted(class: usize) -> usize {
-    COUNTS[class].load(Ordering::Relaxed)
+    COUNTS.counted(class)
 }
 
 /// How a position's market reads at `NOW`: healthy and fresh, stale, or settling.
@@ -350,67 +350,20 @@ fn any_case() -> impl Strategy<Value = Case> {
     prop_oneof![3 => wild, 3 => plain, 4 => boundary]
 }
 
-struct Model {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Model {
-    fn start(binary: &str) -> Result<Model, String> {
-        let mut child = std::process::Command::new(binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start {binary}: {error}"))?;
-        let input = child.stdin.take().ok_or("model has no stdin")?;
-        let output = BufReader::new(child.stdout.take().ok_or("model has no stdout")?);
-        Ok(Model {
-            child,
-            input,
-            output,
-        })
-    }
-
+impl LeanProcess {
     fn ask(&mut self, line: &str) -> Result<Vec<String>, String> {
-        writeln!(self.input, "{line}")
-            .and_then(|()| self.input.flush())
-            .map_err(|error| format!("cannot write to the model: {error}"))?;
+        self.send_line(line)?;
         let mut block = Vec::new();
         loop {
-            let mut reply = String::new();
-            let read = self
-                .output
-                .read_line(&mut reply)
-                .map_err(|error| format!("cannot read from the model: {error}"))?;
-            if read == 0 {
-                return Err(format!("the model ended without `end`; so far {block:?}"));
-            }
-            let reply = reply.trim_end().to_string();
+            let reply = self
+                .read_line()
+                .map_err(|error| format!("{error}; so far {block:?}"))?;
             if reply == "end" {
                 return Ok(block);
             }
             block.push(reply);
         }
     }
-}
-
-impl Drop for Model {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn model_binary() -> String {
-    let path = std::env::var(MARGIN_VARIABLE).unwrap_or_else(|_| {
-        panic!("{MARGIN_VARIABLE} is not set; run `make lean`, or set it to the built Lean margin executable")
-    });
-    assert!(
-        std::path::Path::new(&path).is_file(),
-        "{MARGIN_VARIABLE} is {path}, which is not a file; run `make lean` to build the model"
-    );
-    path
 }
 
 /// One answer line of the model: `<name> <value> <magnitude> <unpriced>`.
@@ -505,7 +458,7 @@ fn compare(case: &Case, block: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_case(model: &mut Model, case: &Case) -> Result<(), String> {
+fn run_case(model: &mut LeanProcess, case: &Case) -> Result<(), String> {
     let line = case.line();
     let block = model.ask(&line)?;
     let (seat, risks) = case.seat();
@@ -590,12 +543,9 @@ fn directed_cases() -> Vec<Case> {
 #[test]
 #[ignore = "needs the Lean model; run `make lean`"]
 fn the_margin_functions_agree_with_the_lean_model() {
-    let binary = model_binary();
-    let config = Config {
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS_FILE))),
-        ..Config::default()
-    };
-    let mut model = Model::start(&binary).unwrap();
+    let binary = model_binary(MARGIN_VARIABLE, "margin");
+    let config = lean_config(REGRESSIONS_FILE);
+    let mut model = LeanProcess::start(&binary).unwrap();
     for case in directed_cases() {
         run_case(&mut model, &case).unwrap_or_else(|failure| panic!("{failure}"));
     }

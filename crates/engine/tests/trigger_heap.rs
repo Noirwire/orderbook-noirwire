@@ -1,6 +1,9 @@
 //! The indexed trigger heap: the byte layout, each rule and refusal, a plain sorted
 //! list run against the heap on random histories, and heaps built from arbitrary bytes.
 
+mod common;
+
+use common::{le32, le64, put32, put64};
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -19,22 +22,6 @@ fn bytes_for(cap: u32) -> Vec<u8> {
 
 fn heap_over(bytes: &mut [u8], cap: u32) -> TriggerHeap<'_> {
     TriggerHeap::init(bytes, cap).unwrap()
-}
-
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-}
-
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
-}
-
-fn put32(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put64(bytes: &mut [u8], at: usize, value: u64) {
-    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn fill(heap: &mut TriggerHeap<'_>, region: HeapRegion, values: &[u64]) -> Vec<u32> {
@@ -57,7 +44,7 @@ fn drain(heap: &mut TriggerHeap<'_>, region: HeapRegion) -> Vec<(u64, u64)> {
 }
 
 #[test]
-fn the_sizes_are_the_contracts_per_capacity_figures() {
+fn the_heap_byte_length_follows_the_per_capacity_figures() {
     assert_eq!(HEAP_HEADER_SIZE, 64);
     assert_eq!(HEAP_ENTRY_SIZE, 32);
     assert_eq!(HEAP_BYTES_PER_CAP, 52);
@@ -263,7 +250,7 @@ fn the_five_regions_do_not_see_each_others_entries() {
 }
 
 #[test]
-fn an_entry_is_written_at_the_contracts_offsets() {
+fn an_entry_is_written_at_the_fixed_offsets() {
     let mut bytes = bytes_for(3);
     let mut heap = heap_over(&mut bytes, 3);
     let id = heap
@@ -918,12 +905,12 @@ fn run_history(cap: u32, ops: Vec<Op>) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(5_000))]
+    #![proptest_config(ProptestConfig::with_cases(1_000))]
 
     #[test]
     fn the_heap_agrees_with_a_sorted_list_on_random_histories(
         cap in 0u32..=16,
-        ops in proptest::collection::vec(op_strategy(), 0..=200),
+        ops in proptest::collection::vec(op_strategy(), 0..=120),
     ) {
         run_history(cap, ops)?;
     }

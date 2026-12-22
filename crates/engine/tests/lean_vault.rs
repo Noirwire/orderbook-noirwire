@@ -15,11 +15,12 @@
 //! The test is ignored so a plain `cargo test` needs no Lean; `make lean` builds the model
 //! and runs it with `NOIRWIRE_LEAN_VAULT` set to the executable.
 
+mod common;
+
+use common::lean::{lean_config, model_binary, LeanProcess};
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use proptest::test_runner::{Config, TestRunner};
 
 const VARIABLE: &str = "NOIRWIRE_LEAN_VAULT";
 const REGRESSIONS_FILE: &str = "proptest-regressions/lean_vault.txt";
@@ -394,75 +395,20 @@ fn case() -> impl Strategy<Value = Case> {
     })
 }
 
-struct Model {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Model {
-    fn start(binary: &str) -> Result<Model, String> {
-        let mut child = std::process::Command::new(binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start {binary}: {error}"))?;
-        let input = child.stdin.take().ok_or("model has no stdin")?;
-        let output = BufReader::new(child.stdout.take().ok_or("model has no stdout")?);
-        Ok(Model {
-            child,
-            input,
-            output,
-        })
-    }
-
-    fn read_line(&mut self) -> Result<String, String> {
-        let mut reply = String::new();
-        let read = self
-            .output
-            .read_line(&mut reply)
-            .map_err(|error| format!("cannot read from the model: {error}"))?;
-        if read == 0 {
-            return Err("the model ended without answering".to_string());
-        }
-        Ok(reply.trim_end().to_string())
-    }
-
+impl LeanProcess {
     fn ask(&mut self, line: &str) -> Result<(String, String), String> {
-        writeln!(self.input, "{line}")
-            .and_then(|()| self.input.flush())
-            .map_err(|error| format!("cannot write to the model: {error}"))?;
+        self.send_line(line)?;
         let reply = self.read_line()?;
         let state = self.read_line()?;
         Ok((reply, normalised(&state)))
     }
 }
 
-impl Drop for Model {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn model_binary() -> String {
-    let path = std::env::var(VARIABLE).unwrap_or_else(|_| {
-        panic!(
-            "{VARIABLE} is not set; run `make lean`, or set it to the built Lean vault executable"
-        )
-    });
-    assert!(
-        std::path::Path::new(&path).is_file(),
-        "{VARIABLE} is {path}, which is not a file; run `make lean` to build the model"
-    );
-    path
-}
-
 fn compare(binary: &str, case: &Case) -> Result<(), String> {
     let s = &case.settings;
     let mut vault = Vault::new(s.cap_total, s.cap_holder, s.min_dep, s.floor, s.share_max)
         .map_err(|error| format!("{error:?}"))?;
-    let mut model = Model::start(binary)?;
+    let mut model = LeanProcess::start(binary)?;
     let config = format!(
         "config {} {} {} {} {}",
         s.cap_total, s.cap_holder, s.min_dep, s.floor, s.share_max
@@ -494,11 +440,10 @@ fn compare(binary: &str, case: &Case) -> Result<(), String> {
 #[test]
 #[ignore = "needs the Lean model; run `make lean`"]
 fn the_vault_agrees_with_the_lean_model() {
-    let binary = model_binary();
+    let binary = model_binary(VARIABLE, "vault");
     let config = Config {
         cases: CASES,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS_FILE))),
-        ..Config::default()
+        ..lean_config(REGRESSIONS_FILE)
     };
     TestRunner::new(config)
         .run(&case(), |case| {

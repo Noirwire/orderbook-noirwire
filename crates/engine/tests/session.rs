@@ -1,6 +1,6 @@
-//! Market sessions (`docs/next-layout/05-markets-risk-funding-and-sessions.md` section 7):
+//! Market sessions (`docs/next-layout/05-markets-risk-funding-and-sessions.md`):
 //! the effective session, the valuation mark, the close guard, the reopening rule and the
-//! purpose table. Examples with one failure each, the contract's vectors, then properties
+//! purpose table. Examples with one failure each, the worked vectors, then properties
 //! against references that share no code with the module.
 
 use noirwire_orderbook_engine::EngineError as E;
@@ -14,7 +14,7 @@ const ACTIVE: u8 = STATUS_ACTIVE;
 const PAUSED: u8 = STATUS_PAUSED;
 const REDUCE_ONLY: u8 = STATUS_REDUCE_ONLY;
 
-fn stock() -> SessionFields {
+fn open_session() -> SessionFields {
     SessionFields {
         asset_class: 1,
         session: SESSION_OPEN,
@@ -31,7 +31,7 @@ fn closed_at(changed_at: i64) -> SessionFields {
     SessionFields {
         session: SESSION_CLOSED,
         session_changed_at: changed_at,
-        ..stock()
+        ..open_session()
     }
 }
 
@@ -40,7 +40,7 @@ fn reopening(changed_at: i64, until: i64) -> SessionFields {
         session: SESSION_REOPENING,
         session_changed_at: changed_at,
         reopen_until: until,
-        ..stock()
+        ..open_session()
     }
 }
 
@@ -85,7 +85,7 @@ fn session_codes_round_trip_and_unknown_codes_are_not_sessions() {
     assert_eq!(Session::from_code(3), None);
     let bad = SessionFields {
         session: 9,
-        ..stock()
+        ..open_session()
     };
     assert_eq!(bad.stored(), Err(E::InvalidMarketParams));
     assert_eq!(bad.effective(0, 0), Err(E::InvalidMarketParams));
@@ -127,7 +127,7 @@ fn a_mark_stamped_in_the_future_has_no_age() {
 
 #[test]
 fn an_open_market_values_at_a_live_mark_only() {
-    let fields = stock();
+    let fields = open_session();
     assert_eq!(
         fields.valuation_mark(&price(716_500, 940), 1_000),
         Some(716_500)
@@ -151,7 +151,7 @@ fn a_closed_market_values_at_the_frozen_mark_however_old_until_the_limit() {
 #[test]
 fn a_zero_mark_is_never_a_valuation_price() {
     assert_eq!(closed_at(1_000).valuation_mark(&price(0, 990), 1_500), None);
-    assert_eq!(stock().valuation_mark(&price(0, 990), 1_000), None);
+    assert_eq!(open_session().valuation_mark(&price(0, 990), 1_000), None);
     assert_eq!(
         reopening(1_000, 1_300).valuation_mark(&price(0, 1_000), 1_100),
         None
@@ -162,7 +162,10 @@ fn a_zero_mark_is_never_a_valuation_price() {
 fn nothing_values_a_position_while_the_health_is_not_healthy() {
     for health in [DISLOCATED, SETTLING] {
         let bad = |p| unhealthy(health, p);
-        assert_eq!(stock().valuation_mark(&bad(price(5, 990)), 1_000), None);
+        assert_eq!(
+            open_session().valuation_mark(&bad(price(5, 990)), 1_000),
+            None
+        );
         assert_eq!(
             closed_at(1_000).valuation_mark(&bad(price(5, 990)), 1_500),
             None
@@ -368,7 +371,7 @@ fn the_health_check_comes_before_the_freshness_check() {
 fn only_a_closed_market_of_a_class_with_sessions_can_reopen() {
     let req = request(100_000, 100_000);
     assert_eq!(
-        stock().plan_reopen(&req),
+        open_session().plan_reopen(&req),
         Err(SessionRefusal::SessionTransitionInvalid)
     );
     assert_eq!(
@@ -410,7 +413,7 @@ fn a_frozen_mark_of_zero_takes_the_ordinary_first_price_path() {
 
 #[test]
 fn a_close_needs_a_healthy_fresh_clean_unpaused_market() {
-    let fields = stock();
+    let fields = open_session();
     let ok = price(5, 100);
     assert_eq!(fields.check_close(&ok, ACTIVE, 1_000), Ok(()));
     assert_eq!(fields.check_close(&ok, REDUCE_ONLY, 1_000), Ok(()));
@@ -447,7 +450,7 @@ fn a_close_is_refused_from_closed_and_for_a_crypto_market() {
     assert_eq!(reopening(10, 310).check_close(&ok, ACTIVE, 1_000), Ok(()));
     let crypto = SessionFields {
         asset_class: 0,
-        ..stock()
+        ..open_session()
     };
     assert_eq!(
         crypto.check_close(&ok, ACTIVE, 1_000),
@@ -487,105 +490,105 @@ fn a_reopening_window_that_overflows_is_refused_and_changes_nothing() {
 }
 
 #[test]
-fn settings_are_checked_against_the_contract_ranges() {
+fn settings_are_checked_against_their_ranges() {
     let check = |f: SessionFields| f.check_settings(900, 100);
-    assert_eq!(check(stock()), Ok(()));
+    assert_eq!(check(open_session()), Ok(()));
     let bad = Err(SessionRefusal::SessionParamsInvalid);
     assert_eq!(
         check(SessionFields {
             jump_band_bps: 0,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             jump_band_bps: 99,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             jump_band_bps: 100,
-            ..stock()
+            ..open_session()
         }),
         Ok(())
     );
     assert_eq!(
         check(SessionFields {
             jump_band_bps: 5_000,
-            ..stock()
+            ..open_session()
         }),
         Ok(())
     );
     assert_eq!(
         check(SessionFields {
             jump_band_bps: 5_001,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             close_guard_bps: 0,
-            ..stock()
+            ..open_session()
         }),
         Ok(())
     );
     assert_eq!(
         check(SessionFields {
             close_guard_bps: 5_000,
-            ..stock()
+            ..open_session()
         }),
         Ok(())
     );
     assert_eq!(
         check(SessionFields {
             close_guard_bps: 5_001,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             reopen_window: 0,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             reopen_window: 3_600,
-            ..stock()
+            ..open_session()
         }),
         Ok(())
     );
     assert_eq!(
         check(SessionFields {
             reopen_window: 3_601,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             close_age_max: 0,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
     assert_eq!(
         check(SessionFields {
             close_age_max: 900,
-            ..stock()
+            ..open_session()
         }),
         Ok(())
     );
     assert_eq!(
         check(SessionFields {
             close_age_max: 901,
-            ..stock()
+            ..open_session()
         }),
         bad
     );
@@ -596,7 +599,7 @@ type Cell = (&'static str, Answer);
 const CLOSED_ERR: Answer = Answer::Refused(SessionRefusal::SessionClosed);
 const RULES_ERR: Answer = Answer::Refused(SessionRefusal::ExistingRules);
 
-fn contract() -> Vec<(Purpose, [Cell; 4])> {
+fn written_table() -> Vec<(Purpose, [Cell; 4])> {
     use Answer::{Allowed, Special as Sp};
     use Special::*;
     vec![
@@ -781,10 +784,10 @@ fn contract() -> Vec<(Purpose, [Cell; 4])> {
 }
 
 #[test]
-fn the_table_matches_the_contract_row_by_row() {
-    let contract = contract();
-    assert_eq!(contract.len(), PURPOSE_TABLE.len());
-    for (row, (purpose, cells)) in PURPOSE_TABLE.iter().zip(contract.iter()) {
+fn the_table_matches_the_written_table_row_by_row() {
+    let written = written_table();
+    assert_eq!(written.len(), PURPOSE_TABLE.len());
+    for (row, (purpose, cells)) in PURPOSE_TABLE.iter().zip(written.iter()) {
         println!(
             "{:?}: closed {:?} | reopening {:?} | open {:?} | incident {:?}",
             row.purpose, row.closed, row.reopening, row.open, row.incident
@@ -796,7 +799,10 @@ fn the_table_matches_the_contract_row_by_row() {
             ("open", row.open, cells[2]),
             ("incident", row.incident, cells[3]),
         ] {
-            assert_eq!(ours, expected, "{purpose:?} {name}: contract says {text}");
+            assert_eq!(
+                ours, expected,
+                "{purpose:?} {name}: the written table says {text}"
+            );
         }
     }
 }
@@ -1014,7 +1020,7 @@ proptest! {
             session: stored.code(),
             session_changed_at: changed,
             reopen_until: changed + window,
-            ..stock()
+            ..open_session()
         };
         let p = PriceFields {
             mark,
@@ -1039,7 +1045,7 @@ proptest! {
             session: stored.code(),
             session_changed_at: changed,
             reopen_until: changed + 300,
-            ..stock()
+            ..open_session()
         };
         let p = PriceFields {
             mark,
@@ -1156,7 +1162,7 @@ proptest! {
         let fields = SessionFields {
             asset_class: class,
             session: stored.code(),
-            ..stock()
+            ..open_session()
         };
         let now = 10_000;
         let p = PriceFields {

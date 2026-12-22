@@ -21,13 +21,14 @@
 //! The test is ignored so a plain `cargo test` needs no Lean; `make lean` builds the model
 //! and runs it with `NOIRWIRE_LEAN_SLAB` set to the executable.
 
+mod common;
+
+use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
+use common::pool::{claim_as, release_as, resolve_as};
 use noirwire_orderbook_engine::EngineError;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use proptest::test_runner::{Config, TestRunner};
 
 const SLAB_VARIABLE: &str = "NOIRWIRE_LEAN_SLAB";
 const REGRESSIONS_FILE: &str = "proptest-regressions/lean_slab.txt";
@@ -45,14 +46,14 @@ const RESOLVED: usize = 7;
 const NOT_RESOLVED: usize = 8;
 const RETIRED_CASE: usize = 9;
 const SMALL_MAX_GEN_CASE: usize = 10;
-static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+static COUNTS: ClassCounts<11> = ClassCounts::new();
 
 fn count(class: usize) {
-    COUNTS[class].fetch_add(1, Ordering::Relaxed);
+    COUNTS.count(class);
 }
 
 fn counted(class: usize) -> usize {
-    COUNTS[class].load(Ordering::Relaxed)
+    COUNTS.counted(class)
 }
 
 #[derive(Clone, Debug)]
@@ -138,65 +139,12 @@ fn any_case() -> impl Strategy<Value = Case> {
         })
 }
 
-struct Model {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Model {
-    fn start(binary: &str) -> Result<Model, String> {
-        let mut child = std::process::Command::new(binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start {binary}: {error}"))?;
-        let input = child.stdin.take().ok_or("model has no stdin")?;
-        let output = BufReader::new(child.stdout.take().ok_or("model has no stdout")?);
-        Ok(Model {
-            child,
-            input,
-            output,
-        })
-    }
-
-    fn read_line(&mut self) -> Result<String, String> {
-        let mut reply = String::new();
-        let read = self
-            .output
-            .read_line(&mut reply)
-            .map_err(|error| format!("cannot read from the model: {error}"))?;
-        if read == 0 {
-            return Err("the model ended before answering".to_string());
-        }
-        Ok(reply.trim_end().to_string())
-    }
-
+impl LeanProcess {
     /// The model's result line and its summary line for one operation.
     fn ask(&mut self, line: &str) -> Result<(String, String), String> {
-        writeln!(self.input, "{line}")
-            .and_then(|()| self.input.flush())
-            .map_err(|error| format!("cannot write to the model: {error}"))?;
+        self.send_line(line)?;
         Ok((self.read_line()?, self.read_line()?))
     }
-}
-
-impl Drop for Model {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn model_binary() -> String {
-    let path = std::env::var(SLAB_VARIABLE).unwrap_or_else(|_| {
-        panic!("{SLAB_VARIABLE} is not set; run `make lean`, or set it to the built Lean slab executable")
-    });
-    assert!(
-        std::path::Path::new(&path).is_file(),
-        "{SLAB_VARIABLE} is {path}, which is not a file; run `make lean` to build the model"
-    );
-    path
 }
 
 fn error_name(error: EngineError) -> String {
@@ -256,16 +204,7 @@ impl Rust {
     }
 
     fn claim(&mut self, exit: bool, privileged: bool) -> String {
-        let claimed = if exit {
-            self.pool()
-                .claim::<ExitKind>(0, privileged)
-                .map(|handle| (handle.index, handle.generation))
-        } else {
-            self.pool()
-                .claim::<PositionKind>(0, privileged)
-                .map(|handle| (handle.index, handle.generation))
-        };
-        match claimed {
+        match claim_as(&mut self.pool(), exit, 0, privileged) {
             Ok((index, generation)) => {
                 let generation = self.model_generation(generation);
                 self.issued.push((exit, index, generation));
@@ -277,12 +216,7 @@ impl Rust {
 
     fn release(&mut self, exit: bool, index: u32, generation: u32) -> String {
         let generation = self.engine_generation(generation);
-        let released = if exit {
-            self.pool().release(ExitHandle::new(index, generation))
-        } else {
-            self.pool().release(PositionHandle::new(index, generation))
-        };
-        match released {
+        match release_as(&mut self.pool(), exit, index, generation) {
             Ok(()) => "ok".to_string(),
             Err(error) => format!("err {}", error_name(error)),
         }
@@ -290,14 +224,9 @@ impl Rust {
 
     fn resolve(&mut self, exit: bool, index: u32, generation: u32) -> String {
         let generation = self.engine_generation(generation);
-        let pool = self.pool();
-        let found = if exit {
-            pool.resolve(ExitHandle::new(index, generation)).is_some()
-        } else {
-            pool.resolve(PositionHandle::new(index, generation))
-                .is_some()
-        };
-        found.to_string()
+        resolve_as(&self.pool(), exit, index, generation)
+            .is_some()
+            .to_string()
     }
 
     fn state(&mut self) -> String {
@@ -356,7 +285,7 @@ fn tally(reply: &str) {
 /// Sends one line to the model and requires its answer and its summary to equal the
 /// Rust pool's.
 fn exchange(
-    model: &mut Model,
+    model: &mut LeanProcess,
     rust: &mut Rust,
     line: &str,
     rust_reply: &str,
@@ -378,7 +307,7 @@ fn exchange(
 }
 
 fn run_case(binary: &str, case: &Case) -> Result<(), String> {
-    let mut model = Model::start(binary)?;
+    let mut model = LeanProcess::start(binary)?;
     let mut rust = Rust::new(case.max_gen);
     if case.max_gen != u32::MAX {
         count(SMALL_MAX_GEN_CASE);
@@ -416,12 +345,21 @@ fn run_case(binary: &str, case: &Case) -> Result<(), String> {
     Ok(())
 }
 
-fn set_limits_lines(model: &mut Model, rust: &mut Rust, limits: (u32, u32)) -> Result<(), String> {
+fn set_limits_lines(
+    model: &mut LeanProcess,
+    rust: &mut Rust,
+    limits: (u32, u32),
+) -> Result<(), String> {
     exchange(model, rust, &format!("limit position {}", limits.0), "ok")?;
     exchange(model, rust, &format!("limit exit {}", limits.1), "ok")
 }
 
-fn run_step(model: &mut Model, rust: &mut Rust, max_gen: u32, step: &Step) -> Result<(), String> {
+fn run_step(
+    model: &mut LeanProcess,
+    rust: &mut Rust,
+    max_gen: u32,
+    step: &Step,
+) -> Result<(), String> {
     match *step {
         Step::Claim { exit, privileged } => {
             let reply = rust.claim(exit, privileged);
@@ -465,7 +403,7 @@ fn run_step(model: &mut Model, rust: &mut Rust, max_gen: u32, step: &Step) -> Re
 }
 
 fn release_line(
-    model: &mut Model,
+    model: &mut LeanProcess,
     rust: &mut Rust,
     exit: bool,
     index: u32,
@@ -477,7 +415,7 @@ fn release_line(
 }
 
 fn resolve_line(
-    model: &mut Model,
+    model: &mut LeanProcess,
     rust: &mut Rust,
     exit: bool,
     index: u32,
@@ -491,11 +429,10 @@ fn resolve_line(
 #[test]
 #[ignore = "needs the Lean model; run `make lean`"]
 fn the_slot_pool_agrees_with_the_lean_model() {
-    let binary = model_binary();
+    let binary = model_binary(SLAB_VARIABLE, "slab");
     let config = Config {
         cases: CASES,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS_FILE))),
-        ..Config::default()
+        ..lean_config(REGRESSIONS_FILE)
     };
     TestRunner::new(config)
         .run(&any_case(), |case| {

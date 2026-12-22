@@ -3,7 +3,7 @@
  * same price, one to a price stored with three decimals and one with five, and
  * `sync_price_v4` reads each as the engine's price rules say; the market's risk row
  * follows every change the sync makes, in the same transaction, so an order that values
- * the market through its row sees what the market holds. Runs after the tracer, whose
+ * the market through its row sees what the market holds. Runs after the first file of this story, whose
  * market is the five-decimal one and whose seats hold positions on it.
  */
 import { expect } from "chai";

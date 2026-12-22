@@ -1,11 +1,11 @@
 use crate::error::{EngineError, EngineResult};
+use crate::math::BPS_DENOMINATOR_SIGNED;
 use crate::state::FUNDING_CARRY_SCALE;
 
 /// Micro-basis-points in one basis point, and parts per million in one.
 pub const FUNDING_MICRO: i128 = 1_000_000;
 /// Hourly steps in one funding period of eight hours.
 pub const FUNDING_STEPS_PER_PERIOD: i128 = 8;
-const BPS_DENOMINATOR: i128 = 10_000;
 
 /// The settings of one market's funding rate. Rates are in micro-basis-points per eight
 /// hours (1,000,000 is one basis point of the mark).
@@ -98,7 +98,7 @@ pub fn hourly_rate_micro_bp(rate_micro_bp: i64) -> i64 {
 /// or the whole atoms do not fit.
 pub fn hourly_index_step(rate_micro_bp: i64, mark: u64, carry: i32) -> EngineResult<(i64, i32)> {
     let denominator = FUNDING_MICRO
-        .checked_mul(BPS_DENOMINATOR)
+        .checked_mul(BPS_DENOMINATOR_SIGNED)
         .and_then(|d| d.checked_mul(FUNDING_STEPS_PER_PERIOD))
         .ok_or(EngineError::MathOverflow)?;
     let exact = i128::from(mark)

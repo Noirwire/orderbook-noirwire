@@ -1,6 +1,6 @@
 //! The indexed trigger heap of one market, over one byte slice.
 //!
-//! `docs/next-layout/01-seats-pool-and-conditional-orders.md` section 7. The slice is
+//! `docs/next-layout/01-seats-pool-and-conditional-orders.md`. The slice is
 //! the whole account: 16 bytes of common header that this module never touches, a
 //! 48-byte heap header, `cap` entries of 32 bytes, and five arrays of `cap` entry ids,
 //! one per region. Every integer is little-endian and every u64 sits at an offset
@@ -14,6 +14,7 @@
 //! write outside the slice. A call that is refused for a reason other than corrupt
 //! bytes changes nothing.
 
+use crate::bytes::{get_array, put};
 use crate::error::{EngineError, EngineResult};
 use crate::math::index;
 
@@ -131,37 +132,27 @@ fn times(a: usize, b: usize) -> EngineResult<usize> {
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> EngineResult<u32> {
-    let raw: [u8; 4] = bytes
-        .get(at..plus(at, 4)?)
-        .ok_or(EngineError::HeapCorrupt)?
-        .try_into()
-        .map_err(|_| EngineError::HeapCorrupt)?;
-    Ok(u32::from_le_bytes(raw))
+    plus(at, 4)?;
+    get_array(bytes, at)
+        .map(u32::from_le_bytes)
+        .ok_or(EngineError::HeapCorrupt)
 }
 
 fn read_u64(bytes: &[u8], at: usize) -> EngineResult<u64> {
-    let raw: [u8; 8] = bytes
-        .get(at..plus(at, 8)?)
-        .ok_or(EngineError::HeapCorrupt)?
-        .try_into()
-        .map_err(|_| EngineError::HeapCorrupt)?;
-    Ok(u64::from_le_bytes(raw))
+    plus(at, 8)?;
+    get_array(bytes, at)
+        .map(u64::from_le_bytes)
+        .ok_or(EngineError::HeapCorrupt)
 }
 
 fn write_u32(bytes: &mut [u8], at: usize, value: u32) -> EngineResult<()> {
-    bytes
-        .get_mut(at..plus(at, 4)?)
-        .ok_or(EngineError::HeapCorrupt)?
-        .copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    plus(at, 4)?;
+    put(bytes, at, &value.to_le_bytes()).ok_or(EngineError::HeapCorrupt)
 }
 
 fn write_u64(bytes: &mut [u8], at: usize, value: u64) -> EngineResult<()> {
-    bytes
-        .get_mut(at..plus(at, 8)?)
-        .ok_or(EngineError::HeapCorrupt)?
-        .copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    plus(at, 8)?;
+    put(bytes, at, &value.to_le_bytes()).ok_or(EngineError::HeapCorrupt)
 }
 
 fn zero(bytes: &mut [u8], from: usize, to: usize) -> EngineResult<()> {

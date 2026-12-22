@@ -1,12 +1,13 @@
 //! Market sessions: open, closed and reopening
-//! (`docs/next-layout/05-markets-risk-funding-and-sessions.md` section 7).
+//! (`docs/next-layout/05-markets-risk-funding-and-sessions.md`).
 //!
 //! Everything here is pure. The stored session is a byte on the market's extension and its
 //! risk row; the session in force is computed from it at the time of use and never stored.
 //! The purpose table answers, for every purpose in every state, what may be done; it is data
-//! so a test can print it and compare it with the contract row by row.
+//! so a test can print it and compare it with the written table row by row.
 
 use crate::error::{EngineError, EngineResult};
+use crate::math::BPS_DENOMINATOR;
 use crate::state::{ORACLE_DISLOCATED, ORACLE_HEALTHY, STATUS_PAUSED};
 
 /// Stored session code: trading as normal.
@@ -30,8 +31,6 @@ pub const FUNDING_GRACE: i64 = 900;
 pub const MAX_SESSION_BPS: u16 = 5_000;
 /// The longest reopening window, in seconds.
 pub const MAX_REOPEN_WINDOW: u32 = 3_600;
-
-const BPS_DENOMINATOR: u128 = 10_000;
 
 /// The three sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +59,7 @@ impl Session {
     }
 }
 
-/// Why a session call or a purpose was refused. The names are the contract's.
+/// Why a session call or a purpose was refused. The names match the layout document's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionRefusal {
     /// 192: the market is closed or reopening and the purpose adds exposure or acts at a
@@ -367,7 +366,7 @@ impl SessionFields {
     }
 }
 
-/// Every purpose the contract's table of 7.6 lists.
+/// Every purpose the purpose table lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     PlaceAddsExposure,
@@ -421,7 +420,7 @@ pub enum Answer {
     Special(Special),
 }
 
-/// One row of the table of 7.6: the contract's four columns.
+/// One row of the purpose table, with its four columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row {
     pub purpose: Purpose,

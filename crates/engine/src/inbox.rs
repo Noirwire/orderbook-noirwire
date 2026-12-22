@@ -1,13 +1,13 @@
 //! The deposit inbox: a ring of numbered deposit records on the base chain, and the
-//! rollup cursor that decides each number exactly once (`docs/next-layout/03-deposits.md`,
-//! sections 3 to 5).
+//! rollup cursor that decides each number exactly once (`docs/next-layout/03-deposits.md`).
 //!
-//! Both machines are pure. They read and write byte slices laid out as the contract's
-//! sections 3.1 and 3.2 say, take token balances, seat lookups and the custody cap as
+//! Both machines are pure. They read and write byte slices laid out as the deposits
+//! document says, take token balances, seat lookups and the custody cap as
 //! plain inputs, and return plain outcomes: an amount to credit to a depositor, an amount
 //! to transfer to someone. Moving tokens and checking accounts belong to the caller. A
 //! refused call changes no byte.
 
+use crate::bytes::{get_array, put};
 use crate::state::BALANCE_CAP;
 
 /// Records the ring holds.
@@ -58,7 +58,7 @@ const DISP_PARKED: u8 = 2;
 const MODE_CLOSED: u8 = 0;
 const MODE_READS_INBOX: u8 = 1;
 
-/// Why a call was refused; the names are the contract's (section 11).
+/// Why a call was refused; the names match the deposits document's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxRefusal {
     /// `base_deposit` while the open flag is clear.
@@ -96,30 +96,19 @@ pub enum InboxRefusal {
 type Refusal<T> = Result<T, InboxRefusal>;
 
 fn read_u64(bytes: &[u8], at: usize) -> Refusal<u64> {
-    let end = at.checked_add(8).ok_or(InboxRefusal::Corrupt)?;
-    let raw: [u8; 8] = bytes
-        .get(at..end)
-        .and_then(|part| part.try_into().ok())
-        .ok_or(InboxRefusal::Corrupt)?;
-    Ok(u64::from_le_bytes(raw))
+    get_array(bytes, at)
+        .map(u64::from_le_bytes)
+        .ok_or(InboxRefusal::Corrupt)
 }
 
 fn write_u64(bytes: &mut [u8], at: usize, value: u64) -> Refusal<()> {
-    let end = at.checked_add(8).ok_or(InboxRefusal::Corrupt)?;
-    bytes
-        .get_mut(at..end)
-        .ok_or(InboxRefusal::Corrupt)?
-        .copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    put(bytes, at, &value.to_le_bytes()).ok_or(InboxRefusal::Corrupt)
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Refusal<u32> {
-    let end = at.checked_add(4).ok_or(InboxRefusal::Corrupt)?;
-    let raw: [u8; 4] = bytes
-        .get(at..end)
-        .and_then(|part| part.try_into().ok())
-        .ok_or(InboxRefusal::Corrupt)?;
-    Ok(u32::from_le_bytes(raw))
+    get_array(bytes, at)
+        .map(u32::from_le_bytes)
+        .ok_or(InboxRefusal::Corrupt)
 }
 
 fn slot_of(seq: u64) -> Refusal<usize> {

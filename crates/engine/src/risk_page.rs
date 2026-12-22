@@ -1,6 +1,6 @@
 //! Risk pages and the rows in them, over caller-provided byte slices.
 //!
-//! `docs/next-layout/05-markets-risk-funding-and-sessions.md` section 4. A page is the
+//! `docs/next-layout/05-markets-risk-funding-and-sessions.md`. A page is the
 //! whole 800-byte account: 16 bytes of common header that this module never touches, a
 //! 16-byte page header, and 8 rows of 96 bytes. Page `p` row `r` is market id
 //! `8 * p + r`, so 7 pages cover the 56 market ids. A row is the small per-market
@@ -10,8 +10,9 @@
 //!
 //! Every offset is bounds-checked: bytes that are too short, or that contradict the
 //! layout, return `RiskPageCorrupt` and never panic. A refused call changes nothing in
-//! the page bytes. `read_risk_rows` is the single reader of section 4.4.
+//! the page bytes. `read_risk_rows` is the single reader of rows.
 
+use crate::bytes::{get_array, put as put_bytes};
 use crate::error::{EngineError, EngineResult};
 use crate::margin::MarketRisk;
 use crate::state::{BookHeader, MarketParams, Price};
@@ -152,15 +153,6 @@ pub const fn risk_location(market_id: u8) -> Option<(u8, u8)> {
     }
 }
 
-/// The market id that row `row` of page `page` holds; `None` outside 7 pages of 8.
-pub const fn risk_market_id(page: u8, row: u8) -> Option<u8> {
-    if (page as usize) < RISK_PAGES && (row as usize) < RISK_ROWS_PER_PAGE {
-        Some((page << 3) | row)
-    } else {
-        None
-    }
-}
-
 fn corrupt<T>() -> EngineResult<T> {
     Err(EngineError::RiskPageCorrupt)
 }
@@ -170,12 +162,7 @@ fn read_u8(bytes: &[u8], at: usize) -> EngineResult<u8> {
 }
 
 fn read_array<const N: usize>(bytes: &[u8], at: usize) -> EngineResult<[u8; N]> {
-    let end = at.checked_add(N).ok_or(EngineError::RiskPageCorrupt)?;
-    bytes
-        .get(at..end)
-        .ok_or(EngineError::RiskPageCorrupt)?
-        .try_into()
-        .map_err(|_| EngineError::RiskPageCorrupt)
+    get_array(bytes, at).ok_or(EngineError::RiskPageCorrupt)
 }
 
 fn read_u16(bytes: &[u8], at: usize) -> EngineResult<u16> {
@@ -195,14 +182,7 @@ fn read_i64(bytes: &[u8], at: usize) -> EngineResult<i64> {
 }
 
 fn put(bytes: &mut [u8], at: usize, value: &[u8]) -> EngineResult<()> {
-    let end = at
-        .checked_add(value.len())
-        .ok_or(EngineError::RiskPageCorrupt)?;
-    bytes
-        .get_mut(at..end)
-        .ok_or(EngineError::RiskPageCorrupt)?
-        .copy_from_slice(value);
-    Ok(())
+    put_bytes(bytes, at, value).ok_or(EngineError::RiskPageCorrupt)
 }
 
 fn all_zero(bytes: &[u8], from: usize, to: usize) -> EngineResult<bool> {
@@ -408,17 +388,6 @@ pub fn row(page_bytes: &[u8], market_id: u8) -> EngineResult<RiskRow> {
     )
 }
 
-/// The 96 bytes of the row of `market_id`, for a writer that mirrors fields in place.
-/// The present bit is not required, since creating a market writes its row first. The
-/// caller keeps `present` and `written_at` right, which `write_row` does.
-pub fn row_mut(page_bytes: &mut [u8], market_id: u8) -> EngineResult<&mut [u8]> {
-    let (_, row) = locate(page_bytes, market_id)?;
-    let (start, end) = row_window(row)?;
-    page_bytes
-        .get_mut(start..end)
-        .ok_or(EngineError::RiskPageCorrupt)
-}
-
 /// Mirrors a market's risk fields into its row: encodes `values`, sets the present
 /// bit and stamps `written_at`. Refused values and refused pages change nothing.
 pub fn write_row(
@@ -441,7 +410,7 @@ pub fn write_row(
     put(page_bytes, WRITTEN_AT, &now.to_le_bytes())
 }
 
-/// The single reader of section 4.4: the rows of exactly the markets in `needed`.
+/// The single reader of rows: the rows of exactly the markets in `needed`.
 ///
 /// `pages[p]` is page `p` or `None` when the transaction did not pass it; more than 7
 /// entries is `RiskPageMismatch`. Every page that is passed must name its own position

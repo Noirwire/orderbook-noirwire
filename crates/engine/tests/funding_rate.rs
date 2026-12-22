@@ -19,7 +19,7 @@ fn crypto() -> FundingRateParams {
     }
 }
 
-fn stock() -> FundingRateParams {
+fn stock_params() -> FundingRateParams {
     FundingRateParams {
         mult_ppm: 500_000,
         cap_bps: 25,
@@ -78,16 +78,16 @@ fn the_cap_limits_the_rate_on_both_sides() {
 
 #[test]
 fn the_multiplier_scales_the_whole_rate() {
-    assert_eq!(rate(&stock(), 0), BP / 2);
-    assert_eq!(rate(&stock(), i128::from(SCALE)), 11 * BP / 2);
-    assert_eq!(rate(&stock(), -i128::from(SCALE)), -9 * BP / 2);
+    assert_eq!(rate(&stock_params(), 0), BP / 2);
+    assert_eq!(rate(&stock_params(), i128::from(SCALE)), 11 * BP / 2);
+    assert_eq!(rate(&stock_params(), -i128::from(SCALE)), -9 * BP / 2);
 }
 
 #[test]
 fn a_stock_cap_is_lower_than_a_crypto_cap() {
     let wide = FundingRateParams {
         skew_max_micro_bp: 1_000_000_000,
-        ..stock()
+        ..stock_params()
     };
     assert_eq!(rate(&wide, i128::MAX), 25 * BP);
 }
@@ -101,7 +101,10 @@ fn a_closed_session_charges_only_the_scaled_base() {
         i128::MAX,
         i128::MIN,
     ] {
-        assert_eq!(funding_rate_micro_bp(&stock(), skew, true), Ok(BP / 2));
+        assert_eq!(
+            funding_rate_micro_bp(&stock_params(), skew, true),
+            Ok(BP / 2)
+        );
         assert_eq!(funding_rate_micro_bp(&crypto(), skew, true), Ok(BP));
     }
 }

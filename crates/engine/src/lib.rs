@@ -17,6 +17,7 @@
 )]
 
 mod book;
+mod bytes;
 mod error;
 mod funding;
 mod funding_rate;
@@ -72,9 +73,8 @@ pub use price::{
 };
 pub use risk_page::{
     init_page as init_risk_page, page_header as risk_page_header, read_risk_rows, risk_location,
-    risk_market_id, row as risk_row, row_mut as risk_row_mut, write_row as write_risk_row,
-    RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES, RISK_PAGE_SIZE,
-    RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
+    row as risk_row, write_row as write_risk_row, RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS,
+    RISK_PAGES, RISK_PAGE_SIZE, RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
 pub use seats::{
     close_seat, collect_fees, cover_shortfall, cover_shortfall_range, deposit,

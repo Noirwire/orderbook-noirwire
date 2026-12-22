@@ -1,6 +1,9 @@
 //! The prepaid slot pool: each rule on its own, a model with no free list run against
 //! the pool on random histories, and a pool whose bytes were corrupted by hand.
 
+mod common;
+
+use common::pool::{claim_as, release_as, resolve_as};
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -578,34 +581,6 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (limit(), limit()).prop_map(|(p, e)| Op::SetLimits(p, e)),
         1 => (0u32..=10).prop_map(Op::SetReserve),
     ]
-}
-
-fn claim_as(pool: &mut Pool, exit: bool, owner: u32, privileged: bool) -> Result<(u32, u32), E> {
-    if exit {
-        let h = pool.claim::<ExitKind>(owner, privileged)?;
-        Ok((h.index, h.generation))
-    } else {
-        let h = pool.claim::<PositionKind>(owner, privileged)?;
-        Ok((h.index, h.generation))
-    }
-}
-
-fn release_as(pool: &mut Pool, exit: bool, index: u32, generation: u32) -> Result<(), E> {
-    if exit {
-        pool.release(ExitHandle::new(index, generation))
-    } else {
-        pool.release(PositionHandle::new(index, generation))
-    }
-}
-
-fn resolve_as(pool: &Pool, exit: bool, index: u32, generation: u32) -> Option<u8> {
-    if exit {
-        pool.resolve(ExitHandle::new(index, generation))
-            .map(|body| body[0])
-    } else {
-        pool.resolve(PositionHandle::new(index, generation))
-            .map(|body| body[0])
-    }
 }
 
 fn write_as(pool: &mut Pool, exit: bool, index: u32, generation: u32, value: u8) -> bool {

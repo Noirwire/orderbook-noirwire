@@ -1,12 +1,13 @@
 //! The fill rule of a shared-budget maker: the interval of sizes that pass, the clip, the
-//! worked vectors of the contract (section 6.4), and a brute-force comparison.
+//! worked vectors of `docs/next-layout/02-money-margin-and-liquidation.md`, and a
+//! brute-force comparison.
 
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
 
 const BPS: i128 = 10_000;
 
-fn vector_state(
+fn fill_state(
     equity: i128,
     base: i64,
     locked_bids: u64,
@@ -32,7 +33,7 @@ fn lots(lo: u64, hi: u64) -> FillInterval {
 
 #[test]
 fn a_buy_by_a_short_maker_passes_only_for_sizes_five_through_fifteen() {
-    let state = vector_state(100, -10, 0, 100, Side::Bid);
+    let state = fill_state(100, -10, 0, 100, Side::Bid);
     assert_eq!(max_fill_interval(&state, 1_000), Ok(lots(5, 15)));
     for size in 1..=20 {
         assert_eq!(
@@ -45,13 +46,13 @@ fn a_buy_by_a_short_maker_passes_only_for_sizes_five_through_fifteen() {
 
 #[test]
 fn a_sell_by_a_long_maker_has_the_mirrored_interval() {
-    let state = vector_state(100, 10, 0, 100, Side::Ask);
+    let state = fill_state(100, 10, 0, 100, Side::Ask);
     assert_eq!(max_fill_interval(&state, 1_000), Ok(lots(5, 15)));
 }
 
 #[test]
 fn a_price_above_the_mark_narrows_the_window_on_both_sides() {
-    let state = vector_state(100, -10, 0, 101, Side::Bid);
+    let state = fill_state(100, -10, 0, 101, Side::Bid);
     assert_eq!(max_fill_interval(&state, 1_000), Ok(lots(6, 14)));
     assert_eq!(shared_fill_passes(&state, 14), Ok(true));
     assert_eq!(shared_fill_passes(&state, 15), Ok(false));
@@ -61,7 +62,7 @@ fn a_price_above_the_mark_narrows_the_window_on_both_sides() {
 
 #[test]
 fn locked_bid_lots_lower_the_upper_end() {
-    let state = vector_state(100, -10, 3, 100, Side::Bid);
+    let state = fill_state(100, -10, 3, 100, Side::Bid);
     assert_eq!(max_fill_interval(&state, 1_000), Ok(lots(5, 12)));
     assert_eq!(shared_fill_passes(&state, 12), Ok(true));
     assert_eq!(shared_fill_passes(&state, 13), Ok(false));
@@ -69,14 +70,14 @@ fn locked_bid_lots_lower_the_upper_end() {
 
 #[test]
 fn locked_ask_lots_raise_the_lower_end() {
-    let mut state = vector_state(100, -10, 0, 100, Side::Bid);
+    let mut state = fill_state(100, -10, 0, 100, Side::Bid);
     state.locked_asks = 2;
     assert_eq!(max_fill_interval(&state, 1_000), Ok(lots(7, 15)));
 }
 
 #[test]
 fn other_markets_under_water_leave_no_size_at_all() {
-    let mut state = vector_state(100, -10, 0, 100, Side::Bid);
+    let mut state = fill_state(100, -10, 0, 100, Side::Bid);
     state.other_requirement_times_bps = 1_500_000;
     assert_eq!(max_fill_interval(&state, 1_000), Ok(FillInterval::Empty));
     assert_eq!(shared_clip(&state, 40, 40, 40), Ok(0));
@@ -84,7 +85,7 @@ fn other_markets_under_water_leave_no_size_at_all() {
 
 #[test]
 fn the_clip_against_vector_one_for_every_taker_size() {
-    let state = vector_state(100, -10, 0, 100, Side::Bid);
+    let state = fill_state(100, -10, 0, 100, Side::Bid);
     assert_eq!(shared_clip(&state, 40, 40, 40), Ok(15));
     assert_eq!(shared_clip(&state, 12, 40, 40), Ok(12));
     assert_eq!(shared_clip(&state, 5, 40, 40), Ok(5));
@@ -99,21 +100,21 @@ fn the_clip_against_vector_one_for_every_taker_size() {
 
 #[test]
 fn a_size_of_zero_to_clip_to_is_no_fill() {
-    let state = vector_state(100, -10, 0, 100, Side::Bid);
+    let state = fill_state(100, -10, 0, 100, Side::Bid);
     assert_eq!(max_fill_interval(&state, 0), Ok(FillInterval::Empty));
     assert_eq!(shared_clip(&state, 0, 40, 40), Ok(0));
 }
 
 #[test]
 fn a_flat_maker_with_ample_equity_takes_every_size_up_to_the_cut() {
-    let state = vector_state(1_000_000, 0, 0, 100, Side::Bid);
+    let state = fill_state(1_000_000, 0, 0, 100, Side::Bid);
     assert_eq!(max_fill_interval(&state, 77), Ok(lots(1, 77)));
     assert_eq!(shared_clip(&state, 90, 80, 77), Ok(77));
 }
 
 #[test]
 fn zero_equity_passes_only_what_needs_no_margin() {
-    let flat = vector_state(0, 0, 0, 100, Side::Bid);
+    let flat = fill_state(0, 0, 0, 100, Side::Bid);
     assert_eq!(max_fill_interval(&flat, 10), Ok(FillInterval::Empty));
     let mut at_mark_zero_margin = flat;
     at_mark_zero_margin.im_bps = 0;
@@ -122,7 +123,7 @@ fn zero_equity_passes_only_what_needs_no_margin() {
 
 #[test]
 fn a_fill_through_zero_is_judged_on_the_side_it_ends_on() {
-    let state = vector_state(300, -3, 0, 100, Side::Bid);
+    let state = fill_state(300, -3, 0, 100, Side::Bid);
     assert_eq!(max_fill_interval(&state, 100), Ok(lots(1, 18)));
     assert_eq!(shared_fill_passes(&state, 18), Ok(true));
     assert_eq!(shared_fill_passes(&state, 19), Ok(false));
@@ -130,7 +131,7 @@ fn a_fill_through_zero_is_judged_on_the_side_it_ends_on() {
 
 #[test]
 fn arithmetic_that_does_not_fit_is_an_error_and_not_a_wrong_answer() {
-    let mut state = vector_state(i128::MAX, -10, 0, 100, Side::Bid);
+    let mut state = fill_state(i128::MAX, -10, 0, 100, Side::Bid);
     assert_eq!(
         max_fill_interval(&state, 10),
         Err(EngineError::MathOverflow)
@@ -344,7 +345,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(6_000))]
 
     #[test]
-    fn the_interval_matches_a_scan_of_every_size_near_the_contract_bounds(
+    fn the_interval_matches_a_scan_of_every_size_near_the_interval_bounds(
         (case, want) in extreme_case()
     ) {
         agrees(&case, want);

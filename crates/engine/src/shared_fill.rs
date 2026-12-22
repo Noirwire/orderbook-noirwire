@@ -1,6 +1,6 @@
 //! The fill rule of a shared-budget maker order: which fill sizes leave the maker
 //! meeting its initial margin, and what the matching loop does with them.
-//! `docs/next-layout/02-money-margin-and-liquidation.md` section 6.3.
+//! `docs/next-layout/02-money-margin-and-liquidation.md`.
 
 use crate::error::{EngineError, EngineResult};
 use crate::margin::signed_lots;
@@ -69,7 +69,7 @@ fn allowed(alpha: i128, beta: i128) -> Allowed {
     }
 }
 
-/// RULES 6 (section 6.3): the exact closed interval of fill sizes in `[1, want]` after
+/// The exact closed interval of fill sizes in `[1, want]` after
 /// which the maker still meets initial margin with no escape, or `Empty`.
 ///
 /// Mirrors `meets_initial_margin` in `margin.rs` with no reserved fee, a maker pays
@@ -115,7 +115,7 @@ pub fn max_fill_interval(state: &SharedFillState, want: u64) -> EngineResult<Fil
     }
 }
 
-/// RULES 6 (section 6.3): whether the maker meets initial margin after filling `lots`,
+/// Whether the maker meets initial margin after filling `lots`,
 /// computed directly. The matching loop runs it once more on the clipped fill.
 pub fn shared_fill_passes(state: &SharedFillState, lots: u64) -> EngineResult<bool> {
     let sigma = signed_lots(state.side, 1)?;
@@ -134,7 +134,7 @@ pub fn shared_fill_passes(state: &SharedFillState, lots: u64) -> EngineResult<bo
     Ok(mul(equity, BPS_DENOMINATOR_SIGNED)? >= required)
 }
 
-/// RULES 6 (section 6.3): the size a shared maker order fills at one step of the
+/// The size a shared maker order fills at one step of the
 /// matching loop; 0 means the order is released with no fill. The interval is cut by
 /// `[1, e]` with `e = min(maker remaining, taker remaining, step size)` and the fill is
 /// the upper end of what is left, never a smaller size and never outside the interval.

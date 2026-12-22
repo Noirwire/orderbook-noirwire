@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+pub mod lean;
+pub mod pool;
+
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::*;
 use sha2::{Digest, Sha256 as Sha2};
@@ -8,6 +11,26 @@ pub const QUOTE: u8 = 0;
 pub const BASE: u8 = 1;
 pub const START: i64 = 1_000_000;
 pub const MARK: u64 = 1_000;
+
+pub fn le16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+pub fn le32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+pub fn le64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+pub fn put32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+pub fn put64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
 
 pub fn sha(data: &[u8]) -> [u8; 32] {
     Sha2::digest(data).into()

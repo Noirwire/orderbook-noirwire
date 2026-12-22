@@ -1,7 +1,10 @@
-//! Risk pages: the byte layout of section 4.2, each rule and refusal of the codec and of
+//! Risk pages: the byte layout, each rule and refusal of the codec and of
 //! the single reader, a plain array of 56 optional rows run against the pages on random
 //! histories, and pages built from arbitrary bytes.
 
+mod common;
+
+use common::{le16, le32, le64};
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -56,20 +59,8 @@ fn all_pages(pages: &[Vec<u8>]) -> Vec<Option<&[u8]>> {
     pages.iter().map(|page| Some(page.as_slice())).collect()
 }
 
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
-}
-
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-}
-
-fn le16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
-}
-
 #[test]
-fn the_sizes_are_the_contracts() {
+fn the_page_and_row_sizes_are_fixed() {
     assert_eq!(RISK_PAGE_SIZE, 32 + 8 * 96);
     assert_eq!(RISK_ROW_SIZE, 96);
     assert_eq!(RISK_PAGES * RISK_ROWS_PER_PAGE, RISK_MARKETS);
@@ -77,7 +68,7 @@ fn the_sizes_are_the_contracts() {
 }
 
 #[test]
-fn a_row_sits_at_the_contracts_offsets_and_widths() {
+fn a_row_sits_at_the_fixed_offsets_and_widths() {
     let mut page = empty_page(2);
     let row = sample(5);
     write_risk_row(&mut page, 8 * 2 + 3, &row, 777).unwrap();
@@ -157,10 +148,7 @@ fn the_market_id_maps_to_a_page_and_a_row_and_back() {
         let (page, row) = risk_location(id).unwrap();
         assert_eq!(usize::from(page), usize::from(id) / 8);
         assert_eq!(usize::from(row), usize::from(id) % 8);
-        assert_eq!(risk_market_id(page, row), Some(id));
     }
-    assert_eq!(risk_market_id(7, 0), None);
-    assert_eq!(risk_market_id(0, 8), None);
 }
 
 #[test]
@@ -187,7 +175,6 @@ fn a_market_id_past_the_last_market_is_missing() {
         write_risk_row(&mut page, 56, &sample(1), 1),
         Err(E::RiskRowMissing)
     );
-    assert!(risk_row_mut(&mut page, 200).is_err());
 }
 
 #[test]
@@ -197,21 +184,6 @@ fn a_page_that_is_not_the_one_holding_the_market_is_a_mismatch() {
     assert_eq!(
         write_risk_row(&mut page, 3, &sample(1), 1),
         Err(E::RiskPageMismatch)
-    );
-}
-
-#[test]
-fn the_mutable_row_window_is_96_bytes_of_that_row_and_needs_no_present_bit() {
-    let mut page = empty_page(0);
-    {
-        let window = risk_row_mut(&mut page, 2).unwrap();
-        assert_eq!(window.len(), 96);
-        sample(6).encode(window).unwrap();
-    }
-    assert_eq!(page[17], 0);
-    assert_eq!(
-        RiskRow::decode(&page[32 + 192..32 + 288]).unwrap(),
-        sample(6)
     );
 }
 
@@ -685,7 +657,6 @@ proptest! {
         let _ = risk_row(&bytes, market);
         let _ = RiskRow::decode(&bytes);
         let mut copy = bytes.clone();
-        let _ = risk_row_mut(&mut copy, market);
         let _ = write_risk_row(&mut copy, market, &sample(market), 1);
         let _ = init_risk_page(&mut copy, market);
         let slots = [Some(bytes.as_slice()), None, Some(bytes.as_slice())];

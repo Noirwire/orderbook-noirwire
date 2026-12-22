@@ -16,11 +16,12 @@
 //! a plain `cargo test` needs no Lean; `make lean` builds the model and runs it with
 //! `NOIRWIRE_LEAN_FUNDING_RATE` set to the executable.
 
+mod common;
+
+use common::lean::{lean_config, model_binary, LeanProcess};
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use proptest::test_runner::{Config, TestRunner};
 
 const VARIABLE: &str = "NOIRWIRE_LEAN_FUNDING_RATE";
 const REGRESSIONS_FILE: &str = "proptest-regressions/lean_funding_rate.txt";
@@ -198,72 +199,22 @@ fn any_query() -> impl Strategy<Value = Query> {
     prop_oneof![1 => any_rate_query(), 1 => any_step_query()]
 }
 
-struct Model {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Model {
-    fn start(binary: &str) -> Result<Model, String> {
-        let mut child = std::process::Command::new(binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start {binary}: {error}"))?;
-        let input = child.stdin.take().ok_or("model has no stdin")?;
-        let output = BufReader::new(child.stdout.take().ok_or("model has no stdout")?);
-        Ok(Model {
-            child,
-            input,
-            output,
-        })
-    }
-
+impl LeanProcess {
     fn ask(&mut self, line: &str) -> Result<String, String> {
-        writeln!(self.input, "{line}")
-            .and_then(|()| self.input.flush())
-            .map_err(|error| format!("cannot write to the model: {error}"))?;
-        let mut reply = String::new();
-        let read = self
-            .output
-            .read_line(&mut reply)
-            .map_err(|error| format!("cannot read from the model: {error}"))?;
-        if read == 0 {
-            return Err("the model ended without answering".to_string());
-        }
-        Ok(reply.trim_end().to_string())
+        self.send_line(line)?;
+        self.read_line()
     }
-}
-
-impl Drop for Model {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn model_binary() -> String {
-    let path = std::env::var(VARIABLE).unwrap_or_else(|_| {
-        panic!("{VARIABLE} is not set; run `make lean`, or set it to the built Lean funding rate executable")
-    });
-    assert!(
-        std::path::Path::new(&path).is_file(),
-        "{VARIABLE} is {path}, which is not a file; run `make lean` to build the model"
-    );
-    path
 }
 
 #[test]
 #[ignore = "needs the Lean model; run `make lean`"]
 fn the_funding_rate_agrees_with_the_lean_model() {
-    let binary = model_binary();
+    let binary = model_binary(VARIABLE, "funding rate");
     let config = Config {
         cases: CASES,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS_FILE))),
-        ..Config::default()
+        ..lean_config(REGRESSIONS_FILE)
     };
-    let model = std::cell::RefCell::new(Model::start(&binary).unwrap());
+    let model = std::cell::RefCell::new(LeanProcess::start(&binary).unwrap());
     TestRunner::new(config)
         .run(&any_query(), |query| {
             let reply = model
