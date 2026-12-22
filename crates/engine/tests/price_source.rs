@@ -118,6 +118,114 @@ fn sol_at_103_85_is_103_850_atoms_per_lot_and_150_dollars_is_the_deployed_mark()
     );
 }
 
+/// A feed stored with `decimals` decimals, in a 6-decimal base token and the 6-decimal
+/// quote token, so the scale is the exponent itself.
+fn stored_with(decimals: i32) -> SourceBinding {
+    SourceBinding {
+        expo: -decimals,
+        base_decimals: 6,
+        quote_decimals: 6,
+        ..SourceBinding::zeroed()
+    }
+}
+
+#[test]
+fn an_exponent_of_eight_marks_exactly_as_it_always_did() {
+    let sol = sol_binding();
+    for (price, mark) in [
+        (8_002_901_727, 80_029),
+        (5_725_564_165, 57_255),
+        (10_385_000_000, 103_850),
+        (15_000_000_000, 150_000),
+        (10_384_799_999, 103_847),
+    ] {
+        assert_eq!(observed_mark(price, SOL_LOT, &sol), Ok(mark));
+    }
+    for price in [
+        1u64,
+        99_999_999_999,
+        100_000_000_000,
+        8_002_901_727,
+        1 << 40,
+    ] {
+        let expected = u64::try_from(u128::from(price) * u128::from(SOL_LOT) / 10u128.pow(11))
+            .ok()
+            .filter(|mark| (1..=MAX_PRICE).contains(mark))
+            .ok_or(());
+        assert_eq!(
+            observed_mark(price, SOL_LOT, &sol).map_err(|_| ()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn stock_and_metal_prices_at_five_and_three_decimals_become_atoms_per_lot() {
+    let five = stored_with(5);
+    let three = stored_with(3);
+    assert_eq!(
+        observed_mark(13_420_000, 5_000, &five),
+        Ok(671_000),
+        "NVDA 134.20"
+    );
+    assert_eq!(
+        observed_mark(4_155_000, 20_000, &five),
+        Ok(831_000),
+        "silver 41.55"
+    );
+    assert_eq!(
+        observed_mark(2_007_000, 50_000, &five),
+        Ok(1_003_500),
+        "GME 20.07"
+    );
+    assert_eq!(
+        observed_mark(3_575_200, 200, &three),
+        Ok(715_040),
+        "gold 3,575.20"
+    );
+    assert_eq!(
+        observed_mark(13_420_000_000, 5_000, &stored_with(8)),
+        observed_mark(13_420_000, 5_000, &five),
+        "the same dollar price marks the same at every exponent"
+    );
+}
+
+#[test]
+fn the_smallest_and_largest_prices_at_five_and_three_decimals_are_the_marks_bounds() {
+    for (decimals, one_atom_lot) in [(5, 100_000u64), (3, 1_000)] {
+        let binding = stored_with(decimals);
+        assert_eq!(observed_mark(1, one_atom_lot, &binding), Ok(1));
+        assert_eq!(
+            observed_mark(1, one_atom_lot - 1, &binding),
+            Err(E::ZeroPrice),
+            "rounded down to nothing"
+        );
+        assert_eq!(
+            observed_mark(MAX_PRICE, one_atom_lot, &binding),
+            Ok(MAX_PRICE)
+        );
+        assert_eq!(
+            observed_mark(MAX_PRICE + 1, one_atom_lot, &binding),
+            Err(E::PriceTooHigh)
+        );
+        assert_eq!(
+            observed_mark(i64::MAX as u64, 1, &binding),
+            Err(E::PriceTooHigh)
+        );
+    }
+}
+
+#[test]
+fn an_overflow_at_five_or_three_decimals_is_refused_not_wrapped() {
+    for decimals in [5, 3] {
+        let up = SourceBinding {
+            base_decimals: 0,
+            ..stored_with(decimals)
+        };
+        assert_eq!(observed_mark(u64::MAX, u64::MAX, &up), Err(E::PriceTooHigh));
+    }
+}
+
 #[test]
 fn a_positive_scale_multiplies_and_a_negative_one_divides() {
     let up = SourceBinding {

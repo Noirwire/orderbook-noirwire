@@ -22,8 +22,8 @@
 //! MagicBlock resized every feed to on 17 December 2026). Every field above sits at
 //! the same offset in both, and any other length is refused.
 //!
-//! The exponent is the number of decimals, positive, so it is accepted only as `+8` and
-//! only against a binding whose exponent is `-8`. The confidence is zero for every
+//! The exponent is the number of decimals, positive, so it is accepted only as `+8`,
+//! `+5` or `+3`, and only against a binding whose exponent is its negation. The confidence is zero for every
 //! price, so it is never read and no check is made on it.
 //!
 //! The program checks the account's address, its owner and its bytes, not who signed
@@ -51,6 +51,9 @@ pub const PROVIDER: &[u8] = b"pyth-lazer";
 pub const PRICE_UPDATE_DISCRIMINATOR: [u8; 8] = [234, 161, 14, 36, 172, 239, 15, 232];
 /// What the account's exponent field holds for a price of eight decimals.
 pub const STORED_DECIMALS: i32 = 8;
+/// Every decimal count a market's feed may be stored with: crypto and the S&P token 8,
+/// stocks and silver 5, gold 3. The USDC guard admits `STORED_DECIMALS` alone.
+pub const ALLOWED_DECIMALS: [i32; 3] = [8, 5, 3];
 const FULL: u8 = 1;
 const VERIFICATION_AT: usize = 40;
 const FEED_ID_AT: usize = 41;
@@ -109,13 +112,19 @@ fn parse(data: &[u8], own_address: &Pubkey, expo: i32) -> Result<Observation> {
         OrderbookError::WrongPriceFeed
     );
     require!(
-        i32::from_le_bytes(bytes(data, EXPO_AT)?) == STORED_DECIMALS && expo == -STORED_DECIMALS,
+        exponent_matches(i32::from_le_bytes(bytes(data, EXPO_AT)?), expo),
         OrderbookError::WrongPriceExponent
     );
     Ok(Observation {
         price: i64::from_le_bytes(bytes(data, PRICE_AT)?),
         publish_time: i64::from_le_bytes(bytes(data, PUBLISH_TIME_AT)?),
     })
+}
+
+/// Check 7: the stored exponent is one of `ALLOWED_DECIMALS` and is the negation of the
+/// binding's.
+fn exponent_matches(stored: i32, expo: i32) -> bool {
+    ALLOWED_DECIMALS.contains(&stored) && expo.checked_neg() == Some(stored)
 }
 
 fn bytes<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N]> {
@@ -317,6 +326,63 @@ mod tests {
                 checked(&SOL_ACCOUNT, &ORACLE_ID, &SOL, &SOL_ACCOUNT, binding),
                 OrderbookError::WrongPriceExponent,
             );
+        }
+    }
+
+    fn stored_at(decimals: i32, price: i64) -> Vec<u8> {
+        let mut data = SOL.to_vec();
+        data[PRICE_AT..PRICE_AT + 8].copy_from_slice(&price.to_le_bytes());
+        data[EXPO_AT..EXPO_AT + 4].copy_from_slice(&decimals.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn a_stored_exponent_of_five_or_three_is_read_against_its_own_binding_only() {
+        for decimals in [8i32, 5, 3] {
+            let data = stored_at(decimals, 13_420_000);
+            let read = checked(&SOL_ACCOUNT, &ORACLE_ID, &data, &SOL_ACCOUNT, -decimals);
+            assert_eq!(read.unwrap().price, 13_420_000, "{decimals} decimals");
+            for binding in [-8i32, -5, -3, 8, 5, 3, 0, i32::MIN] {
+                if binding != -decimals {
+                    refused(
+                        checked(&SOL_ACCOUNT, &ORACLE_ID, &data, &SOL_ACCOUNT, binding),
+                        OrderbookError::WrongPriceExponent,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_exponent_outside_the_allow_list_is_refused_even_against_its_own_binding() {
+        for decimals in [0i32, 1, 2, 4, 6, 7, 9, 18, -3, -5, -8, i32::MAX] {
+            let data = stored_at(decimals, 1);
+            for binding in [-decimals, decimals] {
+                refused(
+                    checked(&SOL_ACCOUNT, &ORACLE_ID, &data, &SOL_ACCOUNT, binding),
+                    OrderbookError::WrongPriceExponent,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_usdc_guard_reads_only_eight_decimals() {
+        let usdc = captured(CAPTURED_USDC);
+        let guard = |data: &[u8]| {
+            checked(
+                &USDC_ACCOUNT,
+                &ORACLE_ID,
+                data,
+                &USDC_ACCOUNT,
+                -STORED_DECIMALS,
+            )
+        };
+        assert!(guard(&usdc).is_ok());
+        for decimals in [5i32, 3] {
+            let mut other = usdc.clone();
+            other[EXPO_AT..EXPO_AT + 4].copy_from_slice(&decimals.to_le_bytes());
+            refused(guard(&other), OrderbookError::WrongPriceExponent);
         }
     }
 

@@ -10,7 +10,7 @@ use crate::errors::{engine, OrderbookError};
 use crate::instructions::exchange::AdministerExchange;
 use crate::layout::require_gate;
 use crate::loader::{load_mut, Scope};
-use crate::magicblock_oracle::{self, STORED_DECIMALS};
+use crate::magicblock_oracle::{self, ALLOWED_DECIMALS, STORED_DECIMALS};
 use crate::state::{
     BookData, Exchange, MarketData, PriceData, QuoteGuard, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED,
     MAX_BPS, MAX_PRICE_AGE, PRICE_SEED, QUOTE_DEPEGGED, QUOTE_HEALTHY, QUOTE_UNBOUND,
@@ -111,6 +111,16 @@ impl PriceSourceSettings {
     /// RULES 9 and 12: the binding these settings give, at the oracle's address for
     /// the feed, with the exponent the oracle stores its prices in.
     pub(crate) fn binding(self) -> Result<SourceBinding> {
+        self.binding_at(STORED_DECIMALS)
+    }
+
+    /// The same binding for a feed the oracle stores with `decimals` decimals, one of
+    /// `ALLOWED_DECIMALS`; any other count is refused.
+    pub(crate) fn binding_at(self, decimals: i32) -> Result<SourceBinding> {
+        require!(
+            ALLOWED_DECIMALS.contains(&decimals),
+            OrderbookError::InvalidSettings
+        );
         let unbound = self.feed == 0;
         require!(
             !unbound || cfg!(feature = "test-oracle"),
@@ -123,7 +133,7 @@ impl PriceSourceSettings {
                 magicblock_oracle::feed_account(self.feed).to_bytes()
             },
             feed: self.feed,
-            expo: -STORED_DECIMALS,
+            expo: -decimals,
             base_decimals: self.base_decimals,
             quote_decimals: self.quote_decimals,
             ..SourceBinding::zeroed()
@@ -193,7 +203,7 @@ pub fn set_price_source_v2(ctx: Context<SetPriceSource>, market_id: u8, feed: u3
         base_decimals: price_feed.binding.base_decimals,
         quote_decimals: price_feed.binding.quote_decimals,
     }
-    .binding()?;
+    .binding_at(kept_decimals(price_feed.binding.expo))?;
     rebind(
         &mut market.params,
         &mut book.book.header,
@@ -202,6 +212,15 @@ pub fn set_price_source_v2(ctx: Context<SetPriceSource>, market_id: u8, feed: u3
         Clock::get()?.unix_timestamp,
     );
     Ok(())
+}
+
+/// The decimals a rebind keeps: the market's own while its exponent is an allowed one,
+/// else the oracle's eight, which is what every binding carried before exponents varied.
+fn kept_decimals(expo: i32) -> i32 {
+    match expo.checked_neg() {
+        Some(decimals) if ALLOWED_DECIMALS.contains(&decimals) => decimals,
+        _ => STORED_DECIMALS,
+    }
 }
 
 /// What `set_price_source_v2` writes once the market is known to be paused and the new
@@ -306,6 +325,27 @@ mod tests {
         );
         assert_eq!((binding.feed, binding.expo), (6, -8));
         assert_eq!(binding._reserved, [0; 28]);
+    }
+
+    #[test]
+    fn a_binding_records_the_exponent_it_is_given_from_the_allow_list_only() {
+        for (decimals, expo) in [(8, -8), (5, -5), (3, -3)] {
+            let binding = sol().binding_at(decimals).unwrap();
+            assert_eq!(binding.expo, expo);
+        }
+        for decimals in [0, 1, 4, 6, 7, 9, -8, i32::MIN, i32::MAX] {
+            assert_eq!(
+                sol().binding_at(decimals).unwrap_err(),
+                error!(OrderbookError::InvalidSettings)
+            );
+        }
+    }
+
+    #[test]
+    fn a_rebind_keeps_the_markets_decimals_and_falls_back_to_eight() {
+        for (expo, kept) in [(-8, 8), (-5, 5), (-3, 3), (0, 8), (-4, 8), (i32::MIN, 8)] {
+            assert_eq!(kept_decimals(expo), kept, "expo {expo}");
+        }
     }
 
     #[test]

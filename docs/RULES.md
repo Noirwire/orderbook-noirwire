@@ -599,9 +599,11 @@ exchange trusts one oracle, MagicBlock's price oracle, which keeps one account p
 inside the rollup. The binding is fixed when the market is created: the feed number
 (SOL/USD is 6, USDC/USD is 7), which the program turns into the oracle program's
 address for the seeds `price_feed`, the provider's name and the number in decimal. The
-account is owned by the oracle program. The market also records the exponent, always
--8, which is how the oracle stores its prices, and the decimals of its base asset and
-its quote token. The oracle gives no confidence interval, so none is checked. A
+account is owned by the oracle program. The market also records the exponent, one of
+-8, -5 or -3, which is how many decimals the oracle stores that feed's price with
+(crypto and the S&P token 8, stocks and silver 5, gold 3), and the decimals of its base
+asset and its quote token. No other exponent is admitted, and the USDC guard's stays
+-8 (section 9a). The oracle gives no confidence interval, so none is checked. A
 market's mark starts at zero, so it takes no
 order until its first `sync_price` (section 3, check 3); nobody chooses an initial
 mark. That first mark has no earlier one to bound it: a decimal slip in the binding
@@ -615,7 +617,11 @@ The market opens only when the admin returns it to normal with `resume_market`
 base_decimals`, rounded down when `e` is negative, so less than one atom low. A market
 whose `|e|` would exceed 30 is refused, and a scaled price must lie in
 `1..=MAX_PRICE` (section 12). SOL at $103.85, `10385000000 * 10^-8`, in 0.001 SOL
-lots of a 6-decimal token is `e = -11` and 103,850 atoms; $150 is 150,000.
+lots of a 6-decimal token is `e = -11` and 103,850 atoms; $150 is 150,000. The same
+rule reads a stock or metal feed at its own exponent: NVDA at $134.20 is stored as
+13,420,000 with `expo = -5`, and in 0.005-share lots (`base_lot` 5,000 of a 6-decimal
+token) is `e = -5` and 671,000 atoms; gold at $3,575.20 is stored as 3,575,200 with
+`expo = -3`, and in 0.0002-ounce lots (`base_lot` 200) is `e = -3` and 715,040 atoms.
 
 **`sync_price`.** Anyone may call it with the market, its price feed and the oracle
 account the market is bound to, in that order. It is sent on its own, never as part of
@@ -633,7 +639,9 @@ observation, can change what the market records or open an incident.
 4. Its first eight bytes are `PriceUpdateV3`'s discriminator.
 5. It is fully verified.
 6. Its feed id is its own address.
-7. Its exponent is stored as +8, the market's -8.
+7. Its exponent is stored as +8, +5 or +3, and is the negation of the market's
+   exponent. Any other stored value, or a stored value that is not the market's, is
+   refused with `WrongPriceExponent`.
 8. Its price is above zero.
 9. Its publish time is not later than the rollup's clock. No skew is allowed: a
    stamp ahead of the clock would read as stale everywhere else.
@@ -799,7 +807,8 @@ only `sync_price` writes a mark.
 The exchange keeps one guard over the collateral token's dollar price. The admin
 binds it with `set_quote_source_v2`, at any time, to the oracle's USDC/USD account (feed 7,
 derived from the feed number as in section 9) with its `depeg_bps` and `max_age`; the
-exponent is the oracle's, -8. Anyone may call `sync_quote` with the exchange and the
+exponent is the oracle's, always -8: a USDC feed stored with 5 or 3 decimals is refused
+by check 7. Anyone may call `sync_quote` with the exchange and the
 account, which is checked as in section 9, checks 1 to 11, with the guard's `max_age` in
 check 10 and its last observation in check 11. Then:
 
@@ -1068,7 +1077,7 @@ before the next one is created, and the SDK's market set-up refuses to create a 
 market while another is created but not finalised.
 
 A market's price source (section 9) is refused unless `|expo + quote_decimals -
-base_decimals| <= 30`, with the exponent fixed at -8; the feed number is zero only on a
+base_decimals| <= 30`, with the exponent one of -8, -5 or -3; the feed number is zero only on a
 test network's build. The source's account and feed change only through
 `set_price_source_v2`, on a paused market; its decimals never change. The USDC guard
 (section 9a) is refused unless its feed number is above zero, `depeg_bps` is between 1
