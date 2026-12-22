@@ -5002,6 +5002,24 @@ describe("what the mainnet build check refuses", () => {
     ]);
   });
 
+  it("refuses the next layout's test-only instructions by name and by discriminator", () => {
+    expect(
+      faults([
+        "sync_price",
+        "sync_quote",
+        "publish_price_v4",
+        "dev_activate_v4",
+      ]),
+    ).to.deep.equal(["has publish_price_v4", "has dev_activate_v4"]);
+    const binary = Buffer.concat([
+      built(["sync_price", "sync_quote"]).binary,
+      discriminator("dev_activate_v4"),
+    ]);
+    expect(
+      mainnetBuildFaults(built(["sync_price", "sync_quote"]).idl, binary, ID),
+    ).to.deep.equal(["has dev_activate_v4"]);
+  });
+
   it("refuses a build missing a sync or declaring another id", () => {
     expect(faults(["sync_price"])).to.deep.equal(["lacks sync_quote"]);
     const other = Keypair.generate().publicKey.toBase58();

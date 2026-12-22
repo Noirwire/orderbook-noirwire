@@ -12,7 +12,7 @@ use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{Exchange, MarketData, PriceData, EXCHANGE_SEED, MARKET_SEED, PRICE_SEED};
 
-fn require_unbound(feed: &PriceData) -> Result<()> {
+pub(crate) fn require_unbound(feed: &PriceData) -> Result<()> {
     require!(
         feed.binding.account == [0; 32],
         OrderbookError::PriceSourceBound

@@ -1,9 +1,10 @@
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::MarketRisk;
 
-use crate::errors::OrderbookError;
+use crate::errors::{engine, OrderbookError};
 use crate::loader::{load, load_market_ref, Scope};
 use crate::state::{BookData, MarketData, PriceData, MAX_MARKETS};
+use crate::v4;
 
 /// RULES 6: a cross-margin account is valued over every market it holds a
 /// position on, so the caller passes the other markets as groups of three
@@ -48,6 +49,27 @@ impl RiskTable {
                 !required || *risk != MarketRisk::NONE,
                 OrderbookError::MarketDataMissing
             );
+        }
+        Ok(())
+    }
+
+    /// The next layout's way to fill the table: the rows of the markets in `needed`, read
+    /// from the risk pages in `pages` (see `v4::read_rows`), except market `traded`, whose
+    /// values the caller sets from its own accounts.
+    pub fn add_pages(
+        &mut self,
+        pages: &[AccountInfo],
+        created_mask: u64,
+        needed: u64,
+        traded: u8,
+    ) -> Result<()> {
+        let rows = v4::read_rows(pages, created_mask, needed)?;
+        for market_id in 0..MAX_MARKETS {
+            let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
+            if market_id != traded && (needed >> market_id) & 1 == 1 {
+                let row = rows.get(market_id).map_err(engine)?;
+                self.set(market_id, row.market_risk())?;
+            }
         }
         Ok(())
     }

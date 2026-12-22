@@ -14,20 +14,27 @@
 use anchor_lang::prelude::*;
 
 use crate::errors::OrderbookError;
-use crate::state::{Exchange, LAYOUT_V2, LAYOUT_V3};
+use crate::state::{Exchange, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4};
 
 /// The layouts an instruction may run under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
     /// Before and after activation.
     Both,
-    /// After activation only.
+    /// Before and after activation, and under the next layout.
+    BothOrNext,
+    /// After activation only: the current layout, and no other.
     ActiveOnly,
+    /// The current layout and the next one.
+    ActiveOrNext,
+    /// The next layout only: the `_v4` instructions.
+    NextOnly,
     /// Before activation only: the migration instructions.
     PreActivationOnly,
-    /// After activation, except that an instruction acting on a trigger book also runs
-    /// before it. The handler says which case it is: `require_gate!` takes a third
-    /// argument for it, and every other call site counts as not a trigger book.
+    /// After activation, and under the next layout unless it acts on a trigger book,
+    /// which the next layout has none of; an instruction acting on a trigger book also
+    /// runs before activation. The handler says which case it is: `require_gate!` takes a
+    /// third argument for it, and every other call site counts as not a trigger book.
     ActiveOrTriggerBook,
 }
 
@@ -50,7 +57,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("extend_ledger", Gate::ActiveOnly),
     ("create_trigger_book", Gate::Both),
     ("finalize_trigger_book", Gate::Both),
-    ("finalize_market", Gate::ActiveOnly),
+    ("finalize_market", Gate::ActiveOrNext),
     ("update_market_v2", Gate::ActiveOnly),
     ("open_trader", Gate::ActiveOnly),
     ("open_trader_signed", Gate::ActiveOnly),
@@ -75,13 +82,13 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_price_source_v2", Gate::ActiveOnly),
     ("set_quote_source_v2", Gate::ActiveOnly),
     ("publish_price", Gate::ActiveOnly),
-    ("reset_price", Gate::ActiveOnly),
+    ("reset_price", Gate::ActiveOrNext),
     ("cover_shortfall", Gate::ActiveOnly),
     ("cover_shortfall_range", Gate::ActiveOnly),
     ("reconcile_shortfall", Gate::ActiveOnly),
     ("transfer_between_balances", Gate::ActiveOnly),
     ("extend_compute", Gate::Both),
-    ("resume_market", Gate::Both),
+    ("resume_market", Gate::BothOrNext),
     ("move_fees_to_insurance", Gate::ActiveOnly),
     ("collect_fees", Gate::ActiveOnly),
     ("update_funding", Gate::ActiveOnly),
@@ -93,6 +100,10 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_seat_access", Gate::ActiveOnly),
     ("scan_seat_layout", Gate::PreActivationOnly),
     ("activate_layout", Gate::PreActivationOnly),
+    ("dev_activate_v4", Gate::ActiveOnly),
+    ("create_market_v4", Gate::NextOnly),
+    ("publish_price_v4", Gate::NextOnly),
+    ("place_order_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -147,20 +158,36 @@ impl Exchange {
         self.layout == LAYOUT_V3
     }
 
-    /// Refuses with `LayoutNotActive` when `gate` needs the active layout and the exchange
-    /// has not activated it, and with `LayoutAlreadyActive` when `gate` is a migration
-    /// instruction and it has. A layout that is neither refuses everything.
-    /// `trigger_book` is whether the call acts on a trigger book, which only
+    /// Whether the layout is the next one.
+    pub fn is_next(&self) -> bool {
+        self.layout == LAYOUT_V4
+    }
+
+    /// Refuses with `LayoutNotActive` when `gate` needs a layout the exchange does not
+    /// have, and with `LayoutAlreadyActive` when `gate` is for the current layout or the
+    /// migration and the exchange has moved on. A layout that is none of them refuses
+    /// everything. `trigger_book` is whether the call acts on a trigger book, which only
     /// `Gate::ActiveOrTriggerBook` reads.
     pub fn require_layout(&self, gate: Gate, trigger_book: bool) -> Result<()> {
         let allowed = match gate {
             Gate::Both => self.is_pre_activation() || self.is_active(),
-            Gate::ActiveOnly => self.is_active(),
+            Gate::BothOrNext => self.is_pre_activation() || self.is_active() || self.is_next(),
+            Gate::ActiveOnly => {
+                require!(!self.is_next(), OrderbookError::LayoutAlreadyActive);
+                self.is_active()
+            }
+            Gate::ActiveOrNext => self.is_active() || self.is_next(),
+            Gate::NextOnly => self.is_next(),
             Gate::ActiveOrTriggerBook => {
-                self.is_active() || (trigger_book && self.is_pre_activation())
+                self.is_active()
+                    || (self.is_next() && !trigger_book)
+                    || (trigger_book && self.is_pre_activation())
             }
             Gate::PreActivationOnly => {
-                require!(!self.is_active(), OrderbookError::LayoutAlreadyActive);
+                require!(
+                    !self.is_active() && !self.is_next(),
+                    OrderbookError::LayoutAlreadyActive
+                );
                 self.is_pre_activation()
             }
         };
@@ -186,6 +213,8 @@ mod tests {
         include_str!("instructions/treasury.rs"),
         include_str!("instructions/triggers.rs"),
         include_str!("instructions/migration.rs"),
+        include_str!("instructions/v4_markets.rs"),
+        include_str!("instructions/v4_trading.rs"),
     ];
 
     /// `text` after the first `{ ... }` block it opens, nested braces included. An item
@@ -473,7 +502,7 @@ mod tests {
     fn the_phase_before_activation_runs_only_what_writes_no_seat_or_price_data() {
         let before: Vec<&str> = INSTRUCTION_GATES
             .iter()
-            .filter(|(_, gate)| *gate != Gate::ActiveOnly)
+            .filter(|(_, gate)| exchange(LAYOUT_V2).require_layout(*gate, true).is_ok())
             .map(|(name, _)| *name)
             .collect();
         assert_eq!(
@@ -568,5 +597,64 @@ mod tests {
             unknown.require_layout(gate, true).unwrap_err(),
             error!(OrderbookError::LayoutNotActive)
         );
+    }
+
+    #[test]
+    fn the_next_layout_runs_its_own_instructions_and_the_shared_ones_and_refuses_the_current_ones()
+    {
+        let (before, active, next, unknown) = (
+            exchange(LAYOUT_V2),
+            exchange(LAYOUT_V3),
+            exchange(LAYOUT_V4),
+            exchange(0),
+        );
+        let not_active = error!(OrderbookError::LayoutNotActive);
+        let already = error!(OrderbookError::LayoutAlreadyActive);
+        for trigger_book in [false, true] {
+            let admits = |gate: Gate| {
+                [&before, &active, &next, &unknown]
+                    .map(|exchange| exchange.require_layout(gate, trigger_book).is_ok())
+            };
+            assert_eq!(admits(Gate::NextOnly), [false, false, true, false]);
+            assert_eq!(admits(Gate::ActiveOrNext), [false, true, true, false]);
+            assert_eq!(admits(Gate::BothOrNext), [true, true, true, false]);
+            assert_eq!(admits(Gate::ActiveOnly), [false, true, false, false]);
+            assert_eq!(
+                next.require_layout(Gate::ActiveOnly, trigger_book)
+                    .unwrap_err(),
+                already
+            );
+            assert_eq!(
+                next.require_layout(Gate::PreActivationOnly, trigger_book)
+                    .unwrap_err(),
+                already
+            );
+            assert_eq!(
+                active
+                    .require_layout(Gate::NextOnly, trigger_book)
+                    .unwrap_err(),
+                not_active
+            );
+        }
+        let grow = Gate::ActiveOrTriggerBook;
+        assert!(next.require_layout(grow, false).is_ok());
+        assert_eq!(next.require_layout(grow, true).unwrap_err(), not_active);
+    }
+
+    #[test]
+    fn only_the_next_layouts_own_instructions_run_on_it_alone() {
+        let next: Vec<&str> = INSTRUCTION_GATES
+            .iter()
+            .filter(|(_, gate)| *gate == Gate::NextOnly)
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            next,
+            ["create_market_v4", "publish_price_v4", "place_order_v4"]
+        );
+        assert!(INSTRUCTION_GATES
+            .iter()
+            .filter(|(name, _)| name.ends_with("_v4"))
+            .all(|(name, gate)| *gate == Gate::NextOnly || *name == "dev_activate_v4"));
     }
 }

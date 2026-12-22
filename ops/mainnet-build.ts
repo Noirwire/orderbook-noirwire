@@ -2,7 +2,8 @@
  * Refuses a mainnet build that could write a price or does not declare the
  * program id it was built for: `make check-mainnet` runs it on the build's
  * interface file and binary. The build must have `sync_price` and
- * `sync_quote`, in both, and neither `publish_price` nor `reset_price`, in
+ * `sync_quote`, in both, and none of the test networks' price writers
+ * (`publish_price`, `reset_price`, `publish_price_v4`, `dev_activate_v4`), in
  * either: an instruction that is in the binary but left out of the interface
  * file would still run.
  */
@@ -11,7 +12,12 @@ import { readFileSync } from "fs";
 
 type Idl = { address: string; instructions: { name: string }[] };
 
-const PRICE_WRITERS = ["publish_price", "reset_price"];
+const PRICE_WRITERS = [
+  "publish_price",
+  "reset_price",
+  "publish_price_v4",
+  "dev_activate_v4",
+];
 const PRICE_SYNCS = ["sync_price", "sync_quote"];
 
 const discriminator = (name: string): Buffer =>

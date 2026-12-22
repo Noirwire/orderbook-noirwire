@@ -385,6 +385,9 @@ export type TokenInfo = {
 /** The little-endian u32 of the ASCII bytes "NWX3": what `layout` holds once the exchange is active. */
 export const EXCHANGE_LAYOUT = 0x3358574e;
 
+/** The little-endian u32 of the ASCII bytes "NWX4": what `layout` holds on the next layout, whose seats are the active layout's. */
+export const EXCHANGE_LAYOUT_NEXT = 0x3458574e;
+
 /**
  * The little-endian u32 of the ASCII bytes "NWX2": what `layout` holds on an
  * exchange the earlier build made, until `scan_seat_layout` has read every
@@ -647,7 +650,12 @@ const GENERATION_EXTENSION_AT = [
 
 /** The seat layout a ledger holds, from the exchange's layout word: NWX2 holds layout 1 seats, NWX3 layout 2. */
 export function seatLayoutOf(exchangeLayout: number): number {
-  if (exchangeLayout === EXCHANGE_LAYOUT) return SNAPSHOT_LAYOUT_IDENTITY;
+  if (
+    exchangeLayout === EXCHANGE_LAYOUT ||
+    exchangeLayout === EXCHANGE_LAYOUT_NEXT
+  ) {
+    return SNAPSHOT_LAYOUT_IDENTITY;
+  }
   if (exchangeLayout === EXCHANGE_LAYOUT_PRE_ACTIVATION) {
     return SNAPSHOT_LAYOUT_SLOTS;
   }

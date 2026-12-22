@@ -520,6 +520,9 @@ pub struct Exchange {
 pub const LAYOUT_V2: u32 = u32::from_le_bytes(*b"NWX2");
 /// `Exchange::layout` of an exchange whose seats carry the trigger identity bytes.
 pub const LAYOUT_V3: u32 = u32::from_le_bytes(*b"NWX3");
+/// `Exchange::layout` of an exchange that keeps the next layout: its markets' risk is read
+/// from risk pages. Only the `_v4` instructions run on it.
+pub const LAYOUT_V4: u32 = u32::from_le_bytes(*b"NWX4");
 
 /// The most perpetual markets an exchange may finalise, so the accounts one liquidation or
 /// withdrawal names stay within a transaction's limits.

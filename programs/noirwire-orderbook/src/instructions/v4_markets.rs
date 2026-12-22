@@ -1,0 +1,296 @@
+//! The next layout's market instructions: creating a market and keeping its risk row.
+
+use anchor_lang::prelude::*;
+use bytemuck::Zeroable;
+use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
+use noirwire_orderbook_engine::{BookHeader, Price, RiskRow, KIND_PERP};
+
+use crate::errors::{engine, OrderbookError};
+use crate::instructions::setup::{
+    checked_new_market, create_market_accounts, MarketBumps, MarketSettings, NewMarketAccounts,
+};
+use crate::layout::require_gate;
+use crate::loader::{load_mut, Scope};
+use crate::state::{
+    Exchange, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
+};
+use crate::v4::{put_row, Root4Data, RISK_SEED, ROOT4_SEED};
+
+#[cfg(feature = "test-oracle")]
+use crate::instructions::oracle::require_unbound;
+#[cfg(feature = "test-oracle")]
+use crate::loader::{finalize, finalize_whole, load, load_market_ref};
+#[cfg(feature = "test-oracle")]
+use crate::state::{BookData, MarketData, PriceData, LAYOUT_V4};
+#[cfg(feature = "test-oracle")]
+use crate::v4::{create_account, refresh_row, RiskPageData};
+#[cfg(feature = "test-oracle")]
+use noirwire_orderbook_engine::{init_risk_page, publish_price as engine_publish, write_risk_row};
+
+#[cfg(feature = "test-oracle")]
+#[derive(Accounts)]
+pub struct DevActivateV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [RISK_SEED, &[0u8]], bump)]
+    pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+}
+
+/// The risk row of each market in `remaining`, which names every market the exchange
+/// has as a group of three accounts, market then book then price feed.
+#[cfg(feature = "test-oracle")]
+fn rows_of_existing_markets(remaining: &[AccountInfo]) -> Result<Vec<(u8, RiskRow)>> {
+    require!(
+        remaining.len() % 3 == 0,
+        OrderbookError::MalformedRemainingAccounts
+    );
+    let mut rows: Vec<(u8, RiskRow)> = Vec::new();
+    for group in remaining.chunks_exact(3) {
+        let (market_id, market) = load_market_ref::<MarketData>(&group[0])?;
+        let scope = Scope::Market(market_id);
+        let book = load::<BookData>(&group[1], scope)?;
+        let price = load::<PriceData>(&group[2], scope)?;
+        require!(
+            rows.iter().all(|(id, _)| *id != market_id),
+            OrderbookError::DuplicateMarket
+        );
+        let row = RiskRow::default()
+            .mirrored(&market.params, &price.price, &book.book.header)
+            .map_err(engine)?;
+        rows.push((market_id, row));
+    }
+    Ok(rows)
+}
+
+/// A test seam; the migration replaces it. Admin only, on an exchange of the current
+/// layout: creates the root record and risk page 0, writes a row for each market named
+/// in the remaining accounts from that market's own accounts, sets the masks from them
+/// (every perp market the exchange has must be named), and stamps the next layout, so a
+/// test can reach it without the migration.
+#[cfg(feature = "test-oracle")]
+pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
+    let accounts = &mut ctx.accounts;
+    require_gate!(accounts.exchange, "dev_activate_v4")?;
+    let now = Clock::get()?.unix_timestamp;
+    let rows = rows_of_existing_markets(ctx.remaining_accounts)?;
+    let created = rows.iter().fold(0u64, |mask, (id, _)| mask | 1u64 << id);
+    let perps = rows
+        .iter()
+        .filter(|(_, row)| row.kind == KIND_PERP)
+        .fold(0u64, |mask, (id, _)| mask | 1u64 << id);
+    require!(
+        perps == u64::from(accounts.exchange.perp_markets),
+        OrderbookError::MarketDataMissing
+    );
+    create_account::<Root4Data>(
+        &accounts.exchange,
+        &accounts.root4,
+        &accounts.vault,
+        Scope::Global,
+        ctx.bumps.root4,
+    )?;
+    create_account::<RiskPageData>(
+        &accounts.exchange,
+        &accounts.risk_page,
+        &accounts.vault,
+        Scope::Market(0),
+        ctx.bumps.risk_page,
+    )?;
+    finalize_whole::<RiskPageData>(&accounts.risk_page, Scope::Market(0), |bytes| {
+        init_risk_page(bytes, 0).map_err(engine)?;
+        for (id, row) in &rows {
+            write_risk_row(bytes, *id, row, now).map_err(engine)?;
+        }
+        Ok(())
+    })?;
+    finalize::<Root4Data>(&accounts.root4, Scope::Global, |root| {
+        root.created_mask = created;
+        root.perp_mask = perps;
+        Ok(())
+    })?;
+    accounts.exchange.layout = LAYOUT_V4;
+    Ok(())
+}
+
+#[derive(Accounts)]
+#[instruction(market_id: u8)]
+pub struct CreateMarketV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [MARKET_SEED, &[market_id]], bump)]
+    pub market: UncheckedAccount<'info>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [BOOK_SEED, &[market_id]], bump)]
+    pub book: UncheckedAccount<'info>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [TAPE_SEED, &[market_id]], bump)]
+    pub tape: UncheckedAccount<'info>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [PRICE_SEED, &[market_id]], bump)]
+    pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; the
+    /// page the market's row is in.
+    #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
+    pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: The book's permission, at the one address the permission program derives for it.
+    #[account(
+        mut,
+        seeds = [PERMISSION_SEED, book.key().as_ref()],
+        bump,
+        seeds::program = PERMISSION_PROGRAM_ID
+    )]
+    pub book_permission: UncheckedAccount<'info>,
+    /// CHECK: The permission program, by its fixed address.
+    #[account(address = PERMISSION_PROGRAM_ID)]
+    pub permission_program: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+}
+
+/// `create_market_v2` on the next layout, for a price the oracle stores with `decimals`
+/// decimals (8, 5 or 3, and no other). It also marks the market created, and a perp a
+/// perp, in the root record, and writes the market's risk row.
+pub fn create_market_v4(
+    ctx: Context<CreateMarketV4>,
+    market_id: u8,
+    settings: MarketSettings,
+    decimals: u8,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "create_market_v4")?;
+    let mut root = load_mut::<Root4Data>(&accounts.root4, Scope::Global)?;
+    let perps = u8::try_from(root.perp_mask).map_err(|_| OrderbookError::MathOverflow)?;
+    let (params, binding) = checked_new_market(
+        &accounts.exchange,
+        market_id,
+        &settings,
+        perps,
+        i32::from(decimals),
+    )?;
+    require!(
+        (root.created_mask >> market_id) & 1 == 0,
+        OrderbookError::AccountExists
+    );
+    let row = RiskRow::default()
+        .mirrored(&params, &Price::zeroed(), &BookHeader::zeroed())
+        .map_err(engine)?;
+    create_market_accounts(
+        &NewMarketAccounts {
+            exchange: &accounts.exchange,
+            market: &accounts.market,
+            book: &accounts.book,
+            tape: &accounts.tape,
+            price_feed: &accounts.price_feed,
+            book_permission: &accounts.book_permission,
+            permission_program: &accounts.permission_program,
+            vault: &accounts.vault,
+            magic_program: &accounts.magic_program,
+            bumps: MarketBumps {
+                market: ctx.bumps.market,
+                price_feed: ctx.bumps.price_feed,
+                tape: ctx.bumps.tape,
+                book: ctx.bumps.book,
+            },
+        },
+        market_id,
+        &settings,
+        params,
+        binding,
+    )?;
+    put_row(
+        &accounts.risk_page,
+        market_id,
+        &row,
+        Clock::get()?.unix_timestamp,
+    )?;
+    root.created_mask |= 1u64 << market_id;
+    if settings.kind == KIND_PERP {
+        root.perp_mask |= 1u64 << market_id;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-oracle")]
+#[derive(Accounts)]
+#[instruction(market_id: u8)]
+pub struct PublishPriceV4<'info> {
+    #[account(address = exchange.oracle @ OrderbookError::NotOracle)]
+    pub oracle: Signer<'info>,
+    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [MARKET_SEED, &[market_id]], bump)]
+    pub market: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [BOOK_SEED, &[market_id]], bump)]
+    pub book: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [PRICE_SEED, &[market_id]], bump)]
+    pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; the page
+    /// the market's row is in.
+    #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
+    pub risk_page: UncheckedAccount<'info>,
+}
+
+/// `publish_price` on the next layout: the same price rules, and the new mark is written
+/// to the market's risk row in the same instruction.
+#[cfg(feature = "test-oracle")]
+pub fn publish_price_v4(
+    ctx: Context<PublishPriceV4>,
+    market_id: u8,
+    price: u64,
+    publish_time: i64,
+) -> Result<()> {
+    require_gate!(ctx.accounts.exchange, "publish_price_v4")?;
+    let accounts = &ctx.accounts;
+    let now = Clock::get()?.unix_timestamp;
+    let scope = Scope::Market(market_id);
+    let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+    require!(
+        (root.created_mask >> market_id) & 1 == 1,
+        OrderbookError::MarketDataMissing
+    );
+    let market = load::<MarketData>(&accounts.market, scope)?;
+    let book = load::<BookData>(&accounts.book, scope)?;
+    let mut feed = load_mut::<PriceData>(&accounts.price_feed, scope)?;
+    require_unbound(&feed)?;
+    engine_publish(&mut feed.price, &market.params, price, publish_time, now).map_err(engine)?;
+    refresh_row(&accounts.risk_page, market_id, now, |row| {
+        row.mirrored(&market.params, &feed.price, &book.book.header)
+            .map_err(engine)
+    })
+}

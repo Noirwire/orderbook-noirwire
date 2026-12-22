@@ -17,7 +17,12 @@ const AUTHORITY_AT = 13;
 const BYTES_AT = 45;
 
 /** The instructions only a test network's build has. Each writes a price. */
-export const PRICE_WRITERS = ["publish_price", "reset_price"];
+export const PRICE_WRITERS = [
+  "publish_price",
+  "reset_price",
+  "publish_price_v4",
+  "dev_activate_v4",
+];
 
 export type Deployed = {
   upgradeAuthority: PublicKey | null;

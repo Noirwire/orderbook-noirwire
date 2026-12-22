@@ -1,8 +1,9 @@
 use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
-    open_reserved_seat, push_new_seats, EngineError, MarketParams, FEE_SEAT, INSURANCE_SEAT,
-    KIND_PERP, KIND_SPOT, ORACLE_HEALTHY, ORDERS_PER_SIDE, STATUS_PAUSED, STATUS_REDUCE_ONLY,
+    open_reserved_seat, push_new_seats, EngineError, MarketParams, SourceBinding, FEE_SEAT,
+    INSURANCE_SEAT, KIND_PERP, KIND_SPOT, ORACLE_HEALTHY, ORDERS_PER_SIDE, STATUS_PAUSED,
+    STATUS_REDUCE_ONLY,
 };
 
 use crate::ephemeral::{self, PermissionAccounts};
@@ -14,6 +15,7 @@ use crate::loader::{
     finalize_trigger_book as finalize_trigger_book_account, load, load_ledger, load_ledger_mut,
     load_mut, unready_header, Scope,
 };
+use crate::magicblock_oracle::STORED_DECIMALS;
 use crate::state::{
     ledger_len, ledger_seats, trigger_account_len, BookData, Exchange, LedgerData, MarketData,
     PriceData, RollupAccount, StatsData, TapeData, TriggerData, BOOK_SEED, EXCHANGE_SEED,
@@ -296,27 +298,102 @@ pub fn create_market_v2(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "create_market_v2")?;
+    let (params, binding) = checked_new_market(
+        &accounts.exchange,
+        market_id,
+        &settings,
+        accounts.exchange.perp_markets,
+        STORED_DECIMALS,
+    )?;
+    create_market_accounts(
+        &NewMarketAccounts {
+            exchange: &accounts.exchange,
+            market: &accounts.market,
+            book: &accounts.book,
+            tape: &accounts.tape,
+            price_feed: &accounts.price_feed,
+            book_permission: &accounts.book_permission,
+            permission_program: &accounts.permission_program,
+            vault: &accounts.vault,
+            magic_program: &accounts.magic_program,
+            bumps: MarketBumps {
+                market: ctx.bumps.market,
+                price_feed: ctx.bumps.price_feed,
+                tape: ctx.bumps.tape,
+                book: ctx.bumps.book,
+            },
+        },
+        market_id,
+        &settings,
+        params,
+        binding,
+    )
+}
+
+/// What a new market is created with once its settings pass: the id fits, a perp has room
+/// among `perp_markets`, the capacity fits a side of the book, and the price source binds
+/// at `decimals`, one of the counts the oracle reader accepts.
+pub(crate) fn checked_new_market(
+    exchange: &Exchange,
+    market_id: u8,
+    settings: &MarketSettings,
+    perp_markets: u8,
+    decimals: i32,
+) -> Result<(MarketParams, SourceBinding)> {
     require!(
         usize::from(market_id) < MAX_MARKETS,
         OrderbookError::InvalidSettings
     );
     if settings.kind == KIND_PERP {
-        require_perp_room(accounts.exchange.perp_markets)?;
+        require_perp_room(perp_markets)?;
     }
     require!(
         settings.capacity > 0 && usize::from(settings.capacity) <= ORDERS_PER_SIDE,
         OrderbookError::InvalidCapacity
     );
-    let params = settings.params(&accounts.exchange, market_id)?;
-    let binding = settings.price_source.binding()?;
-    let scope = Scope::Market(market_id);
+    let params = settings.params(exchange, market_id)?;
+    let binding = settings.price_source.binding_at(decimals)?;
+    Ok((params, binding))
+}
 
+/// The bump of each account a market creates.
+pub(crate) struct MarketBumps {
+    pub market: u8,
+    pub price_feed: u8,
+    pub tape: u8,
+    pub book: u8,
+}
+
+/// The accounts a market is created in, and the rollup accounts that pay for them.
+pub(crate) struct NewMarketAccounts<'a, 'info> {
+    pub exchange: &'a Account<'info, Exchange>,
+    pub market: &'a AccountInfo<'info>,
+    pub book: &'a AccountInfo<'info>,
+    pub tape: &'a AccountInfo<'info>,
+    pub price_feed: &'a AccountInfo<'info>,
+    pub book_permission: &'a AccountInfo<'info>,
+    pub permission_program: &'a AccountInfo<'info>,
+    pub vault: &'a AccountInfo<'info>,
+    pub magic_program: &'a AccountInfo<'info>,
+    pub bumps: MarketBumps,
+}
+
+/// Creates a market's four accounts, writes its settings and its price source into them
+/// and seals the book. None is usable until `finalize_market`.
+pub(crate) fn create_market_accounts(
+    accounts: &NewMarketAccounts<'_, '_>,
+    market_id: u8,
+    settings: &MarketSettings,
+    params: MarketParams,
+    binding: SourceBinding,
+) -> Result<()> {
+    let scope = Scope::Market(market_id);
     ephemeral::create::<MarketData>(
-        &accounts.exchange,
-        &accounts.market,
-        &accounts.vault,
+        accounts.exchange,
+        accounts.market,
+        accounts.vault,
         scope,
-        ctx.bumps.market,
+        accounts.bumps.market,
     )?;
     {
         let mut data = accounts.market.try_borrow_mut_data()?;
@@ -330,11 +407,11 @@ pub fn create_market_v2(
         body.capacity = settings.capacity;
     }
     ephemeral::create::<PriceData>(
-        &accounts.exchange,
-        &accounts.price_feed,
-        &accounts.vault,
+        accounts.exchange,
+        accounts.price_feed,
+        accounts.vault,
         scope,
-        ctx.bumps.price_feed,
+        accounts.bumps.price_feed,
     )?;
     {
         let mut data = accounts.price_feed.try_borrow_mut_data()?;
@@ -345,30 +422,30 @@ pub fn create_market_v2(
         body.binding = binding;
     }
     ephemeral::create::<TapeData>(
-        &accounts.exchange,
-        &accounts.tape,
-        &accounts.vault,
+        accounts.exchange,
+        accounts.tape,
+        accounts.vault,
         scope,
-        ctx.bumps.tape,
+        accounts.bumps.tape,
     )?;
     ephemeral::create::<BookData>(
-        &accounts.exchange,
-        &accounts.book,
-        &accounts.vault,
+        accounts.exchange,
+        accounts.book,
+        accounts.vault,
         scope,
-        ctx.bumps.book,
+        accounts.bumps.book,
     )?;
     ephemeral::seal::<BookData>(
-        &accounts.exchange,
-        &accounts.book,
+        accounts.exchange,
+        accounts.book,
         &PermissionAccounts {
-            permission: &accounts.book_permission,
-            permission_program: &accounts.permission_program,
-            vault: &accounts.vault,
-            magic_program: &accounts.magic_program,
+            permission: accounts.book_permission,
+            permission_program: accounts.permission_program,
+            vault: accounts.vault,
+            magic_program: accounts.magic_program,
         },
         scope,
-        ctx.bumps.book,
+        accounts.bumps.book,
     )
 }
 

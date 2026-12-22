@@ -25,6 +25,7 @@ mod seat_tests;
 pub mod state;
 #[cfg(test)]
 mod trigger_tests;
+pub mod v4;
 pub mod view;
 
 use instructions::*;
@@ -488,5 +489,47 @@ pub mod noirwire_orderbook {
 
     pub fn activate_layout(ctx: Context<ActivateLayout>) -> Result<()> {
         instructions::activate_layout(ctx)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_activate_v4(ctx: Context<DevActivateV4>) -> Result<()> {
+        instructions::dev_activate_v4(ctx)
+    }
+
+    pub fn create_market_v4(
+        ctx: Context<CreateMarketV4>,
+        market_id: u8,
+        settings: MarketSettings,
+        decimals: u8,
+    ) -> Result<()> {
+        instructions::create_market_v4(ctx, market_id, settings, decimals)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn publish_price_v4(
+        ctx: Context<PublishPriceV4>,
+        market_id: u8,
+        price: u64,
+        publish_time: i64,
+    ) -> Result<()> {
+        instructions::publish_price_v4(ctx, market_id, price, publish_time)
+    }
+
+    pub fn place_order_v4(
+        ctx: Context<PlaceOrderV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        order: OrderInput,
+    ) -> Result<()> {
+        instructions::place_order_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            order,
+        )
     }
 }

@@ -16,5 +16,6 @@ export * from "./seats.js";
 export { MAX_COMPUTE_UNITS } from "./internal/computeBudget.js";
 export * from "./setup.js";
 export * from "./transactions.js";
+export * from "./v4/index.js";
 export * from "./wireTransaction.js";
 export * from "./viewFeed.js";

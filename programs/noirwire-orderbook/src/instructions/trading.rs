@@ -51,9 +51,24 @@ pub(crate) fn key_call<'a>(
     expires_at: i64,
     replacement: &Pubkey,
 ) -> Result<(i64, RefMut<'a, ViewData>, [u8; 32])> {
+    key_call_of(
+        &accounts.view,
+        accounts.order_key.key,
+        expires_at,
+        replacement,
+    )
+}
+
+/// `key_call` for the order key `order_key` acting on the view account `view`.
+pub(crate) fn key_call_of<'a>(
+    view: &'a AccountInfo<'_>,
+    order_key: &Pubkey,
+    expires_at: i64,
+    replacement: &Pubkey,
+) -> Result<(i64, RefMut<'a, ViewData>, [u8; 32])> {
     let now = now_before(expires_at)?;
-    let mut view = load_view_mut(&accounts.view)?;
-    use_order_key(&mut view, accounts.order_key.key, replacement)?;
+    let mut view = load_view_mut(view)?;
+    use_order_key(&mut view, order_key, replacement)?;
     let owner = view.owner;
     Ok((now, view, owner))
 }
@@ -83,7 +98,7 @@ pub struct OrderInput {
 }
 
 impl OrderInput {
-    fn to_engine(self) -> Result<NewOrder> {
+    pub(crate) fn to_engine(self) -> Result<NewOrder> {
         let side = match self.side {
             0 => Side::Bid,
             1 => Side::Ask,
@@ -217,21 +232,21 @@ pub fn place_order(
 
 /// Everything the match needs, handed over by reference so the frame that
 /// holds the fills is its own: the runtime allows 4 KB per frame.
-struct Placement<'a, 'b, 'l> {
-    env: &'a Env<'a>,
-    trader: Trader<'a>,
-    order: &'a NewOrder,
-    client_order_id: u64,
-    market_id: u8,
-    ledger: &'a mut LedgerAccount<'l>,
-    loaded: &'a mut MarketAccounts<'b>,
-    tape: &'a mut TapeData,
-    stats: &'a mut StatsData,
-    view: &'a mut ViewData,
+pub(crate) struct Placement<'a, 'b, 'l> {
+    pub env: &'a Env<'a>,
+    pub trader: Trader<'a>,
+    pub order: &'a NewOrder,
+    pub client_order_id: u64,
+    pub market_id: u8,
+    pub ledger: &'a mut LedgerAccount<'l>,
+    pub loaded: &'a mut MarketAccounts<'b>,
+    pub tape: &'a mut TapeData,
+    pub stats: &'a mut StatsData,
+    pub view: &'a mut ViewData,
 }
 
 #[inline(never)]
-fn matched(placement: &mut Placement<'_, '_, '_>) -> Result<()> {
+pub(crate) fn matched(placement: &mut Placement<'_, '_, '_>) -> Result<()> {
     let is_perp = placement.loaded.is_perp();
     let market_id = placement.market_id;
     let mut entries = vec![

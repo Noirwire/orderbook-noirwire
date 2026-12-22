@@ -10,6 +10,8 @@
 #   make test           build, then run the tests against a fresh local network
 #   make test-audit     the same, then the security audit's tests that need the network
 #   make test-wire      the same, then what one transaction can carry on the local network
+#   make test-v4        the same, then the next layout's skeleton: a second market with a
+#                       five-decimal price, valued across both markets through risk rows
 #   make test-upgrade   an in-place upgrade from the build mainnet runs (UPGRADE_FROM=<its
 #                       .so>): a story on that build, the exchange and both markets
 #                       paused, this build deployed over it and every account compared,
@@ -271,7 +273,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire test-v4 test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -395,6 +397,11 @@ test-audit:
 # is printed as WIRE lines.
 test-wire:
 	$(MAKE) test TESTS=tests/wire-limits.test.ts
+
+# The next layout's skeleton on the local network: a second market whose price
+# feed stores five decimals, trading beside the first, valued through risk rows.
+test-v4:
+	$(MAKE) test TESTS=tests/v4.test.ts
 
 # An in-place upgrade from the build mainnet runs. The network starts with that
 # build at the program's address, the validator holding the Pyth and MagicBlock

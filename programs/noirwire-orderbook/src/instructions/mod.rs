@@ -10,6 +10,8 @@ pub mod trader;
 pub mod trading;
 pub mod treasury;
 pub mod triggers;
+pub mod v4_markets;
+pub mod v4_trading;
 
 pub use access::*;
 pub use exchange::*;
@@ -23,3 +25,5 @@ pub use trader::*;
 pub use trading::*;
 pub use treasury::*;
 pub use triggers::*;
+pub use v4_markets::*;
+pub use v4_trading::*;

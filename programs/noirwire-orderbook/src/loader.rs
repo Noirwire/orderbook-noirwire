@@ -95,7 +95,7 @@ fn ready_body(data: &[u8], header: &Header, len: usize) -> Result<()> {
 /// The data of a ready account of the kind with `tag`, `seed` and full
 /// length `len`, borrowed for reading once every check has passed.
 #[inline(never)]
-fn ready_data<'a>(
+pub(crate) fn ready_data<'a>(
     account: &'a AccountInfo<'_>,
     scope: Scope<'_>,
     tag: [u8; 8],
@@ -110,7 +110,7 @@ fn ready_data<'a>(
 
 /// `ready_data`, borrowed for writing.
 #[inline(never)]
-fn ready_data_mut<'a, 'info>(
+pub(crate) fn ready_data_mut<'a, 'info>(
     account: &'a AccountInfo<'info>,
     scope: Scope<'_>,
     tag: [u8; 8],
@@ -260,6 +260,16 @@ pub fn load_ledger_mut<'a>(
     account: &'a AccountInfo<'_>,
 ) -> Result<LedgerAccount<'a>> {
     exchange.require_layout(Gate::ActiveOnly, false)?;
+    write_ledger(account)
+}
+
+/// `load_ledger_mut` for the next layout: refuses with `LayoutNotActive` until the
+/// exchange's layout is the next one.
+pub fn load_next_ledger_mut<'a>(
+    exchange: &Exchange,
+    account: &'a AccountInfo<'_>,
+) -> Result<LedgerAccount<'a>> {
+    exchange.require_layout(Gate::NextOnly, false)?;
     write_ledger(account)
 }
 
@@ -508,6 +518,18 @@ pub fn finalize<T: RollupAccount>(
             .ok_or(OrderbookError::Unaligned)?;
         prepare(body)?;
     }
+    mark_ready(&mut data, header)
+}
+
+/// `finalize` for a kind whose bytes a module of the engine lays out whole, header
+/// included: `prepare` gets every byte of the account.
+pub fn finalize_whole<T: RollupAccount>(
+    account: &AccountInfo,
+    scope: Scope<'_>,
+    prepare: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let (header, mut data) = unready_full_data(account, scope, T::TAG, T::SEED, T::LEN)?;
+    prepare(&mut data)?;
     mark_ready(&mut data, header)
 }
 

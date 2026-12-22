@@ -110,6 +110,7 @@ pub struct PriceSourceSettings {
 impl PriceSourceSettings {
     /// RULES 9 and 12: the binding these settings give, at the oracle's address for
     /// the feed, with the exponent the oracle stores its prices in.
+    #[cfg(test)]
     pub(crate) fn binding(self) -> Result<SourceBinding> {
         self.binding_at(STORED_DECIMALS)
     }

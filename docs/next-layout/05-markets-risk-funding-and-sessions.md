@@ -528,7 +528,7 @@ Common accounts: `exchange` (r unless said), `root4` (r unless said), `market` (
 | `restrict_market_v4` | admin or guardian | signer (w), exchange, root4, market (w), price, ext, risk_page (w) | 3 | 8 | `status u8` (REDUCE_ONLY or PAUSED) |
 | `set_price_source_v4` | admin | admin (w), exchange, root4, market (w), book (w), price (w), ext (w), risk_page (w) | 6 | 9 | feed account (32), `decimals u8`, `base_decimals u8`, `quote_decimals u8` |
 | `reset_price_v4` | admin | admin (w), exchange, root4, market (w), book (w), price (w), ext (w), risk_page (w) | 6 | 9 | none |
-| `publish_price_v4` | admin | admin (w), exchange, root4, market (w), book (w), price (w), ext (w), risk_page (w) | 6 | 9 | `price u64` |
+| `publish_price_v4` | oracle (the exchange's oracle key, as `publish_price`) | oracle, exchange, root4, market, book, price (w), risk_page (w) (ext (w) once the extension exists) | 4 | 9 | `market_id u8`, `price u64`, `publish_time i64` |
 | `set_session_v4` | admin or session authority | signer (w), exchange, root4, market (w), book (w), price (w), ext (w), risk_page (w), oracle account (r) | 6 | 10 | `to u8` (1 or 2) |
 | `sync_price_v4` | anyone | payer (w), exchange, root4, market (w), book, price (w), ext, risk_page (w), oracle account (r) | 4 | 10 | none |
 | `update_funding_v4` | anyone | payer (w), exchange, root4, market, book (w), price, ext (w), risk_page (w) | 4 | 9 | none |

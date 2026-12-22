@@ -1,7 +1,10 @@
 use anchor_lang::prelude::*;
 use core::cell::{Ref, RefMut};
-use noirwire_orderbook_engine::{Env, Incident, MarketMut, MarketRisk, KIND_PERP, ORDERS_PER_SIDE};
+use noirwire_orderbook_engine::{
+    Env, Incident, MarketMut, MarketRisk, RiskRow, KIND_PERP, ORDERS_PER_SIDE,
+};
 
+use crate::errors::engine;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{BookData, Exchange, MarketData, PriceData};
 
@@ -53,6 +56,16 @@ impl<'a> MarketAccounts<'a> {
             &self.price.price,
             &self.book.book.header,
         )
+    }
+
+    /// `row` with every field a market account holds set from this market's accounts.
+    pub(crate) fn mirror(&self, row: RiskRow) -> Result<RiskRow> {
+        row.mirrored(
+            &self.market.params,
+            &self.price.price,
+            &self.book.book.header,
+        )
+        .map_err(engine)
     }
 
     pub(crate) fn is_perp(&self) -> bool {

@@ -302,6 +302,28 @@ function priceSource(writer: Writer, source: PriceSourceSettings): Writer {
     .u8(source.quoteDecimals);
 }
 
+/** The settings a market is created with, as `create_market_v2` and `create_market_v4` read them. */
+export function marketSettingsData(
+  writer: Writer,
+  settings: MarketSettings,
+): Writer {
+  return priceSource(
+    marketLimits(
+      writer
+        .u8(settings.kind)
+        .fixed(settings.baseSymbol, SYMBOL_LEN)
+        .fixed(settings.quoteSymbol, SYMBOL_LEN)
+        .u8(settings.baseToken)
+        .u8(settings.quoteToken)
+        .u64(settings.tick)
+        .u64(settings.baseLot)
+        .u16(settings.capacity),
+      settings.limits,
+    ),
+    settings.priceSource ?? UNBOUND_PRICE_SOURCE,
+  );
+}
+
 function assetKind(writer: Writer, asset: AssetKind): Writer {
   if ("collateral" in asset) return writer.u8(0);
   return writer.u8(1).u8(asset.spot);
@@ -623,16 +645,7 @@ export class Instructions {
    */
   createMarket(admin: PublicKey, marketId: number, settings: MarketSettings) {
     const book = this.addresses.book(marketId);
-    const data = instructionData("create_market_v2")
-      .u8(marketId)
-      .u8(settings.kind)
-      .fixed(settings.baseSymbol, SYMBOL_LEN)
-      .fixed(settings.quoteSymbol, SYMBOL_LEN)
-      .u8(settings.baseToken)
-      .u8(settings.quoteToken)
-      .u64(settings.tick)
-      .u64(settings.baseLot)
-      .u16(settings.capacity);
+    const data = instructionData("create_market_v2").u8(marketId);
     return this.instruction(
       [
         ...this.administer(admin),
@@ -643,10 +656,7 @@ export class Instructions {
         writable(permissionPdaFromAccount(book)),
         ...this.rollupPrograms(),
       ],
-      priceSource(
-        marketLimits(data, settings.limits),
-        settings.priceSource ?? UNBOUND_PRICE_SOURCE,
-      ).build(),
+      marketSettingsData(data, settings).build(),
     );
   }
 

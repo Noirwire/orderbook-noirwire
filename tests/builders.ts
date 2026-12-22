@@ -6,6 +6,7 @@
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
   Instructions,
+  InstructionsV4,
   MARKET_KIND,
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
@@ -43,6 +44,7 @@ export const limits: MarketLimits = {
 export function builtInstructions(
   instructions: Instructions,
 ): Record<string, TransactionInstruction> {
+  const next = new InstructionsV4(instructions.programId);
   const admin = key(1);
   const other = key(2);
   const keys = [3, 4, 5, 6].map(key);
@@ -130,6 +132,10 @@ export function builtInstructions(
     liquidate: instructions.liquidate(use, 1, 1n, 1n),
     extend_compute: instructions.extendCompute(),
     publish_price: instructions.publishPrice(admin, 1, 1n, 1n),
+    dev_activate_v4: next.devActivate(admin, []),
+    create_market_v4: next.createMarket(admin, 7, spotMarket, 5),
+    publish_price_v4: next.publishPrice(admin, 7, 1n, 1n),
+    place_order_v4: next.placeOrder({ ...use, riskPages: [] }, sample),
     reset_price: instructions.resetPrice(admin, 1, 1n, 1n),
     sync_price: instructions.syncPrice(1, other),
     sync_quote: instructions.syncQuote(other),

@@ -1,0 +1,121 @@
+//! The next layout's trading instructions.
+
+use anchor_lang::prelude::*;
+use noirwire_orderbook_engine::{EngineError, Trader};
+
+use crate::errors::engine;
+use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
+use crate::layout::require_gate;
+use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
+use crate::market::{env, MarketAccounts};
+use crate::risk::RiskTable;
+use crate::state::{
+    Exchange, StatsData, TapeData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED,
+    STATS_SEED, TAPE_SEED,
+};
+use crate::v4::{page_of, refresh_row, Root4Data, ROOT4_SEED};
+use crate::view::seated_index;
+
+/// The accounts of `place_order_v4`. The remaining accounts are risk pages, in any order,
+/// each at most once; the page the traded market's row is in is writable.
+#[derive(Accounts)]
+#[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
+pub struct PlaceOrderV4<'info> {
+    pub order_key: Signer<'info>,
+    /// CHECK: Its owner is read from its data and its address checked against that owner by the loader.
+    #[account(mut)]
+    pub view: UncheckedAccount<'info>,
+    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [MARKET_SEED, &[market_id]], bump)]
+    pub market: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [BOOK_SEED, &[market_id]], bump)]
+    pub book: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [PRICE_SEED, &[market_id]], bump)]
+    pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [TAPE_SEED, &[market_id]], bump)]
+    pub tape: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [STATS_SEED], bump)]
+    pub stats: UncheckedAccount<'info>,
+}
+
+/// `place_order` on the next layout, through the same matching. A perp market's order is
+/// valued against every perp market the root record names, each from its risk row in a
+/// page the transaction passes, and the traded market from its own accounts. The traded
+/// market's row is then rewritten from its accounts, in the same instruction.
+pub fn place_order_v4(
+    ctx: Context<PlaceOrderV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+    order: OrderInput,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "place_order_v4")?;
+    let (now, mut view, owner) = key_call_of(
+        &accounts.view,
+        accounts.order_key.key,
+        expires_at,
+        &replacement,
+    )?;
+    let new_order = order.to_engine()?;
+
+    let mut ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let trader = Trader {
+        seat: seated_index(&view, &ledger_account.seats)?,
+        owner: &owner,
+    };
+    let mut loaded = MarketAccounts::load(
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
+    let mut tape = load_mut::<TapeData>(&accounts.tape, Scope::Market(market_id))?;
+    let mut stats = load_mut::<StatsData>(&accounts.stats, Scope::Global)?;
+
+    let mut risk = RiskTable::new();
+    risk.set(market_id, loaded.risk())?;
+    {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        if (root.created_mask >> market_id) & 1 == 0 {
+            return Err(engine(EngineError::RiskRowMissing));
+        }
+        let needed = if loaded.is_perp() { root.perp_mask } else { 0 };
+        risk.add_pages(ctx.remaining_accounts, root.created_mask, needed, market_id)?;
+    }
+    {
+        let env = env(&accounts.exchange, now, &risk.markets);
+        let mut placement = Placement {
+            env: &env,
+            trader,
+            order: &new_order,
+            client_order_id,
+            market_id,
+            ledger: &mut ledger_account,
+            loaded: &mut loaded,
+            tape: &mut tape,
+            stats: &mut stats,
+            view: &mut view,
+        };
+        matched(&mut placement)?;
+    }
+    refresh_row(
+        page_of(ctx.remaining_accounts, market_id)?,
+        market_id,
+        now,
+        |row| loaded.mirror(row),
+    )
+}
