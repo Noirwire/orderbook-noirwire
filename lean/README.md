@@ -10,7 +10,7 @@ core only, no Mathlib, no other packages.
 ## Check it
 
 `make lean` from the repository root (Lean v4.36.0, pinned in `lean-toolchain`). It runs
-four steps:
+five steps:
 
 1. `lake build` builds the model and checks every proof.
 2. `lake env lean Hygiene.lean` fails if any declaration uses an axiom beyond Lean's
@@ -21,6 +21,9 @@ four steps:
 4. `crates/engine/tests/lean_margin.rs` sends both the same random seats and fails on the
    first difference in equity, initial margin, maintenance margin, or the liquidatable
    answer.
+5. `crates/engine/tests/lean_slab.rs` sends the slot pool and the model the same random
+   sequences of claims, releases, resolves, grows and setting changes, and fails on the
+   first difference in an answer, an error name, a handle, or the pool's counters.
 
 ## Read this first
 
@@ -282,23 +285,33 @@ about the model only, not compared against the engine.
 
 A pool of fixed-size slots handed out one at a time, with a free list of released slots,
 a generation per slot that rises on every release, a live count and a limit per kind, and
-a reserve of slots only a privileged claim may take. A refused operation returns the pool
-unchanged. The theorems are stated for a reachable pool: the empty pool, or the result of
-any operation (`apply`) on a reachable pool. `lake build` builds `noirwire-slab`, which
-runs the model one operation per line (protocol at the top of `SlabMain.lean`) so a Rust
-implementation can be driven against it. Model only: no engine code is compared with it
-yet.
+a reserve of slots only a privileged claim may take. A generation cannot pass `maxGen`
+(fixed when the pool is created; `u32::MAX` in the engine): releasing a slot already at
+`maxGen` retires it, off the free list for good, and the pool's `bump`, free list and free
+head do not change. A refused operation returns the pool unchanged. The theorems are
+stated for a reachable pool: the empty pool, or the result of any operation (`apply`) on
+a reachable pool. `lake build` builds `noirwire-slab`, which runs the model one operation
+per line (protocol at the top of `SlabMain.lean`); `lean_slab.rs` drives the Rust pool and
+the model with the same sequences. To reach retirement without four billion releases, the
+test starts the model with a small `maxgen` and shifts the Rust pool's slot generations by
+`u32::MAX - maxgen`. The model's errors are the engine's without the `Pool` prefix
+(`KindLimit`, `Full`, `ReserveOnly`, `StaleHandle`, `Capacity`); the model's `Capacity` is
+only a grow below the current capacity.
 
 | Theorem                                          | Promise                                                                                                                                  |
 | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `reachable_accounting`                           | live slots of all kinds plus the free list length equal the slots handed out, and those never exceed the capacity                        |
+| `reachable_accounting`                           | live slots of all kinds, the free list length and the retired slots equal the slots handed out, and those never exceed the capacity      |
 | `reachable_free_list`                            | the free list follows its links from the head, visits only free slots, repeats no index, and visits every free slot                      |
+| `free_list_not_retired`                          | the free list never contains a retired slot                                                                                              |
+| `reachable_gen_le`                               | no slot's generation exceeds `maxGen`                                                                                                    |
+| `release_retires`                                | releasing a slot at `maxGen` retires it and leaves `bump`, the free head and the free list length unchanged                              |
+| `retired_stays`, `retired_never_resolves`        | a retired slot stays retired at its generation, never becomes live again, and no handle to it resolves, whatever operations follow       |
 | `reachable_counts`                               | each kind's stored live count is the number of slots that are live for that kind                                                         |
 | `claim_limit`                                    | after a successful claim, the kind's live count is within its limit                                                                      |
 | `claim_fresh`                                    | a claim returns a slot that was not live, with the claimed kind and the slot's generation; it resolves afterwards; other slots keep tag and generation |
 | `release_others`                                 | a release leaves every other slot exactly as it was                                                                                      |
 | `apply_generation`, `run_gen_mono`               | no operation, and no sequence of them, lowers a slot's generation                                                                        |
-| `released_never_resolves`                        | a handle that was released never resolves again, whatever operations follow                                                              |
+| `released_never_resolves`                        | on a reachable pool, a handle that was released never resolves again, whatever operations follow (the slot is raised past it or retired) |
 | `resolve_kind`                                   | a handle that resolves does not resolve as any other kind                                                                                |
 | `reserve_blocks`, `privileged_succeeds`          | with available slots at or below the reserve every unprivileged claim is refused; a privileged claim succeeds while a slot is available and the kind is under its limit |
 | `refused_unchanged`                              | a refused operation returns the pool it was given                                                                                        |

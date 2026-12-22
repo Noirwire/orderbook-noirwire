@@ -51,15 +51,16 @@ theorem countP_set (f : Slot → Bool) :
 
 theorem count_split : ∀ l : List Slot,
     l.countP (fun s => decide (s.tag = .free)) + countKind l .position + countKind l .exit
-      = l.length
-  | [] => by simp [countKind]
+      + countRetired l = l.length
+  | [] => by simp [countKind, countRetired]
   | x :: xs => by
     have := count_split xs
-    unfold countKind at this ⊢
+    unfold countKind countRetired at this ⊢
     obtain ⟨t, g, n⟩ := x
     cases t with
     | free => simp; omega
     | live k => cases k <;> simp <;> omega
+    | retired => simp; omega
 
 theorem range_filter_length (slots : List Slot) (P : Slot → Bool) :
     ∀ n, n ≤ slots.length →
@@ -196,7 +197,7 @@ theorem claim_valid {p p' : Pool} {k : Kind} {pr : Bool} {hd : Handle} (hv : Val
     rw [hs] at hs0
     cases hs0
     have hlen : i < p.slots.length := lt_of_slot hs
-    refine ⟨hv.bound, by simpa using hv.size, ⟨l, ?_, hnd, ?_⟩, ?_⟩
+    refine ⟨hv.bound, by simpa using hv.size, ⟨l, ?_, hnd, ?_⟩, ?_, ?_⟩
     · exact chain_congr hc fun j hj => List.getElem?_set_ne (fun e => hil (by rw [e]; exact hj))
     · intro j
       by_cases e : j = i
@@ -215,11 +216,19 @@ theorem claim_valid {p p' : Pool} {k : Kind} {pr : Bool} {hd : Handle} (hv : Val
         omega
       · simp [upd, e, Ne.symm e] at this ⊢
         omega
+    · intro j t ht
+      by_cases e : j = i
+      · subst e
+        rw [List.getElem?_set_self hlen] at ht
+        cases ht
+        exact hv.gens _ s hs
+      · rw [List.getElem?_set_ne (Ne.symm e)] at ht
+        exact hv.gens j t ht
   · obtain ⟨l, hc, hn, hm⟩ := hv.chain
     rw [hi] at hc
     have hl := chain_none hc
     subst hl
-    refine ⟨by show p.bump + 1 ≤ p.capacity; omega, by simpa using hv.size, ⟨[], ?_, List.nodup_nil, ?_⟩, ?_⟩
+    refine ⟨by show p.bump + 1 ≤ p.capacity; omega, by simpa using hv.size, ⟨[], ?_, List.nodup_nil, ?_⟩, ?_, ?_⟩
     · show Chain _ p.freeHead []
       rw [hi]
       exact .nil
@@ -244,25 +253,59 @@ theorem claim_valid {p p' : Pool} {k : Kind} {pr : Bool} {hd : Handle} (hv : Val
         omega
       · simp [upd, e, Ne.symm e]
         omega
+    · intro j t ht
+      change (p.slots ++ [_])[j]? = some t at ht
+      by_cases hl : j < p.slots.length
+      · rw [List.getElem?_append_left hl] at ht
+        exact hv.gens j t ht
+      · rw [List.getElem?_append_right (by omega)] at ht
+        cases hk : j - p.slots.length with
+        | zero => simp [hk] at ht; subst ht; exact Nat.zero_le _
+        | succ => simp [hk] at ht
 
+/-- A successful release is one of two things: the slot is freed and chained, with its
+generation raised, or, at `maxGen`, retired and left off the chain. -/
 theorem release_cases {p p' : Pool} {h : Handle} (hr : release p h = .ok p') :
     ∃ s, p.slots[h.index]? = some s ∧ s.tag = .live h.kind ∧ s.gen = h.gen ∧
-      p' = { p with slots := p.slots.set h.index ⟨.free, s.gen + 1, p.freeHead⟩,
-                    freeHead := some h.index,
-                    live := upd p.live h.kind (p.live h.kind - 1) } := by
+      ((s.gen ≠ p.maxGen ∧
+        p' = { p with slots := p.slots.set h.index ⟨.free, s.gen + 1, p.freeHead⟩,
+                      freeHead := some h.index,
+                      live := upd p.live h.kind (p.live h.kind - 1) }) ∨
+       (s.gen = p.maxGen ∧
+        p' = { p with slots := p.slots.set h.index ⟨.retired, s.gen, none⟩,
+                      live := upd p.live h.kind (p.live h.kind - 1) })) := by
   unfold release at hr
   split at hr
   · rename_i s hs
     split at hr
     · rename_i c
-      simp at hr
-      exact ⟨s, hs, c.1, c.2, hr.symm⟩
+      split at hr
+      · rename_i hm
+        simp at hr
+        exact ⟨s, hs, c.1, c.2, Or.inr ⟨hm, hr.symm⟩⟩
+      · rename_i hm
+        simp at hr
+        exact ⟨s, hs, c.1, c.2, Or.inl ⟨hm, hr.symm⟩⟩
     · simp at hr
   · simp at hr
 
-theorem release_valid {p p' : Pool} {h : Handle} (hv : Valid p) (hr : release p h = .ok p') :
-    Valid p' := by
-  obtain ⟨s, hs, ht, hg, rfl⟩ := release_cases hr
+/-- What a release does to the slot table: one slot is replaced, by a free slot one
+generation higher or by a retired slot at the same generation. -/
+theorem release_slots {p p' : Pool} {h : Handle} (hr : release p h = .ok p') :
+    ∃ s a, p.slots[h.index]? = some s ∧ s.tag = .live h.kind ∧ s.gen = h.gen ∧
+      p'.slots = p.slots.set h.index a ∧
+      ((a.tag = .free ∧ a.gen = s.gen + 1) ∨ (a.tag = .retired ∧ a.gen = s.gen)) := by
+  obtain ⟨s, hs, ht, hg, hc | hc⟩ := release_cases hr
+  · obtain ⟨-, rfl⟩ := hc
+    exact ⟨s, _, hs, ht, hg, rfl, Or.inl ⟨rfl, rfl⟩⟩
+  · obtain ⟨-, rfl⟩ := hc
+    exact ⟨s, _, hs, ht, hg, rfl, Or.inr ⟨rfl, rfl⟩⟩
+
+theorem release_free_valid {p : Pool} {h : Handle} {s : Slot} (hv : Valid p)
+    (hs : p.slots[h.index]? = some s) (ht : s.tag = .live h.kind) (hne : s.gen ≠ p.maxGen) :
+    Valid { p with slots := p.slots.set h.index ⟨.free, s.gen + 1, p.freeHead⟩,
+                    freeHead := some h.index,
+                    live := upd p.live h.kind (p.live h.kind - 1) } := by
   obtain ⟨l, hc, hn, hm⟩ := hv.chain
   have hlen := lt_of_slot hs
   have hnotfree : ¬ FreeAt p.slots h.index := by
@@ -272,7 +315,7 @@ theorem release_valid {p p' : Pool} {h : Handle} (hv : Valid p) (hr : release p 
     rw [ht] at h2
     cases h2
   have hil : h.index ∉ l := fun m => hnotfree ((hm _).mp m)
-  refine ⟨hv.bound, by simpa using hv.size, ⟨h.index :: l, ?_, List.nodup_cons.mpr ⟨hil, hn⟩, ?_⟩, ?_⟩
+  refine ⟨hv.bound, by simpa using hv.size, ⟨h.index :: l, ?_, List.nodup_cons.mpr ⟨hil, hn⟩, ?_⟩, ?_, ?_⟩
   · refine .cons (List.getElem?_set_self hlen) rfl ?_
     exact chain_congr hc fun j hj => List.getElem?_set_ne (fun e => hil (by rw [e]; exact hj))
   · intro j
@@ -291,6 +334,63 @@ theorem release_valid {p p' : Pool} {h : Handle} (hv : Valid p) (hr : release p 
       omega
     · simp [upd, Ne.symm e, e] at this ⊢
       omega
+  · intro j t htj
+    have hg := hv.gens h.index s hs
+    by_cases e : j = h.index
+    · subst e
+      rw [List.getElem?_set_self hlen] at htj
+      cases htj
+      show s.gen + 1 ≤ p.maxGen
+      omega
+    · rw [List.getElem?_set_ne (Ne.symm e)] at htj
+      exact hv.gens j t htj
+
+theorem release_retire_valid {p : Pool} {h : Handle} {s : Slot} (hv : Valid p)
+    (hs : p.slots[h.index]? = some s) (ht : s.tag = .live h.kind) :
+    Valid { p with slots := p.slots.set h.index ⟨.retired, s.gen, none⟩,
+                    live := upd p.live h.kind (p.live h.kind - 1) } := by
+  obtain ⟨l, hc, hn, hm⟩ := hv.chain
+  have hlen := lt_of_slot hs
+  have hnotfree : ¬ FreeAt p.slots h.index := by
+    rintro ⟨s', h1, h2⟩
+    rw [hs] at h1
+    cases h1
+    rw [ht] at h2
+    cases h2
+  have hil : h.index ∉ l := fun m => hnotfree ((hm _).mp m)
+  refine ⟨hv.bound, by simpa using hv.size, ⟨l, ?_, hn, ?_⟩, ?_, ?_⟩
+  · exact chain_congr hc fun j hj => List.getElem?_set_ne (fun e => hil (by rw [e]; exact hj))
+  · intro j
+    by_cases e : j = h.index
+    · subst e
+      simp [freeAt_set_self hlen, hil]
+    · rw [freeAt_set_ne (Ne.symm e), ← hm j]
+  · intro k'
+    have hc' := hv.counts k'
+    have := countKind_set hs k' (a := ⟨.retired, s.gen, none⟩)
+    rw [ht] at this
+    by_cases e : h.kind = k'
+    · subst e
+      simp [upd] at this ⊢
+      omega
+    · simp [upd, Ne.symm e, e] at this ⊢
+      omega
+  · intro j t htj
+    by_cases e : j = h.index
+    · subst e
+      rw [List.getElem?_set_self hlen] at htj
+      cases htj
+      exact hv.gens _ s hs
+    · rw [List.getElem?_set_ne (Ne.symm e)] at htj
+      exact hv.gens j t htj
+
+theorem release_valid {p p' : Pool} {h : Handle} (hv : Valid p) (hr : release p h = .ok p') :
+    Valid p' := by
+  obtain ⟨s, hs, ht, hg, hc | hc⟩ := release_cases hr
+  · obtain ⟨hne, rfl⟩ := hc
+    exact release_free_valid hv hs ht hne
+  · obtain ⟨heq, rfl⟩ := hc
+    exact release_retire_valid hv hs ht
 
 theorem apply_valid {p : Pool} (o : Op) (hv : Valid p) : Valid (apply p o).1 := by
   cases o with
@@ -312,17 +412,17 @@ theorem apply_valid {p : Pool} (o : Op) (hv : Valid p) : Valid (apply p o).1 := 
         simp at hg
         subst hg
         simp only [apply, grow, hle, ite_true]
-        exact ⟨Nat.le_trans hv.bound hle, hv.size, hv.chain, hv.counts⟩
+        exact ⟨Nat.le_trans hv.bound hle, hv.size, hv.chain, hv.counts, hv.gens⟩
       · simp at hg
     | error e => simpa [apply, hg] using hv
-  | setLimit k n => exact ⟨hv.bound, hv.size, hv.chain, hv.counts⟩
-  | setReserve n => exact ⟨hv.bound, hv.size, hv.chain, hv.counts⟩
+  | setLimit k n => exact ⟨hv.bound, hv.size, hv.chain, hv.counts, hv.gens⟩
+  | setReserve n => exact ⟨hv.bound, hv.size, hv.chain, hv.counts, hv.gens⟩
 
 theorem Reachable.valid {p : Pool} (h : Reachable p) : Valid p := by
   induction h with
-  | empty c l r =>
+  | empty c g l r =>
     exact ⟨Nat.zero_le _, rfl, ⟨[], .nil, List.nodup_nil, fun i => by simp [FreeAt, Pool.empty]⟩,
-      fun _ => rfl⟩
+      fun _ => rfl, fun i s h => by simp [Pool.empty] at h⟩
   | step o _ ih => exact apply_valid o ih
 
 theorem free_walk_none (slots : List Slot) (n : Nat) : freeWalk slots n none = [] := by
@@ -342,10 +442,12 @@ theorem valid_free_list {p : Pool} (hv : Valid p) :
   rw [hw]
   exact ⟨hc, hn, hm, hf.trans hlen⟩
 
-/-- 1. Accounting: live slots of all kinds plus the free list make up the slots handed out,
-and those never exceed the capacity. -/
+/-- 1. Accounting: live slots of all kinds, the free list and the retired slots make up the
+slots handed out, and those never exceed the capacity. (Changed: the retired count is a
+fourth term.) -/
 theorem reachable_accounting {p : Pool} (h : Reachable p) :
-    p.live .position + p.live .exit + p.freeLen = p.bump ∧ p.bump ≤ p.capacity := by
+    p.live .position + p.live .exit + p.freeLen + p.retired = p.bump ∧
+      p.bump ≤ p.capacity := by
   have hv := h.valid
   have h1 := (valid_free_list hv).2.2.2
   have h2 := count_split p.slots
@@ -353,7 +455,22 @@ theorem reachable_accounting {p : Pool} (h : Reachable p) :
   have h4 := hv.counts .exit
   have h5 := hv.size
   refine ⟨?_, hv.bound⟩
+  unfold Pool.retired
   omega
+
+/-- 2b. The free list never contains a retired slot. -/
+theorem free_list_not_retired {p : Pool} (h : Reachable p) :
+    ∀ i ∈ p.freeList, ¬ RetiredAt p.slots i := by
+  intro i hi ⟨s, hs, ht⟩
+  obtain ⟨s', hs', ht'⟩ := (valid_free_list h.valid).2.2.1 i |>.mp hi
+  rw [hs] at hs'
+  cases hs'
+  rw [ht] at ht'
+  cases ht'
+
+/-- 1b. Generations never exceed `maxGen`. -/
+theorem reachable_gen_le {p : Pool} (h : Reachable p) :
+    ∀ (i : Nat) (s : Slot), p.slots[i]? = some s → s.gen ≤ p.maxGen := h.valid.gens
 
 /-- 2. The free list follows the links from the head, visits only free slots, repeats no
 index, and visits every free slot. -/
@@ -430,8 +547,9 @@ theorem claim_fresh {p p' : Pool} {k : Kind} {pr : Bool} {hd : Handle} (hp : Rea
 /-- 5. A release leaves every other slot as it was. -/
 theorem release_others {p p' : Pool} {h : Handle} (hr : release p h = .ok p') :
     ∀ j, j ≠ h.index → p'.slots[j]? = p.slots[j]? := by
-  obtain ⟨s, -, -, -, rfl⟩ := release_cases hr
+  obtain ⟨s, a, -, -, -, hp, -⟩ := release_slots hr
   intro j hj
+  rw [hp]
   exact List.getElem?_set_ne (Ne.symm hj)
 
 theorem apply_gen_mono {p : Pool} (o : Op) :
@@ -460,12 +578,14 @@ theorem apply_gen_mono {p : Pool} (o : Op) :
     | error e => exact ⟨s, by simpa [apply, hr] using hs, Nat.le_refl _⟩
     | ok p' =>
       simp only [apply, hr]
-      obtain ⟨s0, hs0, -, -, rfl⟩ := release_cases hr
+      obtain ⟨s0, a, hs0, -, -, hp, ha⟩ := release_slots hr
+      rw [hp]
       by_cases e : i = h.index
       · subst e
         rw [hs] at hs0
         cases hs0
-        exact ⟨_, List.getElem?_set_self (lt_of_slot hs), Nat.le_succ _⟩
+        refine ⟨a, List.getElem?_set_self (lt_of_slot hs), ?_⟩
+        omega
       · exact ⟨s, by simpa [List.getElem?_set_ne (Ne.symm e)] using hs, Nat.le_refl _⟩
   | resolve h => exact ⟨s, by simpa [apply] using hs, Nat.le_refl _⟩
   | grow n =>
@@ -496,23 +616,135 @@ theorem run_gen_mono (ops : List Op) :
 theorem apply_generation {p : Pool} (o : Op) (i : Nat) (s : Slot) (hs : p.slots[i]? = some s) :
     ∃ s', (apply p o).1.slots[i]? = some s' ∧ s.gen ≤ s'.gen := apply_gen_mono o i s hs
 
-/-- 6. The stale-handle theorem: a handle that was released never resolves again, whatever
-operations follow. -/
-theorem released_never_resolves {p p1 : Pool} {h : Handle} (hr : release p h = .ok p1)
-    (ops : List Op) : resolve (run p1 ops) h = false := by
-  obtain ⟨s, hs, -, hg, hp1⟩ := release_cases hr
-  have hslot : p1.slots[h.index]? = some ⟨.free, s.gen + 1, p.freeHead⟩ := by
-    rw [hp1]
-    exact List.getElem?_set_self (lt_of_slot hs)
-  obtain ⟨s', h1, g1⟩ := run_gen_mono ops p1 h.index _ hslot
-  cases hres : resolve (run p1 ops) h with
+theorem apply_retired_stays {p : Pool} (hv : Valid p) (o : Op) (i : Nat) (s : Slot)
+    (hs : p.slots[i]? = some s) (ht : s.tag = .retired) :
+    ∃ s' : Slot, (apply p o).1.slots[i]? = some s' ∧ s'.tag = .retired ∧ s'.gen = s.gen := by
+  cases o with
+  | claim k pr =>
+    cases hc : claim p k pr with
+    | error e => exact ⟨s, by simpa [apply, hc] using hs, ht, rfl⟩
+    | ok r =>
+      obtain ⟨p', hd⟩ := r
+      simp only [apply, hc]
+      rcases claim_cases hc with ⟨i0, s0, hi0, hs0, rfl, -⟩ | ⟨-, -, rfl, -⟩
+      · by_cases e : i = i0
+        · subst e
+          obtain ⟨s1, l, hs1, hfree, -⟩ := head_info hv hi0
+          rw [hs] at hs1
+          cases hs1
+          rw [ht] at hfree
+          cases hfree
+        · exact ⟨s, by simpa [List.getElem?_set_ne (Ne.symm e)] using hs, ht, rfl⟩
+      · exact ⟨s, by
+          show (p.slots ++ _)[i]? = _
+          rw [List.getElem?_append_left (lt_of_slot hs)]; exact hs, ht, rfl⟩
+  | release h =>
+    cases hr : release p h with
+    | error e => exact ⟨s, by simpa [apply, hr] using hs, ht, rfl⟩
+    | ok p' =>
+      simp only [apply, hr]
+      obtain ⟨s0, a, hs0, hl, -, hp, -⟩ := release_slots hr
+      rw [hp]
+      by_cases e : i = h.index
+      · subst e
+        rw [hs] at hs0
+        cases hs0
+        rw [ht] at hl
+        cases hl
+      · exact ⟨s, by simpa [List.getElem?_set_ne (Ne.symm e)] using hs, ht, rfl⟩
+  | resolve h => exact ⟨s, by simpa [apply] using hs, ht, rfl⟩
+  | grow n =>
+    cases hg : grow p n with
+    | error e => exact ⟨s, by simpa [apply, hg] using hs, ht, rfl⟩
+    | ok p' =>
+      unfold grow at hg
+      split at hg
+      · simp at hg
+        subst hg
+        exact ⟨s, by simp [apply, grow, *], ht, rfl⟩
+      · simp at hg
+  | setLimit k n => exact ⟨s, hs, ht, rfl⟩
+  | setReserve n => exact ⟨s, hs, ht, rfl⟩
+
+theorem run_reachable {p : Pool} (hp : Reachable p) (ops : List Op) : Reachable (run p ops) := by
+  induction ops generalizing p with
+  | nil => exact hp
+  | cons o ops ih => exact ih (Reachable.step o hp)
+
+/-- 6b. A retired slot stays retired, at the same generation, under any operations. -/
+theorem retired_stays {p : Pool} (hp : Reachable p) {i : Nat} {s : Slot}
+    (hs : p.slots[i]? = some s) (ht : s.tag = .retired) (ops : List Op) :
+    ∃ s' : Slot, (run p ops).slots[i]? = some s' ∧ s'.tag = .retired ∧ s'.gen = s.gen := by
+  induction ops generalizing p s with
+  | nil => exact ⟨s, hs, ht, rfl⟩
+  | cons o ops ih =>
+    obtain ⟨s1, h1, t1, g1⟩ := apply_retired_stays hp.valid o i s hs ht
+    obtain ⟨s2, h2, t2, g2⟩ := ih (Reachable.step o hp) h1 t1
+    exact ⟨s2, h2, t2, g2.trans g1⟩
+
+/-- 6c. A retired slot never becomes live again, so no handle to it ever resolves. -/
+theorem retired_never_resolves {p : Pool} (hp : Reachable p) {s : Slot} (h : Handle)
+    (hs : p.slots[h.index]? = some s) (ht : s.tag = .retired) (ops : List Op) :
+    resolve (run p ops) h = false := by
+  obtain ⟨s', h1, t1, -⟩ := retired_stays hp hs ht ops
+  cases hres : resolve (run p ops) h with
   | false => rfl
   | true =>
-    obtain ⟨s'', h2, -, h3⟩ := (resolve_iff _ _).mp hres
+    obtain ⟨s'', h2, h3, -⟩ := (resolve_iff _ _).mp hres
     rw [h1] at h2
     cases h2
-    simp at g1
-    omega
+    rw [t1] at h3
+    cases h3
+
+/-- 6d. A release of a slot at `maxGen` retires it: bump, the free list and its head are
+unchanged. -/
+theorem release_retires {p p' : Pool} {h : Handle} {s : Slot} (hp : Reachable p)
+    (hr : release p h = .ok p') (hs : p.slots[h.index]? = some s) (hg : s.gen = p.maxGen) :
+    RetiredAt p'.slots h.index ∧ p'.bump = p.bump ∧ p'.freeHead = p.freeHead ∧
+      p'.freeLen = p.freeLen := by
+  obtain ⟨s0, hs0, ht, -, hc | hc⟩ := release_cases hr
+  · rw [hs] at hs0
+    cases hs0
+    exact absurd hg hc.1
+  · obtain ⟨-, hp'⟩ := hc
+    have hv' := release_valid hp.valid hr
+    have hcount := countP_set (fun s => decide (s.tag = .free)) p.slots h.index
+      ⟨.retired, s0.gen, none⟩ s0 hs0
+    have e1 := (valid_free_list hp.valid).2.2.2
+    have e2 := (valid_free_list hv').2.2.2
+    simp only [ht] at hcount
+    simp at hcount
+    refine ⟨⟨⟨.retired, s0.gen, none⟩, ?_, rfl⟩, by rw [hp'], by rw [hp'], ?_⟩
+    · rw [hp']
+      exact List.getElem?_set_self (lt_of_slot hs)
+    · have e3 : p'.freeLen = List.countP (fun s => decide (s.tag = .free))
+          (p.slots.set h.index ⟨.retired, s0.gen, none⟩) := by
+        rw [hp'] at e2 ⊢
+        exact e2
+      omega
+
+/-- 6. The stale-handle theorem: a handle that was released never resolves again, whatever
+operations follow. (Changed: stated for a reachable pool; a slot released at `maxGen` is
+retired rather than raised, and the proof then rests on a retired slot staying retired.) -/
+theorem released_never_resolves {p p1 : Pool} {h : Handle} (hp : Reachable p)
+    (hr : release p h = .ok p1) (ops : List Op) : resolve (run p1 ops) h = false := by
+  have hp1 : Reachable p1 := by
+    have := Reachable.step (p := p) (.release h) hp
+    simpa [apply, hr] using this
+  obtain ⟨s, a, hs, -, hg, hsl, ha⟩ := release_slots hr
+  have hslot : p1.slots[h.index]? = some a := by
+    rw [hsl]
+    exact List.getElem?_set_self (lt_of_slot hs)
+  rcases ha with ⟨ht, hag⟩ | ⟨ht, -⟩
+  · obtain ⟨s', h1, g1⟩ := run_gen_mono ops p1 h.index _ hslot
+    cases hres : resolve (run p1 ops) h with
+    | false => rfl
+    | true =>
+      obtain ⟨s'', h2, -, h3⟩ := (resolve_iff _ _).mp hres
+      rw [h1] at h2
+      cases h2
+      omega
+  · exact retired_never_resolves hp1 h hslot ht ops
 
 /-- 7. A handle never resolves as a kind other than its own. -/
 theorem resolve_kind {p : Pool} {h : Handle} (hr : resolve p h = true) (k : Kind)

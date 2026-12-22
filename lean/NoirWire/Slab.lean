@@ -1,10 +1,12 @@
 /-!
 # The slot pool
 
-A fixed-size table of slots handed out one at a time. A slot is either free or live for a
-kind; freed slots are chained on a free list, and a slot never handed out is taken by
+A fixed-size table of slots handed out one at a time. A slot is free, live for a kind, or
+retired; freed slots are chained on a free list, and a slot never handed out is taken by
 bumping a counter. Every release raises the slot's generation, so a handle to a slot that
-was released and handed out again no longer resolves.
+was released and handed out again no longer resolves. A generation cannot rise past
+`maxGen`: releasing a slot already at `maxGen` retires it, and a retired slot is off the
+free list for good.
 
 An operation that is refused returns the pool unchanged. `Valid` is the invariant every
 reachable pool satisfies; the promises are in `SlabProofs.lean`.
@@ -20,6 +22,7 @@ inductive Kind where
 inductive Tag where
   | free
   | live (kind : Kind)
+  | retired
   deriving DecidableEq, Repr
 
 structure Slot where
@@ -42,17 +45,23 @@ structure Pool where
   live : Kind → Nat
   limit : Kind → Nat
   reserve : Nat
+  /-- The highest generation a slot can reach; fixed when the pool is created. -/
+  maxGen : Nat
 
+/-- The refusals, named as the Rust pool's errors without their `Pool` prefix:
+`kindLimit` is `PoolKindLimit`, `full` is `PoolFull`, `reserveOnly` is `PoolReserveOnly`,
+`staleHandle` is `PoolStaleHandle`, `capacity` is `PoolCapacity` (here only a grow below the
+current capacity; the Rust pool also refuses one beyond its storage, which has no model). -/
 inductive Err where
   | kindLimit
   | full
   | reserveOnly
-  | stale
-  | shrink
+  | staleHandle
+  | capacity
   deriving DecidableEq, Repr
 
-def Pool.empty (capacity : Nat) (limit : Kind → Nat) (reserve : Nat) : Pool :=
-  ⟨capacity, 0, [], none, fun _ => 0, limit, reserve⟩
+def Pool.empty (capacity maxGen : Nat) (limit : Kind → Nat) (reserve : Nat) : Pool :=
+  ⟨capacity, 0, [], none, fun _ => 0, limit, reserve, maxGen⟩
 
 /-- The indices on the free list, in order, following at most `n` links. -/
 def freeWalk (slots : List Slot) : Nat → Option Nat → List Nat
@@ -104,15 +113,20 @@ def release (p : Pool) (h : Handle) : Except Err Pool :=
   match p.slots[h.index]? with
   | some s =>
     if s.tag = .live h.kind ∧ s.gen = h.gen then
-      .ok { p with
-            slots := p.slots.set h.index ⟨.free, s.gen + 1, p.freeHead⟩
-            freeHead := some h.index
-            live := upd p.live h.kind (p.live h.kind - 1) }
-    else .error .stale
-  | none => .error .stale
+      if s.gen = p.maxGen then
+        .ok { p with
+              slots := p.slots.set h.index ⟨.retired, s.gen, none⟩
+              live := upd p.live h.kind (p.live h.kind - 1) }
+      else
+        .ok { p with
+              slots := p.slots.set h.index ⟨.free, s.gen + 1, p.freeHead⟩
+              freeHead := some h.index
+              live := upd p.live h.kind (p.live h.kind - 1) }
+    else .error .staleHandle
+  | none => .error .staleHandle
 
 def grow (p : Pool) (n : Nat) : Except Err Pool :=
-  if p.capacity ≤ n then .ok { p with capacity := n } else .error .shrink
+  if p.capacity ≤ n then .ok { p with capacity := n } else .error .capacity
 
 def setLimit (p : Pool) (k : Kind) (n : Nat) : Pool := { p with limit := upd p.limit k n }
 
@@ -171,16 +185,27 @@ inductive Chain (slots : List Slot) : Option Nat → List Nat → Prop
 def countKind (slots : List Slot) (k : Kind) : Nat :=
   slots.countP fun s => decide (s.tag = .live k)
 
+/-- The slot at `i` exists and is retired. -/
+def RetiredAt (slots : List Slot) (i : Nat) : Prop :=
+  ∃ s, slots[i]? = some s ∧ s.tag = .retired
+
+def countRetired (slots : List Slot) : Nat :=
+  slots.countP fun s => decide (s.tag = .retired)
+
+/-- Slots retired so far. -/
+def Pool.retired (p : Pool) : Nat := countRetired p.slots
+
 structure Valid (p : Pool) : Prop where
   bound : p.bump ≤ p.capacity
   size : p.slots.length = p.bump
   chain : ∃ l, Chain p.slots p.freeHead l ∧ l.Nodup ∧ ∀ i, i ∈ l ↔ FreeAt p.slots i
   counts : ∀ k, p.live k = countKind p.slots k
+  gens : ∀ (i : Nat) (s : Slot), p.slots[i]? = some s → s.gen ≤ p.maxGen
 
 /-- The empty pool, and whatever any operation leads to from a reachable pool. -/
 inductive Reachable : Pool → Prop
-  | empty (capacity : Nat) (limit : Kind → Nat) (reserve : Nat) :
-      Reachable (Pool.empty capacity limit reserve)
+  | empty (capacity maxGen : Nat) (limit : Kind → Nat) (reserve : Nat) :
+      Reachable (Pool.empty capacity maxGen limit reserve)
   | step {p : Pool} (o : Op) : Reachable p → Reachable (apply p o).1
 
 end NoirWire.Slab

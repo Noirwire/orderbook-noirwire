@@ -24,7 +24,8 @@
 #   make lean           build the Lean model and its proofs, check every proof uses only
 #                       Lean's standard axioms and every theorem the README cites exists,
 #                       then run the engine against the model on random order streams and
-#                       the margin functions on random seats (needs Lean and lake)
+#                       the margin functions on random seats, and the slot pool on random
+#                       operation sequences (needs Lean and lake)
 #   make sdk            build the client and pack it into its one release file
 #   make mcp            build the client, then the MCP server for AI agents (devnet only)
 #   make image-amd64    build the operator image (crank and keeper, docs/LAUNCH.md) for
@@ -443,12 +444,14 @@ audit:
 
 LEAN_MODEL = $(abspath lean/.lake/build/bin/noirwire-model)
 LEAN_MARGIN = $(abspath lean/.lake/build/bin/noirwire-margin)
+LEAN_SLAB = $(abspath lean/.lake/build/bin/noirwire-slab)
 
 lean:
 	cd lean && lake build
 	cd lean && lake env lean Hygiene.lean
 	NOIRWIRE_LEAN_MODEL=$(LEAN_MODEL) cargo test --locked -p noirwire-orderbook-engine --test lean_model -- --ignored --nocapture
 	NOIRWIRE_LEAN_MARGIN=$(LEAN_MARGIN) cargo test --locked -p noirwire-orderbook-engine --test lean_margin -- --ignored --nocapture
+	NOIRWIRE_LEAN_SLAB=$(LEAN_SLAB) cargo test --locked -p noirwire-orderbook-engine --test lean_slab -- --ignored --nocapture
 
 sdk-build:
 	npm run build --workspace sdk
