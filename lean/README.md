@@ -368,9 +368,12 @@ A deposit mints `floor(d * T / e)` shares and a withdrawal pays `floor(w * e / T
 so every remainder stays in the vault. The cash requested in the same epoch is not part of
 `e`. A deposit that would mint no shares is refunded in full; a withdrawal that would pay
 no cash gets its shares back. At zero or impaired equity (below a floor), or when the
-epoch's deposits would pass the total cap, no deposit is priced and all are refunded, while
-withdrawals are still paid pro rata from the equity that is there. Exits are never refused
-by mode. A refused operation leaves the vault unchanged. The shares of a `locked` minimum,
+epoch's deposits would pass the total cap, or would take the share supply past a ceiling
+`shareMax`, no deposit is priced and all are refunded. The seal is also given the cash the
+venue can release: when the epoch's withdrawals, priced together, would pay more than that
+cash, every withdrawal of the epoch is returned unpaid (all or nothing) while deposits are
+still priced. A `limits` operation changes the caps, the minimum deposit and the floor
+between epochs without touching any holder. Exits are never refused by mode. A refused operation leaves the vault unchanged. The shares of a `locked` minimum,
 minted at bootstrap to a dead holder, are in the supply and can never be redeemed.
 `lake build` builds `noirwire-vault`, which runs the model one operation per line (protocol
 at the top of `VaultMain.lean`). No Rust test drives it yet: the executable exists so one
@@ -384,6 +387,11 @@ Stronger statements that are false, and what is proven instead:
   (`deposit_order_counterexample`). Proven: the sealed price and each holder's result depend
   on the holder's own record and the epoch's totals only (`seal_holder_local`, `seal_perm`),
   and two accepted deposit requests from different holders commute (`deposit_commute`).
+- **"The supply never exceeds `shareMax`."** False if a bootstrap may mint any number of
+  locked shares: with `shareMax` 10, `boot 1 100` would start the vault at a supply of 100.
+  Proven for the model where a bootstrap with `locked > shareMax` is refused
+  (`BadBootstrap`): the supply stays within the ceiling in every reachable vault
+  (`reachable_total_le_max`).
 - **"Rounding costs at most one atom per holder."** False for deposits when a share is worth
   more than one atom: at 1,000 atoms per share a deposit of 1,999 atoms mints one share and
   999 atoms of value stay in the vault (`dust_is_one_share`). Proven: a depositor loses
@@ -420,6 +428,11 @@ Stronger statements that are false, and what is proven instead:
 | `seal_cap_total`, `seal_cap_holder`                              | after a seal that priced a deposit, equity is within the total cap, and a holder who minted ends within the holder cap at the sealed price                                                          |
 | `seal_gate_shut`, `pricing_gate_shut`, `seal_zero_equity`        | at zero or impaired equity every deposit is refunded; at zero equity nothing is paid and withdrawers get their escrowed shares back whole                                                           |
 | `apply_refused`                                                  | a refused operation returns the vault it was given                                                                                                                                                   |
+| `seal_pay_le_cash`                                               | the cash paid at a seal never exceeds the cash the seal was given                                                                                                                                    |
+| `seal_wgate_shut`, `withdraw_returned`, `settle_minted_wgate_indep` | when the withdrawals do not fit in the cash, nothing is burned or paid, every escrowed share goes back to its holder (a holder with no deposit pending ends with the shares and claim it had before the request), and deposits are priced as usual |
+| `reachable_total_le_max`, `seal_supply_le_max`, `seal_over_max_refunds`, `apply_shareMax` | the share supply never exceeds `shareMax` in any reachable vault; a seal whose deposits would pass it prices none and refunds all                                              |
+| `limits_keeps`, `limits_holders_unchanged`, `limits_after_seal`  | a limits change is always accepted and leaves every holder's shares and claim, the supply, the equity (the share price) and the ceiling as they were                                                |
+| `apply_conserves`                                                | after any operation, accepted or refused, the cash identities hold: in, cancelled, refunded, priced and pending; owed and collected; and the escrow total                                           |
 
 Gaps against the draft records in `docs/NEXT-LAYOUT.md` (3.16, 3.17): the model needs
 a holder with a deposit and a withdrawal pending at once (the draft request record holds

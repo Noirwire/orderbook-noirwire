@@ -11,8 +11,16 @@ cash requested in the same epoch is not part of `e`. Deposits mint rounding down
 withdrawals pay rounding down, so every rounding remainder stays in the vault. A deposit
 that would mint no shares is refunded in full; a withdrawal that would pay no cash gets its
 shares back. When the equity is zero or below the impairment floor, or the epoch's
-deposits would push equity past the cap, no deposit is priced (all are refunded) while
-withdrawals are still paid pro rata from what is there.
+deposits would push equity past the cap, or would push the share supply past `shareMax`,
+no deposit is priced (all are refunded).
+
+The seal is also given the cash the venue can release, `cash`. When the withdrawals of the
+epoch, priced at the sealed price, would together pay more than that cash, every
+withdrawal of the epoch is returned unpaid (all or nothing, shares back to their holders)
+while deposits are still priced. Otherwise withdrawals are paid as above.
+
+`limits` changes the caps, the minimum deposit and the floor between epochs. It touches no
+holder record and neither the supply nor the equity.
 
 Integers only: assets are atoms, shares are naturals. An operation that is refused returns
 the vault unchanged. `Valid` (in `VaultProofs.lean`) is the invariant of every reachable
@@ -59,6 +67,7 @@ structure Vault where
   capHolder : Nat
   minDep : Nat
   floor : Nat
+  shareMax : Nat
   epoch : Nat
   depIn : Nat
   cancelled : Nat
@@ -67,9 +76,11 @@ structure Vault where
   paidOut : Nat
   collected : Nat
 
-def Vault.empty (capTotal capHolder minDep floor : Nat) : Vault :=
+/-- A fresh vault. `shareMax` is the ceiling on the share supply (default `2^62`, so that
+every share product fits in 128 bits and every share count in 64). -/
+def Vault.empty (capTotal capHolder minDep floor : Nat) (shareMax : Nat := 2 ^ 62) : Vault :=
   { mode := .closed, total := 0, locked := 0, equity := 0, pendDep := 0, ids := [],
-    hold := fun _ => Holder.zero, allow := [], capTotal, capHolder, minDep, floor,
+    hold := fun _ => Holder.zero, allow := [], capTotal, capHolder, minDep, floor, shareMax,
     epoch := 0, depIn := 0, cancelled := 0, refunded := 0, priced := 0, paidOut := 0,
     collected := 0 }
 
@@ -89,17 +100,23 @@ def Vault.holderValue (v : Vault) (h : Holder) : Nat := (h.shares + h.pwd) * v.e
 
 /-! ## Pricing one epoch -/
 
-/-- The price of an epoch: share supply `T` and trusted equity `e` before any flow, and
-whether deposits may be priced at all. -/
+/-- The price of an epoch: share supply `T` and trusted equity `e` before any flow, whether
+deposits may be priced at all (`gate`) and whether withdrawals may be paid (`wgate`). -/
 structure Pricing where
   T : Nat
   e : Nat
   gate : Bool
+  wgate : Bool
   capH : Nat
 
-def Vault.pricing (v : Vault) (e : Nat) : Pricing :=
+/-- The deposit gate holds the supply within `shareMax`: the shares an epoch can mint are at
+most `pendDep * T / e`, which the last conjunct keeps within the room left. The withdrawal
+gate is open when every withdrawal of the epoch, priced together, fits in `cash`. -/
+def Vault.pricing (v : Vault) (e cash : Nat) : Pricing :=
   { T := v.total, e := e
-    gate := decide (1 ≤ e ∧ v.floor ≤ e ∧ e + v.pendDep ≤ v.capTotal)
+    gate := decide (1 ≤ e ∧ v.floor ≤ e ∧ e + v.pendDep ≤ v.capTotal ∧ v.total ≤ v.shareMax ∧
+      v.pendDep * v.total ≤ (v.shareMax - v.total) * e)
+    wgate := decide (v.sumBy Holder.pwd * e / v.total ≤ cash)
     capH := v.capHolder }
 
 /-- What the seal does to one holder. It reads the price and that holder's record only. -/
@@ -120,8 +137,9 @@ def mintOf (π : Pricing) (h : Holder) : Nat :=
   if 1 ≤ mintRaw π h ∧ (h.shares + h.pwd + mintRaw π h) * π.e ≤ π.capH * π.T
   then mintRaw π h else 0
 
-/-- Cash a withdrawal would pay at the price, rounding down. -/
-def payRaw (π : Pricing) (h : Holder) : Nat := h.pwd * π.e / π.T
+/-- Cash a withdrawal would pay at the price, rounding down; none when the withdrawal gate
+is shut. -/
+def payRaw (π : Pricing) (h : Holder) : Nat := if π.wgate then h.pwd * π.e / π.T else 0
 
 def settle (π : Pricing) (h : Holder) : Settled :=
   let refund := if mintOf π h = 0 then h.pdep else 0
@@ -131,19 +149,19 @@ def settle (π : Pricing) (h : Holder) : Settled :=
     minted := mintOf π h, burned := burn, refund := refund, priced := h.pdep - refund,
     pay := pay }
 
-def Vault.flow (v : Vault) (e : Nat) (g : Settled → Nat) : Nat :=
-  sumOver v.ids (fun i => g (settle (v.pricing e) (v.hold i)))
+def Vault.flow (v : Vault) (e c : Nat) (g : Settled → Nat) : Nat :=
+  sumOver v.ids (fun i => g (settle (v.pricing e c) (v.hold i)))
 
-def Vault.sealed (v : Vault) (e : Nat) : Vault :=
+def Vault.sealed (v : Vault) (e c : Nat) : Vault :=
   { v with
-    hold := fun i => (settle (v.pricing e) (v.hold i)).holder
-    equity := e + v.flow e Settled.priced - v.flow e Settled.pay
-    total := v.total + v.flow e Settled.minted - v.flow e Settled.burned
+    hold := fun i => (settle (v.pricing e c) (v.hold i)).holder
+    equity := e + v.flow e c Settled.priced - v.flow e c Settled.pay
+    total := v.total + v.flow e c Settled.minted - v.flow e c Settled.burned
     pendDep := 0
     epoch := v.epoch + 1
-    refunded := v.refunded + v.flow e Settled.refund
-    priced := v.priced + v.flow e Settled.priced
-    paidOut := v.paidOut + v.flow e Settled.pay }
+    refunded := v.refunded + v.flow e c Settled.refund
+    priced := v.priced + v.flow e c Settled.priced
+    paidOut := v.paidOut + v.flow e c Settled.pay }
 
 /-! ## Operations -/
 
@@ -154,8 +172,9 @@ inductive Op where
   | requestDeposit (id amount : Nat)
   | cancelDeposit (id : Nat)
   | requestWithdraw (id shares : Nat)
-  | sealEpoch (equity : Nat)
+  | sealEpoch (equity cash : Nat)
   | claim (id : Nat)
+  | limits (capTotal capHolder minDep floor : Nat)
 
 inductive Err where
   | notBootstrapped
@@ -182,7 +201,7 @@ inductive Outcome where
 def Vault.apply (v : Vault) : Op → Vault × Outcome
   | .bootstrap e l =>
     if v.total ≠ 0 then (v, .refused .alreadyBootstrapped)
-    else if l = 0 ∨ e = 0 ∨ e < v.floor then (v, .refused .badBootstrap)
+    else if l = 0 ∨ e = 0 ∨ e < v.floor ∨ v.shareMax < l then (v, .refused .badBootstrap)
     else ({ v with total := l, locked := l, equity := e }, .done)
   | .setMode m => ({ v with mode := m }, .done)
   | .allow i => ({ v with allow := i :: v.allow }, .done)
@@ -207,22 +226,24 @@ def Vault.apply (v : Vault) : Op → Vault × Outcome
     if a = 0 then (v, .refused .zeroAmount)
     else if (v.hold i).shares < a then (v, .refused .insufficientShares)
     else (v.update i (fun h => { h with shares := h.shares - a, pwd := h.pwd + a }), .done)
-  | .sealEpoch e =>
+  | .sealEpoch e c =>
     if v.total = 0 then (v, .refused .notBootstrapped)
     else
-      (v.sealed e, .sealed (v.flow e Settled.minted) (v.flow e Settled.burned)
-        (v.flow e Settled.refund) (v.flow e Settled.priced) (v.flow e Settled.pay))
+      (v.sealed e c, .sealed (v.flow e c Settled.minted) (v.flow e c Settled.burned)
+        (v.flow e c Settled.refund) (v.flow e c Settled.priced) (v.flow e c Settled.pay))
   | .claim i =>
     if (v.hold i).claim = 0 then (v, .refused .nothingToClaim)
     else
       ({ v.update i (fun h => { h with claim := 0 }) with
           collected := v.collected + (v.hold i).claim }, .claimed (v.hold i).claim)
+  | .limits a b m f =>
+    ({ v with capTotal := a, capHolder := b, minDep := m, floor := f }, .done)
 
 /-- A vault is reachable if it is a fresh vault with any configuration, or the result of
 any operation (accepted or refused) on a reachable vault. -/
 inductive Reachable : Vault → Prop where
-  | empty (capTotal capHolder minDep floor : Nat) :
-      Reachable (Vault.empty capTotal capHolder minDep floor)
+  | empty (capTotal capHolder minDep floor shareMax : Nat) :
+      Reachable (Vault.empty capTotal capHolder minDep floor shareMax)
   | step {v : Vault} (op : Op) : Reachable v → Reachable (v.apply op).1
 
 end NoirWire.Vault

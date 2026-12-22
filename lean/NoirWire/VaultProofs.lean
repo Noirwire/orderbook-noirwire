@@ -101,13 +101,14 @@ structure Valid (v : Vault) : Prop where
   pend : v.pendDep = v.sumBy Holder.pdep
   cashIn : v.depIn = v.cancelled + v.refunded + v.priced + v.pendDep
   cashOut : v.sumBy Holder.claim + v.collected = v.cancelled + v.refunded + v.paidOut
+  supply : v.total ≤ v.shareMax
 
 theorem sumBy_add (v : Vault) (g g' : Holder → Nat) :
     v.sumBy (fun h => g h + g' h) = v.sumBy g + v.sumBy g' :=
   sumOver_add v.ids (fun i => g (v.hold i)) (fun i => g' (v.hold i))
 
-theorem Valid.empty (a b c d : Nat) : Valid (Vault.empty a b c d) := by
-  refine ⟨List.nodup_nil, fun _ _ => rfl, ?_, ?_, ?_, ?_⟩ <;>
+theorem Valid.empty (a b c d m : Nat) : Valid (Vault.empty a b c d m) := by
+  refine ⟨List.nodup_nil, fun _ _ => rfl, ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [Vault.empty, Vault.sumBy, sumOver_nil]
 
 /-! ## Updating one holder -/
@@ -172,16 +173,22 @@ theorem Valid.bootstrap {v : Vault} (hv : Valid v) (e l : Nat) :
   have h0 : v.total = 0 := by simpa using h1
   have := hv.shares
   have hs : v.sumBy (fun h => h.shares + h.pwd) = 0 := by omega
-  refine ⟨hv.nodup, hv.zero_off, ?_, hv.pend, hv.cashIn, hv.cashOut⟩
-  simp only [Vault.sumBy] at *
-  omega
+  refine ⟨hv.nodup, hv.zero_off, ?_, hv.pend, hv.cashIn, hv.cashOut, ?_⟩
+  · simp only [Vault.sumBy] at *
+    omega
+  · show l ≤ v.shareMax
+    omega
 
 theorem Valid.setMode {v : Vault} (hv : Valid v) (m : Mode) :
     Valid (v.apply (.setMode m)).1 :=
-  ⟨hv.nodup, hv.zero_off, hv.shares, hv.pend, hv.cashIn, hv.cashOut⟩
+  ⟨hv.nodup, hv.zero_off, hv.shares, hv.pend, hv.cashIn, hv.cashOut, hv.supply⟩
 
 theorem Valid.allow {v : Vault} (hv : Valid v) (i : Nat) : Valid (v.apply (.allow i)).1 :=
-  ⟨hv.nodup, hv.zero_off, hv.shares, hv.pend, hv.cashIn, hv.cashOut⟩
+  ⟨hv.nodup, hv.zero_off, hv.shares, hv.pend, hv.cashIn, hv.cashOut, hv.supply⟩
+
+theorem Valid.limits {v : Vault} (hv : Valid v) (a b m f : Nat) :
+    Valid (v.apply (.limits a b m f)).1 :=
+  ⟨hv.nodup, hv.zero_off, hv.shares, hv.pend, hv.cashIn, hv.cashOut, hv.supply⟩
 
 theorem Valid.requestDeposit {v : Vault} (hv : Valid v) (i a : Nat) :
     Valid (v.apply (.requestDeposit i a)).1 := by
@@ -192,7 +199,7 @@ theorem Valid.requestDeposit {v : Vault} (hv : Valid v) (i a : Nat) :
   have := hv.pend
   have := hv.cashIn
   have := hv.cashOut
-  refine ⟨hn, hzo, ?_, ?_, ?_, ?_⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
+  refine ⟨hn, hzo, ?_, ?_, ?_, ?_, hv.supply⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
 
 theorem Valid.cancelDeposit {v : Vault} (hv : Valid v) (i : Nat) :
     Valid (v.apply (.cancelDeposit i)).1 := by
@@ -204,7 +211,7 @@ theorem Valid.cancelDeposit {v : Vault} (hv : Valid v) (i : Nat) :
   have := hv.pend
   have := hv.cashIn
   have := hv.cashOut
-  refine ⟨hn, hzo, ?_, ?_, ?_, ?_⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
+  refine ⟨hn, hzo, ?_, ?_, ?_, ?_, hv.supply⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
 
 theorem Valid.requestWithdraw {v : Vault} (hv : Valid v) (i a : Nat) :
     Valid (v.apply (.requestWithdraw i a)).1 := by
@@ -216,7 +223,7 @@ theorem Valid.requestWithdraw {v : Vault} (hv : Valid v) (i a : Nat) :
   have := hv.pend
   have := hv.cashIn
   have := hv.cashOut
-  refine ⟨hn, hzo, ?_, ?_, ?_, ?_⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
+  refine ⟨hn, hzo, ?_, ?_, ?_, ?_, hv.supply⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
 
 theorem Valid.claim {v : Vault} (hv : Valid v) (i : Nat) : Valid (v.apply (.claim i)).1 := by
   simp only [Vault.apply]
@@ -226,7 +233,7 @@ theorem Valid.claim {v : Vault} (hv : Valid v) (i : Nat) : Valid (v.apply (.clai
   have := hv.pend
   have := hv.cashIn
   have := hv.cashOut
-  refine ⟨hn, hzo, ?_, ?_, ?_, ?_⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
+  refine ⟨hn, hzo, ?_, ?_, ?_, ?_, hv.supply⟩ <;> (simp only [Vault.sumBy, Vault.update] at *; (try dsimp only at *); omega)
 
 /-! ## One holder at the seal -/
 
@@ -254,12 +261,22 @@ theorem settle_priced_cases (π : Pricing) (h : Holder) :
   · right; simp [settle, hm]
 
 theorem settle_wd_cases (π : Pricing) (h : Holder) :
-    ((settle π h).burned = 0 ∧ (settle π h).pay = 0 ∧ h.pwd * π.e / π.T = 0) ∨
-    ((settle π h).burned = h.pwd ∧ (settle π h).pay = h.pwd * π.e / π.T ∧ 1 ≤ (settle π h).pay) := by
+    ((settle π h).burned = 0 ∧ (settle π h).pay = 0 ∧ payRaw π h = 0) ∨
+    ((settle π h).burned = h.pwd ∧ (settle π h).pay = payRaw π h ∧ 1 ≤ (settle π h).pay) := by
   by_cases hp : 1 ≤ payRaw π h
-  · right; simp [settle, hp]; rfl
-  · left; simp [settle, hp]
-    exact Nat.div_eq_zero_iff.mp (Nat.le_zero.mp (Nat.lt_succ_iff.mp (Nat.not_le.mp hp)))
+  · right; simp [settle, hp]
+  · left
+    have h0 : payRaw π h = 0 := by omega
+    simp [settle, h0]
+
+/-- A withdrawal that pays anything was priced with the withdrawal gate open. -/
+theorem payRaw_of_pos {π : Pricing} {h : Holder} (hp : 1 ≤ payRaw π h) :
+    π.wgate = true ∧ payRaw π h = h.pwd * π.e / π.T := by
+  unfold payRaw at hp ⊢
+  cases hw : π.wgate <;> simp_all
+
+theorem settle_pay_eq (π : Pricing) (h : Holder) : (settle π h).pay = payRaw π h := by
+  rcases settle_wd_cases π h with ⟨_, h2, h3⟩ | ⟨_, h2, _⟩ <;> omega
 
 /-- A price the vault can actually produce: supply positive, and deposits priced only
 at positive equity. -/
@@ -307,83 +324,154 @@ theorem settle_pay_le (π : Pricing) (h : Holder) :
     (settle π h).pay * π.T ≤ (settle π h).burned * π.e := by
   rcases settle_wd_cases π h with ⟨h1, h2, _⟩ | ⟨h1, h2, _⟩
   · simp [h1, h2]
-  · rw [h1, h2]; exact Nat.div_mul_le_self _ _
+  · have hp : 1 ≤ payRaw π h := by omega
+    rw [h1, h2, (payRaw_of_pos hp).2]; exact Nat.div_mul_le_self _ _
 
 /-- The withdrawer loses less than one atom to rounding. -/
 theorem settle_pay_dust (π : Pricing) (h : Holder) (hT : 0 < π.T) :
     (settle π h).burned * π.e < (settle π h).pay * π.T + π.T := by
-  rcases settle_wd_cases π h with ⟨h1, h2, _⟩ | ⟨h1, h2, _⟩
+  rcases settle_wd_cases π h with ⟨h1, h2, _⟩ | ⟨h1, h2, h3⟩
   · simp [h1, h2]; exact hT
-  · rw [h1, h2]; exact Nat.lt_div_mul_add hT
+  · have hp : 1 ≤ payRaw π h := by omega
+    rw [h1, h2, (payRaw_of_pos hp).2]; exact Nat.lt_div_mul_add hT
+
+/-- With the withdrawal gate shut nothing is paid, nothing is burned, and every withdrawer
+gets the escrowed shares back; the holder's cash claim grows by the refund only. -/
+theorem settle_wgate_shut (π : Pricing) (h : Holder) (hw : π.wgate = false) :
+    (settle π h).pay = 0 ∧ (settle π h).burned = 0 ∧
+      (settle π h).holder.shares = h.shares + (settle π h).minted + h.pwd ∧
+      (settle π h).holder.claim = h.claim + (settle π h).refund := by
+  have hp : payRaw π h = 0 := by simp [payRaw, hw]
+  refine ⟨by simp [settle, hp], by simp [settle, hp], ?_, ?_⟩
+  · have e1 : (settle π h).holder.shares
+        = h.shares + (settle π h).minted + (h.pwd - (settle π h).burned) := rfl
+    have hb : (settle π h).burned = 0 := by simp [settle, hp]
+    omega
+  · have hy : (settle π h).pay = 0 := by simp [settle, hp]
+    have := settle_claim_eq π h
+    omega
 
 /-! ## The seal -/
 
-theorem pricing_wf {v : Vault} (ht : v.total ≠ 0) (e : Nat) : (v.pricing e).Wf := by
+theorem pricing_wf {v : Vault} (ht : v.total ≠ 0) (e c : Nat) : (v.pricing e c).Wf := by
   refine ⟨Nat.pos_of_ne_zero ht, fun hg => ?_⟩
   simp [Vault.pricing] at hg
   exact hg.1
 
-theorem seal_sum_shares (v : Vault) (e : Nat) :
-    (v.sealed e).sumBy Holder.shares + v.flow e Settled.burned
-      = v.sumBy Holder.shares + v.flow e Settled.minted + v.sumBy Holder.pwd := by
+theorem pricing_gate (v : Vault) (e c : Nat) :
+    (v.pricing e c).gate = true ↔ 1 ≤ e ∧ v.floor ≤ e ∧ e + v.pendDep ≤ v.capTotal ∧
+      v.total ≤ v.shareMax ∧ v.pendDep * v.total ≤ (v.shareMax - v.total) * e := by
+  simp only [Vault.pricing, decide_eq_true_eq]
+
+theorem pricing_wgate (v : Vault) (e c : Nat) :
+    (v.pricing e c).wgate = true ↔ v.sumBy Holder.pwd * e / v.total ≤ c := by
+  simp only [Vault.pricing, decide_eq_true_eq]
+
+/-- With the gate shut (equity zero, below the floor, the epoch's deposits past the total
+cap, or past the share ceiling) no deposit mints; every deposit is refunded in full. -/
+theorem seal_gate_shut (π : Pricing) (h : Holder) (hg : π.gate = false) :
+    (settle π h).minted = 0 ∧ (settle π h).refund = h.pdep ∧ (settle π h).priced = 0 := by
+  rcases settle_priced_cases π h with ⟨h1, h2, h3⟩ | ⟨h1, _, _⟩
+  · exact ⟨h1, h2, h3⟩
+  · rcases settle_mint_cases π h with h0 | ⟨_, hg', _⟩
+    · exact absurd h0 h1
+    · rw [hg] at hg'; exact absurd hg' (by decide)
+
+theorem seal_sum_shares (v : Vault) (e c : Nat) :
+    (v.sealed e c).sumBy Holder.shares + v.flow e c Settled.burned
+      = v.sumBy Holder.shares + v.flow e c Settled.minted + v.sumBy Holder.pwd := by
   have h := sumOver_congr (l := v.ids)
-    (f := fun i => (settle (v.pricing e) (v.hold i)).holder.shares
-      + (settle (v.pricing e) (v.hold i)).burned)
-    (g := fun i => ((v.hold i).shares + (settle (v.pricing e) (v.hold i)).minted)
+    (f := fun i => (settle (v.pricing e c) (v.hold i)).holder.shares
+      + (settle (v.pricing e c) (v.hold i)).burned)
+    (g := fun i => ((v.hold i).shares + (settle (v.pricing e c) (v.hold i)).minted)
       + (v.hold i).pwd) (fun i _ => settle_shares_eq _ _)
   rw [sumOver_add, sumOver_add, sumOver_add] at h
   exact h
 
-theorem seal_sum_cash (v : Vault) (e : Nat) :
-    v.flow e Settled.refund + v.flow e Settled.priced = v.sumBy Holder.pdep := by
+theorem seal_sum_cash (v : Vault) (e c : Nat) :
+    v.flow e c Settled.refund + v.flow e c Settled.priced = v.sumBy Holder.pdep := by
   have h := sumOver_congr (l := v.ids)
-    (f := fun i => (settle (v.pricing e) (v.hold i)).refund
-      + (settle (v.pricing e) (v.hold i)).priced)
+    (f := fun i => (settle (v.pricing e c) (v.hold i)).refund
+      + (settle (v.pricing e c) (v.hold i)).priced)
     (g := fun i => (v.hold i).pdep) (fun i _ => settle_cash_eq _ _)
   rw [sumOver_add] at h
   exact h
 
-theorem seal_sum_claim (v : Vault) (e : Nat) :
-    (v.sealed e).sumBy Holder.claim
-      = v.sumBy Holder.claim + v.flow e Settled.refund + v.flow e Settled.pay := by
+theorem seal_sum_claim (v : Vault) (e c : Nat) :
+    (v.sealed e c).sumBy Holder.claim
+      = v.sumBy Holder.claim + v.flow e c Settled.refund + v.flow e c Settled.pay := by
   have h := sumOver_congr (l := v.ids)
-    (f := fun i => (settle (v.pricing e) (v.hold i)).holder.claim)
-    (g := fun i => ((v.hold i).claim + (settle (v.pricing e) (v.hold i)).refund)
-      + (settle (v.pricing e) (v.hold i)).pay) (fun i _ => settle_claim_eq _ _)
+    (f := fun i => (settle (v.pricing e c) (v.hold i)).holder.claim)
+    (g := fun i => ((v.hold i).claim + (settle (v.pricing e c) (v.hold i)).refund)
+      + (settle (v.pricing e c) (v.hold i)).pay) (fun i _ => settle_claim_eq _ _)
   rw [sumOver_add, sumOver_add] at h
   exact h
 
-theorem seal_burned_le (v : Vault) (e : Nat) : v.flow e Settled.burned ≤ v.sumBy Holder.pwd :=
+theorem seal_burned_le (v : Vault) (e c : Nat) :
+    v.flow e c Settled.burned ≤ v.sumBy Holder.pwd :=
   sumOver_mono (fun _ _ => settle_burned_le _ _)
 
-theorem seal_sum_pdep (v : Vault) (e : Nat) : (v.sealed e).sumBy Holder.pdep = 0 :=
+theorem seal_sum_pdep (v : Vault) (e c : Nat) : (v.sealed e c).sumBy Holder.pdep = 0 :=
   sumOver_zero (fun _ _ => rfl)
 
-theorem seal_sum_pwd (v : Vault) (e : Nat) : (v.sealed e).sumBy Holder.pwd = 0 :=
+theorem seal_sum_pwd (v : Vault) (e c : Nat) : (v.sealed e c).sumBy Holder.pwd = 0 :=
   sumOver_zero (fun _ _ => rfl)
 
 theorem settle_zero (π : Pricing) : (settle π Holder.zero).holder = Holder.zero := by
   simp [settle, Holder.zero, mintOf, mintRaw, payRaw]
 
-theorem Valid.sealEpoch {v : Vault} (hv : Valid v) (e : Nat) :
-    Valid (v.apply (.sealEpoch e)).1 := by
+/-- The shares an epoch mints are worth, at the sealed price, at most the deposits pending. -/
+theorem seal_minted_bound (v : Vault) (e c : Nat) (hp : v.pendDep = v.sumBy Holder.pdep) :
+    v.flow e c Settled.minted * e ≤ v.pendDep * v.total := by
+  have h1 : sumOver v.ids (fun i => (settle (v.pricing e c) (v.hold i)).minted * e)
+      ≤ sumOver v.ids (fun i => (v.hold i).pdep * v.total) :=
+    sumOver_mono (fun i _ => by
+      have a := settle_mint_le (v.pricing e c) (v.hold i)
+      have b := settle_cash_eq (v.pricing e c) (v.hold i)
+      have hle : (settle (v.pricing e c) (v.hold i)).priced ≤ (v.hold i).pdep := by omega
+      exact Nat.le_trans a (Nat.mul_le_mul_right _ hle))
+  rw [sumOver_mul_right, sumOver_mul_right] at h1
+  rw [hp]
+  exact h1
+
+/-- The share supply stays within `shareMax` at a seal. -/
+theorem seal_supply_le_max {v : Vault} (hp : v.pendDep = v.sumBy Holder.pdep)
+    (hT : v.total ≤ v.shareMax) (e c : Nat) : (v.sealed e c).total ≤ v.shareMax := by
+  have hb := seal_minted_bound v e c hp
+  simp only [Vault.sealed]
+  by_cases hz : v.flow e c Settled.minted = 0
+  · omega
+  · have hg : (v.pricing e c).gate = true := by
+      cases hgate : (v.pricing e c).gate
+      · exfalso
+        apply hz
+        exact sumOver_zero (fun i _ => (seal_gate_shut _ _ hgate).1)
+      · rfl
+    obtain ⟨he, _, _, _, hroom⟩ := (pricing_gate v e c).mp hg
+    have h2 : v.flow e c Settled.minted * e ≤ (v.shareMax - v.total) * e :=
+      Nat.le_trans hb hroom
+    have h3 := Nat.le_of_mul_le_mul_right h2 he
+    omega
+
+theorem Valid.sealEpoch {v : Vault} (hv : Valid v) (e c : Nat) :
+    Valid (v.apply (.sealEpoch e c)).1 := by
   simp only [Vault.apply]
   split
   · exact hv
-  · have h1 := seal_sum_shares v e
-    have h2 := seal_sum_cash v e
-    have h3 := seal_sum_claim v e
-    have h4 := seal_burned_le v e
-    have h5 := seal_sum_pdep v e
-    have h6 := seal_sum_pwd v e
+  · have h1 := seal_sum_shares v e c
+    have h2 := seal_sum_cash v e c
+    have h3 := seal_sum_claim v e c
+    have h4 := seal_burned_le v e c
+    have h5 := seal_sum_pdep v e c
+    have h6 := seal_sum_pwd v e c
     have hs := hv.shares
     have hp := hv.pend
     have hi := hv.cashIn
     have ho := hv.cashOut
     have hsum := sumBy_add v Holder.shares Holder.pwd
-    have hsum' := sumBy_add (v.sealed e) Holder.shares Holder.pwd
-    refine ⟨hv.nodup, fun i hi' => ?_, ?_, ?_, ?_, ?_⟩
-    · show (settle (v.pricing e) (v.hold i)).holder = Holder.zero
+    have hsum' := sumBy_add (v.sealed e c) Holder.shares Holder.pwd
+    refine ⟨hv.nodup, fun i hi' => ?_, ?_, ?_, ?_, ?_, seal_supply_le_max hv.pend hv.supply e c⟩
+    · show (settle (v.pricing e c) (v.hold i)).holder = Holder.zero
       rw [hv.zero_off i hi']
       exact settle_zero _
     · simp only [Vault.sumBy, Vault.sealed] at *
