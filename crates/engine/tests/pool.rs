@@ -23,6 +23,10 @@ impl Storage {
         storage
     }
 
+    fn of_size(slots: u32) -> Self {
+        Self::with_capacity(slots as usize, slots, (slots, slots), 0)
+    }
+
     fn bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.0)
     }
@@ -165,7 +169,7 @@ fn a_handle_packs_the_index_low_and_the_generation_high() {
 
 #[test]
 fn a_claim_goes_live_with_an_owner_and_a_zero_body() {
-    let mut storage = Storage::with_capacity(4, 4, (4, 4), 0);
+    let mut storage = Storage::of_size(4);
     let mut pool = storage.pool();
     let handle = pool.claim::<PositionKind>(9, false).unwrap();
     assert_eq!((handle.index, handle.generation), (0, 0));
@@ -180,7 +184,7 @@ fn a_claim_goes_live_with_an_owner_and_a_zero_body() {
 
 #[test]
 fn a_released_handle_is_stale_and_changes_nothing() {
-    let mut storage = Storage::with_capacity(4, 4, (4, 4), 0);
+    let mut storage = Storage::of_size(4);
     let handle = position(&mut storage.pool(), 1);
     storage.pool().release(handle).unwrap();
     let before = storage.bytes().to_vec();
@@ -190,7 +194,7 @@ fn a_released_handle_is_stale_and_changes_nothing() {
 
 #[test]
 fn a_handle_of_the_other_kind_does_not_release_or_resolve() {
-    let mut storage = Storage::with_capacity(4, 4, (4, 4), 0);
+    let mut storage = Storage::of_size(4);
     let handle = position(&mut storage.pool(), 1);
     let as_exit = ExitHandle::new(handle.index, handle.generation);
     let before = storage.bytes().to_vec();
@@ -203,7 +207,7 @@ fn a_handle_of_the_other_kind_does_not_release_or_resolve() {
 
 #[test]
 fn a_wrong_generation_or_an_index_past_bump_does_not_resolve() {
-    let mut storage = Storage::with_capacity(4, 4, (4, 4), 0);
+    let mut storage = Storage::of_size(4);
     let mut pool = storage.pool();
     let handle = position(&mut pool, 1);
     assert!(pool
@@ -298,10 +302,10 @@ fn grow_never_shrinks_and_never_passes_the_slice() {
 
 #[test]
 fn release_raises_the_generation_and_only_the_new_handle_resolves() {
-    let mut storage = Storage::with_capacity(2, 2, (2, 2), 0);
+    let mut storage = Storage::of_size(2);
     let mut pool = storage.pool();
     let old = position(&mut pool, 1);
-    pool.resolve_mut(old).unwrap()[0] = 0xEE;
+    pool.resolve_mut(old).unwrap().fill(0xEE);
     pool.release(old).unwrap();
     assert!(pool.resolve(old).is_none());
     let new = position(&mut pool, 2);
@@ -314,7 +318,7 @@ fn release_raises_the_generation_and_only_the_new_handle_resolves() {
 
 #[test]
 fn the_free_list_hands_back_the_slot_released_last() {
-    let mut storage = Storage::with_capacity(4, 4, (4, 4), 0);
+    let mut storage = Storage::of_size(4);
     let mut pool = storage.pool();
     let a = position(&mut pool, 1);
     let b = position(&mut pool, 1);
@@ -331,7 +335,7 @@ fn the_free_list_hands_back_the_slot_released_last() {
 
 #[test]
 fn a_slot_at_the_top_generation_is_retired_instead_of_listed() {
-    let mut storage = Storage::with_capacity(3, 3, (3, 3), 0);
+    let mut storage = Storage::of_size(3);
     let mut pool = storage.pool();
     let doomed = position(&mut pool, 1);
     let kept = position(&mut pool, 1);
@@ -351,17 +355,6 @@ fn a_slot_at_the_top_generation_is_retired_instead_of_listed() {
     assert_eq!(pool.claim::<PositionKind>(1, false).unwrap().index, 2);
     assert_eq!(pool.claim::<PositionKind>(1, false), Err(E::PoolFull));
     storage.check().unwrap();
-}
-
-#[test]
-fn a_body_written_through_resolve_mut_is_gone_after_release_and_reclaim() {
-    let mut storage = Storage::with_capacity(1, 1, (1, 1), 0);
-    let mut pool = storage.pool();
-    let handle = position(&mut pool, 1);
-    pool.resolve_mut(handle).unwrap().fill(0xAB);
-    pool.release(handle).unwrap();
-    let again = position(&mut pool, 1);
-    assert_eq!(pool.resolve(again), Some(&[0u8; POOL_BODY_SIZE]));
 }
 
 #[test]
@@ -849,17 +842,18 @@ fn claim_and_release_never_hand_out_a_live_slot_on_corrupt_bytes() {
 
 #[test]
 fn a_claim_on_a_corrupt_free_list_is_refused_and_writes_nothing() {
-    let refused: [Corruption; 4] = [
-        ("head names a live slot", |s| s.header_mut().free_head = 2),
-        ("head names a never-used slot", |s| {
-            s.header_mut().free_head = 6
-        }),
-        ("free_len zero with a list", |s| s.header_mut().free_len = 0),
-        ("head past the table", |s| {
-            s.header_mut().free_head = u32::MAX
-        }),
+    let refused = [
+        "free_head names a live slot",
+        "free_head names a never-used slot",
+        "free_len zero with a list",
+        "free_head past the table",
     ];
-    for (name, corrupt) in refused {
+    let chosen: Vec<Corruption> = corruptions()
+        .into_iter()
+        .filter(|(name, _)| refused.contains(name))
+        .collect();
+    assert_eq!(chosen.len(), refused.len());
+    for (name, corrupt) in chosen {
         let mut storage = lived_in();
         corrupt(&mut storage);
         let before = storage.bytes().to_vec();

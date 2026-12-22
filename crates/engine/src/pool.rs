@@ -336,14 +336,8 @@ impl<'a> Pool<'a> {
 
     /// The record body of the live slot the handle names, and nothing otherwise.
     pub fn resolve<K: PoolKind>(&self, handle: Handle<K>) -> Option<&[u8; POOL_BODY_SIZE]> {
-        if handle.index >= self.header.bump {
-            return None;
-        }
-        let slot = self.slots.get(index(handle.index).ok()?)?;
-        let names_it = slot.header.tag == SLOT_LIVE
-            && slot.header.kind == K::CODE
-            && slot.header.generation == handle.generation;
-        names_it.then_some(&slot.body)
+        let slot = self.slots.get(live_index(self.header.bump, handle)?)?;
+        names_slot(slot, handle).then_some(&slot.body)
     }
 
     pub fn resolve_mut<K: PoolKind>(
@@ -379,12 +373,19 @@ fn live_slot_mut<K: PoolKind>(
     bump: u32,
     handle: Handle<K>,
 ) -> Option<&mut PoolSlot> {
+    let slot = slots.get_mut(live_index(bump, handle)?)?;
+    names_slot(slot, handle).then_some(slot)
+}
+
+fn live_index<K: PoolKind>(bump: u32, handle: Handle<K>) -> Option<usize> {
     if handle.index >= bump {
         return None;
     }
-    let slot = slots.get_mut(index(handle.index).ok()?)?;
-    let names_it = slot.header.tag == SLOT_LIVE
+    index(handle.index).ok()
+}
+
+fn names_slot<K: PoolKind>(slot: &PoolSlot, handle: Handle<K>) -> bool {
+    slot.header.tag == SLOT_LIVE
         && slot.header.kind == K::CODE
-        && slot.header.generation == handle.generation;
-    names_it.then_some(slot)
+        && slot.header.generation == handle.generation
 }

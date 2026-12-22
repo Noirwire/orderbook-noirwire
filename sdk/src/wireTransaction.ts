@@ -45,20 +45,6 @@ export function compactU16(value: number): Buffer {
   return Buffer.from(bytes);
 }
 
-/** The outer bytes of a transaction: signature count, signatures, message. */
-export function assembleTransaction(
-  message: Uint8Array,
-  signatures: Uint8Array[],
-): Buffer {
-  return Buffer.concat([compactU16(signatures.length), ...signatures, message]);
-}
-
-type CompiledMessage = {
-  bytes: Buffer;
-  accountKeys: PublicKey[];
-  requiredSignatures: number;
-};
-
 type MessageParts = {
   header: MessageHeader;
   accountKeys: PublicKey[];
@@ -150,24 +136,6 @@ function v0Parts(
   };
 }
 
-function compiledMessage(
-  format: MessageFormat,
-  instructions: TransactionInstruction[],
-  feePayer: PublicKey,
-  latest: Blockhash,
-): CompiledMessage {
-  const parts = (format === "legacy" ? legacyParts : v0Parts)(
-    instructions,
-    feePayer,
-    latest,
-  );
-  return {
-    bytes: messageBytes(parts, format),
-    accountKeys: parts.accountKeys,
-    requiredSignatures: parts.header.numRequiredSignatures,
-  };
-}
-
 /**
  * A signed transaction as bytes, without the base chain's one-packet check
  * unless `reach` is `baseChain`: web3.js compiles the message, and it is
@@ -181,28 +149,35 @@ export function wireTransaction(
   signers: Keypair[],
   latest: Blockhash,
   reach: Reach,
-  format: MessageFormat = "legacy",
+  format: MessageFormat,
 ): Buffer {
-  const { bytes, accountKeys, requiredSignatures } = compiledMessage(
-    format,
+  const parts = (format === "legacy" ? legacyParts : v0Parts)(
     instructions,
     feePayer.publicKey,
     latest,
   );
+  const { accountKeys } = parts;
   if (accountKeys.length > MAX_MESSAGE_ACCOUNT_KEYS) {
     throw new Error(
       `Transaction names too many accounts: ${accountKeys.length} > ${MAX_MESSAGE_ACCOUNT_KEYS}`,
     );
   }
+  const bytes = messageBytes(parts, format);
   const keypairs = [feePayer, ...signers];
-  const signatures = accountKeys.slice(0, requiredSignatures).map((key) => {
-    const keypair = keypairs.find((candidate) =>
-      candidate.publicKey.equals(key),
-    );
-    if (!keypair) throw new Error(`no signer for ${key.toBase58()}`);
-    return ed25519.sign(bytes, keypair.secretKey.subarray(0, 32));
-  });
-  const raw = assembleTransaction(bytes, signatures);
+  const signatures = accountKeys
+    .slice(0, parts.header.numRequiredSignatures)
+    .map((key) => {
+      const keypair = keypairs.find((candidate) =>
+        candidate.publicKey.equals(key),
+      );
+      if (!keypair) throw new Error(`no signer for ${key.toBase58()}`);
+      return ed25519.sign(bytes, keypair.secretKey.subarray(0, 32));
+    });
+  const raw = Buffer.concat([
+    compactU16(signatures.length),
+    ...signatures,
+    bytes,
+  ]);
   if (raw.length > LIMITS[reach]) {
     throw new Error(`Transaction too large: ${raw.length} > ${LIMITS[reach]}`);
   }
