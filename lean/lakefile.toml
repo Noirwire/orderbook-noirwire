@@ -1,5 +1,5 @@
 name = "NoirWire"
-defaultTargets = ["NoirWire", "noirwire-model", "noirwire-margin", "noirwire-slab"]
+defaultTargets = ["NoirWire", "noirwire-model", "noirwire-margin", "noirwire-slab", "noirwire-funding-rate", "noirwire-vault"]
 
 [[lean_lib]]
 name = "NoirWire"
@@ -15,3 +15,11 @@ root = "MarginMain"
 [[lean_exe]]
 name = "noirwire-slab"
 root = "SlabMain"
+
+[[lean_exe]]
+name = "noirwire-funding-rate"
+root = "FundingRateMain"
+
+[[lean_exe]]
+name = "noirwire-vault"
+root = "VaultMain"

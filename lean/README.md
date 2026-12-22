@@ -10,7 +10,7 @@ core only, no Mathlib, no other packages.
 ## Check it
 
 `make lean` from the repository root (Lean v4.36.0, pinned in `lean-toolchain`). It runs
-five steps:
+these steps:
 
 1. `lake build` builds the model and checks every proof.
 2. `lake env lean Hygiene.lean` fails if any declaration uses an axiom beyond Lean's
@@ -24,6 +24,10 @@ five steps:
 5. `crates/engine/tests/lean_slab.rs` sends the slot pool and the model the same random
    sequences of claims, releases, resolves, grows and setting changes, and fails on the
    first difference in an answer, an error name, a handle, or the pool's counters.
+6. `crates/engine/tests/lean_funding_rate.rs` sends the funding rate functions and the
+   model the same random settings, skews and steps, extremes included, and fails on the
+   first difference in a rate, a refusal, the whole atoms or carry of a step, or the
+   hourly rate.
 
 ## Read this first
 
@@ -316,6 +320,115 @@ only a grow below the current capacity.
 | `reserve_blocks`, `privileged_succeeds`          | with available slots at or below the reserve every unprivileged claim is refused; a privileged claim succeeds while a slot is available and the kind is under its limit |
 | `refused_unchanged`                              | a refused operation returns the pool it was given                                                                                        |
 
+### Funding rate rule (`FundingRate.lean`)
+
+The rate per eight hours is `clamp(m * (I + S_max * clamp(skew / scale, -1, 1)), -cap, cap)`
+in micro-basis-points (1,000,000 is one basis point of the mark), charged in hourly steps
+of one eighth. `skew` is the signed net position of users in quote atoms (house seats
+excluded), positive when they are net long; a positive rate means longs pay shorts. While
+a session is closed only `m * I` applies. The model evaluates the rate as one fraction
+and divides once, toward zero, so the rate is never larger in magnitude than the exact
+value, then clamps. `noirwire-funding-rate` runs the model one query per line (protocol
+at the top of `FundingRateMain.lean`); `lean_funding_rate.rs` sends it and the Rust
+functions the same random settings and skews, with every width at its extreme, and fails
+on the first difference. The Rust rate saturates at the cap where the numerator would pass
+`i128`, which the model, with unbounded integers, gives as the cap too; the Rust step is
+refused when the whole atoms do not fit `i64`, which the test allows only when the model's
+do not.
+
+The hourly step moves the funding index, as the engine's funding already does, by whole
+atoms per lot with a carry in 1/65,536 atom: `mark * rate / (10^6 * 10^4 * 8)` in carry
+units, rounded toward zero, added to the carry; the whole atoms of the total go to the
+index and the rest stays as the carry. Rounding toward zero never makes a payer pay more
+than the exact rate. Funding is paid between seats through one shared index, so what the
+venue collects and pays out is the same amount by construction; the cut-off remainder is
+not paid to anyone, it stays in the carry and is charged later.
+
+| Theorem                                                                | Promise                                                                                                                                              |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rateValue_bounded`, `rate_bounded`                                    | the rate is always within the cap, for any skew, any settings, open or closed                                                                        |
+| `rate_zero_scale`                                                      | a zero scale is refused                                                                                                                              |
+| `rateValue_mono`, `numer_mono`, `saturate_mono`                        | the rate never falls as the users' net long position rises                                                                                           |
+| `rateValue_zero_skew`                                                  | with a balanced book the rate is the multiplier times the base rate, rounded toward zero, clamped to the cap                                         |
+| `saturate_inside`, `saturate_iff`, `saturate_high`, `saturate_low`     | the imbalance term equals the skew exactly when the skew is within the scale, and is the scale or minus the scale from there outwards                |
+| `rateValue_saturates_high`, `rateValue_saturates_low`                  | at or beyond the scale in either direction the rate no longer changes                                                                                |
+| `rateValue_closed`, `rateValue_closed_eq_open_zero`                    | while a session is closed the rate ignores the skew and equals the open rate at zero skew                                                            |
+| `hourly_times_eight_le`, `hourly_sign`, `hourly_sign_neg`, `hourly_bounded` | eight hourly steps never charge more than the rate per eight hours in magnitude, keep its sign, and stay within the cap                         |
+| `stepCarry_le`, `tdiv_mul_natAbs_le`, `stepCarry_sign`                 | the index step times its divisor never exceeds the exact figure in magnitude, and a positive rate never moves the index down, a negative one never up |
+| `indexStep_conserves`, `indexStep_carry_lt`                            | a step loses and creates nothing (whole atoms times 65,536 plus the new carry equal the exact step plus the old carry), and the carry stays below one atom |
+| `indexStep_le`                                                         | a step from an empty carry moves the index by at most the exact amount                                                                               |
+| `totalPayment_eq`, `totalPayment_zero`                                 | every seat settles against the same index movement, so when the bases in a market sum to zero (equal user longs and shorts and no house position, or users and house together) the payments sum to exactly zero |
+
+### Deposit vault shares (`Vault.lean`, `VaultProofs.lean`, `VaultPromises.lean`)
+
+Integer model of a pooled USDC vault. Holders make requests during an epoch (deposit cash,
+cancel a pending deposit, escrow shares to withdraw); `sealEpoch` then prices the whole
+epoch once, at the trusted equity `e` the venue reports and the supply `T` before any flow.
+A deposit mints `floor(d * T / e)` shares and a withdrawal pays `floor(w * e / T)` atoms,
+so every remainder stays in the vault. The cash requested in the same epoch is not part of
+`e`. A deposit that would mint no shares is refunded in full; a withdrawal that would pay
+no cash gets its shares back. At zero or impaired equity (below a floor), or when the
+epoch's deposits would pass the total cap, no deposit is priced and all are refunded, while
+withdrawals are still paid pro rata from the equity that is there. Exits are never refused
+by mode. A refused operation leaves the vault unchanged. The shares of a `locked` minimum,
+minted at bootstrap to a dead holder, are in the supply and can never be redeemed.
+`lake build` builds `noirwire-vault`, which runs the model one operation per line (protocol
+at the top of `VaultMain.lean`). No Rust test drives it yet: the executable exists so one
+can be written.
+
+Stronger statements that are false, and what is proven instead:
+
+- **"The order of the requests of an epoch never matters."** False when a cap binds: with a
+  total cap of 100, equity 10 and two deposits of 60, whichever arrives first is accepted
+  and the other refused, so the two orders end with different holders pending
+  (`deposit_order_counterexample`). Proven: the sealed price and each holder's result depend
+  on the holder's own record and the epoch's totals only (`seal_holder_local`, `seal_perm`),
+  and two accepted deposit requests from different holders commute (`deposit_commute`).
+- **"Rounding costs at most one atom per holder."** False for deposits when a share is worth
+  more than one atom: at 1,000 atoms per share a deposit of 1,999 atoms mints one share and
+  999 atoms of value stay in the vault (`dust_is_one_share`). Proven: a depositor loses
+  less than one share's value and a withdrawer less than one atom (`seal_holder_rounding`),
+  all of it ends in the vault (`seal_dust_identity`).
+- **"A deposit of at least the minimum always mints."** False without a bound on the
+  equity: it mints exactly when `e <= d * T`. Proven: it mints whenever
+  `e <= minDeposit * locked` (and the holder cap allows), and one atom more equity than that
+  with only the locked shares outstanding mints nothing (`seal_mints_within_bound`,
+  `mint_bound_tight`). A zero mint is never a loss: the deposit is refunded.
+- **"The vault's equity never exceeds the total cap."** False when the venue's own equity
+  mark `e` exceeds it. Proven: a seal that prices any deposit leaves equity within the cap,
+  and one that prices none leaves it at most `e` (`seal_cap_total`). The cap is applied to
+  the whole epoch, all or nothing, because capping deposit by deposit would make the result
+  depend on the order.
+
+| Theorem                                                          | Promise                                                                                                                                                                                              |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Reachable.valid`, `bootstrap_sets`                              | every reachable vault satisfies the invariant (distinct holders, sums as below); a bootstrap sets the supply and the locked minimum to the same positive number                                       |
+| `reachable_shares`, `reachable_locked_le`, `apply_locked`        | free shares plus escrowed shares plus the locked minimum equal the total shares; the locked minimum never exceeds the supply and no operation changes it once set                                    |
+| `reachable_cash_in`, `reachable_cash_out`, `reachable_pending`   | cash in equals cancelled plus refunded plus priced plus still pending; cash owed to holders plus cash collected equals cancelled plus refunded plus paid out; pending is the sum of the holders'      |
+| `reachable_escrow`                                               | the cash the vault holds for holders (pending deposits and unpaid claims) is what came in, less what was priced into equity and collected, plus what was paid out of equity                         |
+| `seal_pay_le`, `seal_cash_split`, `seal_equity`, `seal_supply`   | payouts never exceed the equity the epoch was priced at; refunds plus priced cash equal the pending deposits; the new equity is `e` plus priced cash less payouts; the new supply is old plus minted less burned |
+| `settle_mint_le`, `settle_pay_le`                                | no holder gains from rounding: minted shares are worth at most the cash priced, and cash paid is at most the value of the shares burned, both at the sealed price                                    |
+| `settle_mint_dust`, `settle_pay_dust`, `seal_holder_rounding`    | a depositor loses less than one share's value and a withdrawer less than one atom                                                                                                                    |
+| `seal_dust_bound`, `seal_dust_identity`, `seal_price_not_lower`  | the total rounding is at most one share per depositor and one atom per withdrawer, it equals exactly what the vault gains, and the price per share never falls at a seal                              |
+| `seal_zero_mint_refunded`, `mint_positive_iff`                   | a deposit that mints nothing is refunded in full and prices no cash; a deposit mints a share exactly when `e <= d * T`                                                                               |
+| `seal_mints_within_bound`, `mint_bound_tight`, `deposit_loss_le_mindep` | with the locked minimum, a minimum deposit mints whenever `e <= minDeposit * locked` and not above it; inside the bound a deposit loses less than the minimum deposit in atoms to rounding        |
+| `seal_holder_local`, `seal_perm`                                 | the sealed result of a holder depends only on that holder's record and the epoch's price, and listing the holders in another order gives the same vault                                              |
+| `deposit_commute`, `deposit_order_counterexample`                | two accepted deposit requests from different holders give the same vault in either order; which requests are accepted can depend on the order when a cap binds                                      |
+| `pricing_price`, `pricing_gate`, `pricing_congr`, `apply_price_keep` | the price of an epoch is the supply and the reported equity only; requests, cancels and claims never move either; pending cash enters only through the all-or-nothing total cap gate          |
+| `withdraw_any_mode`                                              | a withdrawal request of shares the holder has is accepted in every mode, closed included                                                                                                             |
+| `deposit_refused_closed`, `deposit_refused_not_allowed`          | deposits are refused when the vault is closed and for non-members in allowlist mode                                                                                                                  |
+| `seal_cap_total`, `seal_cap_holder`                              | after a seal that priced a deposit, equity is within the total cap, and a holder who minted ends within the holder cap at the sealed price                                                          |
+| `seal_gate_shut`, `pricing_gate_shut`, `seal_zero_equity`        | at zero or impaired equity every deposit is refunded; at zero equity nothing is paid and withdrawers get their escrowed shares back whole                                                           |
+| `apply_refused`                                                  | a refused operation returns the vault it was given                                                                                                                                                   |
+
+Gaps against the draft records in `docs/NEXT-LAYOUT.md` (3.16, 3.17): the model needs
+a holder with a deposit and a withdrawal pending at once (the draft request record holds
+one kind), a claim that carries refunds and cancelled deposits as well as payouts, an
+impairment floor, and an exact price (the draft stores `price_e9`; minting through a rounded
+price would break `settle_mint_le`, so the program must cross-multiply by `e` and `T`). The
+draft refuses a zero-share mint (`VaultZeroShares`); the model refunds it so the epoch can
+still be sealed.
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine tests check it against the model on random
@@ -358,6 +471,11 @@ only a grow below the current capacity.
   cancelled by its owner's own trade.
 - `NoirWire/Slab.lean`, `NoirWire/SlabProofs.lean`: the slot pool and its proofs.
   `SlabMain.lean` runs it as a program.
+- `NoirWire/FundingRate.lean`: the funding rate rule and its hourly index step.
+  `FundingRateMain.lean` runs it as a program.
+- `NoirWire/Vault.lean`, `NoirWire/VaultProofs.lean`, `NoirWire/VaultPromises.lean`: the
+  deposit vault's share accounting, its invariant and per-holder rounding lemmas, and the
+  promises in the table above. `VaultMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
 - `Hygiene.lean`: the axiom audit and the check that every cited name exists.

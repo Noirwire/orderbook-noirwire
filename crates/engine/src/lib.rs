@@ -19,6 +19,7 @@
 mod book;
 mod error;
 mod funding;
+mod funding_rate;
 mod journal;
 mod liquidation;
 mod margin;
@@ -33,6 +34,10 @@ mod triggers;
 
 pub use error::{EngineError, EngineResult};
 pub use funding::update_funding;
+pub use funding_rate::{
+    funding_rate_micro_bp, hourly_index_step, hourly_rate_micro_bp, FundingRateParams,
+    FUNDING_MICRO, FUNDING_STEPS_PER_PERIOD,
+};
 pub use journal::{
     Journal, JournalEntry, LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
 };
