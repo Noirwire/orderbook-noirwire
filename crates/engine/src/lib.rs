@@ -24,6 +24,7 @@ mod liquidation;
 mod margin;
 mod math;
 mod orders;
+mod pool;
 mod price;
 mod seats;
 mod snapshot;
@@ -43,6 +44,11 @@ pub use margin::{equity, initial_margin, is_liquidatable, maintenance_margin, Ma
 pub use orders::{
     cancel_all, cancel_order, place_order, receipt, Fill, Fills, NewOrder, OrderType, PlaceOutcome,
     PlaceStatus, ROLE_MAKER, ROLE_TAKER,
+};
+pub use pool::{
+    ExitHandle, ExitKind, Handle, Pool, PoolHeader, PoolKind, PoolSlot, PositionHandle,
+    PositionKind, SlotHeader, POOL_BODY_SIZE, POOL_HEADER_SIZE, POOL_KIND_EXIT, POOL_KIND_POSITION,
+    POOL_SLOT_HEADER_SIZE, POOL_SLOT_SIZE, SLOT_FREE, SLOT_LIVE, SLOT_UNUSED,
 };
 pub use price::{
     check_quote, observed_mark, price_scale, publish_price, reset_price, sync_source, Observation,

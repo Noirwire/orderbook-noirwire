@@ -77,6 +77,19 @@ pub enum EngineError {
     /// RULES 12: the seat's epoch is at `u32::MAX` and cannot rise, so neither a
     /// generation rollover nor an owner key reset of the seat can proceed.
     SeatEpochExhausted = 94,
+
+    /// The pool holds as many live slots of this kind as its limit allows.
+    PoolKindLimit = 82,
+    /// The pool has no free slot and no never-used slot left.
+    PoolFull = 83,
+    /// What is left of the pool is held back for privileged claims.
+    PoolReserveOnly = 84,
+    /// The handle names a slot that is not live with that kind and generation.
+    PoolStaleHandle = 85,
+    /// The pool's bytes contradict each other, or are too short or misaligned.
+    PoolCorrupt = 86,
+    /// The capacity would shrink, or the byte slice cannot hold that many slots.
+    PoolCapacity = 87,
 }
 
 impl EngineError {

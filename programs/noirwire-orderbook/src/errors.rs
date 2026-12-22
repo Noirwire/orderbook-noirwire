@@ -132,6 +132,19 @@ pub enum OrderbookError {
     #[msg("The seat's epoch cannot rise any further")]
     SeatEpochExhausted = 94,
 
+    #[msg("The pool already holds as many live slots of this kind as its limit allows")]
+    PoolKindLimit = 82,
+    #[msg("The pool has no free slot left")]
+    PoolFull = 83,
+    #[msg("The rest of the pool is held back for privileged claims")]
+    PoolReserveOnly = 84,
+    #[msg("The handle names a slot that is not live with that kind and generation")]
+    PoolStaleHandle = 85,
+    #[msg("The pool's bytes contradict each other")]
+    PoolCorrupt = 86,
+    #[msg("The pool cannot shrink or grow past its account")]
+    PoolCapacity = 87,
+
     #[msg("Only the program's upgrade authority may set up the exchange")]
     NotUpgradeAuthority = 100,
     #[msg("Only the exchange's admin may do this")]
@@ -363,6 +376,12 @@ engine_errors!(
     TakerNotListed,
     SlotsFull,
     SeatEpochExhausted,
+    PoolKindLimit,
+    PoolFull,
+    PoolReserveOnly,
+    PoolStaleHandle,
+    PoolCorrupt,
+    PoolCapacity,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
