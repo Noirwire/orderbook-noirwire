@@ -494,6 +494,73 @@ fn the_reader_refuses_a_stored_row_that_breaks_the_layout() {
     read_risk_rows(&all_pages(&pages), created_of(&rows), 2, &mut table).unwrap();
 }
 
+#[test]
+fn a_row_mirrors_its_market_and_keeps_what_only_an_extension_holds() {
+    use bytemuck::Zeroable;
+    let mut params = MarketParams::zeroed();
+    params.kind = KIND_PERP;
+    params.max_price_age = 3_600;
+    params.im_bps = 1_000;
+    params.mm_bps = 500;
+    params.uncovered_shortfall = 9;
+    params.status = STATUS_REDUCE_ONLY;
+    params.oracle_health = ORACLE_SETTLING;
+    let price = Price {
+        price: 150_000,
+        publish_time: 77,
+        accepted_at: 78,
+    };
+    let mut book = BookHeader::zeroed();
+    book.funding_index = -12;
+    let before = RiskRow {
+        reopen_until: 5,
+        session_changed_at: 6,
+        close_guard_bps: 7,
+        session: 1,
+        asset_class: 2,
+        ..RiskRow::default()
+    };
+    let row = before.mirrored(&params, &price, &book).unwrap();
+    assert_eq!(
+        row,
+        RiskRow {
+            mark: 150_000,
+            publish_time: 77,
+            uncovered_shortfall: 9,
+            funding_index: -12,
+            max_price_age: 3_600,
+            im_bps: 1_000,
+            mm_bps: 500,
+            kind: 2,
+            status: STATUS_REDUCE_ONLY,
+            oracle_health: ORACLE_SETTLING,
+            incident_open: 1,
+            ..before
+        }
+    );
+    let risk = row.market_risk();
+    assert!(risk.is_perp);
+    assert_eq!(
+        (risk.mark, risk.publish_time, risk.max_price_age),
+        (150_000, 77, 3_600)
+    );
+    assert_eq!(risk.funding_index, -12);
+    assert_eq!(risk.uncovered_shortfall, 9);
+    assert_eq!(risk.oracle_health, ORACLE_SETTLING);
+
+    params.kind = 0;
+    assert_eq!(
+        before.mirrored(&params, &price, &book),
+        Err(E::RiskPageCorrupt)
+    );
+    params.kind = KIND_PERP;
+    params.max_price_age = i64::from(u32::MAX) + 1;
+    assert_eq!(
+        before.mirrored(&params, &price, &book),
+        Err(E::RiskPageCorrupt)
+    );
+}
+
 fn row_strategy() -> impl Strategy<Value = RiskRow> {
     (
         (any::<u64>(), any::<i64>(), any::<u64>(), any::<i64>()),

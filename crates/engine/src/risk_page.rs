@@ -13,6 +13,8 @@
 //! the page bytes. `read_risk_rows` is the single reader of section 4.4.
 
 use crate::error::{EngineError, EngineResult};
+use crate::margin::MarketRisk;
+use crate::state::{BookHeader, MarketParams, Price};
 
 /// Pages that together cover every market id.
 pub const RISK_PAGES: usize = 7;
@@ -223,6 +225,51 @@ fn row_window(row: u8) -> EngineResult<(usize, usize)> {
 }
 
 impl RiskRow {
+    /// This row with every field a market account holds set from that market's own
+    /// accounts: its settings, its price and its book's header. The fields only an
+    /// extension record holds (reopening, session, close guard, asset class) keep the
+    /// values the row had. Refused when a value does not fit a row or the market's kind
+    /// is neither spot nor perp.
+    pub fn mirrored(
+        self,
+        params: &MarketParams,
+        price: &Price,
+        book: &BookHeader,
+    ) -> EngineResult<RiskRow> {
+        let row = RiskRow {
+            mark: price.price,
+            publish_time: price.publish_time,
+            uncovered_shortfall: params.uncovered_shortfall,
+            funding_index: book.funding_index,
+            max_price_age: u32::try_from(params.max_price_age)
+                .map_err(|_| EngineError::RiskPageCorrupt)?,
+            im_bps: params.im_bps,
+            mm_bps: params.mm_bps,
+            kind: params.kind,
+            status: params.status,
+            oracle_health: params.oracle_health,
+            incident_open: u8::from(params.oracle_health != HEALTHY),
+            ..self
+        };
+        row.check()?;
+        Ok(row)
+    }
+
+    /// What margin reads of this row.
+    pub fn market_risk(&self) -> MarketRisk {
+        MarketRisk {
+            is_perp: self.kind == KIND_PERP_BYTE,
+            mark: self.mark,
+            publish_time: self.publish_time,
+            max_price_age: i64::from(self.max_price_age),
+            funding_index: self.funding_index,
+            uncovered_shortfall: self.uncovered_shortfall,
+            im_bps: self.im_bps,
+            mm_bps: self.mm_bps,
+            oracle_health: self.oracle_health,
+        }
+    }
+
     /// The values a row may hold: a known kind, a stored session of 0 to 2, and an
     /// incident flag that agrees with the health.
     fn check(&self) -> EngineResult<()> {
