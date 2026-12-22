@@ -103,6 +103,13 @@ pub enum EngineError {
     HeapCorrupt = 189,
     /// The capacity would shrink, or the byte slice does not fit the layout.
     HeapCapacity = 190,
+
+    /// A risk page's bytes are too short, or contradict the page's own layout.
+    RiskPageCorrupt = 191,
+    /// The risk pages presented do not prove the reader holds every market it needs.
+    RiskPageMismatch = 192,
+    /// The market has no row: its bit is not in the created mask.
+    RiskRowMissing = 193,
 }
 
 impl EngineError {

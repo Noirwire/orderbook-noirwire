@@ -1,0 +1,648 @@
+//! Risk pages: the byte layout of section 4.2, each rule and refusal of the codec and of
+//! the single reader, a plain array of 56 optional rows run against the pages on random
+//! histories, and pages built from arbitrary bytes.
+
+use noirwire_orderbook_engine::EngineError as E;
+use noirwire_orderbook_engine::*;
+use proptest::prelude::*;
+
+const HEALTHY: u8 = 0;
+
+fn sample(n: u8) -> RiskRow {
+    let n64 = u64::from(n);
+    RiskRow {
+        mark: 1_000 + n64,
+        publish_time: 1_700_000_000 + i64::from(n),
+        uncovered_shortfall: 7 * n64,
+        funding_index: -5 * i64::from(n),
+        reopen_until: 100 + i64::from(n),
+        session_changed_at: 50 + i64::from(n),
+        max_price_age: 60 + u32::from(n),
+        im_bps: 500 + u16::from(n),
+        mm_bps: 250 + u16::from(n),
+        close_guard_bps: 30 + u16::from(n),
+        kind: 1 + n % 2,
+        status: n % 3,
+        oracle_health: n % 3,
+        session: n % 3,
+        incident_open: u8::from(n % 3 != 0),
+        asset_class: n % 4,
+    }
+}
+
+fn empty_page(page: u8) -> Vec<u8> {
+    let mut bytes = vec![0xAB; RISK_PAGE_SIZE];
+    init_risk_page(&mut bytes, page).unwrap();
+    bytes
+}
+
+fn pages_for(rows: &[Option<RiskRow>; 56]) -> Vec<Vec<u8>> {
+    let mut pages: Vec<Vec<u8>> = (0..7).map(empty_page).collect();
+    for (id, row) in rows.iter().enumerate() {
+        if let Some(row) = row {
+            write_risk_row(&mut pages[id / 8], id as u8, row, 9).unwrap();
+        }
+    }
+    pages
+}
+
+fn created_of(rows: &[Option<RiskRow>; 56]) -> u64 {
+    rows.iter()
+        .enumerate()
+        .fold(0, |mask, (id, row)| mask | (u64::from(row.is_some()) << id))
+}
+
+fn all_pages(pages: &[Vec<u8>]) -> Vec<Option<&[u8]>> {
+    pages.iter().map(|page| Some(page.as_slice())).collect()
+}
+
+fn le64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+fn le32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn le16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+#[test]
+fn the_sizes_are_the_contracts() {
+    assert_eq!(RISK_PAGE_SIZE, 32 + 8 * 96);
+    assert_eq!(RISK_ROW_SIZE, 96);
+    assert_eq!(RISK_PAGES * RISK_ROWS_PER_PAGE, RISK_MARKETS);
+    assert_eq!(RISK_MARKETS, 56);
+}
+
+#[test]
+fn a_row_sits_at_the_contracts_offsets_and_widths() {
+    let mut page = empty_page(2);
+    let row = sample(5);
+    write_risk_row(&mut page, 8 * 2 + 3, &row, 777).unwrap();
+    let at = 32 + 96 * 3;
+    assert_eq!(le64(&page, at), row.mark);
+    assert_eq!(le64(&page, at + 8), row.publish_time as u64);
+    assert_eq!(le64(&page, at + 16), row.uncovered_shortfall);
+    assert_eq!(le64(&page, at + 24), row.funding_index as u64);
+    assert_eq!(le64(&page, at + 32), row.reopen_until as u64);
+    assert_eq!(le64(&page, at + 40), row.session_changed_at as u64);
+    assert_eq!(le32(&page, at + 48), row.max_price_age);
+    assert_eq!(le16(&page, at + 52), row.im_bps);
+    assert_eq!(le16(&page, at + 54), row.mm_bps);
+    assert_eq!(le16(&page, at + 56), row.close_guard_bps);
+    assert_eq!(page[at + 58], row.kind);
+    assert_eq!(page[at + 59], row.status);
+    assert_eq!(page[at + 60], row.oracle_health);
+    assert_eq!(page[at + 61], row.session);
+    assert_eq!(page[at + 62], row.incident_open);
+    assert_eq!(page[at + 63], row.asset_class);
+    assert!(page[at + 64..at + 96].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn every_u64_and_i64_of_a_page_sits_at_a_multiple_of_eight() {
+    let u64_offsets_in_row = [0usize, 8, 16, 24, 32, 40];
+    for r in 0..8usize {
+        for offset in u64_offsets_in_row {
+            assert_eq!((32 + 96 * r + offset) % 8, 0);
+        }
+    }
+    let mut page = empty_page(0);
+    write_risk_row(&mut page, 0, &sample(1), -42).unwrap();
+    assert_eq!(le64(&page, 24) as i64, -42);
+    assert_eq!(page[16], 0);
+    assert_eq!(page[17], 1);
+}
+
+#[test]
+fn the_page_header_is_page_present_pad_and_written_at() {
+    let mut page = vec![0x55; RISK_PAGE_SIZE];
+    init_risk_page(&mut page, 4).unwrap();
+    assert!(
+        page[..16].iter().all(|b| *b == 0x55),
+        "common header untouched"
+    );
+    assert!(page[18..24].iter().all(|b| *b == 0));
+    assert_eq!(
+        risk_page_header(&page).unwrap(),
+        RiskPageHeader {
+            page: 4,
+            present: 0,
+            written_at: 0
+        }
+    );
+    write_risk_row(&mut page, 8 * 4 + 7, &sample(2), 123).unwrap();
+    write_risk_row(&mut page, 8 * 4, &sample(3), -9).unwrap();
+    assert_eq!(
+        risk_page_header(&page).unwrap(),
+        RiskPageHeader {
+            page: 4,
+            present: 0b1000_0001,
+            written_at: -9
+        }
+    );
+}
+
+#[test]
+fn the_market_id_maps_to_a_page_and_a_row_and_back() {
+    assert_eq!(risk_location(0), Some((0, 0)));
+    assert_eq!(risk_location(7), Some((0, 7)));
+    assert_eq!(risk_location(8), Some((1, 0)));
+    assert_eq!(risk_location(55), Some((6, 7)));
+    assert_eq!(risk_location(56), None);
+    assert_eq!(risk_location(255), None);
+    for id in 0..56u8 {
+        let (page, row) = risk_location(id).unwrap();
+        assert_eq!(usize::from(page), usize::from(id) / 8);
+        assert_eq!(usize::from(row), usize::from(id) % 8);
+        assert_eq!(risk_market_id(page, row), Some(id));
+    }
+    assert_eq!(risk_market_id(7, 0), None);
+    assert_eq!(risk_market_id(0, 8), None);
+}
+
+#[test]
+fn a_row_reads_back_what_was_written() {
+    let mut page = empty_page(1);
+    let row = sample(4);
+    write_risk_row(&mut page, 12, &row, 5).unwrap();
+    assert_eq!(risk_row(&page, 12).unwrap(), row);
+}
+
+#[test]
+fn a_row_whose_present_bit_is_clear_is_missing() {
+    let mut page = empty_page(0);
+    write_risk_row(&mut page, 1, &sample(1), 1).unwrap();
+    assert_eq!(risk_row(&page, 0), Err(E::RiskRowMissing));
+    assert_eq!(risk_row(&page, 1).unwrap(), sample(1));
+}
+
+#[test]
+fn a_market_id_past_the_last_market_is_missing() {
+    let mut page = empty_page(6);
+    assert_eq!(risk_row(&page, 56), Err(E::RiskRowMissing));
+    assert_eq!(
+        write_risk_row(&mut page, 56, &sample(1), 1),
+        Err(E::RiskRowMissing)
+    );
+    assert!(risk_row_mut(&mut page, 200).is_err());
+}
+
+#[test]
+fn a_page_that_is_not_the_one_holding_the_market_is_a_mismatch() {
+    let mut page = empty_page(2);
+    assert_eq!(risk_row(&page, 3), Err(E::RiskPageMismatch));
+    assert_eq!(
+        write_risk_row(&mut page, 3, &sample(1), 1),
+        Err(E::RiskPageMismatch)
+    );
+}
+
+#[test]
+fn the_mutable_row_window_is_96_bytes_of_that_row_and_needs_no_present_bit() {
+    let mut page = empty_page(0);
+    {
+        let window = risk_row_mut(&mut page, 2).unwrap();
+        assert_eq!(window.len(), 96);
+        sample(6).encode(window).unwrap();
+    }
+    assert_eq!(page[17], 0);
+    assert_eq!(
+        RiskRow::decode(&page[32 + 192..32 + 288]).unwrap(),
+        sample(6)
+    );
+}
+
+#[test]
+fn bad_page_bytes_are_corrupt_not_a_panic() {
+    let good = empty_page(0);
+    assert_eq!(risk_page_header(&good[..799]), Err(E::RiskPageCorrupt));
+    let mut long = good.clone();
+    long.push(0);
+    assert_eq!(risk_page_header(&long), Err(E::RiskPageCorrupt));
+    assert_eq!(risk_page_header(&[]), Err(E::RiskPageCorrupt));
+    let mut bad_page = good.clone();
+    bad_page[16] = 7;
+    assert_eq!(risk_page_header(&bad_page), Err(E::RiskPageCorrupt));
+    let mut bad_pad = good.clone();
+    bad_pad[23] = 1;
+    assert_eq!(risk_page_header(&bad_pad), Err(E::RiskPageCorrupt));
+    assert_eq!(init_risk_page(&mut [0u8; 10], 0), Err(E::RiskPageCorrupt));
+    assert_eq!(
+        init_risk_page(&mut vec![0; RISK_PAGE_SIZE], 7),
+        Err(E::RiskPageCorrupt)
+    );
+}
+
+#[test]
+fn a_stored_row_that_breaks_the_layout_is_corrupt() {
+    let mut page = empty_page(0);
+    write_risk_row(&mut page, 0, &sample(2), 1).unwrap();
+    for (at, value) in [(58usize, 0u8), (58, 3), (61, 3), (62, 0), (64, 1), (80, 1)] {
+        let mut broken = page.clone();
+        broken[32 + at] = value;
+        assert_eq!(
+            risk_row(&broken, 0),
+            Err(E::RiskPageCorrupt),
+            "{at} {value}"
+        );
+    }
+    let mut dirty_tail = page.clone();
+    dirty_tail[32 + 95] = 1;
+    assert_eq!(risk_row(&dirty_tail, 0), Err(E::RiskPageCorrupt));
+}
+
+#[test]
+fn a_row_is_refused_whose_incident_flag_disagrees_with_its_health() {
+    let mut page = empty_page(0);
+    let before = page.clone();
+    for (health, incident) in [(HEALTHY, 1u8), (1, 0), (2, 0), (1, 2)] {
+        let row = RiskRow {
+            oracle_health: health,
+            incident_open: incident,
+            ..sample(3)
+        };
+        assert_eq!(
+            write_risk_row(&mut page, 0, &row, 4),
+            Err(E::RiskPageCorrupt)
+        );
+    }
+    assert_eq!(page, before);
+}
+
+#[test]
+fn a_row_is_refused_with_an_unknown_kind_or_session() {
+    let mut page = empty_page(0);
+    let before = page.clone();
+    for row in [
+        RiskRow {
+            kind: 0,
+            ..sample(1)
+        },
+        RiskRow {
+            kind: 3,
+            ..sample(1)
+        },
+        RiskRow {
+            session: 3,
+            ..sample(1)
+        },
+    ] {
+        assert_eq!(
+            write_risk_row(&mut page, 0, &row, 4),
+            Err(E::RiskPageCorrupt)
+        );
+    }
+    assert_eq!(page, before);
+}
+
+#[test]
+fn a_row_that_is_not_96_bytes_does_not_decode_or_encode() {
+    assert_eq!(RiskRow::decode(&[0; 95]), Err(E::RiskPageCorrupt));
+    assert_eq!(RiskRow::decode(&[0; 97]), Err(E::RiskPageCorrupt));
+    let mut short = [9u8; 95];
+    assert_eq!(sample(1).encode(&mut short), Err(E::RiskPageCorrupt));
+    assert_eq!(short, [9u8; 95]);
+}
+
+#[test]
+fn rewriting_a_row_replaces_it_and_clears_the_reserved_tail() {
+    let mut page = empty_page(0);
+    write_risk_row(&mut page, 5, &sample(1), 1).unwrap();
+    page[32 + 96 * 5 + 70] = 0xFF;
+    write_risk_row(&mut page, 5, &sample(2), 2).unwrap();
+    assert_eq!(risk_row(&page, 5).unwrap(), sample(2));
+}
+
+fn full_set() -> [Option<RiskRow>; 56] {
+    let mut rows = [None; 56];
+    for id in 0..56u8 {
+        rows[usize::from(id)] = Some(sample(id));
+    }
+    rows
+}
+
+#[test]
+fn the_reader_returns_exactly_the_needed_rows() {
+    let rows = full_set();
+    let pages = pages_for(&rows);
+    let mut table = RiskTable::EMPTY;
+    let needed = (1u64 << 3) | (1 << 20) | (1 << 55);
+    read_risk_rows(&all_pages(&pages), created_of(&rows), needed, &mut table).unwrap();
+    assert_eq!(table.present(), needed);
+    assert_eq!(*table.get(3).unwrap(), sample(3));
+    assert_eq!(*table.get(20).unwrap(), sample(20));
+    assert_eq!(*table.get(55).unwrap(), sample(55));
+    assert_eq!(table.get(4), Err(E::RiskRowMissing));
+    assert_eq!(table.get(56), Err(E::RiskRowMissing));
+}
+
+#[test]
+fn the_reader_needs_only_the_pages_of_the_needed_markets() {
+    let rows = full_set();
+    let pages = pages_for(&rows);
+    let mut table = RiskTable::EMPTY;
+    let mut partial = all_pages(&pages);
+    partial[1] = None;
+    partial[4] = None;
+    read_risk_rows(&partial, created_of(&rows), 1 | (1 << 17), &mut table).unwrap();
+    assert_eq!(table.present(), 1 | (1 << 17));
+    assert_eq!(
+        read_risk_rows(&partial, created_of(&rows), 1 << 9, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+    assert_eq!(table.present(), 0);
+    let short: Vec<Option<&[u8]>> = vec![Some(pages[0].as_slice())];
+    read_risk_rows(&short, created_of(&rows), 1, &mut table).unwrap();
+    assert_eq!(
+        read_risk_rows(&short, created_of(&rows), 1 << 8, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+}
+
+#[test]
+fn the_reader_refuses_a_page_presented_twice() {
+    let rows = full_set();
+    let pages = pages_for(&rows);
+    let mut table = RiskTable::EMPTY;
+    let mut twice = all_pages(&pages);
+    twice[3] = Some(pages[2].as_slice());
+    assert_eq!(
+        read_risk_rows(&twice, created_of(&rows), 1 << 17, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+    assert_eq!(
+        read_risk_rows(&twice, created_of(&rows), 1 << 25, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+}
+
+#[test]
+fn the_reader_refuses_a_page_whose_stored_index_disagrees_with_its_position() {
+    let rows = full_set();
+    let mut pages = pages_for(&rows);
+    pages.swap(0, 1);
+    let mut table = RiskTable::EMPTY;
+    assert_eq!(
+        read_risk_rows(&all_pages(&pages), created_of(&rows), 1, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+}
+
+#[test]
+fn the_reader_refuses_a_present_byte_that_differs_from_the_created_mask() {
+    let rows = full_set();
+    let pages = pages_for(&rows);
+    let mut table = RiskTable::EMPTY;
+    let mut fewer = rows;
+    fewer[10] = None;
+    assert_eq!(
+        read_risk_rows(&all_pages(&pages), created_of(&fewer), 1, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+    let mut sparse = fewer;
+    sparse[10] = None;
+    let sparse_pages = pages_for(&sparse);
+    assert_eq!(
+        read_risk_rows(&all_pages(&sparse_pages), created_of(&rows), 1, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+}
+
+#[test]
+fn the_reader_refuses_a_needed_market_that_is_not_created() {
+    let mut rows = full_set();
+    rows[30] = None;
+    let pages = pages_for(&rows);
+    let mut table = RiskTable::EMPTY;
+    assert_eq!(
+        read_risk_rows(&all_pages(&pages), created_of(&rows), 1 << 30, &mut table),
+        Err(E::RiskRowMissing)
+    );
+    assert_eq!(
+        read_risk_rows(&all_pages(&pages), created_of(&rows), 1 << 56, &mut table),
+        Err(E::RiskRowMissing)
+    );
+    read_risk_rows(&all_pages(&pages), created_of(&rows), 1 << 29, &mut table).unwrap();
+}
+
+#[test]
+fn the_reader_refuses_more_than_seven_pages_and_a_created_mask_past_56() {
+    let rows = full_set();
+    let pages = pages_for(&rows);
+    let mut eight = all_pages(&pages);
+    eight.push(Some(pages[0].as_slice()));
+    let mut table = RiskTable::EMPTY;
+    assert_eq!(
+        read_risk_rows(&eight, created_of(&rows), 0, &mut table),
+        Err(E::RiskPageMismatch)
+    );
+    assert_eq!(
+        read_risk_rows(
+            &all_pages(&pages),
+            created_of(&rows) | 1 << 56,
+            0,
+            &mut table
+        ),
+        Err(E::RiskPageMismatch)
+    );
+}
+
+#[test]
+fn the_reader_refuses_a_corrupt_page_even_when_nothing_is_needed_from_it() {
+    let rows = full_set();
+    let mut pages = pages_for(&rows);
+    pages[5][23] = 9;
+    let mut table = RiskTable::EMPTY;
+    assert_eq!(
+        read_risk_rows(&all_pages(&pages), created_of(&rows), 1, &mut table),
+        Err(E::RiskPageCorrupt)
+    );
+}
+
+#[test]
+fn an_empty_need_reads_no_rows_and_a_failed_read_leaves_none() {
+    let rows = full_set();
+    let pages = pages_for(&rows);
+    let mut table = RiskTable::EMPTY;
+    read_risk_rows(&all_pages(&pages), created_of(&rows), 0, &mut table).unwrap();
+    assert_eq!(table.present(), 0);
+    read_risk_rows(
+        &all_pages(&pages),
+        created_of(&rows),
+        u64::MAX >> 8,
+        &mut table,
+    )
+    .unwrap();
+    assert_eq!(table.present(), u64::MAX >> 8);
+    assert!(read_risk_rows(&[], 1, 1, &mut table).is_err());
+    assert_eq!(table.present(), 0);
+}
+
+#[test]
+fn the_reader_refuses_a_stored_row_that_breaks_the_layout() {
+    let rows = full_set();
+    let mut pages = pages_for(&rows);
+    pages[0][32 + 58] = 0;
+    let mut table = RiskTable::EMPTY;
+    assert_eq!(
+        read_risk_rows(&all_pages(&pages), created_of(&rows), 1, &mut table),
+        Err(E::RiskPageCorrupt)
+    );
+    read_risk_rows(&all_pages(&pages), created_of(&rows), 2, &mut table).unwrap();
+}
+
+fn row_strategy() -> impl Strategy<Value = RiskRow> {
+    (
+        (any::<u64>(), any::<i64>(), any::<u64>(), any::<i64>()),
+        (any::<i64>(), any::<i64>(), any::<u32>()),
+        (any::<u16>(), any::<u16>(), any::<u16>()),
+        (1u8..=2, any::<u8>(), any::<u8>(), 0u8..=2, any::<u8>()),
+    )
+        .prop_map(|(a, b, c, d)| RiskRow {
+            mark: a.0,
+            publish_time: a.1,
+            uncovered_shortfall: a.2,
+            funding_index: a.3,
+            reopen_until: b.0,
+            session_changed_at: b.1,
+            max_price_age: b.2,
+            im_bps: c.0,
+            mm_bps: c.1,
+            close_guard_bps: c.2,
+            kind: d.0,
+            status: d.1,
+            oracle_health: d.2,
+            session: d.3,
+            incident_open: u8::from(d.2 != HEALTHY),
+            asset_class: d.4,
+        })
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Write(u8, RiskRow, i64),
+    Read(u8),
+    Reader(u64, u8),
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        (0u8..56, row_strategy(), any::<i64>()).prop_map(|(m, r, t)| Op::Write(m, r, t)),
+        (0u8..60).prop_map(Op::Read),
+        (any::<u64>(), any::<u8>()).prop_map(|(needed, pages)| Op::Reader(needed, pages)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 5000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn pages_agree_with_a_plain_array_of_optional_rows(ops in prop::collection::vec(op_strategy(), 1..30)) {
+        let mut model: [Option<RiskRow>; 56] = [None; 56];
+        let mut written_at = [0i64; 7];
+        let mut pages: Vec<Vec<u8>> = (0..7).map(empty_page).collect();
+        let mut table = RiskTable::EMPTY;
+        for op in ops {
+            match op {
+                Op::Write(market, row, now) => {
+                    write_risk_row(&mut pages[usize::from(market) / 8], market, &row, now).unwrap();
+                    model[usize::from(market)] = Some(row);
+                    written_at[usize::from(market) / 8] = now;
+                }
+                Op::Read(market) => {
+                    let got = if market < 56 {
+                        risk_row(&pages[usize::from(market) / 8], market)
+                    } else {
+                        Err(E::RiskRowMissing)
+                    };
+                    match model.get(usize::from(market)).copied().flatten() {
+                        Some(row) => prop_assert_eq!(got, Ok(row)),
+                        None => prop_assert_eq!(got, Err(E::RiskRowMissing)),
+                    }
+                }
+                Op::Reader(needed, passed) => {
+                    let passed = passed & 0x7F;
+                    let slots: Vec<Option<&[u8]>> = (0..7)
+                        .map(|p| (passed >> p & 1 == 1).then_some(pages[p].as_slice()))
+                        .collect();
+                    let created = created_of(&model);
+                    let result = read_risk_rows(&slots, created, needed, &mut table);
+                    let high = needed >> 56 != 0 || needed & !created != 0;
+                    let missing_page = (0..56).any(|m| {
+                        needed >> m & 1 == 1 && passed >> (m / 8) & 1 == 0
+                    });
+                    if high {
+                        prop_assert_eq!(result, Err(E::RiskRowMissing));
+                        prop_assert_eq!(table.present(), 0);
+                    } else if missing_page {
+                        prop_assert_eq!(result, Err(E::RiskPageMismatch));
+                        prop_assert_eq!(table.present(), 0);
+                    } else {
+                        prop_assert_eq!(result, Ok(()));
+                        prop_assert_eq!(table.present(), needed);
+                        for m in 0..56u8 {
+                            if needed >> m & 1 == 1 {
+                                prop_assert_eq!(Some(*table.get(m).unwrap()), model[usize::from(m)]);
+                            } else {
+                                prop_assert_eq!(table.get(m), Err(E::RiskRowMissing));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (p, page) in pages.iter().enumerate() {
+            let header = risk_page_header(page).unwrap();
+            prop_assert_eq!(usize::from(header.page), p);
+            prop_assert_eq!(header.written_at, written_at[p]);
+            let expected = (0..8).fold(0u8, |m, r| m | (u8::from(model[p * 8 + r].is_some()) << r));
+            prop_assert_eq!(header.present, expected);
+        }
+    }
+
+    #[test]
+    fn arbitrary_page_bytes_never_panic(
+        bytes in prop::collection::vec(any::<u8>(), 0..900),
+        market in any::<u8>(),
+        needed in any::<u64>(),
+        created in any::<u64>(),
+    ) {
+        let _ = risk_page_header(&bytes);
+        let _ = risk_row(&bytes, market);
+        let _ = RiskRow::decode(&bytes);
+        let mut copy = bytes.clone();
+        let _ = risk_row_mut(&mut copy, market);
+        let _ = write_risk_row(&mut copy, market, &sample(market), 1);
+        let _ = init_risk_page(&mut copy, market);
+        let slots = [Some(bytes.as_slice()), None, Some(bytes.as_slice())];
+        let mut table = RiskTable::EMPTY;
+        let _ = read_risk_rows(&slots, created, needed, &mut table);
+    }
+
+    #[test]
+    fn full_size_random_pages_never_panic_and_a_good_read_is_self_consistent(
+        bytes in prop::collection::vec(any::<u8>(), 800..=800),
+        page in 0u8..7,
+        market in 0u8..60,
+    ) {
+        let mut forced = bytes.clone();
+        forced[16] = page;
+        forced[18..24].fill(0);
+        if let Ok(row) = risk_row(&forced, market) {
+            let mut other = empty_page(page);
+            write_risk_row(&mut other, market, &row, 0).unwrap();
+            prop_assert_eq!(risk_row(&other, market), Ok(row));
+        }
+        let mut copy = forced.clone();
+        if write_risk_row(&mut copy, market, &sample(market), 3).is_err() {
+            prop_assert_eq!(copy, forced);
+        }
+    }
+}

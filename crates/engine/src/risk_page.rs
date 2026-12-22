@@ -1,0 +1,452 @@
+//! Risk pages and the rows in them, over caller-provided byte slices.
+//!
+//! `docs/next-layout/05-markets-risk-funding-and-sessions.md` section 4. A page is the
+//! whole 800-byte account: 16 bytes of common header that this module never touches, a
+//! 16-byte page header, and 8 rows of 96 bytes. Page `p` row `r` is market id
+//! `8 * p + r`, so 7 pages cover the 56 market ids. A row is the small per-market
+//! record that margin, liquidation and withdrawal read instead of loading whole market
+//! accounts. Every integer is little-endian and every u64 and i64 sits at an offset
+//! that is a multiple of 8 from the start of the page.
+//!
+//! Every offset is bounds-checked: bytes that are too short, or that contradict the
+//! layout, return `RiskPageCorrupt` and never panic. A refused call changes nothing in
+//! the page bytes. `read_risk_rows` is the single reader of section 4.4.
+
+use crate::error::{EngineError, EngineResult};
+
+/// Pages that together cover every market id.
+pub const RISK_PAGES: usize = 7;
+pub const RISK_ROWS_PER_PAGE: usize = 8;
+/// Market ids a risk table covers.
+pub const RISK_MARKETS: usize = RISK_PAGES * RISK_ROWS_PER_PAGE;
+/// The length of a page account: 32 header bytes and 8 rows.
+pub const RISK_PAGE_SIZE: usize = 800;
+pub const RISK_ROW_SIZE: usize = 96;
+
+const PAGE_AT: usize = 16;
+const PRESENT_AT: usize = 17;
+const PAD_AT: usize = 18;
+const PAD_END: usize = 24;
+const WRITTEN_AT: usize = 24;
+const ROWS_AT: usize = 32;
+
+const MARK_AT: usize = 0;
+const PUBLISH_TIME_AT: usize = 8;
+const SHORTFALL_AT: usize = 16;
+const FUNDING_INDEX_AT: usize = 24;
+const REOPEN_UNTIL_AT: usize = 32;
+const SESSION_CHANGED_AT: usize = 40;
+const MAX_PRICE_AGE_AT: usize = 48;
+const IM_BPS_AT: usize = 52;
+const MM_BPS_AT: usize = 54;
+const CLOSE_GUARD_AT: usize = 56;
+const KIND_AT: usize = 58;
+const STATUS_AT: usize = 59;
+const HEALTH_AT: usize = 60;
+const SESSION_AT: usize = 61;
+const INCIDENT_AT: usize = 62;
+const ASSET_CLASS_AT: usize = 63;
+const RESERVED_AT: usize = 64;
+
+const KIND_SPOT_BYTE: u8 = 1;
+const KIND_PERP_BYTE: u8 = 2;
+const SESSION_MAX: u8 = 2;
+const HEALTHY: u8 = 0;
+
+const _: () = assert!(ROWS_AT + RISK_ROWS_PER_PAGE * RISK_ROW_SIZE == RISK_PAGE_SIZE);
+const _: () = assert!(RISK_ROW_SIZE % 8 == 0 && ROWS_AT % 8 == 0 && RISK_PAGES <= 7);
+const _: () = assert!(RISK_MARKETS <= u64::BITS as usize);
+
+/// The risk fields of one market, as a row holds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RiskRow {
+    /// `Price.price`, quote atoms per lot; 0 when no mark yet.
+    pub mark: u64,
+    pub publish_time: i64,
+    pub uncovered_shortfall: u64,
+    pub funding_index: i64,
+    pub reopen_until: i64,
+    pub session_changed_at: i64,
+    pub max_price_age: u32,
+    pub im_bps: u16,
+    pub mm_bps: u16,
+    pub close_guard_bps: u16,
+    /// 1 spot, 2 perp.
+    pub kind: u8,
+    pub status: u8,
+    pub oracle_health: u8,
+    /// The stored session: 0, 1 or 2.
+    pub session: u8,
+    /// 1 exactly when `oracle_health` is not healthy.
+    pub incident_open: u8,
+    pub asset_class: u8,
+}
+
+/// The page header, without the common rollup header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiskPageHeader {
+    /// 0..=6.
+    pub page: u8,
+    /// Bit `r` is set when row `r` holds a created market.
+    pub present: u8,
+    /// Rollup time of the last write to any row.
+    pub written_at: i64,
+}
+
+/// Up to 56 rows indexed by market id, filled by `read_risk_rows`. A row is readable
+/// only while its bit is set in `present`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiskTable {
+    present: u64,
+    rows: [RiskRow; RISK_MARKETS],
+}
+
+impl RiskTable {
+    pub const EMPTY: RiskTable = RiskTable {
+        present: 0,
+        rows: [RiskRow {
+            mark: 0,
+            publish_time: 0,
+            uncovered_shortfall: 0,
+            funding_index: 0,
+            reopen_until: 0,
+            session_changed_at: 0,
+            max_price_age: 0,
+            im_bps: 0,
+            mm_bps: 0,
+            close_guard_bps: 0,
+            kind: 0,
+            status: 0,
+            oracle_health: 0,
+            session: 0,
+            incident_open: 0,
+            asset_class: 0,
+        }; RISK_MARKETS],
+    };
+
+    /// The market ids that hold a row, as a mask.
+    pub const fn present(&self) -> u64 {
+        self.present
+    }
+
+    /// The row of `market_id`; `RiskRowMissing` when it was not read.
+    pub fn get(&self, market_id: u8) -> EngineResult<&RiskRow> {
+        let id = usize::from(market_id);
+        if id >= RISK_MARKETS
+            || self.present.checked_shr(u32::from(market_id)).unwrap_or(0) & 1 == 0
+        {
+            return Err(EngineError::RiskRowMissing);
+        }
+        self.rows.get(id).ok_or(EngineError::RiskRowMissing)
+    }
+}
+
+/// The page and the row within it that hold `market_id`; `None` past the last market.
+pub const fn risk_location(market_id: u8) -> Option<(u8, u8)> {
+    if (market_id as usize) < RISK_MARKETS {
+        Some((market_id / 8, market_id % 8))
+    } else {
+        None
+    }
+}
+
+/// The market id that row `row` of page `page` holds; `None` outside 7 pages of 8.
+pub const fn risk_market_id(page: u8, row: u8) -> Option<u8> {
+    if (page as usize) < RISK_PAGES && (row as usize) < RISK_ROWS_PER_PAGE {
+        Some((page << 3) | row)
+    } else {
+        None
+    }
+}
+
+fn corrupt<T>() -> EngineResult<T> {
+    Err(EngineError::RiskPageCorrupt)
+}
+
+fn read_u8(bytes: &[u8], at: usize) -> EngineResult<u8> {
+    bytes.get(at).copied().ok_or(EngineError::RiskPageCorrupt)
+}
+
+fn read_array<const N: usize>(bytes: &[u8], at: usize) -> EngineResult<[u8; N]> {
+    let end = at.checked_add(N).ok_or(EngineError::RiskPageCorrupt)?;
+    bytes
+        .get(at..end)
+        .ok_or(EngineError::RiskPageCorrupt)?
+        .try_into()
+        .map_err(|_| EngineError::RiskPageCorrupt)
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> EngineResult<u16> {
+    Ok(u16::from_le_bytes(read_array(bytes, at)?))
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> EngineResult<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, at)?))
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> EngineResult<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, at)?))
+}
+
+fn read_i64(bytes: &[u8], at: usize) -> EngineResult<i64> {
+    Ok(i64::from_le_bytes(read_array(bytes, at)?))
+}
+
+fn put(bytes: &mut [u8], at: usize, value: &[u8]) -> EngineResult<()> {
+    let end = at
+        .checked_add(value.len())
+        .ok_or(EngineError::RiskPageCorrupt)?;
+    bytes
+        .get_mut(at..end)
+        .ok_or(EngineError::RiskPageCorrupt)?
+        .copy_from_slice(value);
+    Ok(())
+}
+
+fn all_zero(bytes: &[u8], from: usize, to: usize) -> EngineResult<bool> {
+    Ok(bytes
+        .get(from..to)
+        .ok_or(EngineError::RiskPageCorrupt)?
+        .iter()
+        .all(|byte| *byte == 0))
+}
+
+fn row_window(row: u8) -> EngineResult<(usize, usize)> {
+    let start = usize::from(row)
+        .checked_mul(RISK_ROW_SIZE)
+        .and_then(|offset| offset.checked_add(ROWS_AT))
+        .ok_or(EngineError::RiskPageCorrupt)?;
+    let end = start
+        .checked_add(RISK_ROW_SIZE)
+        .ok_or(EngineError::RiskPageCorrupt)?;
+    Ok((start, end))
+}
+
+impl RiskRow {
+    /// The values a row may hold: a known kind, a stored session of 0 to 2, and an
+    /// incident flag that agrees with the health.
+    fn check(&self) -> EngineResult<()> {
+        let kind_known = self.kind == KIND_SPOT_BYTE || self.kind == KIND_PERP_BYTE;
+        let incident = u8::from(self.oracle_health != HEALTHY);
+        if kind_known && self.session <= SESSION_MAX && self.incident_open == incident {
+            Ok(())
+        } else {
+            corrupt()
+        }
+    }
+
+    /// Decodes the 96 bytes of one row. Bytes that break the layout, or that hold a
+    /// value a row never holds, are `RiskPageCorrupt`.
+    pub fn decode(bytes: &[u8]) -> EngineResult<RiskRow> {
+        if bytes.len() != RISK_ROW_SIZE || !all_zero(bytes, RESERVED_AT, RISK_ROW_SIZE)? {
+            return corrupt();
+        }
+        let row = RiskRow {
+            mark: read_u64(bytes, MARK_AT)?,
+            publish_time: read_i64(bytes, PUBLISH_TIME_AT)?,
+            uncovered_shortfall: read_u64(bytes, SHORTFALL_AT)?,
+            funding_index: read_i64(bytes, FUNDING_INDEX_AT)?,
+            reopen_until: read_i64(bytes, REOPEN_UNTIL_AT)?,
+            session_changed_at: read_i64(bytes, SESSION_CHANGED_AT)?,
+            max_price_age: read_u32(bytes, MAX_PRICE_AGE_AT)?,
+            im_bps: read_u16(bytes, IM_BPS_AT)?,
+            mm_bps: read_u16(bytes, MM_BPS_AT)?,
+            close_guard_bps: read_u16(bytes, CLOSE_GUARD_AT)?,
+            kind: read_u8(bytes, KIND_AT)?,
+            status: read_u8(bytes, STATUS_AT)?,
+            oracle_health: read_u8(bytes, HEALTH_AT)?,
+            session: read_u8(bytes, SESSION_AT)?,
+            incident_open: read_u8(bytes, INCIDENT_AT)?,
+            asset_class: read_u8(bytes, ASSET_CLASS_AT)?,
+        };
+        row.check()?;
+        Ok(row)
+    }
+
+    /// Writes the row into 96 bytes, zeroing the reserved tail. Refuses a row whose
+    /// values `decode` would refuse, and then changes nothing.
+    pub fn encode(&self, bytes: &mut [u8]) -> EngineResult<()> {
+        self.check()?;
+        if bytes.len() != RISK_ROW_SIZE {
+            return corrupt();
+        }
+        put(bytes, MARK_AT, &self.mark.to_le_bytes())?;
+        put(bytes, PUBLISH_TIME_AT, &self.publish_time.to_le_bytes())?;
+        put(bytes, SHORTFALL_AT, &self.uncovered_shortfall.to_le_bytes())?;
+        put(bytes, FUNDING_INDEX_AT, &self.funding_index.to_le_bytes())?;
+        put(bytes, REOPEN_UNTIL_AT, &self.reopen_until.to_le_bytes())?;
+        put(
+            bytes,
+            SESSION_CHANGED_AT,
+            &self.session_changed_at.to_le_bytes(),
+        )?;
+        put(bytes, MAX_PRICE_AGE_AT, &self.max_price_age.to_le_bytes())?;
+        put(bytes, IM_BPS_AT, &self.im_bps.to_le_bytes())?;
+        put(bytes, MM_BPS_AT, &self.mm_bps.to_le_bytes())?;
+        put(bytes, CLOSE_GUARD_AT, &self.close_guard_bps.to_le_bytes())?;
+        put(
+            bytes,
+            KIND_AT,
+            &[
+                self.kind,
+                self.status,
+                self.oracle_health,
+                self.session,
+                self.incident_open,
+                self.asset_class,
+            ],
+        )?;
+        bytes
+            .get_mut(RESERVED_AT..RISK_ROW_SIZE)
+            .ok_or(EngineError::RiskPageCorrupt)?
+            .fill(0);
+        Ok(())
+    }
+}
+
+/// Reads and checks the page header: the length, the zero pad, a page number below 7
+/// and a present byte whose bits are all rows of the page.
+pub fn page_header(page_bytes: &[u8]) -> EngineResult<RiskPageHeader> {
+    if page_bytes.len() != RISK_PAGE_SIZE || !all_zero(page_bytes, PAD_AT, PAD_END)? {
+        return corrupt();
+    }
+    let page = read_u8(page_bytes, PAGE_AT)?;
+    if usize::from(page) >= RISK_PAGES {
+        return corrupt();
+    }
+    Ok(RiskPageHeader {
+        page,
+        present: read_u8(page_bytes, PRESENT_AT)?,
+        written_at: read_i64(page_bytes, WRITTEN_AT)?,
+    })
+}
+
+/// Turns `page_bytes` into the empty page `page`: no row present, every row zero. The
+/// 16 common header bytes are left alone.
+pub fn init_page(page_bytes: &mut [u8], page: u8) -> EngineResult<()> {
+    if page_bytes.len() != RISK_PAGE_SIZE || usize::from(page) >= RISK_PAGES {
+        return corrupt();
+    }
+    page_bytes
+        .get_mut(PAGE_AT..RISK_PAGE_SIZE)
+        .ok_or(EngineError::RiskPageCorrupt)?
+        .fill(0);
+    put(page_bytes, PAGE_AT, &[page])
+}
+
+/// The page header of `page_bytes` checked to be the page that holds `market_id`, and
+/// the row of the market within it.
+fn locate(page_bytes: &[u8], market_id: u8) -> EngineResult<(RiskPageHeader, u8)> {
+    let (page, row) = risk_location(market_id).ok_or(EngineError::RiskRowMissing)?;
+    let header = page_header(page_bytes)?;
+    if header.page != page {
+        return Err(EngineError::RiskPageMismatch);
+    }
+    Ok((header, row))
+}
+
+/// The row of `market_id` in its page. `RiskRowMissing` when the market id is past the
+/// last market or its present bit is clear; `RiskPageMismatch` when the page is not the
+/// one that holds the market.
+pub fn row(page_bytes: &[u8], market_id: u8) -> EngineResult<RiskRow> {
+    let (header, row) = locate(page_bytes, market_id)?;
+    if header.present.checked_shr(u32::from(row)).unwrap_or(0) & 1 == 0 {
+        return Err(EngineError::RiskRowMissing);
+    }
+    let (start, end) = row_window(row)?;
+    RiskRow::decode(
+        page_bytes
+            .get(start..end)
+            .ok_or(EngineError::RiskPageCorrupt)?,
+    )
+}
+
+/// The 96 bytes of the row of `market_id`, for a writer that mirrors fields in place.
+/// The present bit is not required, since creating a market writes its row first. The
+/// caller keeps `present` and `written_at` right, which `write_row` does.
+pub fn row_mut(page_bytes: &mut [u8], market_id: u8) -> EngineResult<&mut [u8]> {
+    let (_, row) = locate(page_bytes, market_id)?;
+    let (start, end) = row_window(row)?;
+    page_bytes
+        .get_mut(start..end)
+        .ok_or(EngineError::RiskPageCorrupt)
+}
+
+/// Mirrors a market's risk fields into its row: encodes `values`, sets the present
+/// bit and stamps `written_at`. Refused values and refused pages change nothing.
+pub fn write_row(
+    page_bytes: &mut [u8],
+    market_id: u8,
+    values: &RiskRow,
+    now: i64,
+) -> EngineResult<()> {
+    let (header, row) = locate(page_bytes, market_id)?;
+    values.check()?;
+    let bit = 1u8.checked_shl(u32::from(row)).unwrap_or(0);
+    let present = header.present | bit;
+    let (start, end) = row_window(row)?;
+    values.encode(
+        page_bytes
+            .get_mut(start..end)
+            .ok_or(EngineError::RiskPageCorrupt)?,
+    )?;
+    put(page_bytes, PRESENT_AT, &[present])?;
+    put(page_bytes, WRITTEN_AT, &now.to_le_bytes())
+}
+
+/// The single reader of section 4.4: the rows of exactly the markets in `needed`.
+///
+/// `pages[p]` is page `p` or `None` when the transaction did not pass it; more than 7
+/// entries is `RiskPageMismatch`. Every page that is passed must name its own position
+/// (a page in the wrong place, or one passed twice, disagrees with its position) and
+/// its present byte must equal that page's slice of `created_mask`. A needed market
+/// whose page is not passed is `RiskPageMismatch`; a needed market that is not created
+/// has no row and is `RiskRowMissing`. `out` holds the rows afterward; on a refusal it
+/// holds none.
+pub fn read_risk_rows(
+    pages: &[Option<&[u8]>],
+    created_mask: u64,
+    needed: u64,
+    out: &mut RiskTable,
+) -> EngineResult<()> {
+    out.present = 0;
+    if pages.len() > RISK_PAGES || created_mask >> RISK_MARKETS != 0 {
+        return Err(EngineError::RiskPageMismatch);
+    }
+    if needed >> RISK_MARKETS != 0 || needed & !created_mask != 0 {
+        return Err(EngineError::RiskRowMissing);
+    }
+    for page in 0..RISK_PAGES {
+        let shift = u32::try_from(page.saturating_mul(RISK_ROWS_PER_PAGE))
+            .map_err(|_| EngineError::RiskPageMismatch)?;
+        let created = u8::try_from(created_mask.checked_shr(shift).unwrap_or(0) & 0xFF)
+            .map_err(|_| EngineError::RiskPageMismatch)?;
+        let wanted = u8::try_from(needed.checked_shr(shift).unwrap_or(0) & 0xFF)
+            .map_err(|_| EngineError::RiskPageMismatch)?;
+        let slot = pages.get(page).copied().flatten();
+        let Some(bytes) = slot else {
+            if wanted != 0 {
+                return Err(EngineError::RiskPageMismatch);
+            }
+            continue;
+        };
+        let header = page_header(bytes)?;
+        if usize::from(header.page) != page || header.present != created {
+            return Err(EngineError::RiskPageMismatch);
+        }
+        for row_index in 0..RISK_ROWS_PER_PAGE {
+            let bit = 1u8 << row_index;
+            if wanted & bit == 0 {
+                continue;
+            }
+            let market =
+                u8::try_from((page << 3) | row_index).map_err(|_| EngineError::RiskPageMismatch)?;
+            let decoded = row(bytes, market)?;
+            if let Some(slot) = out.rows.get_mut(usize::from(market)) {
+                *slot = decoded;
+                out.present |= 1u64 << market;
+            }
+        }
+    }
+    Ok(())
+}

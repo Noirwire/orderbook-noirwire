@@ -20,6 +20,7 @@ mod book;
 mod error;
 mod funding;
 mod funding_rate;
+mod inbox;
 mod journal;
 mod liquidation;
 mod margin;
@@ -27,6 +28,7 @@ mod math;
 mod orders;
 mod pool;
 mod price;
+mod risk_page;
 mod seats;
 mod session;
 mod shared_fill;
@@ -41,6 +43,11 @@ pub use funding::update_funding;
 pub use funding_rate::{
     funding_rate_micro_bp, hourly_index_step, hourly_rate_micro_bp, FundingRateParams,
     FUNDING_MICRO, FUNDING_STEPS_PER_PERIOD,
+};
+pub use inbox::{
+    CreditBatch, CreditContext, CreditStep, Cursor, Decision, Inbox, InboxRecord, InboxRefusal,
+    InboxView, ParkReason, SeatLookup, CURSOR_LEN, FINAL_SECONDS, INBOX_CAPACITY, INBOX_LEN,
+    INBOX_RECORD_LEN, MAX_CREDITS_PER_CALL,
 };
 pub use journal::{
     Journal, JournalEntry, LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
@@ -62,6 +69,12 @@ pub use pool::{
 pub use price::{
     check_quote, observed_mark, price_scale, publish_price, reset_price, sync_source, Observation,
     QuoteRules, QuoteVerdict, MAX_PRICE_SCALE,
+};
+pub use risk_page::{
+    init_page as init_risk_page, page_header as risk_page_header, read_risk_rows, risk_location,
+    risk_market_id, row as risk_row, row_mut as risk_row_mut, write_row as write_risk_row,
+    RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES, RISK_PAGE_SIZE,
+    RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
 pub use seats::{
     close_seat, collect_fees, cover_shortfall, cover_shortfall_range, deposit,

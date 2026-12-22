@@ -308,6 +308,12 @@ pub enum OrderbookError {
     HeapCorrupt = 189,
     #[msg("The trigger heap's capacity or byte length does not fit its layout")]
     HeapCapacity = 190,
+    #[msg("A risk page's bytes are too short or contradict its layout")]
+    RiskPageCorrupt = 191,
+    #[msg("The risk pages presented do not prove every market the reader needs")]
+    RiskPageMismatch = 192,
+    #[msg("The market has no risk row")]
+    RiskRowMissing = 193,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -397,6 +403,9 @@ engine_errors!(
     HeapFull,
     HeapCorrupt,
     HeapCapacity,
+    RiskPageCorrupt,
+    RiskPageMismatch,
+    RiskRowMissing,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
