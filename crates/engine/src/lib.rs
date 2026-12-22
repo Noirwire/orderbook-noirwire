@@ -31,6 +31,7 @@ mod seats;
 mod snapshot;
 mod state;
 mod triggers;
+mod vault;
 
 pub use error::{EngineError, EngineResult};
 pub use funding::update_funding;
@@ -73,3 +74,7 @@ pub use snapshot::{
 };
 pub use state::*;
 pub use triggers::*;
+pub use vault::{
+    Vault, VaultHolder, VaultMode, VaultOutcome, VaultRefusal, VaultSeal, VAULT_HOLDERS,
+    VAULT_SHARE_MAX,
+};

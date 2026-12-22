@@ -28,6 +28,9 @@ these steps:
    model the same random settings, skews and steps, extremes included, and fails on the
    first difference in a rate, a refusal, the whole atoms or carry of a step, or the
    hourly rate.
+7. `crates/engine/tests/lean_vault.rs` sends the Rust vault share accounting and the
+   `noirwire-vault` executable the same random sequences of operations and fails on the
+   first difference in a reply or in the state line.
 
 ## Read this first
 
@@ -376,8 +379,9 @@ still priced. A `limits` operation changes the caps, the minimum deposit and the
 between epochs without touching any holder. Exits are never refused by mode. A refused operation leaves the vault unchanged. The shares of a `locked` minimum,
 minted at bootstrap to a dead holder, are in the supply and can never be redeemed.
 `lake build` builds `noirwire-vault`, which runs the model one operation per line (protocol
-at the top of `VaultMain.lean`). No Rust test drives it yet: the executable exists so one
-can be written.
+at the top of `VaultMain.lean`); `crates/engine/tests/lean_vault.rs` drives it and the Rust
+vault (`crates/engine/src/vault.rs`) with the same random operations and compares every
+reply and state line.
 
 Stronger statements that are false, and what is proven instead:
 

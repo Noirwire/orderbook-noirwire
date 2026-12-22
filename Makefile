@@ -455,6 +455,7 @@ LEAN_MODEL = $(abspath lean/.lake/build/bin/noirwire-model)
 LEAN_MARGIN = $(abspath lean/.lake/build/bin/noirwire-margin)
 LEAN_SLAB = $(abspath lean/.lake/build/bin/noirwire-slab)
 LEAN_FUNDING_RATE = $(abspath lean/.lake/build/bin/noirwire-funding-rate)
+LEAN_VAULT = $(abspath lean/.lake/build/bin/noirwire-vault)
 
 lean:
 	cd lean && lake build
@@ -463,6 +464,7 @@ lean:
 	NOIRWIRE_LEAN_MARGIN=$(LEAN_MARGIN) cargo test --locked -p noirwire-orderbook-engine --test lean_margin -- --ignored --nocapture
 	NOIRWIRE_LEAN_SLAB=$(LEAN_SLAB) cargo test --locked -p noirwire-orderbook-engine --test lean_slab -- --ignored --nocapture
 	NOIRWIRE_LEAN_FUNDING_RATE=$(LEAN_FUNDING_RATE) cargo test --locked -p noirwire-orderbook-engine --test lean_funding_rate -- --ignored --nocapture
+	NOIRWIRE_LEAN_VAULT=$(LEAN_VAULT) cargo test --locked -p noirwire-orderbook-engine --test lean_vault -- --ignored --nocapture
 
 # Bounded model checking of the slot pool: every sequence of a few operations
 # over a small pool, and a claim over arbitrary bytes. Needs cargo-kani and its

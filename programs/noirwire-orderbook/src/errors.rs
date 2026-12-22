@@ -298,6 +298,10 @@ pub enum OrderbookError {
     TooManyPerpMarkets = 180,
     #[msg("The market's price source has not been rebound since the earlier build")]
     MarketNotRebound = 181,
+    #[msg("The vault has no free holder entry for another id")]
+    VaultTableFull = 182,
+    #[msg("A vault setting is outside the range its arithmetic is exact for")]
+    VaultOutOfBounds = 183,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -382,6 +386,8 @@ engine_errors!(
     PoolStaleHandle,
     PoolCorrupt,
     PoolCapacity,
+    VaultTableFull,
+    VaultOutOfBounds,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.

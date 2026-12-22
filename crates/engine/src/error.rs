@@ -90,6 +90,11 @@ pub enum EngineError {
     PoolCorrupt = 86,
     /// The capacity would shrink, or the byte slice cannot hold that many slots.
     PoolCapacity = 87,
+
+    /// The vault's holder table has no free entry for another id.
+    VaultTableFull = 182,
+    /// A vault setting is outside the range its arithmetic is exact for.
+    VaultOutOfBounds = 183,
 }
 
 impl EngineError {
