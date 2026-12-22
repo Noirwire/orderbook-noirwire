@@ -515,6 +515,40 @@ pub mod noirwire_orderbook {
         instructions::publish_price_v4(ctx, market_id, price, publish_time)
     }
 
+    pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
+        instructions::sync_price_v4(ctx, market_id)
+    }
+
+    pub fn set_price_source_v4(
+        ctx: Context<SetPriceSourceV4>,
+        market_id: u8,
+        feed: u32,
+    ) -> Result<()> {
+        instructions::set_price_source_v4(ctx, market_id, feed)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn reset_price_v4(
+        ctx: Context<ResetPriceV4>,
+        market_id: u8,
+        price: u64,
+        publish_time: i64,
+    ) -> Result<()> {
+        instructions::reset_price_v4(ctx, market_id, price, publish_time)
+    }
+
+    pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<()> {
+        instructions::resume_market_v4(ctx, market_id)
+    }
+
+    pub fn restrict_market_v4(
+        ctx: Context<RestrictMarketV4>,
+        market_id: u8,
+        status: u8,
+    ) -> Result<()> {
+        instructions::restrict_market_v4(ctx, market_id, status)
+    }
+
     pub fn place_order_v4(
         ctx: Context<PlaceOrderV4>,
         expires_at: i64,

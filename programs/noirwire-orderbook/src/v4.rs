@@ -17,8 +17,8 @@ use noirwire_orderbook_engine::{
 
 use crate::ephemeral;
 use crate::errors::{engine, OrderbookError};
-use crate::loader::{ready_data, ready_data_mut, stated_market_id, Scope};
-use crate::state::{Exchange, RollupAccount, HEADER_LEN};
+use crate::loader::{load, ready_data, ready_data_mut, stated_market_id, Scope};
+use crate::state::{BookData, Exchange, MarketData, PriceData, RollupAccount, HEADER_LEN};
 
 pub const ROOT4_SEED: &[u8] = b"root4";
 pub const RISK_SEED: &[u8] = b"risk";
@@ -150,6 +150,27 @@ fn writable_page<'a, 'info>(
 pub fn put_row(page: &AccountInfo, market_id: u8, row: &RiskRow, now: i64) -> Result<()> {
     let mut data = writable_page(page, market_id)?;
     write_risk_row(&mut data, market_id, row, now).map_err(engine)
+}
+
+/// Sets `market_id`'s stored row from the market's own accounts, which no caller may hold
+/// borrowed, and leaves the page alone when that is the row it already holds. Every
+/// instruction that changes a field a row mirrors ends with this.
+pub fn mirror_market(
+    page: &AccountInfo,
+    market: &AccountInfo,
+    book: &AccountInfo,
+    price_feed: &AccountInfo,
+    market_id: u8,
+    now: i64,
+) -> Result<()> {
+    let scope = Scope::Market(market_id);
+    let market = load::<MarketData>(market, scope)?;
+    let book = load::<BookData>(book, scope)?;
+    let feed = load::<PriceData>(price_feed, scope)?;
+    refresh_row(page, market_id, now, |row| {
+        row.mirrored(&market.params, &feed.price, &book.book.header)
+            .map_err(engine)
+    })
 }
 
 /// Replaces `market_id`'s stored row with `mirror` of it, and leaves the page alone when

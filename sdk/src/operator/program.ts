@@ -21,6 +21,7 @@ export const PRICE_WRITERS = [
   "publish_price",
   "reset_price",
   "publish_price_v4",
+  "reset_price_v4",
   "dev_activate_v4",
 ];
 

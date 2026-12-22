@@ -144,6 +144,104 @@ export class InstructionsV4 {
     );
   }
 
+  /**
+   * `syncPrice` on the next layout: anyone may hand a market its bound price account,
+   * `oraclePrice`, which may store 8, 5 or 3 decimals. The market's risk row follows
+   * whatever the sync changed, in the same transaction.
+   */
+  syncPrice(marketId: number, oraclePrice: PublicKey) {
+    return this.instruction(
+      [
+        readonly(this.addresses.exchange),
+        writable(this.addresses.market(marketId)),
+        readonly(this.addresses.book(marketId)),
+        writable(this.addresses.priceFeed(marketId)),
+        readonly(oraclePrice),
+        writable(this.next.riskPageOf(marketId)),
+      ],
+      instructionData("sync_price_v4").u8(marketId).build(),
+    );
+  }
+
+  /** `setPriceSource` on the next layout: rebinds a paused market to feed number `feed` and sets its risk row. */
+  setPriceSource(admin: PublicKey, marketId: number, feed: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.addresses.market(marketId)),
+        writable(this.addresses.book(marketId)),
+        writable(this.addresses.priceFeed(marketId)),
+        writable(this.next.riskPageOf(marketId)),
+      ],
+      instructionData("set_price_source_v4").u8(marketId).u32(feed).build(),
+    );
+  }
+
+  /** A test network's build only: `resetPrice` on the next layout, which also sets the market's risk row. */
+  resetPrice(
+    admin: PublicKey,
+    marketId: number,
+    price: bigint,
+    publishTime: bigint,
+  ) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.addresses.market(marketId)),
+        readonly(this.addresses.book(marketId)),
+        writable(this.addresses.priceFeed(marketId)),
+        writable(this.next.riskPageOf(marketId)),
+      ],
+      instructionData("reset_price_v4")
+        .u8(marketId)
+        .u64(price)
+        .i64(publishTime)
+        .build(),
+    );
+  }
+
+  /**
+   * `resumeMarket` on the next layout. `riskPages` are the pages that hold the row of
+   * every perp market the exchange has, and of the market itself: the shortfalls are read
+   * from them. The market's own page is writable.
+   */
+  resumeMarket(admin: PublicKey, marketId: number, riskPages: number[]) {
+    const own = Math.floor(marketId / RISK_ROWS_PER_PAGE);
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.market(marketId)),
+        readonly(this.addresses.book(marketId)),
+        readonly(this.addresses.priceFeed(marketId)),
+        ...riskPages.map((page) =>
+          page === own
+            ? writable(this.next.riskPage(page))
+            : readonly(this.next.riskPage(page)),
+        ),
+      ],
+      instructionData("resume_market_v4").u8(marketId).build(),
+    );
+  }
+
+  /** `restrictMarket` on the next layout: pauses a market or leaves it reduce-only, and sets its risk row. */
+  restrictMarket(admin: PublicKey, marketId: number, status: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.addresses.market(marketId)),
+        readonly(this.addresses.book(marketId)),
+        readonly(this.addresses.priceFeed(marketId)),
+        writable(this.next.riskPageOf(marketId)),
+      ],
+      instructionData("restrict_market_v4").u8(marketId).u8(status).build(),
+    );
+  }
+
   /** `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`. */
   placeOrder(call: PlaceOrderV4Call, order: OrderInput) {
     const own = Math.floor(call.marketId / RISK_ROWS_PER_PAGE);

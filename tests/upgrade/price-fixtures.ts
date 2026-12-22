@@ -33,6 +33,8 @@ export const PYTH_USDC_FEED_ID = Buffer.from(
 );
 
 const PRICE_UPDATE_LEN = 134;
+const RESIZED_PRICE_UPDATE_LEN = 144;
+const PUBLISH_TIME_MS_AT = 133;
 const PYTH_DISCRIMINATOR = Uint8Array.of(34, 241, 35, 99, 157, 126, 244, 205);
 const MAGICBLOCK_DISCRIMINATOR = Uint8Array.of(
   234,
@@ -85,8 +87,9 @@ function priceUpdate(
   conf: bigint,
   expo: number,
   publishTime: number,
+  length = PRICE_UPDATE_LEN,
 ): Buffer {
-  const data = Buffer.alloc(PRICE_UPDATE_LEN);
+  const data = Buffer.alloc(length);
   data.set(discriminator, 0);
   data[VERIFICATION_AT] = FULLY_VERIFIED;
   data.set(feedId, FEED_ID_AT);
@@ -95,6 +98,9 @@ function priceUpdate(
   data.writeInt32LE(expo, EXPO_AT);
   data.writeBigInt64LE(BigInt(publishTime), PUBLISH_TIME_AT);
   data.writeBigInt64LE(BigInt(publishTime - 1), PREVIOUS_PUBLISH_TIME_AT);
+  if (length === RESIZED_PRICE_UPDATE_LEN) {
+    data.writeBigInt64LE(BigInt(publishTime) * 1000n, PUBLISH_TIME_MS_AT);
+  }
   return data;
 }
 
@@ -151,6 +157,78 @@ export function priceFixtures(publishedAt: number) {
     magicblockUsdc: magicblock(
       MAINNET_PRICE_FEEDS.usdcUsd.feed,
       PRICES.magicblockUsdc,
+    ),
+  };
+}
+
+/**
+ * Feed numbers of the next layout's price accounts. They are the oracle's addresses for
+ * numbers no market of the story uses, so the accounts are the ones a market bound to
+ * that number reads.
+ */
+export const NEXT_FEEDS = {
+  threeDecimals: 103,
+  fiveDecimals: 105,
+  farFiveDecimals: 106,
+};
+
+/**
+ * Prices as the oracle stores them, with the decimals each account's exponent names:
+ * $150.000 in three decimals and in five, which are the same price, and in five again
+ * $180.00000, a fifth above that, past any market's move limit.
+ */
+export const NEXT_PRICES = {
+  threeDecimals: 150_000n,
+  fiveDecimals: 15_000_000n,
+  farFiveDecimals: 18_000_000n,
+};
+
+/**
+ * The next layout's price accounts, in the 144-byte layout the oracle stores them in
+ * now: the price at offset 73, the exponent at 89 and the publish time in whole seconds
+ * at 93, and in milliseconds at 133. The far price is stamped two seconds after the
+ * others, as a later observation of a rebound market.
+ */
+export function nextLayoutFixtures(publishedAt: number) {
+  const stored = (
+    feed: number,
+    price: bigint,
+    decimals: number,
+    stamp: number,
+  ): PriceFixture => {
+    const address = magicblockPriceAccount(feed);
+    return {
+      address,
+      owner: MAGICBLOCK_ORACLE_ID,
+      data: priceUpdate(
+        MAGICBLOCK_DISCRIMINATOR,
+        address.toBytes(),
+        price,
+        0n,
+        decimals,
+        stamp,
+        RESIZED_PRICE_UPDATE_LEN,
+      ),
+    };
+  };
+  return {
+    threeDecimals: stored(
+      NEXT_FEEDS.threeDecimals,
+      NEXT_PRICES.threeDecimals,
+      3,
+      publishedAt,
+    ),
+    fiveDecimals: stored(
+      NEXT_FEEDS.fiveDecimals,
+      NEXT_PRICES.fiveDecimals,
+      5,
+      publishedAt,
+    ),
+    farFiveDecimals: stored(
+      NEXT_FEEDS.farFiveDecimals,
+      NEXT_PRICES.farFiveDecimals,
+      5,
+      publishedAt + 2,
     ),
   };
 }

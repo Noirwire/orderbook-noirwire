@@ -84,7 +84,18 @@ pub fn reset_price(
     let now = Clock::get()?.unix_timestamp;
     let mut market = load_mut::<MarketData>(&ctx.accounts.market, Scope::Market(market_id))?;
     let mut feed = load_mut::<PriceData>(&ctx.accounts.price_feed, Scope::Market(market_id))?;
-    require_unbound(&feed)?;
+    reset(&mut market, &mut feed, price, publish_time, now)
+}
+
+/// What `reset_price` writes to a market's accounts, once they are loaded.
+pub(crate) fn reset(
+    market: &mut MarketData,
+    feed: &mut PriceData,
+    price: u64,
+    publish_time: i64,
+    now: i64,
+) -> Result<()> {
+    require_unbound(feed)?;
     let was_paused = market.params.status == STATUS_PAUSED;
     engine_reset(
         &mut feed.price,

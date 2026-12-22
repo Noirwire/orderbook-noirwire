@@ -10,8 +10,9 @@
 #   make test           build, then run the tests against a fresh local network
 #   make test-audit     the same, then the security audit's tests that need the network
 #   make test-wire      the same, then what one transaction can carry on the local network
-#   make test-v4        the same, then the next layout's skeleton: a second market with a
-#                       five-decimal price, valued across both markets through risk rows
+#   make test-v4        the same, then the next layout: a second market with a
+#                       five-decimal price, valued across both markets through risk rows,
+#                       and markets bound to price accounts of five and three decimals
 #   make test-upgrade   an in-place upgrade from the build mainnet runs (UPGRADE_FROM=<its
 #                       .so>): a story on that build, the exchange and both markets
 #                       paused, this build deployed over it and every account compared,
@@ -398,10 +399,20 @@ test-audit:
 test-wire:
 	$(MAKE) test TESTS=tests/wire-limits.test.ts
 
-# The next layout's skeleton on the local network: a second market whose price
-# feed stores five decimals, trading beside the first, valued through risk rows.
-test-v4:
-	$(MAKE) test TESTS=tests/v4.test.ts
+# The next layout on the local network: a second market whose price feed stores
+# five decimals, trading beside the first, valued through risk rows; then markets
+# bound to price accounts of five and three decimals, which the validator holds
+# from genesis (tests/upgrade/price-fixtures.ts, written under $(V4_FIXTURES)
+# just before the network starts, stamped a minute before now).
+V4_FIXTURES := $(LOCALNET)/fixtures-v4
+test-v4: STACK_ACCOUNTS = $$(for file in fixtures-v4/*.json; do printf -- '--account %s %s ' "$$(basename $$file .json)" "$$file"; done)
+test-v4: fresh unit
+	rm -rf $(V4_FIXTURES)
+	$(RUN) tests/upgrade/write-price-fixtures.ts $(V4_FIXTURES) next
+	( $(STACK) ) > $(STACK_LOG) 2>&1 & stack=$$!; \
+	trap 'kill $$stack 2>/dev/null || true; wait $$stack 2>/dev/null || true' EXIT; \
+	$(WAIT_FOR_STACK); \
+	$(MOCHA) -t 600000 tests/v4.test.ts
 
 # An in-place upgrade from the build mainnet runs. The network starts with that
 # build at the program's address, the validator holding the Pyth and MagicBlock

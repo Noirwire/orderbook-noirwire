@@ -830,11 +830,16 @@ pub fn update_market_v2(
 /// that nothing is owed on the market.
 pub fn restrict_market(ctx: Context<UpdateMarket>, market_id: u8, status: u8) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "restrict_market")?;
+    restrict(&ctx.accounts.market, market_id, status)
+}
+
+/// What `restrict_market` writes to a market.
+pub(crate) fn restrict(market: &AccountInfo, market_id: u8, status: u8) -> Result<()> {
     require!(
         status == STATUS_PAUSED || status == STATUS_REDUCE_ONLY,
         OrderbookError::ResumeOnly
     );
-    let mut market = load_mut::<MarketData>(&ctx.accounts.market, Scope::Market(market_id))?;
+    let mut market = load_mut::<MarketData>(market, Scope::Market(market_id))?;
     market.params.status = status;
     Ok(())
 }

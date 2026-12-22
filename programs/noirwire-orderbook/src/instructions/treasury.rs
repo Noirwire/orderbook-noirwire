@@ -156,11 +156,17 @@ pub fn resume_market(ctx: Context<ResumeMarket>, market_id: u8) -> Result<()> {
     .map(|market| market.params)
     .collect();
     let mut market = load_mut::<MarketData>(&ctx.accounts.market, Scope::Market(market_id))?;
+    resume(&mut market, &markets)
+}
+
+/// What `resume_market` writes to a market once `markets`, the parameters of every perp
+/// market, are known.
+pub(crate) fn resume(market: &mut MarketData, markets: &[MarketParams]) -> Result<()> {
     require!(
         market.params._reserved == [0; 8],
         OrderbookError::MarketNotRebound
     );
-    engine_resume(&mut market.params, &markets).map_err(engine)
+    engine_resume(&mut market.params, markets).map_err(engine)
 }
 
 #[derive(Accounts)]

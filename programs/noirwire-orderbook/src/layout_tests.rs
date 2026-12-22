@@ -1237,12 +1237,7 @@ fn activation_does_not_read_seats_again_so_a_byte_changed_after_its_scan_goes_un
 fn both_rows() -> Vec<&'static str> {
     INSTRUCTION_GATES
         .iter()
-        .filter(|(_, gate)| {
-            matches!(
-                gate,
-                crate::layout::Gate::Both | crate::layout::Gate::BothOrNext
-            )
-        })
+        .filter(|(_, gate)| *gate == crate::layout::Gate::Both)
         .map(|(name, _)| *name)
         .collect()
 }

@@ -8,6 +8,7 @@
 import { solana } from "../support";
 import {
   PUBLISH_TIME_AT,
+  nextLayoutFixtures,
   priceFixtures,
   type PriceFixture,
 } from "./price-fixtures";
@@ -23,6 +24,23 @@ export async function fixturesOnSolana(): Promise<PriceFixtures> {
     );
   }
   return priceFixtures(Number(written.data.readBigInt64LE(PUBLISH_TIME_AT)));
+}
+
+export type NextFixtures = ReturnType<typeof nextLayoutFixtures>;
+
+/** The next layout's three accounts, stamped as `make test-v4` stamped the files it loaded. */
+export async function nextFixturesOnSolana(): Promise<NextFixtures> {
+  const written = await solana.getAccountInfo(
+    nextLayoutFixtures(0).fiveDecimals.address,
+  );
+  if (!written) {
+    throw new Error(
+      "The validator was not started with the next layout's price accounts: `make test-v4` writes them under .localnet/fixtures-v4 and loads them with --account.",
+    );
+  }
+  return nextLayoutFixtures(
+    Number(written.data.readBigInt64LE(PUBLISH_TIME_AT)),
+  );
 }
 
 export const notServed = (

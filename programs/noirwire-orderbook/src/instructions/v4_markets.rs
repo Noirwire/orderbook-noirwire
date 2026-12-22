@@ -3,25 +3,28 @@
 use anchor_lang::prelude::*;
 use bytemuck::Zeroable;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
-use noirwire_orderbook_engine::{BookHeader, Price, RiskRow, KIND_PERP};
+use noirwire_orderbook_engine::{BookHeader, MarketParams, Price, RiskRow, KIND_PERP};
 
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::setup::{
-    checked_new_market, create_market_accounts, MarketBumps, MarketSettings, NewMarketAccounts,
+    checked_new_market, create_market_accounts, restrict, MarketBumps, MarketSettings,
+    NewMarketAccounts,
 };
+use crate::instructions::treasury::resume;
 use crate::layout::require_gate;
-use crate::loader::{load_mut, Scope};
+use crate::loader::{load, load_mut, Scope};
 use crate::state::{
-    Exchange, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
+    Exchange, MarketData, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, MAX_MARKETS, PERMISSION_SEED,
+    PRICE_SEED, TAPE_SEED,
 };
-use crate::v4::{put_row, Root4Data, RISK_SEED, ROOT4_SEED};
+use crate::v4::{mirror_market, page_of, put_row, read_rows, Root4Data, RISK_SEED, ROOT4_SEED};
 
 #[cfg(feature = "test-oracle")]
 use crate::instructions::oracle::require_unbound;
 #[cfg(feature = "test-oracle")]
-use crate::loader::{finalize, finalize_whole, load, load_market_ref};
+use crate::loader::{finalize, finalize_whole, load_market_ref};
 #[cfg(feature = "test-oracle")]
-use crate::state::{BookData, MarketData, PriceData, LAYOUT_V4};
+use crate::state::{BookData, PriceData, LAYOUT_V4};
 #[cfg(feature = "test-oracle")]
 use crate::v4::{create_account, refresh_row, RiskPageData};
 #[cfg(feature = "test-oracle")]
@@ -126,6 +129,113 @@ pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
     })?;
     accounts.exchange.layout = LAYOUT_V4;
     Ok(())
+}
+
+#[derive(Accounts)]
+#[instruction(market_id: u8)]
+pub struct RestrictMarketV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [MARKET_SEED, &[market_id]], bump)]
+    pub market: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [BOOK_SEED, &[market_id]], bump)]
+    pub book: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [PRICE_SEED, &[market_id]], bump)]
+    pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; the page
+    /// the market's row is in.
+    #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
+    pub risk_page: UncheckedAccount<'info>,
+}
+
+/// `restrict_market` on the next layout: the same status change, and the status is set in
+/// the market's risk row in the same instruction.
+pub fn restrict_market_v4(ctx: Context<RestrictMarketV4>, market_id: u8, status: u8) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "restrict_market_v4")?;
+    restrict(&accounts.market, market_id, status)?;
+    mirror_market(
+        &accounts.risk_page,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+        Clock::get()?.unix_timestamp,
+    )
+}
+
+#[derive(Accounts)]
+#[instruction(market_id: u8)]
+pub struct ResumeMarketV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [MARKET_SEED, &[market_id]], bump)]
+    pub market: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [BOOK_SEED, &[market_id]], bump)]
+    pub book: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(seeds = [PRICE_SEED, &[market_id]], bump)]
+    pub price_feed: UncheckedAccount<'info>,
+}
+
+/// The parameters of every perp market the root record names, as far as `resume_market`
+/// reads them: each one's recorded shortfall, from its risk row in a page of `pages`.
+fn perp_shortfalls(root: &AccountInfo, pages: &[AccountInfo]) -> Result<Vec<MarketParams>> {
+    let root = load::<Root4Data>(root, Scope::Global)?;
+    let rows = read_rows(pages, root.created_mask, root.perp_mask)?;
+    let mut markets = Vec::new();
+    for market_id in 0..MAX_MARKETS {
+        let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
+        if (root.perp_mask >> market_id) & 1 == 1 {
+            let row = rows.get(market_id).map_err(engine)?;
+            markets.push(MarketParams {
+                uncovered_shortfall: row.uncovered_shortfall,
+                ..MarketParams::zeroed()
+            });
+        }
+    }
+    Ok(markets)
+}
+
+/// `resume_market` on the next layout: the same refusals, with the recorded shortfalls
+/// read from the risk rows of every perp market the root record names, in the pages
+/// passed as the remaining accounts, in any order and each at most once; the page the
+/// market's own row is in is writable. The market's status and health are set in its risk
+/// row in the same instruction.
+pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "resume_market_v4")?;
+    let markets = perp_shortfalls(&accounts.root4, ctx.remaining_accounts)?;
+    {
+        let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
+        resume(&mut market, &markets)?;
+    }
+    mirror_market(
+        page_of(ctx.remaining_accounts, market_id)?,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+        Clock::get()?.unix_timestamp,
+    )
 }
 
 #[derive(Accounts)]

@@ -1,0 +1,478 @@
+/**
+ * Prices on the next layout. Two markets are bound to price accounts that quote the
+ * same price, one to a price stored with three decimals and one with five, and
+ * `sync_price_v4` reads each as the engine's price rules say; the market's risk row
+ * follows every change the sync makes, in the same transaction, so an order that values
+ * the market through its row sees what the market holds. Runs after the tracer, whose
+ * market is the five-decimal one and whose seats hold positions on it.
+ */
+import { expect } from "chai";
+import {
+  ACCOUNT_LEN,
+  GROW_KIND,
+  INCIDENT_REASON,
+  MARKET_STATUS,
+  ORACLE_HEALTH,
+  ORDER_TYPE,
+  RESULT_STATUS,
+  SIDE,
+  decodeMarket,
+  decodePriceFeed,
+  decodeRoot4,
+  growToFullSize,
+  positionOn,
+} from "../../sdk/dist/index.js";
+import {
+  addresses,
+  admin,
+  instructions,
+  ledgerThroughThePort,
+  publicTape,
+  rollup,
+  rollupNow,
+  send,
+  solana,
+  throughThePort,
+  until,
+} from "../support";
+import {
+  MARK,
+  PERP,
+  order,
+  perpMarket,
+  refuses,
+  stranger,
+  type Trader,
+} from "../orderbook/world";
+import {
+  NEXT_FEEDS,
+  PUBLISH_TIME_AT,
+  type PriceFixture,
+} from "../upgrade/price-fixtures";
+import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
+import {
+  EXACT_MARGIN,
+  NEXT_MARKET,
+  cast,
+  next,
+  nextAddresses,
+  placed,
+  riskRowOnChain,
+} from "./tracer";
+
+const NEW_MARKET = 5;
+const THREE_DECIMALS = 3;
+const FIVE_DECIMALS = 5;
+const SOL_DECIMALS = 9;
+const USD_DECIMALS = 6;
+const PRICE_AT = 73;
+const EXPONENT_AT = 89;
+const FILL_LOTS = 10n;
+/** A resting bid below every ask, so it crosses nothing. */
+const RESTING_BID = 140_000n;
+const BPS = 10_000n;
+
+const { baseLot: LOT, limits } = perpMarket();
+
+/** A price account as the validator holds it: the raw price, the decimals its exponent names and its publish time. */
+async function stored(fixture: PriceFixture) {
+  const account = await solana.getAccountInfo(fixture.address);
+  if (!account) throw new Error(`${fixture.address.toBase58()} is not served`);
+  return {
+    price: account.data.readBigInt64LE(PRICE_AT),
+    decimals: account.data.readInt32LE(EXPONENT_AT),
+    publishTime: account.data.readBigInt64LE(PUBLISH_TIME_AT),
+  };
+}
+
+/**
+ * What a market of `baseLot` marks an observed price at, in quote atoms per lot: the
+ * price in USD is `price / 10^decimals`, a lot is `baseLot / 10^baseDecimals` of the
+ * base, and an atom is `10^-quoteDecimals` of a dollar, so
+ * `price * baseLot / 10^(decimals + baseDecimals - quoteDecimals)`, rounded down.
+ */
+const markOf = (price: bigint, decimals: number, baseLot: bigint) =>
+  (price * baseLot) / 10n ** BigInt(decimals + SOL_DECIMALS - USD_DECIMALS);
+
+const marketOf = async (marketId: number) =>
+  decodeMarket(await throughThePort(addresses.market(marketId))).params;
+
+const feedOf = async (marketId: number) =>
+  decodePriceFeed(await throughThePort(addresses.priceFeed(marketId)));
+
+/** Waits for the rollup's clock to pass the time the market's last price was accepted, which the next price must follow. */
+async function afterLastAccepted(marketId: number): Promise<void> {
+  const { acceptedAt } = await feedOf(marketId);
+  await until(
+    async () => (await rollupNow()) > Number(acceptedAt),
+    "the rollup clock to pass the last accepted price",
+    30_000,
+    50,
+  );
+}
+
+const sync = (name: string, marketId: number, fixture: PriceFixture) =>
+  sentWith(
+    name,
+    fixture,
+    send(rollup, next.syncPrice(marketId, fixture.address), stranger),
+  );
+
+const restingBid = (marketId: number, trader: Trader) =>
+  placed(
+    trader,
+    marketId,
+    order(SIDE.bid, ORDER_TYPE.postOnly, RESTING_BID, FILL_LOTS),
+  );
+
+describe("prices on the next layout", () => {
+  const served = {} as Awaited<ReturnType<typeof nextFixturesOnSolana>>;
+
+  before(async () => {
+    Object.assign(served, await nextFixturesOnSolana());
+  });
+
+  it("holds the accounts in the oracle's 144-byte layout with three and five decimals", async () => {
+    for (const [fixture, decimals] of [
+      [served.threeDecimals, THREE_DECIMALS],
+      [served.fiveDecimals, FIVE_DECIMALS],
+      [served.farFiveDecimals, FIVE_DECIMALS],
+    ] as const) {
+      const account = await solana.getAccountInfo(fixture.address);
+      expect(account?.data.length).to.equal(144);
+      expect((await stored(fixture)).decimals).to.equal(decimals);
+    }
+  });
+
+  it("creates a perp market bound to the three-decimal account, grows it and finalises it", async () => {
+    await send(
+      rollup,
+      next.createMarket(
+        admin.publicKey,
+        NEW_MARKET,
+        {
+          ...perpMarket(),
+          priceSource: {
+            feed: NEXT_FEEDS.threeDecimals,
+            baseDecimals: SOL_DECIMALS,
+            quoteDecimals: USD_DECIMALS,
+          },
+        },
+        THREE_DECIMALS,
+      ),
+      admin,
+    );
+    await growToFullSize(
+      rollup,
+      admin,
+      GROW_KIND.book,
+      NEW_MARKET,
+      addresses.book(NEW_MARKET),
+      ACCOUNT_LEN.book,
+    );
+    await growToFullSize(
+      rollup,
+      admin,
+      GROW_KIND.tape,
+      NEW_MARKET,
+      addresses.tape(NEW_MARKET),
+      ACCOUNT_LEN.tape,
+    );
+    await send(
+      rollup,
+      instructions.finalizeMarket(admin.publicKey, NEW_MARKET),
+      admin,
+    );
+    const feed = await feedOf(NEW_MARKET);
+    expect(feed.binding.account.equals(served.threeDecimals.address)).to.equal(
+      true,
+    );
+    expect(feed.binding.expo).to.equal(-THREE_DECIMALS);
+    expect(feed.price, "no mark until the first sync").to.equal(0n);
+    const root = decodeRoot4(await throughThePort(nextAddresses.root4));
+    expect((root.perpMask >> BigInt(NEW_MARKET)) & 1n).to.equal(1n);
+    const row = await riskRowOnChain(NEW_MARKET);
+    expect(row.mark).to.equal(0n);
+    expect(row.status).to.equal(MARKET_STATUS.active);
+  });
+
+  it("gives the three-decimal market its first mark from the account, and the row follows in the same transaction", async () => {
+    const { price, decimals, publishTime } = await stored(served.threeDecimals);
+    expect(
+      markOf(price, decimals, LOT),
+      "150,000 * 1,000,000 / 10^(3 + 9 - 6) = 150,000,000,000 / 1,000,000",
+    ).to.equal(MARK);
+    expect((await riskRowOnChain(NEW_MARKET)).status).to.equal(
+      MARKET_STATUS.active,
+    );
+    await sync("threeDecimals", NEW_MARKET, served.threeDecimals);
+    const feed = await feedOf(NEW_MARKET);
+    expect(feed.price).to.equal(markOf(price, decimals, LOT));
+    expect(feed.source.rawPrice).to.equal(price);
+    expect(feed.publishTime).to.equal(publishTime);
+    const row = await riskRowOnChain(NEW_MARKET);
+    expect(row.mark, "the row's mark is the price account's").to.equal(
+      feed.price,
+    );
+    expect(row.publishTime, "the row's time is the price account's").to.equal(
+      feed.publishTime,
+    );
+    expect(
+      row.status,
+      "a first mark leaves the market reduce-only, in the row as well",
+    ).to.equal(MARKET_STATUS.reduceOnly);
+    expect((await marketOf(NEW_MARKET)).status).to.equal(
+      MARKET_STATUS.reduceOnly,
+    );
+    expect(row.oracleHealth).to.equal(ORACLE_HEALTH.healthy);
+  });
+
+  it("refuses the same account again, another market's account and writes nothing", async () => {
+    const before = await riskRowOnChain(NEW_MARKET);
+    await refuses(
+      sync("threeDecimals", NEW_MARKET, served.threeDecimals),
+      "PriceTimeWentBackwards",
+    );
+    await refuses(
+      sync("fiveDecimals", NEW_MARKET, served.fiveDecimals),
+      "WrongPriceAccount",
+    );
+    expect(await riskRowOnChain(NEW_MARKET)).to.deep.equal(before);
+  });
+
+  it("flips a market's status in its row both ways with restrict and resume", async () => {
+    const status = async () => ({
+      row: (await riskRowOnChain(NEW_MARKET)).status,
+      market: (await marketOf(NEW_MARKET)).status,
+    });
+    const resume = () =>
+      send(rollup, next.resumeMarket(admin.publicKey, NEW_MARKET, [0]), admin);
+    const restrict = (to: number) =>
+      send(rollup, next.restrictMarket(admin.publicKey, NEW_MARKET, to), admin);
+    await resume();
+    expect(await status()).to.deep.equal({
+      row: MARKET_STATUS.active,
+      market: MARKET_STATUS.active,
+    });
+    await restrict(MARKET_STATUS.paused);
+    expect(await status()).to.deep.equal({
+      row: MARKET_STATUS.paused,
+      market: MARKET_STATUS.paused,
+    });
+    await resume();
+    expect((await status()).row).to.equal(MARKET_STATUS.active);
+    await restrict(MARKET_STATUS.reduceOnly);
+    expect((await status()).row).to.equal(MARKET_STATUS.reduceOnly);
+    await refuses(restrict(MARKET_STATUS.active), "ResumeOnly");
+    expect((await status()).row, "a refusal writes nothing").to.equal(
+      MARKET_STATUS.reduceOnly,
+    );
+    await resume();
+    expect(await status()).to.deep.equal({
+      row: MARKET_STATUS.active,
+      market: MARKET_STATUS.active,
+    });
+  });
+
+  it("refuses the current layout's reset_price, resume_market and restrict_market", async () => {
+    await refuses(
+      send(
+        rollup,
+        instructions.resetPrice(
+          admin.publicKey,
+          NEXT_MARKET,
+          MARK,
+          BigInt(await rollupNow()),
+        ),
+        admin,
+      ),
+      "LayoutAlreadyActive",
+    );
+    await refuses(
+      send(
+        rollup,
+        instructions.resumeMarket(admin.publicKey, NEXT_MARKET, [
+          PERP,
+          NEXT_MARKET,
+          NEW_MARKET,
+        ]),
+        admin,
+      ),
+      "LayoutNotActive",
+    );
+    await refuses(
+      send(
+        rollup,
+        instructions.restrictMarket(
+          admin.publicKey,
+          NEXT_MARKET,
+          MARKET_STATUS.paused,
+        ),
+        admin,
+      ),
+      "LayoutNotActive",
+    );
+  });
+
+  for (const [name, marketId, decimals] of [
+    ["three", NEW_MARKET, THREE_DECIMALS],
+    ["five", NEXT_MARKET, FIVE_DECIMALS],
+  ] as const) {
+    it(`reads the ${name}-decimal account as the same price: the mark, the quote of a fill and the margin it needs are the same`, async () => {
+      const fixture =
+        marketId === NEW_MARKET ? served.threeDecimals : served.fiveDecimals;
+      const raw = await stored(fixture);
+      expect(raw.decimals).to.equal(decimals);
+      const mark = markOf(raw.price, raw.decimals, LOT);
+      expect(
+        mark,
+        `${raw.price} * 1,000,000 / 10^(${decimals} + 9 - 6) is 150,000 at three and at five decimals`,
+      ).to.equal(150_000n);
+      expect((await feedOf(marketId)).price).to.equal(mark);
+      expect((await riskRowOnChain(marketId)).mark).to.equal(mark);
+
+      const { maker, taker } = cast;
+      const slot = async () =>
+        positionOn((await ledgerThroughThePort()).seats[taker.seat], marketId);
+      const before = await slot();
+      const rested = await placed(
+        maker,
+        marketId,
+        order(SIDE.ask, ORDER_TYPE.postOnly, mark, FILL_LOTS),
+      );
+      expect(rested.status).to.equal(RESULT_STATUS.rested);
+      const bought = await placed(
+        taker,
+        marketId,
+        order(SIDE.bid, ORDER_TYPE.limit, mark, FILL_LOTS),
+      );
+      expect(bought.status).to.equal(RESULT_STATUS.filled);
+      const after = await slot();
+      expect(after.base - before.base).to.equal(FILL_LOTS);
+      expect(
+        after.quote - before.quote,
+        "10 lots at 150,000 cost 1,500,000 atoms",
+      ).to.equal(-FILL_LOTS * mark);
+      const tape = await publicTape(marketId);
+      expect(tape.lastPrice).to.equal(mark);
+
+      const required =
+        (FILL_LOTS * mark * BigInt(limits.imBps)) / BPS +
+        (RESTING_BID * FILL_LOTS * BigInt(limits.takerFeeBps)) / BPS;
+      expect(
+        required,
+        "initial margin 10% of 10 * 150,000 = 150,000, plus the fee on the order, 5 bps of 10 * 140,000 = 700",
+      ).to.equal(EXACT_MARGIN);
+      const index = marketId === NEW_MARKET ? 0 : 1;
+      expect(
+        (await restingBid(marketId, cast.exact.enough[index])).status,
+        "a seat holding exactly the margin and the fee",
+      ).to.equal(RESULT_STATUS.rested);
+      await refuses(
+        restingBid(marketId, cast.exact.short[index]),
+        "InsufficientMargin",
+        "a seat an atom short",
+      );
+    });
+  }
+
+  it("resets the first market's price on the next layout, and the row follows the mark and the status", async () => {
+    const mark = 147_000n;
+    const publishTime = BigInt(await rollupNow());
+    await send(
+      rollup,
+      next.resetPrice(admin.publicKey, PERP, mark, publishTime),
+      admin,
+    );
+    const row = await riskRowOnChain(PERP);
+    expect(row.mark).to.equal(mark);
+    expect(row.publishTime).to.equal(publishTime);
+    expect(row.status, "a reset leaves the market reduce-only").to.equal(
+      MARKET_STATUS.reduceOnly,
+    );
+    await send(rollup, next.resumeMarket(admin.publicKey, PERP, [0]), admin);
+    expect((await riskRowOnChain(PERP)).status).to.equal(MARKET_STATUS.active);
+  });
+
+  it("values a seat that holds a position on the five-decimal market while its account is healthy", async () => {
+    const rested = await restingBid(PERP, cast.taker);
+    expect(rested.status).to.equal(RESULT_STATUS.rested);
+  });
+
+  it("rebinds that market, which holds positions, to the far account: it keeps its mark and reads as settling, in its row too", async () => {
+    const before = await riskRowOnChain(NEXT_MARKET);
+    await send(
+      rollup,
+      next.restrictMarket(admin.publicKey, NEXT_MARKET, MARKET_STATUS.paused),
+      admin,
+    );
+    expect((await riskRowOnChain(NEXT_MARKET)).status).to.equal(
+      MARKET_STATUS.paused,
+    );
+    await send(
+      rollup,
+      next.setPriceSource(
+        admin.publicKey,
+        NEXT_MARKET,
+        NEXT_FEEDS.farFiveDecimals,
+      ),
+      admin,
+    );
+    const feed = await feedOf(NEXT_MARKET);
+    expect(
+      feed.binding.account.equals(served.farFiveDecimals.address),
+    ).to.equal(true);
+    expect(feed.binding.expo).to.equal(-FIVE_DECIMALS);
+    expect(feed.price, "positions stay valued").to.equal(MARK);
+    const market = await marketOf(NEXT_MARKET);
+    expect(market.oracleHealth).to.equal(ORACLE_HEALTH.settling);
+    const row = await riskRowOnChain(NEXT_MARKET);
+    expect(before.oracleHealth).to.equal(ORACLE_HEALTH.healthy);
+    expect(row.oracleHealth).to.equal(market.oracleHealth);
+    expect(row.incidentOpen).to.equal(1);
+    expect(row.mark).to.equal(MARK);
+  });
+
+  it("opens a dislocation when the account has moved beyond the limit, and the row and an order's valuation see it at once", async () => {
+    const settling = await riskRowOnChain(NEXT_MARKET);
+    const { price, decimals } = await stored(served.farFiveDecimals);
+    expect(
+      markOf(price, decimals, LOT),
+      "18,000,000 * 1,000,000 / 10^(5 + 9 - 6) = 180,000, a fifth above the mark",
+    ).to.equal(180_000n);
+    await afterLastAccepted(NEXT_MARKET);
+    await sync("farFiveDecimals", NEXT_MARKET, served.farFiveDecimals);
+    const feed = await feedOf(NEXT_MARKET);
+    expect(feed.price, "the mark does not jump").to.equal(MARK);
+    expect(feed.incident.reason).to.equal(INCIDENT_REASON.moveBeyondLimit);
+    const market = await marketOf(NEXT_MARKET);
+    expect(market.oracleHealth).to.equal(ORACLE_HEALTH.dislocated);
+    const row = await riskRowOnChain(NEXT_MARKET);
+    expect(row.oracleHealth, "the row changed in the sync").to.equal(
+      market.oracleHealth,
+    );
+    expect(row.oracleHealth).to.not.equal(settling.oracleHealth);
+    expect(row.incidentOpen).to.equal(1);
+    expect(row.mark).to.equal(MARK);
+    await refuses(
+      restingBid(PERP, cast.taker),
+      "OracleDislocated",
+      "the order is valued through the dislocated market's row",
+    );
+  });
+
+  it("keeps every market's row equal to what its accounts hold", async () => {
+    for (const marketId of [NEW_MARKET, NEXT_MARKET, PERP]) {
+      const row = await riskRowOnChain(marketId);
+      const market = await marketOf(marketId);
+      const feed = await feedOf(marketId);
+      expect(row.mark, `market ${marketId}`).to.equal(feed.price);
+      expect(row.publishTime).to.equal(feed.publishTime);
+      expect(row.status).to.equal(market.status);
+      expect(row.oracleHealth).to.equal(market.oracleHealth);
+      expect(row.incidentOpen).to.equal(
+        market.oracleHealth === ORACLE_HEALTH.healthy ? 0 : 1,
+      );
+    }
+  });
+});

@@ -5008,9 +5008,14 @@ describe("what the mainnet build check refuses", () => {
         "sync_price",
         "sync_quote",
         "publish_price_v4",
+        "reset_price_v4",
         "dev_activate_v4",
       ]),
-    ).to.deep.equal(["has publish_price_v4", "has dev_activate_v4"]);
+    ).to.deep.equal([
+      "has publish_price_v4",
+      "has reset_price_v4",
+      "has dev_activate_v4",
+    ]);
     const binary = Buffer.concat([
       built(["sync_price", "sync_quote"]).binary,
       discriminator("dev_activate_v4"),

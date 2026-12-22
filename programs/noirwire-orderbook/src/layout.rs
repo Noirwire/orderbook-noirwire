@@ -21,8 +21,6 @@ use crate::state::{Exchange, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4};
 pub enum Gate {
     /// Before and after activation.
     Both,
-    /// Before and after activation, and under the next layout.
-    BothOrNext,
     /// After activation only: the current layout, and no other.
     ActiveOnly,
     /// The current layout and the next one.
@@ -82,13 +80,13 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_price_source_v2", Gate::ActiveOnly),
     ("set_quote_source_v2", Gate::ActiveOnly),
     ("publish_price", Gate::ActiveOnly),
-    ("reset_price", Gate::ActiveOrNext),
+    ("reset_price", Gate::ActiveOnly),
     ("cover_shortfall", Gate::ActiveOnly),
     ("cover_shortfall_range", Gate::ActiveOnly),
     ("reconcile_shortfall", Gate::ActiveOnly),
     ("transfer_between_balances", Gate::ActiveOnly),
     ("extend_compute", Gate::Both),
-    ("resume_market", Gate::BothOrNext),
+    ("resume_market", Gate::Both),
     ("move_fees_to_insurance", Gate::ActiveOnly),
     ("collect_fees", Gate::ActiveOnly),
     ("update_funding", Gate::ActiveOnly),
@@ -104,6 +102,11 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("create_market_v4", Gate::NextOnly),
     ("publish_price_v4", Gate::NextOnly),
     ("place_order_v4", Gate::NextOnly),
+    ("sync_price_v4", Gate::NextOnly),
+    ("set_price_source_v4", Gate::NextOnly),
+    ("reset_price_v4", Gate::NextOnly),
+    ("resume_market_v4", Gate::NextOnly),
+    ("restrict_market_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -171,7 +174,6 @@ impl Exchange {
     pub fn require_layout(&self, gate: Gate, trigger_book: bool) -> Result<()> {
         let allowed = match gate {
             Gate::Both => self.is_pre_activation() || self.is_active(),
-            Gate::BothOrNext => self.is_pre_activation() || self.is_active() || self.is_next(),
             Gate::ActiveOnly => {
                 require!(!self.is_next(), OrderbookError::LayoutAlreadyActive);
                 self.is_active()
@@ -214,6 +216,7 @@ mod tests {
         include_str!("instructions/triggers.rs"),
         include_str!("instructions/migration.rs"),
         include_str!("instructions/v4_markets.rs"),
+        include_str!("instructions/v4_prices.rs"),
         include_str!("instructions/v4_trading.rs"),
     ];
 
@@ -617,7 +620,6 @@ mod tests {
             };
             assert_eq!(admits(Gate::NextOnly), [false, false, true, false]);
             assert_eq!(admits(Gate::ActiveOrNext), [false, true, true, false]);
-            assert_eq!(admits(Gate::BothOrNext), [true, true, true, false]);
             assert_eq!(admits(Gate::ActiveOnly), [false, true, false, false]);
             assert_eq!(
                 next.require_layout(Gate::ActiveOnly, trigger_book)
@@ -641,6 +643,77 @@ mod tests {
         assert_eq!(next.require_layout(grow, true).unwrap_err(), not_active);
     }
 
+    /// The instructions that run under the next layout and set the market's risk row in
+    /// the same instruction, each by one of the calls that write a row.
+    const REWRITES_THE_ROW: [&str; 8] = [
+        "create_market_v4",
+        "publish_price_v4",
+        "place_order_v4",
+        "sync_price_v4",
+        "set_price_source_v4",
+        "reset_price_v4",
+        "resume_market_v4",
+        "restrict_market_v4",
+    ];
+
+    /// The instructions that run under the next layout and write no field a risk row
+    /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
+    /// the margin ratios, the kind, the status and the health), and why.
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 2] = [
+        (
+            "finalize_market",
+            "it marks the market's accounts ready and sets the book header's market id and \
+             funding clock and the exchange's perp mask, and the row was written when the \
+             market was created",
+        ),
+        (
+            "grow_account",
+            "it only appends zero bytes to an account that is not ready, and the row is \
+             written from accounts that are",
+        ),
+    ];
+
+    const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
+
+    #[test]
+    fn every_instruction_that_runs_on_the_next_layout_sets_the_risk_row_or_says_why_it_need_not() {
+        let next = exchange(LAYOUT_V4);
+        let running: BTreeSet<&str> = INSTRUCTION_GATES
+            .iter()
+            .filter(|(_, gate)| next.require_layout(*gate, false).is_ok())
+            .map(|(name, _)| *name)
+            .collect();
+        let rewrites: BTreeSet<&str> = REWRITES_THE_ROW.into_iter().collect();
+        let leaves: BTreeSet<&str> = CHANGES_NO_MIRRORED_FIELD
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(
+            rewrites.is_disjoint(&leaves),
+            "an instruction is on both lists"
+        );
+        let listed: BTreeSet<&str> = rewrites.union(&leaves).copied().collect();
+        assert_eq!(
+            running, listed,
+            "an instruction that runs on the next layout is on neither list, or a listed one does not run on it"
+        );
+        for (name, why) in CHANGES_NO_MIRRORED_FIELD {
+            assert!(!why.is_empty(), "{name} gives no reason");
+        }
+        let handlers = declared();
+        for name in REWRITES_THE_ROW {
+            let (_, handler) = handlers
+                .iter()
+                .find(|(declared, _)| declared == name)
+                .unwrap_or_else(|| panic!("{name} is not declared"));
+            let body = handler_body(handler).unwrap_or_else(|| panic!("no handler for {name}"));
+            assert!(
+                ROW_WRITES.iter().any(|call| body.contains(call)),
+                "{name} is listed as setting the risk row but its handler never writes one"
+            );
+        }
+    }
+
     #[test]
     fn only_the_next_layouts_own_instructions_run_on_it_alone() {
         let next: Vec<&str> = INSTRUCTION_GATES
@@ -650,7 +723,16 @@ mod tests {
             .collect();
         assert_eq!(
             next,
-            ["create_market_v4", "publish_price_v4", "place_order_v4"]
+            [
+                "create_market_v4",
+                "publish_price_v4",
+                "place_order_v4",
+                "sync_price_v4",
+                "set_price_source_v4",
+                "reset_price_v4",
+                "resume_market_v4",
+                "restrict_market_v4",
+            ]
         );
         assert!(INSTRUCTION_GATES
             .iter()

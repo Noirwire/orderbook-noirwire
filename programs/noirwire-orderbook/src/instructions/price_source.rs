@@ -194,11 +194,31 @@ pub fn set_price_source_v2(ctx: Context<SetPriceSource>, market_id: u8, feed: u3
     let scope = Scope::Market(market_id);
     let mut market = load_mut::<MarketData>(&accounts.market, scope)?;
     let mut book = load_mut::<BookData>(&accounts.book, scope)?;
+    rebind_to_feed(
+        &mut market,
+        &mut book,
+        &accounts.price_feed,
+        market_id,
+        feed,
+        Clock::get()?.unix_timestamp,
+    )
+}
+
+/// What `set_price_source_v2` writes to a market's accounts, once its market and book are
+/// loaded: refused unless the market is paused, before its price feed is read.
+pub(crate) fn rebind_to_feed(
+    market: &mut MarketData,
+    book: &mut BookData,
+    price_feed: &AccountInfo,
+    market_id: u8,
+    feed: u32,
+    now: i64,
+) -> Result<()> {
     require!(
         market.params.status == STATUS_PAUSED,
         OrderbookError::PriceSourceInUse
     );
-    let mut price_feed = load_mut::<PriceData>(&accounts.price_feed, scope)?;
+    let mut price_feed = load_mut::<PriceData>(price_feed, Scope::Market(market_id))?;
     let binding = PriceSourceSettings {
         feed,
         base_decimals: price_feed.binding.base_decimals,
@@ -210,7 +230,7 @@ pub fn set_price_source_v2(ctx: Context<SetPriceSource>, market_id: u8, feed: u3
         &mut book.book.header,
         &mut price_feed,
         binding,
-        Clock::get()?.unix_timestamp,
+        now,
     );
     Ok(())
 }

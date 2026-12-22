@@ -10,6 +10,7 @@ import {
   AddressesV4,
   GROW_KIND,
   InstructionsV4,
+  MARKET_STATUS,
   ORDER_TYPE,
   RESULT_STATUS,
   SIDE,
@@ -57,21 +58,31 @@ import {
   resultFor,
   type Trader,
 } from "../orderbook/world";
+import { NEXT_FEEDS } from "../upgrade/price-fixtures";
+import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 
-const NEXT_MARKET = 7;
+export const NEXT_MARKET = 7;
 const FIVE_DECIMALS = 5;
 /** The existing markets that are finalised when the exchange moves to the next layout. */
 const EXISTING = [SPOT, PERP, TINY, BOUND, VIA_FILTER];
 /** Within the market's per-publish move limit of the mark it is seeded at. */
 const LOWER_MARK = 146_300n;
+/** A seat that holds 300 lots of the first market, bought at its mark with 5 USD, and the order it then places on the new one: 20 lots bid at 140,000, which crosses nothing. */
+const PROBE_COLLATERAL = 5_000_000n;
+const PROBE_LOTS = 300n;
+const PROBE_ORDER_LOTS = 20n;
+const PROBE_BID = 140_000n;
+/** The taker fee, 5 bps of the notional: 300 lots at 150,000, and 20 lots at 140,000. */
+const PROBE_ENTRY_FEE = 22_500n;
+const PROBE_ORDER_FEE = 1_400n;
 
-type KeyedBuild = Parameters<typeof attempted>[1];
+export type KeyedBuild = Parameters<typeof attempted>[1];
 
-const next = new InstructionsV4(PROGRAM_ID);
-const nextAddresses = new AddressesV4(PROGRAM_ID);
+export const next = new InstructionsV4(PROGRAM_ID);
+export const nextAddresses = new AddressesV4(PROGRAM_ID);
 
 /** An order on `marketId` by `trader` on the next layout, naming the risk pages in `riskPages`. */
-const placing =
+export const placing =
   (
     trader: Trader,
     marketId: number,
@@ -90,7 +101,7 @@ const placing =
   };
 
 /** Places one order on the next layout and returns the program's result for it. */
-async function placed(
+export async function placed(
   trader: Trader,
   marketId: number,
   sample: OrderInput,
@@ -126,7 +137,7 @@ async function movedTo(marketId: number, price: bigint): Promise<void> {
   );
 }
 
-const riskRowOnChain = async (marketId: number) =>
+export const riskRowOnChain = async (marketId: number) =>
   riskRowOf(
     decodeRiskPage(await throughThePort(nextAddresses.riskPageOf(marketId))),
     marketId,
@@ -135,19 +146,41 @@ const riskRowOnChain = async (marketId: number) =>
 const perpLong = (lots: bigint): OrderInput =>
   order(SIDE.bid, ORDER_TYPE.limit, MARK, lots);
 
-describe("the next layout's skeleton", () => {
-  const cast = {} as {
-    seller: Trader;
-    holder: Trader;
-    maker: Trader;
-    taker: Trader;
-  };
+/** The seats the story trades with: `holder` and `taker` hold positions on the new market, `maker` rests on it. */
+export const cast = {} as {
+  seller: Trader;
+  holder: Trader;
+  maker: Trader;
+  taker: Trader;
+  probe: Trader;
+  exact: { enough: Trader[]; short: Trader[] };
+};
 
+/**
+ * The collateral that exactly covers a resting bid of 10 lots at 140,000 on a market
+ * marked at 150,000: initial margin 10% of 10 * 150,000 = 150,000, plus the fee on the
+ * order, 5 bps of 10 * 140,000 = 700. Seats cannot be opened on the next layout, so the
+ * seats that prove it are opened here, two at that collateral and two an atom short.
+ */
+export const EXACT_MARGIN = 150_700n;
+
+describe("the next layout's skeleton", () => {
   before(async () => {
     cast.seller = await fundedTrader(20n * USD);
     cast.holder = await fundedTrader(10n * USD);
     cast.maker = await fundedTrader(20n * USD);
     cast.taker = await fundedTrader(20n * USD);
+    cast.probe = await fundedTrader(PROBE_COLLATERAL);
+    cast.exact = {
+      enough: [
+        await fundedTrader(EXACT_MARGIN),
+        await fundedTrader(EXACT_MARGIN),
+      ],
+      short: [
+        await fundedTrader(EXACT_MARGIN - 1n),
+        await fundedTrader(EXACT_MARGIN - 1n),
+      ],
+    };
     landed(
       await cast.seller.client.placeOrder(
         PERP,
@@ -188,13 +221,21 @@ describe("the next layout's skeleton", () => {
     );
   });
 
-  it("creates a perp market whose price feed stores five decimals, grows it, finalises it and opens it on a first price", async () => {
+  it("creates a perp market bound to a price account that stores five decimals, grows it, finalises it and opens it on a first price", async () => {
+    const fiveDecimals = (await nextFixturesOnSolana()).fiveDecimals;
     await send(
       rollup,
       next.createMarket(
         admin.publicKey,
         NEXT_MARKET,
-        perpMarket(),
+        {
+          ...perpMarket(),
+          priceSource: {
+            feed: NEXT_FEEDS.fiveDecimals,
+            baseDecimals: 9,
+            quoteDecimals: 6,
+          },
+        },
         FIVE_DECIMALS,
       ),
       admin,
@@ -220,23 +261,22 @@ describe("the next layout's skeleton", () => {
       instructions.finalizeMarket(admin.publicKey, NEXT_MARKET),
       admin,
     );
-    await send(
-      rollup,
-      [
-        instructions.resetPrice(
-          admin.publicKey,
-          NEXT_MARKET,
-          MARK,
-          BigInt(await rollupNow()),
-        ),
-        instructions.resumeMarket(admin.publicKey, NEXT_MARKET, [
-          PERP,
-          NEXT_MARKET,
-        ]),
-      ],
-      admin,
+    await sentWith(
+      "fiveDecimals",
+      fiveDecimals,
+      send(
+        rollup,
+        [
+          next.syncPrice(NEXT_MARKET, fiveDecimals.address),
+          next.resumeMarket(admin.publicKey, NEXT_MARKET, [0]),
+        ],
+        admin,
+      ),
     );
-    await movedTo(NEXT_MARKET, MARK);
+    expect(
+      (await riskRowOnChain(NEXT_MARKET)).status,
+      "the row follows the sync and the resume",
+    ).to.equal(MARKET_STATUS.active);
     const feed = decodePriceFeed(
       await throughThePort(addresses.priceFeed(NEXT_MARKET)),
     );
@@ -297,31 +337,27 @@ describe("the next layout's skeleton", () => {
       order(SIDE.ask, ORDER_TYPE.postOnly, MARK, 200n),
     );
     expect(resting.status).to.equal(RESULT_STATUS.rested);
-    const use = holder.keys.take();
-    const { riskMarkets: _, ...shared } = call(
+    const build = placing(
       holder,
-      use,
       NEXT_MARKET,
-      1n,
-      1n,
+      order(SIDE.bid, ORDER_TYPE.immediateOrCancel, MARK, 100n),
     );
-    const instruction = next.placeOrder(
-      { ...shared, riskPages: [0] },
-      perpLong(100n),
+    const named: string[] = [];
+    const { clientOrderId } = await attempted(
+      holder,
+      (use, clientOrder, expiresAt) => {
+        const submitted = build(use, clientOrder, expiresAt);
+        named.push(...submitted.keys.map((meta) => meta.pubkey.toBase58()));
+        return submitted;
+      },
     );
-    holder.keys.release(use);
-    const named = instruction.keys.map((meta) => meta.pubkey.toBase58());
     for (const account of addresses.riskAccounts(PERP)) {
       expect(named, "an account of the first market").to.not.include(
         account.toBase58(),
       );
     }
     expect(named).to.include(nextAddresses.riskPage(0).toBase58());
-    const bought = await placed(
-      holder,
-      NEXT_MARKET,
-      order(SIDE.bid, ORDER_TYPE.immediateOrCancel, MARK, 100n),
-    );
+    const bought = await resultFor(holder, clientOrderId);
     expect(bought.status).to.equal(RESULT_STATUS.filled);
     const ledger = await ledgerThroughThePort();
     expect(positionOn(ledger.seats[holder.seat], PERP).base).to.equal(500n);
@@ -345,20 +381,62 @@ describe("the next layout's skeleton", () => {
     );
   });
 
-  it("refuses the same order once the first market has moved against the seat", async () => {
+  it("accepts an order at the first market's mark and refuses the same order from the same state once the mark has moved against the seat", async () => {
+    const { probe } = cast;
+    const resting = await placed(
+      cast.seller,
+      PERP,
+      order(SIDE.ask, ORDER_TYPE.postOnly, MARK, PROBE_LOTS),
+    );
+    expect(resting.status).to.equal(RESULT_STATUS.rested);
+    const bought = await placed(
+      probe,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.immediateOrCancel, MARK, PROBE_LOTS),
+    );
+    expect(bought.status).to.equal(RESULT_STATUS.filled);
+    const seat = (await ledgerThroughThePort()).seats[probe.seat];
+    expect(positionOn(seat, PERP).base).to.equal(PROBE_LOTS);
+    expect((await riskRowOnChain(PERP)).mark).to.equal(MARK);
+    const equity = PROBE_COLLATERAL - PROBE_ENTRY_FEE;
+    expect(
+      BigInt(seat.collateral),
+      "5,000,000 less the fee on 45,000,000",
+    ).to.equal(equity);
+    const requiredBeforeMove =
+      (PROBE_LOTS * MARK + PROBE_ORDER_LOTS * MARK) / 10n;
+    expect(
+      equity - PROBE_ORDER_FEE >= requiredBeforeMove,
+      "4,977,500 - 1,400 = 4,976,100 covers 10% of (300 * 150,000 + 20 * 150,000) = 4,800,000",
+    ).to.equal(true);
+    const probing = () =>
+      placed(
+        probe,
+        NEXT_MARKET,
+        order(
+          SIDE.bid,
+          ORDER_TYPE.immediateOrCancel,
+          PROBE_BID,
+          PROBE_ORDER_LOTS,
+        ),
+      );
+    const accepted = await probing();
+    expect(accepted.status).to.not.equal(RESULT_STATUS.filled);
+    const before = await ledgerThroughThePort();
     await movedTo(PERP, LOWER_MARK);
     expect((await riskRowOnChain(PERP)).mark).to.equal(LOWER_MARK);
-    await refuses(
-      attempted(
-        cast.holder,
-        placing(
-          cast.holder,
-          NEXT_MARKET,
-          order(SIDE.bid, ORDER_TYPE.immediateOrCancel, MARK, 100n),
-        ),
-      ),
-      "InsufficientMargin",
-    );
+    const equityAfter = equity + PROBE_LOTS * (LOWER_MARK - MARK);
+    const requiredAfterMove =
+      (PROBE_LOTS * LOWER_MARK + PROBE_ORDER_LOTS * MARK) / 10n;
+    expect(
+      equityAfter - PROBE_ORDER_FEE < requiredAfterMove,
+      "4,977,500 - 300 * 3,700 - 1,400 = 3,866,100 is below 10% of (300 * 146,300 + 20 * 150,000) = 4,689,000",
+    ).to.equal(true);
+    await refuses(probing(), "InsufficientMargin");
+    expect(
+      (await ledgerThroughThePort()).seats[probe.seat],
+      "a refusal changes nothing",
+    ).to.deep.equal(before.seats[probe.seat]);
   });
 
   it("keeps the new market's risk row equal to what its accounts hold", async () => {
