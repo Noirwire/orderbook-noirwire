@@ -205,7 +205,7 @@ Through the private endpoint, a transaction that touches a sealed account shows 
 
 ## Build and test
 
-You need Rust (the version in `rust-toolchain.toml` is picked up by itself), the Solana CLI 2.3.11, Anchor 1.2.1 and Node 24 or later. The Anchor CLI and the `anchor-lang` crate are both 1.2.1. With `avm`, `make` uses `anchor-1.2.1` directly whatever version is active, and refuses to build with any other version: run `avm install 1.2.1`. Anchor 1.2.1 builds for SBPF v3 by default, which the local validators do not load, so `make build` asks for `--arch v0`.
+You need Rust (the version in `rust-toolchain.toml` is picked up by itself), the Solana CLI 2.3.11 to build, an Agave 4.0 release for the local network (`make` looks for 4.0.3 under `~/.local/share/solana/install/releases/`; set `LOCAL_SOLANA_BIN` to its `bin` folder if it is elsewhere), Anchor 1.2.1 and Node 24 or later. The Anchor CLI and the `anchor-lang` crate are both 1.2.1. With `avm`, `make` uses `anchor-1.2.1` directly whatever version is active, and refuses to build with any other version: run `avm install 1.2.1`. `make build` asks for SBPF v3 by name: mainnet and devnet refuse to deploy an older format, and Agave 2.3's local validator does not load v3, which is why the local network runs on Agave 4.0.
 
 ```sh
 make install        # npm ci, for the tests and the client

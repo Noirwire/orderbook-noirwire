@@ -219,7 +219,7 @@ SHELL := /bin/bash -euo pipefail
 ANCHOR_VERSION := 1.2.1
 AVM_ANCHOR := $(HOME)/.avm/bin/anchor-$(ANCHOR_VERSION)
 ANCHOR ?= $(if $(wildcard $(AVM_ANCHOR)),$(AVM_ANCHOR),anchor)
-SBPF_ARCH := v0
+SBPF_ARCH := v3
 TOOLS_VERSION := v1.57
 
 LOCALNET := .localnet
@@ -246,9 +246,14 @@ export MBV_ACCOUNTSDB__DATABASE_SIZE := 536870912
 # The program is loaded at its declared address with a throwaway key as its
 # upgrade authority, so no real key is ever needed to test. STACK_ACCOUNTS is
 # more `--account <address> <file>` pairs for the validator to start with.
+#
+# The local Solana validator has to load SBPF v3 programs, which Agave 2.3 does
+# not ("Program is not deployed"). Agave 4.0 does, and still takes the older
+# format the upgrade test starts from, so its folder is put first on the path.
+LOCAL_SOLANA_BIN ?= $(HOME)/.local/share/solana/install/releases/4.0.3/solana-release/bin
 STACK_SO = ../$(PROGRAM_SO)
 STACK_ACCOUNTS =
-STACK = cd $(LOCALNET) && exec npx mb-stack --reset --ledger ledger \
+STACK = cd $(LOCALNET) && PATH="$(LOCAL_SOLANA_BIN):$$PATH" exec npx mb-stack --reset --ledger ledger \
 	--account $(LOCAL_VALIDATOR) ../tests/fixtures/local-validator-identity.json \
 	$(STACK_ACCOUNTS) \
 	--upgradeable-program $(PROGRAM_ID) $(STACK_SO) \
@@ -261,7 +266,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor fresh up down test test-audit test-upgrade unit check format audit lean sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-upgrade unit check format audit lean sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -281,10 +286,9 @@ install:
 # The program's address is the one it declares. Its keypair is needed only
 # to deploy and is not in this repository, so the build does not look for it.
 #
-# Anchor $(ANCHOR_VERSION) builds for the newest program format (v3) unless
-# told otherwise. The local validators do not load it ("Program is not
-# deployed"), so the format every validator loads is asked for by name.
-# The platform tools are named too, so the same sources give the same binary.
+# The program format (v3) is asked for by name: mainnet and devnet refuse to
+# deploy or upgrade to an older one. The platform tools are named too, so the
+# same sources give the same binary.
 #
 # This is the test networks' program, the one the local network and devnet
 # load: the test-oracle feature adds `publish_price` and `reset_price`, so
@@ -339,13 +343,17 @@ pinned-anchor:
 	@[ "$$($(ANCHOR) --version 2>/dev/null)" = "anchor-cli $(ANCHOR_VERSION)" ] || { \
 		echo "This program builds with Anchor $(ANCHOR_VERSION) only: run 'avm install $(ANCHOR_VERSION)'." >&2; exit 1; }
 
+local-solana:
+	@[ -x "$(LOCAL_SOLANA_BIN)/solana-test-validator" ] || { \
+		echo "The local network needs an Agave 4.0 validator in $(LOCAL_SOLANA_BIN): install one or set LOCAL_SOLANA_BIN." >&2; exit 1; }
+
 $(ADMIN_KEY):
 	mkdir -p $(LOCALNET)
 	solana-keygen new --no-bip39-passphrase --silent --outfile $@
 
 # A fresh network every time: state left in the rollup by an earlier run
 # would disagree with a Solana ledger that was just reset.
-fresh: build $(ADMIN_KEY)
+fresh: local-solana build $(ADMIN_KEY)
 	rm -rf $(LOCALNET)/ledger $(LOCALNET)/magicblock-test-storage $(LOCALNET)/deployment.json
 
 up: fresh
@@ -736,4 +744,4 @@ mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-
 	$(ON_MAINNET) $(MAINNET_SOLANA_URL_ARG) MAINNET_PROGRAM_ID=$$id $(DEPLOYED_AS) $(TOOL_$*)
 
 clean:
-	rm -rf $(LOCALNET) target/debug target/release target/sbpf-solana-solana target/declared sdk/dist sdk/*.tgz mcp/dist
+	rm -rf $(LOCALNET) target/debug target/release target/sbpf-solana-solana target/sbpfv3-solana-solana target/declared sdk/dist sdk/*.tgz mcp/dist

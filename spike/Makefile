@@ -28,7 +28,7 @@ SHELL := /bin/bash
 ANCHOR_VERSION := 1.2.1
 AVM_ANCHOR := $(HOME)/.avm/bin/anchor-$(ANCHOR_VERSION)
 ANCHOR ?= $(if $(wildcard $(AVM_ANCHOR)),$(AVM_ANCHOR),anchor)
-SBPF_ARCH := v0
+SBPF_ARCH := v3
 
 LOCALNET := .localnet
 PROGRAM_ID := $(shell sed -n 's/^ob_spike = "\(.*\)"/\1/p' Anchor.toml)
