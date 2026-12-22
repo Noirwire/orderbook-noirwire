@@ -36,6 +36,7 @@ export class KeyedTransaction {
       orderKey,
       [],
       await blockhashes.current(),
+      { reach: "rollup" },
     );
     return new KeyedTransaction(
       connection,
@@ -63,6 +64,7 @@ export class KeyedTransaction {
         this.orderKey,
         [],
         await this.blockhashes.refresh(),
+        { reach: "rollup" },
       );
       this.raw = raw;
       return this.resend();

@@ -706,17 +706,12 @@ describe("the client, against a fake rollup", () => {
       client.close();
     });
 
-    it("sends nothing and keeps the key when the risk set does not fit one packet", async () => {
+    it("sends a risk set larger than one packet as one rollup transaction", async () => {
       const { keys, rollup, client } = trader();
       rollup.perpMarkets = EVERY_MARKET_PERP;
-      const failure = await client
-        .withdrawByKey(token, collateral, 5n)
-        .catch((error: unknown) => error);
-      expect(String(failure)).to.match(/too large/);
-      expect(rollup.sends).to.equal(0);
-      const free = [1, 2, 3, 4].map(() => keys.take());
-      expect(free).to.have.length(4);
-      free.forEach((use) => keys.release(use));
+      await client.withdrawByKey(token, collateral, 5n);
+      expect(rollup.sends).to.equal(1);
+      expect(rollup.sent[0].length).to.be.greaterThan(PACKET_DATA_SIZE);
       sameKeys(keys, rollup);
     });
 
@@ -1148,14 +1143,12 @@ describe("the client, against a fake rollup", () => {
     client.close();
   });
 
-  it("cannot fit a place_order that names eight perp markets, now that it names the trigger book", async () => {
+  it("sends a place_order that names eight perp markets as one rollup transaction over one packet", async () => {
     const { rollup, client } = trader();
     rollup.perpMarkets = EVERY_MARKET_PERP;
-    const failure = await client
-      .placeOrder(0, bid)
-      .catch((error: unknown) => error);
-    expect(String(failure)).to.match(/too large: 1260 > 1232/);
-    expect(rollup.sends).to.equal(0);
+    expect((await client.placeOrder(0, bid)).outcome).to.equal("placed");
+    expect(rollup.sends).to.equal(1);
+    expect(rollup.sent[0].length).to.equal(1260);
     client.close();
   });
 

@@ -7,20 +7,48 @@ import {
 } from "@solana/web3.js";
 import { sleep } from "./internal/async.js";
 import type { Blockhash } from "./internal/blockhashes.js";
+import {
+  wireTransaction,
+  type MessageFormat,
+  type Reach,
+} from "./wireTransaction.js";
+
+const SIGNATURE_BYTES = 64;
 
 /** A signed transaction, ready to send as many times as needed. */
 export type Signed = { raw: Buffer; signature: string };
 
-/** Signs with `blockhash` when given one, and asks the network for one otherwise. */
+export type SignOptions = { reach?: Reach; format?: MessageFormat };
+
+/**
+ * Signs with `blockhash` when given one, and asks the network for one otherwise.
+ * A transaction for the base chain stays within one packet, as web3.js
+ * enforces; one for the `rollup` may be up to `MAX_ROLLUP_TRANSACTION_BYTES`.
+ */
 export async function signed(
   connection: Connection,
   instructions: TransactionInstruction[],
   feePayer: Keypair,
   signers: Keypair[] = [],
   blockhash?: Blockhash,
+  { reach = "baseChain", format = "legacy" }: SignOptions = {},
 ): Promise<Signed> {
   const latest =
     blockhash ?? (await connection.getLatestBlockhash("confirmed"));
+  if (reach === "rollup" || format === "v0") {
+    const raw = wireTransaction(
+      instructions,
+      feePayer,
+      signers,
+      latest,
+      reach,
+      format,
+    );
+    return {
+      raw,
+      signature: raw.subarray(1, 1 + SIGNATURE_BYTES).toString("base64"),
+    };
+  }
   const transaction = new Transaction({
     feePayer: feePayer.publicKey,
     ...latest,
