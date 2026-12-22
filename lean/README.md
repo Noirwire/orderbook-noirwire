@@ -278,6 +278,31 @@ about the model only, not compared against the engine.
 | `penalty_uncapped_at_restore`                                                                             | at that size the target can pay the full penalty on every lot, so the cap does not bind                                                                                                 | [8](../docs/RULES.md#8-liquidation)      |
 | `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`, `penalty_full_of_affordable` | the penalty per lot is at most the full penalty, the target never pays more than its positive equity, a target with none pays nothing, and one that can afford the full penalty pays it | [8](../docs/RULES.md#8-liquidation)      |
 
+### Slot pool (`Slab.lean`, `SlabProofs.lean`)
+
+A pool of fixed-size slots handed out one at a time, with a free list of released slots,
+a generation per slot that rises on every release, a live count and a limit per kind, and
+a reserve of slots only a privileged claim may take. A refused operation returns the pool
+unchanged. The theorems are stated for a reachable pool: the empty pool, or the result of
+any operation (`apply`) on a reachable pool. `lake build` builds `noirwire-slab`, which
+runs the model one operation per line (protocol at the top of `SlabMain.lean`) so a Rust
+implementation can be driven against it. Model only: no engine code is compared with it
+yet.
+
+| Theorem                                          | Promise                                                                                                                                  |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `reachable_accounting`                           | live slots of all kinds plus the free list length equal the slots handed out, and those never exceed the capacity                        |
+| `reachable_free_list`                            | the free list follows its links from the head, visits only free slots, repeats no index, and visits every free slot                      |
+| `reachable_counts`                               | each kind's stored live count is the number of slots that are live for that kind                                                         |
+| `claim_limit`                                    | after a successful claim, the kind's live count is within its limit                                                                      |
+| `claim_fresh`                                    | a claim returns a slot that was not live, with the claimed kind and the slot's generation; it resolves afterwards; other slots keep tag and generation |
+| `release_others`                                 | a release leaves every other slot exactly as it was                                                                                      |
+| `apply_generation`, `run_gen_mono`               | no operation, and no sequence of them, lowers a slot's generation                                                                        |
+| `released_never_resolves`                        | a handle that was released never resolves again, whatever operations follow                                                              |
+| `resolve_kind`                                   | a handle that resolves does not resolve as any other kind                                                                                |
+| `reserve_blocks`, `privileged_succeeds`          | with available slots at or below the reserve every unprivileged claim is refused; a privileged claim succeeds while a slot is available and the kind is under its limit |
+| `refused_unchanged`                              | a refused operation returns the pool it was given                                                                                        |
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine tests check it against the model on random
@@ -318,6 +343,8 @@ about the model only, not compared against the engine.
   cancels (with the resulting book), traces that fill an order partly and in full, and one
   trace for each way an order can end: still resting, filled, cancelled by its owner,
   cancelled by its owner's own trade.
+- `NoirWire/Slab.lean`, `NoirWire/SlabProofs.lean`: the slot pool and its proofs.
+  `SlabMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
 - `Hygiene.lean`: the axiom audit and the check that every cited name exists.

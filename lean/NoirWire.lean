@@ -7,3 +7,4 @@ import NoirWire.Perp
 import NoirWire.Liveness
 import NoirWire.Trace
 import NoirWire.Witness
+import NoirWire.SlabProofs
