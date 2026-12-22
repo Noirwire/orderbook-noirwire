@@ -324,7 +324,8 @@ export function marketSettingsData(
   );
 }
 
-function assetKind(writer: Writer, asset: AssetKind): Writer {
+/** Writes which pool of a seat a deposit or a withdrawal moves. */
+export function assetKind(writer: Writer, asset: AssetKind): Writer {
   if ("collateral" in asset) return writer.u8(0);
   return writer.u8(1).u8(asset.spot);
 }
@@ -339,7 +340,11 @@ function keySwap(
     .u64(call.clientOrderId);
 }
 
-function orderKeyCall(writer: Writer, call: OrderKeyCall): Writer {
+/** Writes the arguments every order-key instruction opens with: the key swap and the market. */
+export function orderKeyCall(
+  writer: Writer,
+  call: Omit<OrderKeyCall, "riskMarkets">,
+): Writer {
   return keySwap(writer, call).u8(call.marketId);
 }
 
@@ -386,7 +391,7 @@ export class Instructions {
   }
 
   /** `token`'s custody authority and custody, the other side of the movement, and the token program. */
-  private custodyLeg(token: CustodyToken, tokenAccount: PublicKey): Meta[] {
+  custodyLeg(token: CustodyToken, tokenAccount: PublicKey): Meta[] {
     return [
       readonly(this.addresses.custodyAuthority(token.custodyNonce)),
       writable(this.addresses.custody(token)),

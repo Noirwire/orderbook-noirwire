@@ -2,15 +2,19 @@
  * A second perp market whose price feed stores five decimals trades beside the
  * first on the next layout, and one seat's orders on either market are valued
  * across both through risk rows. Runs after the order book's own set-up, which
- * leaves the first perp market (`PERP`) seeded and traded on the current layout.
+ * leaves the first perp market (`PERP`) seeded and traded on the current layout,
+ * and a third (`UNFINISHED`) created and never finalised.
  */
 import { expect } from "chai";
+import { Keypair, SystemProgram, type Connection } from "@solana/web3.js";
 import {
   ACCOUNT_LEN,
   AddressesV4,
+  CORE4,
   GROW_KIND,
   InstructionsV4,
   MARKET_STATUS,
+  ORDER_KEYS,
   ORDER_TYPE,
   RESULT_STATUS,
   SIDE,
@@ -22,6 +26,7 @@ import {
   growToFullSize,
   positionOn,
   riskRowOf,
+  setupMarket,
   EXCHANGE_LAYOUT_NEXT,
   type OrderInput,
 } from "../../sdk/dist/index.js";
@@ -36,6 +41,7 @@ import {
   rollup,
   rollupNow,
   send,
+  solana,
   throughThePort,
   until,
 } from "../support";
@@ -45,11 +51,13 @@ import {
   PERP,
   SPOT,
   TINY,
+  UNFINISHED,
   USD,
   VIA_FILTER,
   attempted,
   call,
   fundedTrader,
+  gate,
   landed,
   oracle,
   order,
@@ -63,8 +71,13 @@ import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 
 export const NEXT_MARKET = 7;
 const FIVE_DECIMALS = 5;
-/** The existing markets that are finalised when the exchange moves to the next layout. */
-const EXISTING = [SPOT, PERP, TINY, BOUND, VIA_FILTER];
+/**
+ * Every market the exchange has when it moves to the next layout, each finalised:
+ * activation is refused unless every one of them is named.
+ */
+const EXISTING = [SPOT, PERP, TINY, UNFINISHED, BOUND, VIA_FILTER];
+/** What the probe sends to an address before the account there is created. */
+const PROBE_LAMPORTS = 1_000_000;
 /** Within the market's per-publish move limit of the mark it is seeded at. */
 const LOWER_MARK = 146_300n;
 /** A seat that holds 300 lots of the first market, bought at its mark with 5 USD, and the order it then places on the new one: 20 lots bid at 140,000, which crosses nothing. */
@@ -115,7 +128,7 @@ export async function placed(
 }
 
 /** The oracle moves a market's mark, once the rollup's clock has passed the last accepted price. */
-async function movedTo(marketId: number, price: bigint): Promise<void> {
+export async function movedTo(marketId: number, price: bigint): Promise<void> {
   const { acceptedAt } = decodePriceFeed(
     await throughThePort(addresses.priceFeed(marketId)),
   );
@@ -146,6 +159,18 @@ export const riskRowOnChain = async (marketId: number) =>
 const perpLong = (lots: bigint): OrderInput =>
   order(SIDE.bid, ORDER_TYPE.limit, MARK, lots);
 
+/**
+ * The collateral of the seats that leave the next layout. Seats cannot be opened there,
+ * so they are opened here: `rester` and `sweeper` rest orders and cancel them, `maker`
+ * sells to the two `bounded` seats, which then withdraw up to their margin.
+ */
+export const LEAVING_COLLATERAL = {
+  rester: USD,
+  sweeper: USD,
+  maker: 20n * USD,
+  bounded: 2n * USD,
+};
+
 /** The seats the story trades with: `holder` and `taker` hold positions on the new market, `maker` rests on it. */
 export const cast = {} as {
   seller: Trader;
@@ -154,7 +179,24 @@ export const cast = {} as {
   taker: Trader;
   probe: Trader;
   exact: { enough: Trader[]; short: Trader[] };
+  leaving: {
+    rester: Trader;
+    sweeper: Trader;
+    maker: Trader;
+    bounded: [Trader, Trader];
+  };
 };
+
+/** What a call that may be refused came to, for a line of test output. */
+async function outcomeOf(sending: Promise<unknown>): Promise<string> {
+  try {
+    await sending;
+    return "succeeded";
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `refused: ${message.split("\n").slice(0, 3).join(" ")}`;
+  }
+}
 
 /**
  * The collateral that exactly covers a resting bid of 10 lots at 140,000 on a market
@@ -181,6 +223,15 @@ describe("the next layout's skeleton", () => {
         await fundedTrader(EXACT_MARGIN - 1n),
       ],
     };
+    cast.leaving = {
+      rester: await fundedTrader(LEAVING_COLLATERAL.rester),
+      sweeper: await fundedTrader(LEAVING_COLLATERAL.sweeper),
+      maker: await fundedTrader(LEAVING_COLLATERAL.maker),
+      bounded: [
+        await fundedTrader(LEAVING_COLLATERAL.bounded),
+        await fundedTrader(LEAVING_COLLATERAL.bounded),
+      ],
+    };
     landed(
       await cast.seller.client.placeOrder(
         PERP,
@@ -193,7 +244,66 @@ describe("the next layout's skeleton", () => {
     expect(bought.status).to.equal(RESULT_STATUS.filled);
   });
 
-  it("moves the exchange to the next layout and gives it a root record and a risk page with a row for each market", async () => {
+  it("records whether the rollup still creates an account whose address was sent lamports before it existed", async () => {
+    const sentFrom: [string, Connection][] = [
+      ["the rollup", rollup],
+      ["Solana", solana],
+    ];
+    for (const [where, connection] of sentFrom) {
+      const owner = Keypair.generate();
+      const view = addresses.view(owner.publicKey);
+      const funding = await outcomeOf(
+        send(
+          connection,
+          SystemProgram.transfer({
+            fromPubkey: admin.publicKey,
+            toPubkey: view,
+            lamports: PROBE_LAMPORTS,
+          }),
+          admin,
+        ),
+      );
+      const keys = Array.from(
+        { length: ORDER_KEYS },
+        () => Keypair.generate().publicKey,
+      );
+      const opening = await outcomeOf(
+        send(
+          rollup,
+          instructions.openTrader(gate.publicKey, owner.publicKey, keys),
+          gate,
+          [owner],
+        ),
+      );
+      const created = await rollup.getAccountInfo(view);
+      console.log(
+        `      PROBE | ${PROBE_LAMPORTS} lamports sent on ${where} to the address of a view not yet opened: ${funding}`,
+      );
+      console.log(
+        `      PROBE | open_trader for that view then: ${opening}; the rollup holds ${created?.data.length ?? "no"} bytes there, owned by ${created?.owner.toBase58() ?? "nobody"}`,
+      );
+    }
+  });
+
+  it("refuses activation while a market the exchange has is unfinished or left out, and once each is finished and named moves the exchange to the next layout with a row for each market", async () => {
+    await refuses(
+      send(rollup, next.devActivate(admin.publicKey, EXISTING), admin),
+      "NotReady",
+      "an unfinished market",
+    );
+    await setupMarket(rollup, admin, UNFINISHED, perpMarket());
+    await refuses(
+      send(
+        rollup,
+        next.devActivate(
+          admin.publicKey,
+          EXISTING.filter((id) => id !== VIA_FILTER),
+        ),
+        admin,
+      ),
+      "MalformedRemainingAccounts",
+      "the last market named by its address alone",
+    );
     await send(rollup, next.devActivate(admin.publicKey, EXISTING), admin);
     const exchange = decodeExchange(await throughThePort(addresses.exchange));
     expect(exchange.layout).to.equal(EXCHANGE_LAYOUT_NEXT);
@@ -202,10 +312,33 @@ describe("the next layout's skeleton", () => {
     expect(root.createdMask).to.equal(
       EXISTING.reduce((mask, id) => mask | (1n << BigInt(id)), 0n),
     );
-    expect(root.perpMask).to.equal(1n << BigInt(PERP));
+    expect(root.perpMask).to.equal(
+      (1n << BigInt(PERP)) | (1n << BigInt(UNFINISHED)),
+    );
+    expect(root.gates, "every feature gate starts closed").to.equal(0);
     const perpRow = await riskRowOnChain(PERP);
     expect(perpRow.mark).to.equal(MARK);
     expect(perpRow.kind).to.equal(2);
+  });
+
+  it("creates no market until the admin opens the core switch", async () => {
+    await refuses(
+      send(
+        rollup,
+        next.createMarket(
+          admin.publicKey,
+          NEXT_MARKET,
+          perpMarket(),
+          FIVE_DECIMALS,
+        ),
+        admin,
+      ),
+      "FeatureGateClosed",
+    );
+    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    expect(
+      decodeRoot4(await throughThePort(nextAddresses.root4)).gates,
+    ).to.equal(CORE4);
   });
 
   it("refuses the current layout's instructions with the layout error", async () => {
@@ -289,7 +422,9 @@ describe("the next layout's skeleton", () => {
     const root = decodeRoot4(await throughThePort(nextAddresses.root4));
     expect(root.createdMask >> BigInt(NEXT_MARKET)).to.equal(1n);
     expect(root.perpMask).to.equal(
-      (1n << BigInt(PERP)) | (1n << BigInt(NEXT_MARKET)),
+      (1n << BigInt(PERP)) |
+        (1n << BigInt(UNFINISHED)) |
+        (1n << BigInt(NEXT_MARKET)),
     );
     expect((await riskRowOnChain(NEXT_MARKET)).mark).to.equal(MARK);
   });

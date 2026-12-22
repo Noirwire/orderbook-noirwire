@@ -170,24 +170,29 @@ export const NEXT_FEEDS = {
   threeDecimals: 103,
   fiveDecimals: 105,
   farFiveDecimals: 106,
+  healedFiveDecimals: 107,
+  usdc: 108,
 };
 
 /**
  * Prices as the oracle stores them, with the decimals each account's exponent names:
  * $150.000 in three decimals and in five, which are the same price, and in five again
- * $180.00000, a fifth above that, past any market's move limit.
+ * $180.00000, a fifth above that, past any market's move limit, and once more $150.00000
+ * in five. USDC is $0.99990000 in eight decimals, the decimals the USDC guard reads.
  */
 export const NEXT_PRICES = {
   threeDecimals: 150_000n,
   fiveDecimals: 15_000_000n,
   farFiveDecimals: 18_000_000n,
+  healedFiveDecimals: 15_000_000n,
+  usdc: 99_990_000n,
 };
 
 /**
  * The next layout's price accounts, in the 144-byte layout the oracle stores them in
  * now: the price at offset 73, the exponent at 89 and the publish time in whole seconds
  * at 93, and in milliseconds at 133. The far price is stamped two seconds after the
- * others, as a later observation of a rebound market.
+ * others and the healed price four, as later observations of a rebound market.
  */
 export function nextLayoutFixtures(publishedAt: number) {
   const stored = (
@@ -230,6 +235,13 @@ export function nextLayoutFixtures(publishedAt: number) {
       5,
       publishedAt + 2,
     ),
+    healedFiveDecimals: stored(
+      NEXT_FEEDS.healedFiveDecimals,
+      NEXT_PRICES.healedFiveDecimals,
+      5,
+      publishedAt + 4,
+    ),
+    usdc: stored(NEXT_FEEDS.usdc, NEXT_PRICES.usdc, 8, publishedAt),
   };
 }
 

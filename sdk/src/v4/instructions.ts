@@ -6,14 +6,18 @@ import {
   permissionPdaFromAccount,
 } from "@magicblock-labs/ephemeral-rollups-sdk";
 import { instructionData } from "../bytes.js";
-import { PROGRAM_ID } from "../constants.js";
+import { MAX_MARKETS, PROGRAM_ID } from "../constants.js";
 import {
+  assetKind,
+  Instructions,
   marketSettingsData,
+  orderKeyCall,
+  type AssetKind,
   type MarketSettings,
   type OrderInput,
   type OrderKeyCall,
 } from "../instructions.js";
-import { Addresses } from "../addresses.js";
+import { Addresses, type CustodyToken } from "../addresses.js";
 import { SECRET_LEN } from "../internal/sizes.js";
 import { AddressesV4, RISK_ROWS_PER_PAGE } from "./accounts.js";
 
@@ -47,14 +51,19 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> & {
   riskPages: number[];
 };
 
+/** What `cancel_order_v4` and `cancel_all_v4` take: an order key's usual call, with no risk markets. */
+export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets">;
+
 /** Builds the instructions of the next layout, with the accounts in the program's order. */
 export class InstructionsV4 {
   readonly addresses: Addresses;
   readonly next: AddressesV4;
+  private readonly current: Instructions;
 
   constructor(readonly programId: PublicKey = PROGRAM_ID) {
     this.addresses = new Addresses(programId);
     this.next = new AddressesV4(programId);
+    this.current = new Instructions(programId);
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
@@ -68,7 +77,9 @@ export class InstructionsV4 {
   /**
    * A test network's build only: the admin moves an exchange of the current layout to the
    * next one, creating the root record and risk page 0 with a row for each of
-   * `marketIds`, which must include every perp market the exchange has.
+   * `marketIds`, which must be every market the exchange has, each ready. Every id below
+   * `MAX_MARKETS` is named in rising order: a market of `marketIds` by its market, book
+   * and price feed, and any other id by its market address alone.
    */
   devActivate(admin: PublicKey, marketIds: number[]) {
     return this.instruction(
@@ -79,11 +90,27 @@ export class InstructionsV4 {
         writable(this.next.riskPage(0)),
         writable(EPHEMERAL_VAULT_ID),
         readonly(MAGIC_PROGRAM_ID),
-        ...marketIds.flatMap((id) =>
-          this.addresses.riskAccounts(id).map(readonly),
-        ),
+        ...Array.from({ length: MAX_MARKETS }, (_, id) =>
+          marketIds.includes(id)
+            ? this.addresses.riskAccounts(id)
+            : [this.addresses.market(id)],
+        )
+          .flat()
+          .map(readonly),
       ],
       instructionData("dev_activate_v4").build(),
+    );
+  }
+
+  /** The admin sets the root record's feature gates to `gates`; `CORE4` is the only bit there is. */
+  setFeatures(admin: PublicKey, gates: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.next.root4),
+      ],
+      instructionData("set_features_v4").u32(gates).build(),
     );
   }
 
@@ -276,6 +303,97 @@ export class InstructionsV4 {
         ),
       ],
       data.build(),
+    );
+  }
+
+  private cancelMetas(call: CancelV4Call): Meta[] {
+    return [
+      signer(call.orderKey),
+      writable(this.addresses.view(call.owner)),
+      readonly(this.addresses.exchange),
+      writable(this.addresses.ledger),
+      writable(this.addresses.market(call.marketId)),
+      writable(this.addresses.book(call.marketId)),
+      readonly(this.addresses.priceFeed(call.marketId)),
+    ];
+  }
+
+  /** `cancelOrder` on the next layout. */
+  cancelOrder(call: CancelV4Call, orderSeq: bigint) {
+    return this.instruction(
+      this.cancelMetas(call),
+      orderKeyCall(instructionData("cancel_order_v4"), call)
+        .u64(orderSeq)
+        .build(),
+    );
+  }
+
+  /** `cancelAll` on the next layout. */
+  cancelAll(call: CancelV4Call, maxCancels: number) {
+    return this.instruction(
+      this.cancelMetas(call),
+      orderKeyCall(instructionData("cancel_all_v4"), call)
+        .u32(maxCancels)
+        .build(),
+    );
+  }
+
+  /**
+   * `withdraw` on the next layout. `riskPages` are the pages, by number, that hold the
+   * row of every perp market the exchange has; a withdrawal without one is refused.
+   */
+  withdraw(
+    owner: PublicKey,
+    to: PublicKey,
+    token: CustodyToken,
+    asset: AssetKind,
+    amount: bigint,
+    riskPages: number[],
+  ) {
+    return this.instruction(
+      [
+        signer(owner),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.addresses.view(owner)),
+        ...this.current.custodyLeg(token, to),
+        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
+      ],
+      assetKind(instructionData("withdraw_v4"), asset).u64(amount).build(),
+    );
+  }
+
+  /** `withdrawByKey` on the next layout, with the risk pages `withdraw` takes. */
+  withdrawByKey(
+    orderKey: PublicKey,
+    owner: PublicKey,
+    replacement: PublicKey,
+    expiresAt: bigint,
+    to: PublicKey,
+    token: CustodyToken,
+    asset: AssetKind,
+    amount: bigint,
+    riskPages: number[],
+  ) {
+    return this.instruction(
+      [
+        signer(orderKey),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.addresses.view(owner)),
+        ...this.current.custodyLeg(token, to),
+        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
+      ],
+      assetKind(
+        instructionData("withdraw_by_key_v4")
+          .i64(expiresAt)
+          .pubkey(replacement),
+        asset,
+      )
+        .u64(amount)
+        .build(),
     );
   }
 }

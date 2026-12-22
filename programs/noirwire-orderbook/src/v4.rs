@@ -46,6 +46,20 @@ impl RollupAccount for Root4Data {
 
 const _: () = assert!(Root4Data::LEN == 256);
 
+/// Bit 0 of `Root4Data::gates`, the core switch: while it is clear the next layout admits
+/// nothing that opens risk, and every exit still runs.
+pub const CORE4: u32 = 1;
+/// Every bit of `Root4Data::gates` this build defines.
+pub const FEATURES: u32 = CORE4;
+
+impl Root4Data {
+    /// Refuses with `FeatureGateClosed` unless the core switch is on.
+    pub fn require_core(&self) -> Result<()> {
+        require!(self.gates & CORE4 != 0, OrderbookError::FeatureGateClosed);
+        Ok(())
+    }
+}
+
 /// One risk page: the engine's page bytes after the account header. Page `p` is derived
 /// from `p` as its market id.
 #[repr(C)]

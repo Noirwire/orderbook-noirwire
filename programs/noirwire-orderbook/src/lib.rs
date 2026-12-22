@@ -26,6 +26,8 @@ pub mod state;
 #[cfg(test)]
 mod trigger_tests;
 pub mod v4;
+#[cfg(test)]
+mod v4_tests;
 pub mod view;
 
 use instructions::*;
@@ -565,5 +567,59 @@ pub mod noirwire_orderbook {
             market_id,
             order,
         )
+    }
+
+    pub fn cancel_order_v4(
+        ctx: Context<CancelV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        order_seq: u64,
+    ) -> Result<()> {
+        instructions::cancel_order_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            order_seq,
+        )
+    }
+
+    pub fn cancel_all_v4(
+        ctx: Context<CancelV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        max_cancels: u32,
+    ) -> Result<()> {
+        instructions::cancel_all_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            max_cancels,
+        )
+    }
+
+    pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> Result<()> {
+        instructions::withdraw_v4(ctx, asset, amount)
+    }
+
+    pub fn withdraw_by_key_v4(
+        ctx: Context<WithdrawByKeyV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        asset: AssetKind,
+        amount: u64,
+    ) -> Result<()> {
+        instructions::withdraw_by_key_v4(ctx, expires_at, replacement, asset, amount)
+    }
+
+    pub fn set_features_v4(ctx: Context<SetFeaturesV4>, gates: u32) -> Result<()> {
+        instructions::set_features_v4(ctx, gates)
     }
 }

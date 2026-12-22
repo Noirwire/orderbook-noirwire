@@ -13,7 +13,7 @@ use crate::custody::{
 use crate::ephemeral::{self, PermissionAccounts};
 use crate::errors::{engine, OrderbookError};
 use crate::layout::require_gate;
-use crate::loader::{finalize, load_ledger_mut, load_mut, load_view_mut, Scope};
+use crate::loader::{finalize, load_ledger_mut, load_mut, load_view_mut, LedgerAccount, Scope};
 use crate::market::env;
 use crate::owner_auth;
 use crate::risk::RiskTable;
@@ -644,19 +644,31 @@ pub fn withdraw_tokens(ctx: Context<Withdraw>, asset: AssetKind, amount: u64) ->
     require_gate!(accounts.exchange, "withdraw")?;
     let owner = accounts.owner.key();
     withdraw_core(
-        &accounts.exchange,
-        &accounts.ledger,
-        &accounts.view,
-        &accounts.custody_authority,
-        &accounts.custody,
-        &accounts.to,
-        &accounts.token_program,
-        ctx.remaining_accounts,
+        &WithdrawAccounts {
+            exchange: &accounts.exchange,
+            ledger: &accounts.ledger,
+            view: &accounts.view,
+            custody_authority: &accounts.custody_authority,
+            custody: &accounts.custody,
+            to: &accounts.to,
+            token_program: &accounts.token_program,
+        },
+        || perp_markets_named(&accounts.exchange, ctx.remaining_accounts),
+        load_ledger_mut,
         &owner,
         false,
         asset,
         amount,
     )
+}
+
+/// The current layout's risk table for a withdrawal: every perp market the exchange has,
+/// each from its own accounts among `remaining`, as `risk.rs` describes.
+fn perp_markets_named(exchange: &Exchange, remaining: &[AccountInfo]) -> Result<RiskTable> {
+    let mut risk = RiskTable::new();
+    risk.add_remaining(remaining)?;
+    risk.require_all(exchange.perp_markets)?;
+    Ok(risk)
 }
 
 #[derive(Accounts)]
@@ -691,23 +703,26 @@ pub fn withdraw_tokens_by_key(
     asset: AssetKind,
     amount: u64,
 ) -> Result<()> {
-    require_gate!(ctx.accounts.exchange, "withdraw_by_key")?;
-    now_before(expires_at)?;
-    let owner = {
-        let mut view = crate::loader::load_view_mut(&ctx.accounts.view)?;
-        use_order_key(&mut view, ctx.accounts.order_key.key, &replacement)?;
-        Pubkey::new_from_array(view.owner)
-    };
     let accounts = &ctx.accounts;
-    withdraw_core(
-        &accounts.exchange,
-        &accounts.ledger,
+    require_gate!(accounts.exchange, "withdraw_by_key")?;
+    let owner = keyed_owner(
         &accounts.view,
-        &accounts.custody_authority,
-        &accounts.custody,
-        &accounts.to,
-        &accounts.token_program,
-        ctx.remaining_accounts,
+        accounts.order_key.key,
+        expires_at,
+        &replacement,
+    )?;
+    withdraw_core(
+        &WithdrawAccounts {
+            exchange: &accounts.exchange,
+            ledger: &accounts.ledger,
+            view: &accounts.view,
+            custody_authority: &accounts.custody_authority,
+            custody: &accounts.custody,
+            to: &accounts.to,
+            token_program: &accounts.token_program,
+        },
+        || perp_markets_named(&accounts.exchange, ctx.remaining_accounts),
+        load_ledger_mut,
         &owner,
         true,
         asset,
@@ -715,49 +730,81 @@ pub fn withdraw_tokens_by_key(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn withdraw_core<'info>(
-    exchange: &Account<'info, Exchange>,
-    ledger_info: &AccountInfo<'info>,
-    view_info: &AccountInfo<'info>,
-    custody_authority: &AccountInfo<'info>,
-    custody: &AccountInfo<'info>,
-    to: &AccountInfo<'info>,
-    token_program: &AccountInfo<'info>,
-    remaining: &[AccountInfo],
+/// RULES 3.0: what a withdrawal an order key signs does first. The expiry is accepted,
+/// then the key is consumed, and the owner of the view it acts on is returned.
+pub(crate) fn keyed_owner(
+    view: &AccountInfo,
+    order_key: &Pubkey,
+    expires_at: i64,
+    replacement: &Pubkey,
+) -> Result<Pubkey> {
+    now_before(expires_at)?;
+    let mut view = load_view_mut(view)?;
+    use_order_key(&mut view, order_key, replacement)?;
+    Ok(Pubkey::new_from_array(view.owner))
+}
+
+/// The accounts every withdrawal reads and pays out through.
+pub(crate) struct WithdrawAccounts<'a, 'info> {
+    pub exchange: &'a Account<'info, Exchange>,
+    pub ledger: &'a AccountInfo<'info>,
+    pub view: &'a AccountInfo<'info>,
+    pub custody_authority: &'a AccountInfo<'info>,
+    pub custody: &'a AccountInfo<'info>,
+    pub to: &'a AccountInfo<'info>,
+    pub token_program: &'a AccountInfo<'info>,
+}
+
+/// How a layout loads the ledger for writing; it refuses a layout it is not for.
+pub(crate) type LoadLedger =
+    for<'a, 'b> fn(&Exchange, &'a AccountInfo<'b>) -> Result<LedgerAccount<'a>>;
+
+/// RULES 6, 9 and 11: every withdrawal's rules, whichever layout it runs under. The
+/// destination is checked, then the risk of every perp market is read through `risk_of`,
+/// then the seat is debited if margin allows and the owner paid from custody. The layout
+/// supplies `risk_of` and `load_ledger`; nothing else differs.
+pub(crate) fn withdraw_core(
+    accounts: &WithdrawAccounts<'_, '_>,
+    risk_of: impl FnOnce() -> Result<RiskTable>,
+    load_ledger: LoadLedger,
     owner: &Pubkey,
     require_ata: bool,
     asset: AssetKind,
     amount: u64,
 ) -> Result<()> {
+    let exchange = accounts.exchange;
     let (token_index, pool) = asset.resolve(exchange);
     let token = custody_leg(
         exchange,
         token_index,
-        custody_authority,
-        custody,
-        token_program,
+        accounts.custody_authority,
+        accounts.custody,
+        accounts.token_program,
     )?;
-    checked_holding(to, &token.mint, owner)?;
+    checked_holding(accounts.to, &token.mint, owner)?;
     if require_ata {
         require_keys_eq!(
-            *to.key,
+            *accounts.to.key,
             associated_token_address(owner, &token.mint),
             OrderbookError::WrongWithdrawDestination
         );
     }
 
-    let mut risk = RiskTable::new();
-    risk.add_remaining(remaining)?;
-    risk.require_all(exchange.perp_markets)?;
+    let risk = risk_of()?;
     let env = env(exchange, Clock::get()?.unix_timestamp, &risk.markets);
     {
-        let mut view = load_mut::<ViewData>(view_info, Scope::Owner(owner))?;
+        let mut view = load_mut::<ViewData>(accounts.view, Scope::Owner(owner))?;
         require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
-        let mut ledger = load_ledger_mut(exchange, ledger_info)?;
+        let mut ledger = load_ledger(exchange, accounts.ledger)?;
         debit_view(&env, &mut view, &mut ledger.engine(), pool, amount)?;
     }
-    transfer_out(custody, to, custody_authority, token, amount)
+    transfer_out(
+        accounts.custody,
+        accounts.to,
+        accounts.custody_authority,
+        token,
+        amount,
+    )
 }
 
 /// Debits the view's seat, and gives the seat back when that left it empty and unpinned.

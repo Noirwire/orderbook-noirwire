@@ -5,7 +5,7 @@
  *
  * With no second argument it writes the accounts of `price-fixtures.ts`, stamped ten
  * minutes before now, for `make test-upgrade`. With `next` it writes the next layout's
- * three accounts, stamped a minute before now, for `make test-v4`. Either way the
+ * accounts, stamped a minute before now, for `make test-v4`. Either way the
  * make target loads every file it wrote with `--account`.
  */
 import { mkdirSync, writeFileSync } from "fs";

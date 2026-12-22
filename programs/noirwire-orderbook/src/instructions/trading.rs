@@ -367,16 +367,37 @@ pub fn cancel_order(
     require_gate!(accounts.exchange, "cancel_order")?;
     let (_, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let trader = Trader {
-        seat: seated_index(&view, &ledger.seats)?,
-        owner: &owner,
-    };
     let mut loaded = MarketAccounts::load(
         &accounts.market,
         &accounts.book,
         &accounts.price_feed,
         market_id,
     )?;
+    cancel_one(
+        &mut ledger,
+        &mut view,
+        &owner,
+        &mut loaded,
+        client_order_id,
+        order_seq,
+    )
+}
+
+/// What `cancel_order` and `cancel_order_v4` do once the key is used and the ledger and
+/// the market are loaded: cancels the seat's order `order_seq`, snapshots the seat into
+/// the view and records the result there.
+pub(crate) fn cancel_one(
+    ledger: &mut LedgerAccount,
+    view: &mut ViewData,
+    owner: &[u8; 32],
+    loaded: &mut MarketAccounts,
+    client_order_id: u64,
+    order_seq: u64,
+) -> Result<()> {
+    let trader = Trader {
+        seat: seated_index(view, &ledger.seats)?,
+        owner,
+    };
     let mut market = loaded.as_engine();
     let cancelled = {
         let mut seats = ledger.engine();
@@ -402,7 +423,7 @@ pub fn cancel_order(
     };
     engine_api::snapshot_seat(&ledger.seats, &market, trader, &mut view.snapshot)
         .map_err(engine)?;
-    push_result(&mut view, outcome)
+    push_result(view, outcome)
 }
 
 /// Cancels up to `max_cancels` of the trader's resting orders on one market.
@@ -418,16 +439,37 @@ pub fn cancel_all(
     require_gate!(accounts.exchange, "cancel_all")?;
     let (_, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let trader = Trader {
-        seat: seated_index(&view, &ledger.seats)?,
-        owner: &owner,
-    };
     let mut loaded = MarketAccounts::load(
         &accounts.market,
         &accounts.book,
         &accounts.price_feed,
         market_id,
     )?;
+    cancel_seat_orders(
+        &mut ledger,
+        &mut view,
+        &owner,
+        &mut loaded,
+        client_order_id,
+        max_cancels,
+    )
+}
+
+/// What `cancel_all` and `cancel_all_v4` do once the key is used and the ledger and the
+/// market are loaded: cancels up to `max_cancels` of the seat's orders on the market,
+/// snapshots the seat into the view and records the result there.
+pub(crate) fn cancel_seat_orders(
+    ledger: &mut LedgerAccount,
+    view: &mut ViewData,
+    owner: &[u8; 32],
+    loaded: &mut MarketAccounts,
+    client_order_id: u64,
+    max_cancels: u32,
+) -> Result<()> {
+    let trader = Trader {
+        seat: seated_index(view, &ledger.seats)?,
+        owner,
+    };
     let mut market = loaded.as_engine();
     let cancelled = {
         let mut seats = ledger.engine();
@@ -436,7 +478,7 @@ pub fn cancel_all(
     engine_api::snapshot_seat(&ledger.seats, &market, trader, &mut view.snapshot)
         .map_err(engine)?;
     push_result(
-        &mut view,
+        view,
         OrderResult {
             cancelled: u64::from(cancelled),
             ..result(client_order_id, RESULT_CANCEL_ALL)

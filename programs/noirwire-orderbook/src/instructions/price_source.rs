@@ -116,11 +116,11 @@ impl PriceSourceSettings {
     }
 
     /// The same binding for a feed the oracle stores with `decimals` decimals, one of
-    /// `ALLOWED_DECIMALS`; any other count is refused.
+    /// `ALLOWED_DECIMALS`; any other count is refused with `DecimalsInvalid`.
     pub(crate) fn binding_at(self, decimals: i32) -> Result<SourceBinding> {
         require!(
             ALLOWED_DECIMALS.contains(&decimals),
-            OrderbookError::InvalidSettings
+            OrderbookError::DecimalsInvalid
         );
         let unbound = self.feed == 0;
         require!(
@@ -357,7 +357,7 @@ mod tests {
         for decimals in [0, 1, 4, 6, 7, 9, -8, i32::MIN, i32::MAX] {
             assert_eq!(
                 sol().binding_at(decimals).unwrap_err(),
-                error!(OrderbookError::InvalidSettings)
+                error!(OrderbookError::DecimalsInvalid)
             );
         }
     }

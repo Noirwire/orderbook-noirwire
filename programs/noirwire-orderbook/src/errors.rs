@@ -314,6 +314,10 @@ pub enum OrderbookError {
     RiskPageMismatch = 192,
     #[msg("The market has no risk row")]
     RiskRowMissing = 193,
+    #[msg("The feature this instruction needs is switched off")]
+    FeatureGateClosed = 194,
+    #[msg("A price is stored with 8, 5 or 3 decimals and no other count")]
+    DecimalsInvalid = 195,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -501,6 +505,8 @@ mod tests {
             (OrderbookError::ExchangeNotPaused, 179),
             (OrderbookError::TooManyPerpMarkets, 180),
             (OrderbookError::MarketNotRebound, 181),
+            (OrderbookError::FeatureGateClosed, 194),
+            (OrderbookError::DecimalsInvalid, 195),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

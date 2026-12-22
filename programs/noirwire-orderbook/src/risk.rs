@@ -54,19 +54,19 @@ impl RiskTable {
     }
 
     /// The next layout's way to fill the table: the rows of the markets in `needed`, read
-    /// from the risk pages in `pages` (see `v4::read_rows`), except market `traded`, whose
-    /// values the caller sets from its own accounts.
+    /// from the risk pages in `pages` (see `v4::read_rows`), except market `traded` if one
+    /// is named, whose values the caller sets from its own accounts.
     pub fn add_pages(
         &mut self,
         pages: &[AccountInfo],
         created_mask: u64,
         needed: u64,
-        traded: u8,
+        traded: Option<u8>,
     ) -> Result<()> {
         let rows = v4::read_rows(pages, created_mask, needed)?;
         for market_id in 0..MAX_MARKETS {
             let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
-            if market_id != traded && (needed >> market_id) & 1 == 1 {
+            if traded != Some(market_id) && (needed >> market_id) & 1 == 1 {
                 let row = rows.get(market_id).map_err(engine)?;
                 self.set(market_id, row.market_risk())?;
             }

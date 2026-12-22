@@ -50,7 +50,8 @@ pub struct PlaceOrderV4<'info> {
     pub stats: UncheckedAccount<'info>,
 }
 
-/// `place_order` on the next layout, through the same matching. A perp market's order is
+/// `place_order` on the next layout, through the same matching. It opens risk, so it is
+/// refused with `FeatureGateClosed` while the core switch is off. A perp market's order is
 /// valued against every perp market the root record names, each from its risk row in a
 /// page the transaction passes, and the traded market from its own accounts. The traded
 /// market's row is then rewritten from its accounts, in the same instruction.
@@ -64,6 +65,11 @@ pub fn place_order_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_order_v4")?;
+    let (created_mask, perp_mask) = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        root.require_core()?;
+        (root.created_mask, root.perp_mask)
+    };
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
         accounts.order_key.key,
@@ -88,14 +94,16 @@ pub fn place_order_v4(
 
     let mut risk = RiskTable::new();
     risk.set(market_id, loaded.risk())?;
-    {
-        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        if (root.created_mask >> market_id) & 1 == 0 {
-            return Err(engine(EngineError::RiskRowMissing));
-        }
-        let needed = if loaded.is_perp() { root.perp_mask } else { 0 };
-        risk.add_pages(ctx.remaining_accounts, root.created_mask, needed, market_id)?;
+    if (created_mask >> market_id) & 1 == 0 {
+        return Err(engine(EngineError::RiskRowMissing));
     }
+    let needed = if loaded.is_perp() { perp_mask } else { 0 };
+    risk.add_pages(
+        ctx.remaining_accounts,
+        created_mask,
+        needed,
+        Some(market_id),
+    )?;
     {
         let env = env(&accounts.exchange, now, &risk.markets);
         let mut placement = Placement {

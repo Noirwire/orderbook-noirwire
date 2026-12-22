@@ -6,6 +6,8 @@ import { PROGRAM_ID } from "../constants.js";
 export const ROOT4_SEED = "root4";
 export const ROOT4_LEN = 256;
 export const ROOT4_TAG = "nwroot4_";
+/** Bit 0 of the root record's `gates`, the core switch: while it is clear nothing that opens risk runs. */
+export const CORE4 = 1;
 
 /** A risk page's address seed (followed by the page number), its length and its geometry. */
 export const RISK_SEED = "risk";

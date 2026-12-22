@@ -21,6 +21,9 @@ use crate::state::{Exchange, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4};
 pub enum Gate {
     /// Before and after activation.
     Both,
+    /// Before activation, after it and under the next layout: the operator's calls that
+    /// write only the exchange's own fields or its delegation.
+    Always,
     /// After activation only: the current layout, and no other.
     ActiveOnly,
     /// The current layout and the next one.
@@ -39,14 +42,14 @@ pub enum Gate {
 /// Every instruction of the program and the layouts it runs under.
 pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("initialize_exchange", Gate::Both),
-    ("update_exchange", Gate::ActiveOnly),
-    ("set_paused", Gate::Both),
-    ("propose_admin", Gate::Both),
-    ("accept_admin", Gate::Both),
+    ("update_exchange", Gate::ActiveOrNext),
+    ("set_paused", Gate::Always),
+    ("propose_admin", Gate::Always),
+    ("accept_admin", Gate::Always),
     ("register_token", Gate::ActiveOnly),
-    ("delegate_exchange", Gate::Both),
-    ("undelegate_exchange", Gate::Both),
-    ("withdraw_exchange", Gate::ActiveOnly),
+    ("delegate_exchange", Gate::Always),
+    ("undelegate_exchange", Gate::Always),
+    ("withdraw_exchange", Gate::ActiveOrNext),
     ("create_ledger", Gate::ActiveOnly),
     ("finalize_ledger", Gate::ActiveOnly),
     ("release_empty_seats", Gate::ActiveOnly),
@@ -76,9 +79,9 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("fire_triggers", Gate::ActiveOnly),
     ("sweep_triggers", Gate::ActiveOnly),
     ("sync_price", Gate::ActiveOnly),
-    ("sync_quote", Gate::ActiveOnly),
+    ("sync_quote", Gate::ActiveOrNext),
     ("set_price_source_v2", Gate::ActiveOnly),
-    ("set_quote_source_v2", Gate::ActiveOnly),
+    ("set_quote_source_v2", Gate::ActiveOrNext),
     ("publish_price", Gate::ActiveOnly),
     ("reset_price", Gate::ActiveOnly),
     ("cover_shortfall", Gate::ActiveOnly),
@@ -107,6 +110,11 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("reset_price_v4", Gate::NextOnly),
     ("resume_market_v4", Gate::NextOnly),
     ("restrict_market_v4", Gate::NextOnly),
+    ("cancel_order_v4", Gate::NextOnly),
+    ("cancel_all_v4", Gate::NextOnly),
+    ("withdraw_v4", Gate::NextOnly),
+    ("withdraw_by_key_v4", Gate::NextOnly),
+    ("set_features_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -174,6 +182,7 @@ impl Exchange {
     pub fn require_layout(&self, gate: Gate, trigger_book: bool) -> Result<()> {
         let allowed = match gate {
             Gate::Both => self.is_pre_activation() || self.is_active(),
+            Gate::Always => self.is_pre_activation() || self.is_active() || self.is_next(),
             Gate::ActiveOnly => {
                 require!(!self.is_next(), OrderbookError::LayoutAlreadyActive);
                 self.is_active()
@@ -215,6 +224,8 @@ mod tests {
         include_str!("instructions/treasury.rs"),
         include_str!("instructions/triggers.rs"),
         include_str!("instructions/migration.rs"),
+        include_str!("instructions/v4_exits.rs"),
+        include_str!("instructions/v4_features.rs"),
         include_str!("instructions/v4_markets.rs"),
         include_str!("instructions/v4_prices.rs"),
         include_str!("instructions/v4_trading.rs"),
@@ -619,6 +630,7 @@ mod tests {
                     .map(|exchange| exchange.require_layout(gate, trigger_book).is_ok())
             };
             assert_eq!(admits(Gate::NextOnly), [false, false, true, false]);
+            assert_eq!(admits(Gate::Always), [true, true, true, false]);
             assert_eq!(admits(Gate::ActiveOrNext), [false, true, true, false]);
             assert_eq!(admits(Gate::ActiveOnly), [false, true, false, false]);
             assert_eq!(
@@ -643,6 +655,40 @@ mod tests {
         assert_eq!(next.require_layout(grow, true).unwrap_err(), not_active);
     }
 
+    /// The operator's calls and the layouts each runs under, before activation, after it,
+    /// on the next layout and on a layout that is none of them. `move_fees_to_insurance`
+    /// moves balance between two seats, which the next layout's seats do not hold yet, so
+    /// it stays on the current layout.
+    const OPERATOR_CALLS: [(&str, [bool; 4]); 10] = [
+        ("set_paused", [true, true, true, false]),
+        ("propose_admin", [true, true, true, false]),
+        ("accept_admin", [true, true, true, false]),
+        ("delegate_exchange", [true, true, true, false]),
+        ("undelegate_exchange", [true, true, true, false]),
+        ("update_exchange", [false, true, true, false]),
+        ("withdraw_exchange", [false, true, true, false]),
+        ("sync_quote", [false, true, true, false]),
+        ("set_quote_source_v2", [false, true, true, false]),
+        ("move_fees_to_insurance", [false, true, false, false]),
+    ];
+
+    #[test]
+    fn the_operators_calls_run_on_the_next_layout_except_the_one_that_moves_seat_balance() {
+        let layouts = [
+            exchange(LAYOUT_V2),
+            exchange(LAYOUT_V3),
+            exchange(LAYOUT_V4),
+            exchange(0),
+        ];
+        for (name, expected) in OPERATOR_CALLS {
+            let gate = gate_of(name);
+            let admits = layouts
+                .each_ref()
+                .map(|exchange| exchange.require_layout(gate, false).is_ok());
+            assert_eq!(admits, expected, "{name}");
+        }
+    }
+
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
     const REWRITES_THE_ROW: [&str; 8] = [
@@ -659,7 +705,7 @@ mod tests {
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 2] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 16] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -670,6 +716,66 @@ mod tests {
             "grow_account",
             "it only appends zero bytes to an account that is not ready, and the row is \
              written from accounts that are",
+        ),
+        (
+            "set_paused",
+            "it writes the exchange's pause flag, which no row holds",
+        ),
+        (
+            "propose_admin",
+            "it writes the exchange's pending admin, which no row holds",
+        ),
+        (
+            "accept_admin",
+            "it writes the exchange's admin and pending admin, which no row holds",
+        ),
+        (
+            "delegate_exchange",
+            "it hands the exchange account to the rollup and writes no market account",
+        ),
+        (
+            "undelegate_exchange",
+            "it hands the exchange account back to Solana and writes no market account",
+        ),
+        (
+            "update_exchange",
+            "it writes the exchange's gate key, oracle key, step limit and seat limits, which \
+             no row holds",
+        ),
+        (
+            "withdraw_exchange",
+            "it moves lamports out of the exchange account and writes no market account",
+        ),
+        (
+            "sync_quote",
+            "it writes the exchange's USDC guard, which no row holds",
+        ),
+        (
+            "set_quote_source_v2",
+            "it binds the exchange's USDC guard, which no row holds",
+        ),
+        (
+            "cancel_order_v4",
+            "it removes an order from a book side and frees the seat's locked balance; a row \
+             mirrors only the market's settings, mark, health, status and the book header's \
+             funding index",
+        ),
+        (
+            "cancel_all_v4",
+            "it removes a seat's orders from a book's sides and frees the seat's locked \
+             balance; a row mirrors none of the book's orders or counts",
+        ),
+        (
+            "withdraw_v4",
+            "it reads the rows and debits the seat; no market account is written",
+        ),
+        (
+            "withdraw_by_key_v4",
+            "it reads the rows and debits the seat; no market account is written",
+        ),
+        (
+            "set_features_v4",
+            "it writes the root record's feature gates, which no row holds",
         ),
     ];
 
@@ -732,6 +838,11 @@ mod tests {
                 "reset_price_v4",
                 "resume_market_v4",
                 "restrict_market_v4",
+                "cancel_order_v4",
+                "cancel_all_v4",
+                "withdraw_v4",
+                "withdraw_by_key_v4",
+                "set_features_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

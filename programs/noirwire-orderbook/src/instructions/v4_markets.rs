@@ -22,7 +22,7 @@ use crate::v4::{mirror_market, page_of, put_row, read_rows, Root4Data, RISK_SEED
 #[cfg(feature = "test-oracle")]
 use crate::instructions::oracle::require_unbound;
 #[cfg(feature = "test-oracle")]
-use crate::loader::{finalize, finalize_whole, load_market_ref};
+use crate::loader::{finalize, finalize_whole};
 #[cfg(feature = "test-oracle")]
 use crate::state::{BookData, PriceData, LAYOUT_V4};
 #[cfg(feature = "test-oracle")]
@@ -55,42 +55,54 @@ pub struct DevActivateV4<'info> {
     pub magic_program: UncheckedAccount<'info>,
 }
 
-/// The risk row of each market in `remaining`, which names every market the exchange
-/// has as a group of three accounts, market then book then price feed.
+/// The risk row of every market the exchange has, from `remaining`, which names each id
+/// below `MAX_MARKETS` in rising order: an id that has a market as its market, book and
+/// price feed, which must be ready, and an id that has none as its market's address
+/// alone, which must hold no account. A list that leaves an id out is refused, so no
+/// market can stay out of the root record and later become an id no row describes.
 #[cfg(feature = "test-oracle")]
-fn rows_of_existing_markets(remaining: &[AccountInfo]) -> Result<Vec<(u8, RiskRow)>> {
-    require!(
-        remaining.len() % 3 == 0,
-        OrderbookError::MalformedRemainingAccounts
-    );
+pub(crate) fn rows_of_existing_markets(remaining: &[AccountInfo]) -> Result<Vec<(u8, RiskRow)>> {
     let mut rows: Vec<(u8, RiskRow)> = Vec::new();
-    for group in remaining.chunks_exact(3) {
-        let (market_id, market) = load_market_ref::<MarketData>(&group[0])?;
+    let mut rest = remaining;
+    for market_id in 0..MAX_MARKETS {
+        let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
+        let (first, after_first) = rest
+            .split_first()
+            .ok_or(OrderbookError::MarketDataMissing)?;
+        if first.data_is_empty() {
+            let (expected, _) =
+                Pubkey::find_program_address(&[MARKET_SEED, &[market_id]], &crate::ID);
+            require_keys_eq!(*first.key, expected, OrderbookError::WrongDerivation);
+            rest = after_first;
+            continue;
+        }
+        let [market, book, price, after @ ..] = rest else {
+            return Err(OrderbookError::MalformedRemainingAccounts.into());
+        };
         let scope = Scope::Market(market_id);
-        let book = load::<BookData>(&group[1], scope)?;
-        let price = load::<PriceData>(&group[2], scope)?;
-        require!(
-            rows.iter().all(|(id, _)| *id != market_id),
-            OrderbookError::DuplicateMarket
-        );
+        let market = load::<MarketData>(market, scope)?;
+        let book = load::<BookData>(book, scope)?;
+        let price = load::<PriceData>(price, scope)?;
         let row = RiskRow::default()
             .mirrored(&market.params, &price.price, &book.book.header)
             .map_err(engine)?;
         rows.push((market_id, row));
+        rest = after;
     }
+    require!(rest.is_empty(), OrderbookError::MalformedRemainingAccounts);
     Ok(rows)
 }
 
 /// A test seam; the migration replaces it. Admin only, on an exchange of the current
-/// layout: creates the root record and risk page 0, writes a row for each market named
-/// in the remaining accounts from that market's own accounts, sets the masks from them
-/// (every perp market the exchange has must be named), and stamps the next layout, so a
-/// test can reach it without the migration.
+/// layout: creates the root record and risk page 0, writes a row for each market from
+/// that market's own accounts, every id below `MAX_MARKETS` named in the remaining
+/// accounts as `rows_of_existing_markets` reads them, sets the masks from them (every
+/// perp market the exchange has must be among them), leaves every feature gate closed,
+/// and stamps the next layout, so a test can reach it without the migration.
 #[cfg(feature = "test-oracle")]
 pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
     let accounts = &mut ctx.accounts;
     require_gate!(accounts.exchange, "dev_activate_v4")?;
-    let now = Clock::get()?.unix_timestamp;
     let rows = rows_of_existing_markets(ctx.remaining_accounts)?;
     let created = rows.iter().fold(0u64, |mask, (id, _)| mask | 1u64 << id);
     let perps = rows
@@ -115,6 +127,7 @@ pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
         Scope::Market(0),
         ctx.bumps.risk_page,
     )?;
+    let now = Clock::get()?.unix_timestamp;
     finalize_whole::<RiskPageData>(&accounts.risk_page, Scope::Market(0), |bytes| {
         init_risk_page(bytes, 0).map_err(engine)?;
         for (id, row) in &rows {
@@ -288,8 +301,10 @@ pub struct CreateMarketV4<'info> {
 }
 
 /// `create_market_v2` on the next layout, for a price the oracle stores with `decimals`
-/// decimals (8, 5 or 3, and no other). It also marks the market created, and a perp a
-/// perp, in the root record, and writes the market's risk row.
+/// decimals (8, 5 or 3; any other count is `DecimalsInvalid`). It opens new risk, so it
+/// is refused with `FeatureGateClosed` while the core switch is off. It also marks the
+/// market created, and a perp a perp, in the root record, and writes the market's risk
+/// row.
 pub fn create_market_v4(
     ctx: Context<CreateMarketV4>,
     market_id: u8,
@@ -299,6 +314,7 @@ pub fn create_market_v4(
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "create_market_v4")?;
     let mut root = load_mut::<Root4Data>(&accounts.root4, Scope::Global)?;
+    root.require_core()?;
     let perps = u8::try_from(root.perp_mask).map_err(|_| OrderbookError::MathOverflow)?;
     let (params, binding) = checked_new_market(
         &accounts.exchange,

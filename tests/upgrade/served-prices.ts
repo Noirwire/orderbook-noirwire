@@ -28,7 +28,7 @@ export async function fixturesOnSolana(): Promise<PriceFixtures> {
 
 export type NextFixtures = ReturnType<typeof nextLayoutFixtures>;
 
-/** The next layout's three accounts, stamped as `make test-v4` stamped the files it loaded. */
+/** The next layout's accounts, stamped as `make test-v4` stamped the files it loaded. */
 export async function nextFixturesOnSolana(): Promise<NextFixtures> {
   const written = await solana.getAccountInfo(
     nextLayoutFixtures(0).fiveDecimals.address,

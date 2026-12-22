@@ -851,7 +851,7 @@ fn the_new_names_reach_their_handlers() {
     );
 }
 
-fn limits() -> MarketLimits {
+pub(crate) fn limits() -> MarketLimits {
     MarketLimits {
         min_size: 1,
         min_notional: 1,
@@ -875,7 +875,7 @@ fn limits() -> MarketLimits {
     }
 }
 
-fn settings(kind: u8, capacity: u16) -> MarketSettings {
+pub(crate) fn settings(kind: u8, capacity: u16) -> MarketSettings {
     MarketSettings {
         kind,
         base_symbol: *b"SOL\0\0\0\0\0",
@@ -1184,17 +1184,23 @@ fn the_account_list_of_a_key_reset_names_the_exchange_and_a_writable_ledger() {
 
 #[test]
 fn the_renamed_instructions_wait_for_the_active_layout() {
-    for renamed in [
-        "set_price_source_v2",
-        "set_quote_source_v2",
-        "update_market_v2",
-        "create_market_v2",
+    use crate::layout::Gate::{ActiveOnly, ActiveOrNext};
+    for (renamed, expected) in [
+        ("set_price_source_v2", ActiveOnly),
+        ("set_quote_source_v2", ActiveOrNext),
+        ("update_market_v2", ActiveOnly),
+        ("create_market_v2", ActiveOnly),
     ] {
         let gate = INSTRUCTION_GATES
             .iter()
             .find(|(name, _)| *name == renamed)
             .map(|(_, gate)| *gate);
-        assert_eq!(gate, Some(crate::layout::Gate::ActiveOnly), "{renamed}");
+        assert_eq!(gate, Some(expected), "{renamed}");
+        assert_eq!(
+            crate::state::test_exchange(LAYOUT_V2).require_layout(expected, false),
+            Err(error!(OrderbookError::LayoutNotActive)),
+            "{renamed} runs before activation"
+        );
     }
 }
 
@@ -1237,7 +1243,12 @@ fn activation_does_not_read_seats_again_so_a_byte_changed_after_its_scan_goes_un
 fn both_rows() -> Vec<&'static str> {
     INSTRUCTION_GATES
         .iter()
-        .filter(|(_, gate)| *gate == crate::layout::Gate::Both)
+        .filter(|(_, gate)| {
+            matches!(
+                gate,
+                crate::layout::Gate::Both | crate::layout::Gate::Always
+            )
+        })
         .map(|(name, _)| *name)
         .collect()
 }

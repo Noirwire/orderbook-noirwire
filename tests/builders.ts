@@ -3,13 +3,14 @@
  * arguments, so their accounts and bytes can be compared with the program's
  * interface file and with a recorded snapshot. No network is involved.
  */
-import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
   Instructions,
   InstructionsV4,
   MARKET_KIND,
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
+  MAX_MARKETS,
   ORDER_TYPE,
   SIDE,
   TRIGGER_KIND,
@@ -17,6 +18,13 @@ import {
 } from "../sdk/dist/index.js";
 
 const key = (fill: number) => new PublicKey(new Uint8Array(32).fill(fill));
+
+/** `instruction` without its last `remaining` accounts, which the interface file does not declare. */
+const declaredOnly = (instruction: TransactionInstruction, remaining: number) =>
+  new TransactionInstruction({
+    ...instruction,
+    keys: instruction.keys.slice(0, -remaining),
+  });
 
 export const limits: MarketLimits = {
   minSize: 1n,
@@ -132,7 +140,7 @@ export function builtInstructions(
     liquidate: instructions.liquidate(use, 1, 1n, 1n),
     extend_compute: instructions.extendCompute(),
     publish_price: instructions.publishPrice(admin, 1, 1n, 1n),
-    dev_activate_v4: next.devActivate(admin, []),
+    dev_activate_v4: declaredOnly(next.devActivate(admin, []), MAX_MARKETS),
     create_market_v4: next.createMarket(admin, 7, spotMarket, 5),
     publish_price_v4: next.publishPrice(admin, 7, 1n, 1n),
     place_order_v4: next.placeOrder({ ...use, riskPages: [] }, sample),
@@ -141,6 +149,28 @@ export function builtInstructions(
     reset_price_v4: next.resetPrice(admin, 7, 1n, 1n),
     resume_market_v4: next.resumeMarket(admin, 7, []),
     restrict_market_v4: next.restrictMarket(admin, 7, MARKET_STATUS.paused),
+    cancel_order_v4: next.cancelOrder(use, 1n),
+    cancel_all_v4: next.cancelAll(use, 1),
+    withdraw_v4: next.withdraw(
+      admin,
+      other,
+      token,
+      { collateral: true },
+      1n,
+      [],
+    ),
+    withdraw_by_key_v4: next.withdrawByKey(
+      admin,
+      other,
+      key(12),
+      1n,
+      other,
+      token,
+      { collateral: true },
+      1n,
+      [],
+    ),
+    set_features_v4: next.setFeatures(admin, 1),
     reset_price: instructions.resetPrice(admin, 1, 1n, 1n),
     sync_price: instructions.syncPrice(1, other),
     sync_quote: instructions.syncQuote(other),
