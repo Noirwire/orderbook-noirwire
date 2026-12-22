@@ -1,0 +1,23 @@
+[package]
+name = "noirwire-orderbook-engine-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytemuck = { version = "=1.25.2", default-features = false, features = ["derive", "min_const_generics"] }
+noirwire-orderbook-engine = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "pool"
+path = "fuzz_targets/pool.rs"
+test = false
+doc = false
+bench = false

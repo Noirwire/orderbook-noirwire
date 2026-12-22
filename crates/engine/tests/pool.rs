@@ -862,3 +862,65 @@ fn a_claim_on_a_corrupt_free_list_is_refused_and_writes_nothing() {
         assert_eq!(storage.bytes(), before, "{name}");
     }
 }
+
+#[test]
+fn a_claim_past_the_last_slot_with_a_phantom_free_slot_is_refused() {
+    let mut storage = Storage::with_capacity(2, 2, (3, 3), 0);
+    position(&mut storage.pool(), 1);
+    position(&mut storage.pool(), 1);
+    storage.header_mut().free_len = 1;
+    let before = storage.bytes().to_vec();
+    assert_eq!(
+        storage.pool().claim::<PositionKind>(1, true),
+        Err(E::PoolCorrupt)
+    );
+    assert_eq!(storage.bytes(), before);
+}
+
+fn assert_claim_refused_as_corrupt(mut storage: Storage, why: &str) {
+    let before = storage.bytes().to_vec();
+    assert_eq!(
+        storage.pool().claim::<PositionKind>(1, true),
+        Err(E::PoolCorrupt),
+        "{why}"
+    );
+    assert_eq!(storage.bytes(), before, "{why}");
+}
+
+#[test]
+fn each_check_on_the_free_list_head_refuses_a_claim_on_its_own() {
+    let mut not_free = lived_in();
+    not_free.header_mut().free_head = 2;
+    not_free.header_mut().free_len = 1;
+    assert_claim_refused_as_corrupt(not_free, "head is a live slot, list otherwise consistent");
+
+    let mut link_past_bump = lived_in();
+    link_past_bump.slot_mut(3).header.next_free = 7;
+    assert_claim_refused_as_corrupt(
+        link_past_bump,
+        "link beyond bump, list otherwise consistent",
+    );
+}
+
+#[test]
+fn each_check_on_the_never_used_tail_refuses_a_claim_on_its_own() {
+    let mut tagged = Storage::of_size(3);
+    position(&mut tagged.pool(), 1);
+    tagged.slot_mut(1).header.tag = SLOT_FREE;
+    assert_claim_refused_as_corrupt(tagged, "next never-used slot is tagged");
+
+    let mut phantom = Storage::of_size(3);
+    position(&mut phantom.pool(), 1);
+    phantom.header_mut().free_len = 1;
+    assert_claim_refused_as_corrupt(phantom, "free_len counts a slot the list does not hold");
+}
+
+#[test]
+fn a_release_into_a_free_list_of_the_largest_length_is_refused() {
+    let mut storage = Storage::of_size(2);
+    let handle = position(&mut storage.pool(), 1);
+    storage.header_mut().free_len = u32::MAX;
+    let before = storage.bytes().to_vec();
+    assert_eq!(storage.pool().release(handle), Err(E::MathOverflow));
+    assert_eq!(storage.bytes(), before);
+}

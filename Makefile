@@ -9,6 +9,7 @@
 #                       writes a price and both declare that id
 #   make test           build, then run the tests against a fresh local network
 #   make test-audit     the same, then the security audit's tests that need the network
+#   make test-wire      the same, then what one transaction can carry on the local network
 #   make test-upgrade   an in-place upgrade from the build mainnet runs (UPGRADE_FROM=<its
 #                       .so>): a story on that build, the exchange and both markets
 #                       paused, this build deployed over it and every account compared,
@@ -25,7 +26,8 @@
 #                       Lean's standard axioms and every theorem the README cites exists,
 #                       then run the engine against the model on random order streams and
 #                       the margin functions on random seats, and the slot pool on random
-#                       operation sequences (needs Lean and lake)
+#                       operation sequences, and the funding rate rule on random
+#                       settings and skews (needs Lean and lake)
 #   make sdk            build the client and pack it into its one release file
 #   make mcp            build the client, then the MCP server for AI agents (devnet only)
 #   make image-amd64    build the operator image (crank and keeper, docs/LAUNCH.md) for
@@ -267,7 +269,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-upgrade unit check format audit lean sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire test-upgrade unit check format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -385,6 +387,13 @@ test: fresh unit
 test-audit:
 	$(MAKE) test TESTS=tests/audit.test.ts
 
+# What one transaction can carry on the local rollup and the local base chain,
+# measured: bytes, account keys, writable accounts, loaded account data,
+# compute and heap requests. Figures that do not move are asserted; the rest
+# is printed as WIRE lines.
+test-wire:
+	$(MAKE) test TESTS=tests/wire-limits.test.ts
+
 # An in-place upgrade from the build mainnet runs. The network starts with that
 # build at the program's address, the validator holding the Pyth and MagicBlock
 # price accounts the test reads (tests/upgrade/price-fixtures.ts, written
@@ -445,6 +454,7 @@ audit:
 LEAN_MODEL = $(abspath lean/.lake/build/bin/noirwire-model)
 LEAN_MARGIN = $(abspath lean/.lake/build/bin/noirwire-margin)
 LEAN_SLAB = $(abspath lean/.lake/build/bin/noirwire-slab)
+LEAN_FUNDING_RATE = $(abspath lean/.lake/build/bin/noirwire-funding-rate)
 
 lean:
 	cd lean && lake build
@@ -452,6 +462,29 @@ lean:
 	NOIRWIRE_LEAN_MODEL=$(LEAN_MODEL) cargo test --locked -p noirwire-orderbook-engine --test lean_model -- --ignored --nocapture
 	NOIRWIRE_LEAN_MARGIN=$(LEAN_MARGIN) cargo test --locked -p noirwire-orderbook-engine --test lean_margin -- --ignored --nocapture
 	NOIRWIRE_LEAN_SLAB=$(LEAN_SLAB) cargo test --locked -p noirwire-orderbook-engine --test lean_slab -- --ignored --nocapture
+	NOIRWIRE_LEAN_FUNDING_RATE=$(LEAN_FUNDING_RATE) cargo test --locked -p noirwire-orderbook-engine --test lean_funding_rate -- --ignored --nocapture
+
+# Bounded model checking of the slot pool: every sequence of a few operations
+# over a small pool, and a claim over arbitrary bytes. Needs cargo-kani and its
+# toolchain (`cargo kani setup`, once).
+kani:
+	cargo kani -p noirwire-orderbook-engine --tests
+
+# Line and region coverage of the slot pool by its own tests and the Lean slab
+# comparison, which needs `make lean` to have built the slab binary.
+coverage-pool:
+	NOIRWIRE_LEAN_SLAB=$(LEAN_SLAB) cargo llvm-cov --locked -p noirwire-orderbook-engine --test pool --test lean_slab --summary-only -- --include-ignored | grep -E 'Filename|^pool.rs'
+
+# Mutation testing of the slot pool against its own tests. A missed mutant is
+# a change to pool.rs that no test notices. Results land in target/mutants.out.
+mutants-pool:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/pool.rs --output target --cap-lints true -- --test pool
+
+# Fuzzing of the slot pool against a model, on nightly: `make fuzz-pool
+# FUZZ_SECONDS=300`. Needs cargo-fuzz.
+FUZZ_SECONDS ?= 60
+fuzz-pool:
+	cd crates/engine && cargo +nightly fuzz run pool -- -max_total_time=$(FUZZ_SECONDS)
 
 sdk-build:
 	npm run build --workspace sdk

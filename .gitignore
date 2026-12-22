@@ -8,6 +8,12 @@ test-ledger
 .env.*
 proptest-regressions
 
+# Fuzzing and mutation testing output.
+crates/engine/fuzz/corpus
+crates/engine/fuzz/artifacts
+mutants.out
+mutants.out.old
+
 # Keypairs. A Solana secret key is a 64-byte JSON array; never commit one.
 *.json.key
 *-keypair.json
