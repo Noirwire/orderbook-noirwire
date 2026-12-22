@@ -539,6 +539,54 @@ fn run_case(model: &mut Model, case: &Case) -> Result<(), String> {
     Ok(())
 }
 
+fn directed_pos(base: i64, mark: u64, feed: Feed) -> Pos {
+    Pos {
+        base,
+        quote: 0,
+        checkpoint: 0,
+        bids: 0,
+        asks: 0,
+        mark,
+        im: 1_000,
+        mm: 500,
+        index: 0,
+        feed,
+    }
+}
+
+fn directed_case(collateral: i64, pos: Pos, tuning: Option<Tuning>) -> Case {
+    Case {
+        collateral,
+        target: Some(0),
+        rows: vec![(0, pos)],
+        tuning,
+    }
+    .tuned()
+}
+
+/// One or more cases for every class the run must reach, so that coverage does not
+/// depend on what the random cases happen to draw. The boundary cases use a mark of
+/// 10,000 (a whole number of atoms of maintenance) or 3 (a fractional requirement).
+fn directed_cases() -> Vec<Case> {
+    let usable = |base: i64, mark: u64| directed_pos(base, mark, Feed::Usable);
+    let tuned = |mark: u64, delta: i128, whole_atoms: bool| {
+        directed_case(0, usable(10, mark), Some(Tuning { delta, whole_atoms }))
+    };
+    let mut cases = Vec::new();
+    for delta in -1..=1 {
+        cases.push(tuned(10_000, delta, true));
+        cases.push(tuned(3, delta, true));
+        cases.push(tuned(3, delta, false));
+    }
+    cases.push(directed_case(1_000_000, usable(10, 5), None));
+    cases.push(directed_case(-1_000_000, usable(10, 5), None));
+    cases.push(directed_case(0, usable(i64::MAX, u64::MAX), None));
+    cases.push(directed_case(0, usable(10, 0), None));
+    cases.push(directed_case(0, directed_pos(10, 5, Feed::Stale), None));
+    cases.push(directed_case(0, directed_pos(10, 5, Feed::Settling), None));
+    cases
+}
+
 #[test]
 #[ignore = "needs the Lean model; run `make lean`"]
 fn the_margin_functions_agree_with_the_lean_model() {
@@ -548,6 +596,9 @@ fn the_margin_functions_agree_with_the_lean_model() {
         ..Config::default()
     };
     let mut model = Model::start(&binary).unwrap();
+    for case in directed_cases() {
+        run_case(&mut model, &case).unwrap_or_else(|failure| panic!("{failure}"));
+    }
     let model = std::cell::RefCell::new(&mut model);
     TestRunner::new(config)
         .run(&any_case(), |case| {
