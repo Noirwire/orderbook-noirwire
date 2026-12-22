@@ -6,7 +6,8 @@ use anchor_lang::prelude::*;
 use noirwire_orderbook::errors::OrderbookError;
 use noirwire_orderbook::instructions::{apply_quote, rebind, sync_observed};
 use noirwire_orderbook::magicblock_oracle::{
-    self, feed_account, ORACLE_ID, PRICE_UPDATE_DISCRIMINATOR, PRICE_UPDATE_LEN,
+    self, feed_account, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, PRICE_UPDATE_DISCRIMINATOR,
+    RESIZED_PRICE_UPDATE_LEN,
 };
 use noirwire_orderbook::state::{PriceData, QuoteGuard, QUOTE_DEPEGGED, QUOTE_HEALTHY};
 use noirwire_orderbook_engine::{
@@ -42,7 +43,7 @@ impl Stored {
 /// own address, its exponent is stored as +8 and its confidence is zero.
 fn oracle_account(number: u32, price: i64, publish_time: i64) -> Stored {
     let key = feed_account(number);
-    let mut data = vec![0u8; PRICE_UPDATE_LEN];
+    let mut data = vec![0u8; ORIGINAL_PRICE_UPDATE_LEN];
     data[..8].copy_from_slice(&PRICE_UPDATE_DISCRIMINATOR);
     data[40] = 1;
     data[41..73].copy_from_slice(&key.to_bytes());
@@ -122,6 +123,72 @@ fn the_bound_account_moves_the_mark_within_the_limit() {
     assert_eq!(feed.price.publish_time, NOW - 2);
     assert_eq!(feed.source.raw_price, 8_100_000_000);
     assert_eq!(params.oracle_health, ORACLE_HEALTHY);
+}
+
+/// The mainnet SOL/USD and USDC/USD accounts as the rollup served them at 2026-12-21
+/// 17:20:30 UTC, at the 144 bytes MagicBlock resized every feed to.
+const CAPTURED_SOL: &str = "eaa10e24acef0fe8000000000000000000000000000000000000000000000000000000000000000001c6ad3e841d9c0f248adff90cf776f839fd59f1cbd8ffbc8f9402883ea16e8420052d455501000000000000000000000008000000de5f296b00000000de5f296b000000000000000000000000000000000000000074227025000000008e7c9e99a2010000000000";
+const CAPTURED_USDC: &str = "eaa10e24acef0fe8000000000000000000000000000000000000000000000000000000000000000001cc6776745378e4ea5855cdfc7d27639dc220b1a0312728bd810e0672a704d936c58cf50500000000000000000000000008000000de5f296b00000000de5f296b00000000000000000000000000000000000000008822702500000000567d9e99a2010000000000";
+const CAPTURED_PUBLISH_TIME: i64 = 1_797_873_630;
+const CAPTURED_NOW: i64 = CAPTURED_PUBLISH_TIME + 2;
+
+fn captured(number: u32, hex: &str, length: usize) -> Stored {
+    let mut data: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect();
+    data.resize(length, 0);
+    Stored {
+        key: feed_account(number),
+        owner: ORACLE_ID,
+        lamports: 0,
+        data,
+    }
+}
+
+#[test]
+fn a_captured_144_byte_account_gives_a_first_mark() {
+    let (mut feed, mut params) = market();
+    let mut account = captured(SOL_FEED, CAPTURED_SOL, RESIZED_PRICE_UPDATE_LEN);
+    sync_observed(&account.info(), &mut feed, &mut params, CAPTURED_NOW).unwrap();
+    assert_eq!(feed.price.price, 57_255);
+    assert_eq!(feed.price.publish_time, CAPTURED_PUBLISH_TIME);
+    assert_eq!(feed.source.raw_price, 5_725_564_165);
+}
+
+#[test]
+fn a_captured_144_byte_usdc_account_passes_the_guard() {
+    let mut guard = usdc_guard();
+    let mut account = captured(USDC_FEED, CAPTURED_USDC, RESIZED_PRICE_UPDATE_LEN);
+    apply_quote(&mut guard, &account.info(), CAPTURED_NOW).unwrap();
+    assert_eq!(guard.state, QUOTE_HEALTHY);
+    assert_eq!(guard.price, 99_978_437);
+    assert_eq!(guard.publish_time, CAPTURED_PUBLISH_TIME);
+}
+
+#[test]
+fn an_account_one_byte_off_either_size_is_refused_and_nothing_is_written() {
+    for length in [ORIGINAL_PRICE_UPDATE_LEN + 1, RESIZED_PRICE_UPDATE_LEN + 1] {
+        let (mut feed, mut params) = live_market();
+        let before = (feed, params);
+        let mut sol = captured(SOL_FEED, CAPTURED_SOL, length);
+        refused(
+            sync_observed(&sol.info(), &mut feed, &mut params, CAPTURED_NOW),
+            OrderbookError::WrongPriceAccountSize,
+        );
+        assert_eq!((feed, params), before, "sync_price at {length} bytes");
+
+        let mut guard = usdc_guard();
+        let before = guard;
+        let mut usdc = captured(USDC_FEED, CAPTURED_USDC, length);
+        refused(
+            apply_quote(&mut guard, &usdc.info(), CAPTURED_NOW),
+            OrderbookError::WrongPriceAccountSize,
+        );
+        assert_eq!(guard.state, before.state, "sync_quote at {length} bytes");
+        assert_eq!(guard.price, before.price);
+        assert_eq!(guard.publish_time, before.publish_time);
+    }
 }
 
 #[test]

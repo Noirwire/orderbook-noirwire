@@ -4594,6 +4594,54 @@ describe("MagicBlock's price, without a network", () => {
     );
   });
 
+  describe("the account's size", () => {
+    /** The mainnet SOL/USD account as the rollup served it at 2026-12-21 17:20:30 UTC, 144 bytes. */
+    const captured = () =>
+      Uint8Array.from(
+        Buffer.from(
+          "eaa10e24acef0fe8000000000000000000000000000000000000000000000000000000000000000001c6ad3e841d9c0f248adff90cf776f839fd59f1cbd8ffbc8f9402883ea16e8420052d455501000000000000000000000008000000de5f296b00000000de5f296b000000000000000000000000000000000000000074227025000000008e7c9e99a2010000000000",
+          "hex",
+        ),
+      );
+    const served = {
+      price: 5_725_564_165n,
+      expo: -8,
+      publishTime: 1_797_873_630,
+    };
+    const ok = (bytes: Uint8Array) => ({
+      owner: MAGICBLOCK_ORACLE_ID,
+      data: bytes,
+    });
+
+    it("reads the 144-byte account as the rollup served it", () => {
+      expect(captured().length).to.equal(144);
+      expect(observationIn(captured())).to.deep.equal(served);
+      expect(
+        checkedObservation(address, ok(captured()), address),
+      ).to.deep.equal(served);
+    });
+
+    it("ignores the 144-byte account's trailing bytes, whatever they hold", () => {
+      const bytes = captured();
+      bytes.fill(0xab, 133);
+      expect(observationIn(bytes)).to.deep.equal(served);
+      expect(checkedObservation(address, ok(bytes), address)).to.deep.equal(
+        served,
+      );
+    });
+
+    it("refuses every other size, in both readers", () => {
+      for (const length of [0, 133, 135, 143, 145]) {
+        const sized = new Uint8Array(length);
+        sized.set(captured().subarray(0, length));
+        expect(observationIn(sized), `${length} bytes`).to.equal(null);
+        expect(() => checkedObservation(address, ok(sized), address)).to.throw(
+          `${length} bytes, not 134 or 144`,
+        );
+      }
+    });
+  });
+
   describe("the operator's checked reading of a price account", () => {
     const ok = () => ({ owner: MAGICBLOCK_ORACLE_ID, data: data() });
 

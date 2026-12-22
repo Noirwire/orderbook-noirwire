@@ -16,6 +16,11 @@
 //! | `93..101`  | publish time, i64, whole seconds                          |
 //! | `101..133` | previous publish time, EMA price and confidence, posted slot; not read |
 //! | `133`      | unused, any value                                         |
+//! | `134..144` | millisecond publish time, only in the 144-byte layout; not read |
+//!
+//! The account is exactly 134 bytes (the original layout) or exactly 144 (the layout
+//! MagicBlock resized every feed to on 17 December 2026). Every field above sits at
+//! the same offset in both, and any other length is refused.
 //!
 //! The exponent is the number of decimals, positive, so it is accepted only as `+8` and
 //! only against a binding whose exponent is `-8`. The confidence is zero for every
@@ -30,8 +35,10 @@ use noirwire_orderbook_engine::Observation;
 
 use crate::errors::OrderbookError;
 
-/// The account's allocated size.
-pub const PRICE_UPDATE_LEN: usize = 134;
+/// The account's allocated size in the original layout.
+pub const ORIGINAL_PRICE_UPDATE_LEN: usize = 134;
+/// The account's allocated size once MagicBlock added its millisecond publish time.
+pub const RESIZED_PRICE_UPDATE_LEN: usize = 144;
 
 /// MagicBlock's price oracle program, owner of every price account inside the rollup.
 pub const ORACLE_ID: Pubkey = pubkey!("PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd");
@@ -83,7 +90,10 @@ fn checked(
 /// publish time are the engine's to judge. The confidence is not read.
 fn parse(data: &[u8], own_address: &Pubkey, expo: i32) -> Result<Observation> {
     require!(
-        data.len() == PRICE_UPDATE_LEN,
+        matches!(
+            data.len(),
+            ORIGINAL_PRICE_UPDATE_LEN | RESIZED_PRICE_UPDATE_LEN
+        ),
         OrderbookError::WrongPriceAccountSize
     );
     require!(
@@ -127,7 +137,7 @@ mod tests {
         sync_source, EngineError, MarketParams, PriceFeed, SourceBinding, KIND_PERP,
     };
 
-    const SOL: [u8; PRICE_UPDATE_LEN] = [
+    const SOL: [u8; ORIGINAL_PRICE_UPDATE_LEN] = [
         234, 161, 14, 36, 172, 239, 15, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 198, 173, 62, 132, 29, 156, 15, 36, 138, 223,
         249, 12, 247, 118, 248, 57, 253, 89, 241, 203, 216, 255, 188, 143, 148, 2, 136, 62, 161,
@@ -169,7 +179,7 @@ mod tests {
     fn the_discriminator_leads_the_fixture_and_the_feed_id_is_the_accounts_address() {
         assert_eq!(SOL[..8], PRICE_UPDATE_DISCRIMINATOR);
         assert_eq!(SOL[FEED_ID_AT..FEED_ID_AT + 32], SOL_ACCOUNT.to_bytes());
-        assert_eq!(SOL.len(), PRICE_UPDATE_LEN);
+        assert_eq!(SOL.len(), ORIGINAL_PRICE_UPDATE_LEN);
     }
 
     #[test]
@@ -187,16 +197,69 @@ mod tests {
         assert_eq!(sol(&other).unwrap(), sol(&SOL).unwrap());
     }
 
+    fn resized(tail: u8) -> Vec<u8> {
+        let mut data = SOL.to_vec();
+        data.resize(RESIZED_PRICE_UPDATE_LEN, tail);
+        data
+    }
+
+    /// The mainnet SOL/USD and USDC/USD accounts as the rollup served them at 2026-12-21
+    /// 17:20:30 UTC, after MagicBlock resized every feed to 144 bytes.
+    const CAPTURED_SOL: &str = "eaa10e24acef0fe8000000000000000000000000000000000000000000000000000000000000000001c6ad3e841d9c0f248adff90cf776f839fd59f1cbd8ffbc8f9402883ea16e8420052d455501000000000000000000000008000000de5f296b00000000de5f296b000000000000000000000000000000000000000074227025000000008e7c9e99a2010000000000";
+    const CAPTURED_USDC: &str = "eaa10e24acef0fe8000000000000000000000000000000000000000000000000000000000000000001cc6776745378e4ea5855cdfc7d27639dc220b1a0312728bd810e0672a704d936c58cf50500000000000000000000000008000000de5f296b00000000de5f296b00000000000000000000000000000000000000008822702500000000567d9e99a2010000000000";
+
+    fn captured(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_captured_144_byte_accounts_read_as_the_rollup_served_them() {
+        let sol_data = captured(CAPTURED_SOL);
+        assert_eq!(sol_data.len(), RESIZED_PRICE_UPDATE_LEN);
+        assert_eq!(
+            sol(&sol_data).unwrap(),
+            Observation {
+                price: 5_725_564_165,
+                publish_time: 1_797_873_630,
+            }
+        );
+        let usdc_data = captured(CAPTURED_USDC);
+        assert_eq!(usdc_data.len(), RESIZED_PRICE_UPDATE_LEN);
+        assert_eq!(
+            checked(&USDC_ACCOUNT, &ORACLE_ID, &usdc_data, &USDC_ACCOUNT, EXPO).unwrap(),
+            Observation {
+                price: 99_978_437,
+                publish_time: 1_797_873_630,
+            }
+        );
+    }
+
+    #[test]
+    fn the_resized_accounts_trailing_bytes_may_hold_anything() {
+        let served = sol(&captured(CAPTURED_SOL)).unwrap();
+        for tail in [0x00, 0xab, 0xff] {
+            let mut data = captured(CAPTURED_SOL);
+            data[ORIGINAL_PRICE_UPDATE_LEN - 1..].fill(tail);
+            assert_eq!(sol(&data).unwrap(), served);
+        }
+    }
+
     #[test]
     fn an_account_of_any_other_size_is_refused() {
-        refused(
-            sol(&SOL[..PRICE_UPDATE_LEN - 1]),
-            OrderbookError::WrongPriceAccountSize,
-        );
-        let mut longer = SOL.to_vec();
-        longer.push(0);
-        refused(sol(&longer), OrderbookError::WrongPriceAccountSize);
-        refused(sol(&[]), OrderbookError::WrongPriceAccountSize);
+        for len in [
+            0,
+            ORIGINAL_PRICE_UPDATE_LEN - 1,
+            ORIGINAL_PRICE_UPDATE_LEN + 1,
+            RESIZED_PRICE_UPDATE_LEN - 1,
+            RESIZED_PRICE_UPDATE_LEN + 1,
+        ] {
+            let mut data = resized(0);
+            data.resize(len, 0);
+            refused(sol(&data), OrderbookError::WrongPriceAccountSize);
+        }
     }
 
     #[test]

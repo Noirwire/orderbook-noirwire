@@ -10,7 +10,9 @@ import { bytesEqual } from "../bytes.js";
 import { MAGICBLOCK_ORACLE_ID } from "../constants.js";
 
 /** `programs/noirwire-orderbook/src/magicblock_oracle.rs`: where a MagicBlock price account keeps its fields. */
-const PRICE_UPDATE_LEN = 134;
+const ORIGINAL_PRICE_UPDATE_LEN = 134;
+/** The size MagicBlock grew every price account to on 2026-12-17; the fields read sit where they did. */
+const RESIZED_PRICE_UPDATE_LEN = 144;
 const VERIFICATION_AT = 40;
 const FULLY_VERIFIED = 1;
 const FEED_ID_AT = 41;
@@ -38,6 +40,13 @@ const MAGICBLOCK_DISCRIMINATOR = Uint8Array.of(
 const MAGICBLOCK_STORED_DECIMALS = 8;
 /** The exponent every market's binding is fixed at. */
 export const BOUND_EXPO = -MAGICBLOCK_STORED_DECIMALS;
+
+function hasPriceUpdateLength(data: Uint8Array): boolean {
+  return (
+    data.length === ORIGINAL_PRICE_UPDATE_LEN ||
+    data.length === RESIZED_PRICE_UPDATE_LEN
+  );
+}
 
 /** An account as `getAccountInfo` returns it. */
 export type RawAccount = { owner: PublicKey; data: Uint8Array };
@@ -68,9 +77,9 @@ export function checkedObservation(
     );
   }
   const { data } = account;
-  if (data.length !== PRICE_UPDATE_LEN) {
+  if (!hasPriceUpdateLength(data)) {
     throw new Error(
-      `${address.toBase58()} is ${data.length} bytes, not ${PRICE_UPDATE_LEN}`,
+      `${address.toBase58()} is ${data.length} bytes, not ${ORIGINAL_PRICE_UPDATE_LEN} or ${RESIZED_PRICE_UPDATE_LEN}`,
     );
   }
   if (!bytesEqual(data.subarray(0, 8), MAGICBLOCK_DISCRIMINATOR)) {
@@ -104,7 +113,7 @@ export function checkedObservation(
 
 /** A price account's observation, or null for anything the program would refuse to read. */
 export function observationIn(data: Uint8Array): Observation | null {
-  if (data.length !== PRICE_UPDATE_LEN) return null;
+  if (!hasPriceUpdateLength(data)) return null;
   if (!bytesEqual(data.subarray(0, 8), MAGICBLOCK_DISCRIMINATOR)) return null;
   if (data[VERIFICATION_AT] !== FULLY_VERIFIED) return null;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);

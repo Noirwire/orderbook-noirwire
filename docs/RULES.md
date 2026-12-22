@@ -626,7 +626,10 @@ observation, can change what the market records or open an incident.
 
 1. It is the bound account, which refuses a lookalike the oracle program also owns.
 2. The oracle program owns it.
-3. It is 134 bytes long. The last byte is unused and may hold anything.
+3. It is exactly 134 bytes long, or exactly 144 (the size MagicBlock grew every price
+   account to on 17 December 2026, adding a millisecond publish time that is not read).
+   Any other length is refused. Byte 133 and every byte from 134 on are unused and may
+   hold anything.
 4. Its first eight bytes are `PriceUpdateV3`'s discriminator.
 5. It is fully verified.
 6. Its feed id is its own address.
