@@ -19,7 +19,6 @@ import {
   RESULT_STATUS,
   SIDE,
   positionOn,
-  type CancelV4Call,
   type OrderInput,
 } from "../../sdk/dist/index.js";
 import {
@@ -55,18 +54,19 @@ import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 import {
   LEAVING_COLLATERAL,
   NEXT_MARKET,
+  cancellingOrder,
   cast,
   exchangeOnChain,
   gatesOnChain,
   keyedCall,
   movedTo,
   next,
+  onPerp,
   placed,
   resultOf,
   riskRowOnChain,
   seatOf,
   withdrawing,
-  type KeyedBuild,
 } from "./tracer";
 
 const { limits } = perpMarket();
@@ -86,15 +86,6 @@ const restingBid = (price: bigint): OrderInput =>
 
 const initialMargin = (lots: bigint, mark: bigint) =>
   (lots * mark * BigInt(limits.imBps)) / BPS;
-
-/** A cancel on `PERP` by `trader` on the next layout, which names no risk market. */
-const cancelling =
-  (
-    trader: Trader,
-    build: (keyed: CancelV4Call) => ReturnType<KeyedBuild>,
-  ): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    build(keyedCall(trader, use, PERP, clientOrderId, expiresAt));
 
 /**
  * `instruction` with its last account, the one risk page it names, swapped for
@@ -204,7 +195,7 @@ describe("exits on the next layout", () => {
 
     const result = await resultOf(
       rester,
-      cancelling(rester, (keyed) => next.cancelOrder(keyed, rested.orderSeq)),
+      cancellingOrder(rester, rested.orderSeq),
     );
     expect(result.kind).to.equal(RESULT_KIND.cancel);
     expect(result.status).to.equal(RESULT_STATUS.done);
@@ -243,7 +234,7 @@ describe("exits on the next layout", () => {
     );
     const result = await resultOf(
       sweeper,
-      cancelling(sweeper, (keyed) => next.cancelAll(keyed, 32)),
+      onPerp(sweeper, (keyed) => next.cancelAll(keyed, 32)),
     );
     expect(result.kind).to.equal(RESULT_KIND.cancelAll);
     expect(result.status).to.equal(RESULT_STATUS.done);
@@ -398,7 +389,7 @@ describe("exits on the next layout", () => {
 
     const result = await resultOf(
       sweeper,
-      cancelling(sweeper, (keyed) => next.cancelOrder(keyed, rested.orderSeq)),
+      cancellingOrder(sweeper, rested.orderSeq),
     );
     expect(result.cancelled).to.equal(1n);
     const destination = tokenAccount(sweeper, mints.nUSD);

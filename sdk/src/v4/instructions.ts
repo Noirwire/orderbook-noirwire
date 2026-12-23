@@ -1,4 +1,8 @@
-import { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import {
+  PublicKey,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import {
   EPHEMERAL_VAULT_ID,
   MAGIC_PROGRAM_ID,
@@ -62,10 +66,6 @@ export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets">;
 export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> & {
   riskPages: number[];
 };
-
-const INSTRUCTIONS_SYSVAR = new PublicKey(
-  "Sysvar1nstructions1111111111111111111111111",
-);
 
 /** An account the rollup creates or closes with its owner-only permission: the account, then the permission. */
 const sealed = (account: PublicKey): Meta[] => [
@@ -650,7 +650,7 @@ export class InstructionsV4 {
         readonly(owner),
         writable(this.addresses.exchange),
         readonly(this.next.root4),
-        readonly(INSTRUCTIONS_SYSVAR),
+        readonly(SYSVAR_INSTRUCTIONS_PUBKEY),
         ...sealed(this.addresses.view(owner)),
         ...this.rollupPrograms(),
       ],

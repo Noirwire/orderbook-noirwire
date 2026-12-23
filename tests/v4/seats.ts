@@ -71,17 +71,18 @@ import {
 } from "../orderbook/world";
 import { PERP_WITH_SHARES } from "./liquidation-seats";
 import {
+  cancellingOrder,
   exchangeOnChain,
   gatesOnChain,
-  keyedCall,
   movedTo,
   next,
+  onPerp,
   placed,
+  placing,
   resultOf,
   riskRowOnChain,
   seatOf,
   withdrawing,
-  type KeyedBuild,
 } from "./tracer";
 
 const BPS = 10_000n;
@@ -215,33 +216,26 @@ async function seated(trader: Trader, amount: bigint): Promise<string> {
 }
 
 /** `transfer_between_balances_v4` of `amount` nUSD between collateral and the nUSD balance, valued against `riskPages`. */
-const moving =
-  (
-    trader: Trader,
-    toCollateral: boolean,
-    amount: bigint,
-    riskPages: number[] = [0],
-  ): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
+const moving = (
+  trader: Trader,
+  toCollateral: boolean,
+  amount: bigint,
+  riskPages: number[] = [0],
+) =>
+  onPerp(trader, (keyed) =>
     next.transferBetweenBalances(
-      {
-        ...keyedCall(trader, use, PERP, clientOrderId, expiresAt),
-        riskPages,
-      },
+      { ...keyed, riskPages },
       toCollateral,
       NUSD,
       amount,
-    );
+    ),
+  );
 
-const syncing =
-  (trader: Trader): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.syncView(keyedCall(trader, use, PERP, clientOrderId, expiresAt));
+const syncing = (trader: Trader) =>
+  onPerp(trader, (keyed) => next.syncView(keyed));
 
-const cancellingAll =
-  (trader: Trader): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.cancelAll(keyedCall(trader, use, PERP, clientOrderId, expiresAt), 32);
+const cancellingAll = (trader: Trader) =>
+  onPerp(trader, (keyed) => next.cancelAll(keyed, 32));
 
 /** The collateral of the insurance seat and of the fee seat. */
 async function reserves() {
@@ -364,14 +358,9 @@ describe("new traders on the next layout", () => {
     ).to.deep.equal([FEE_TO_INSURANCE, FEE - FEE_TO_INSURANCE]);
 
     await refuses(
-      attempted({ ...maker, keys: first }, (use, clientOrderId, expiresAt) =>
-        next.placeOrder(
-          {
-            ...keyedCall(maker, use, PERP, clientOrderId, expiresAt),
-            riskPages: [0],
-          },
-          order(SIDE.ask, ORDER_TYPE.postOnly, ABOVE, LOTS),
-        ),
+      attempted(
+        { ...maker, keys: first },
+        placing(maker, PERP, order(SIDE.ask, ORDER_TYPE.postOnly, ABOVE, LOTS)),
       ),
       "NotOrderKey",
       "an order signed by a key the owner replaced",
@@ -405,15 +394,9 @@ describe("new traders on the next layout", () => {
     const stale = maker.keys;
     maker.keys = replaced;
 
-    const cancelOne =
-      (seq: bigint): KeyedBuild =>
-      (use, clientOrderId, expiresAt) =>
-        next.cancelOrder(
-          keyedCall(maker, use, PERP, clientOrderId, expiresAt),
-          seq,
-        );
+    const cancelOne = cancellingOrder(maker, rested.orderSeq);
     await refuses(
-      attempted({ ...maker, keys: stale }, cancelOne(rested.orderSeq)),
+      attempted({ ...maker, keys: stale }, cancelOne),
       "NotOrderKey",
       "a cancel by the key the signed replacement retired",
     );
@@ -422,7 +405,7 @@ describe("new traders on the next layout", () => {
       "NotOrderKey",
       "a sync by it",
     );
-    const cancelled = await resultOf(maker, cancelOne(rested.orderSeq));
+    const cancelled = await resultOf(maker, cancelOne);
     expect([cancelled.kind, cancelled.cancelled]).to.deep.equal([
       RESULT_KIND.cancel,
       1n,

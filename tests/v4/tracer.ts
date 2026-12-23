@@ -136,6 +136,19 @@ export const placed = (
   riskPages: number[] = [0],
 ) => resultOf(trader, placing(trader, marketId, sample, riskPages));
 
+/** A call on `PERP` by `trader` on the next layout, built from the keyed call that names no risk market. */
+export const onPerp =
+  (
+    trader: Trader,
+    build: (keyed: ReturnType<typeof keyedCall>) => ReturnType<KeyedBuild>,
+  ): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    build(keyedCall(trader, use, PERP, clientOrderId, expiresAt));
+
+/** The cancel of `trader`'s resting order `orderSeq` on `PERP`. */
+export const cancellingOrder = (trader: Trader, orderSeq: bigint) =>
+  onPerp(trader, (keyed) => next.cancelOrder(keyed, orderSeq));
+
 export const seatOf = async (trader: Trader) =>
   (await ledgerThroughThePort()).seats[trader.seat];
 

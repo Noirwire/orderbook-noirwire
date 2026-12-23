@@ -73,6 +73,7 @@ import {
 } from "./liquidation-seats";
 import {
   NEXT_MARKET,
+  cancellingOrder,
   exchangeOnChain,
   gatesOnChain,
   keyedCall,
@@ -555,11 +556,9 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       order(SIDE.bid, ORDER_TYPE.postOnly, 110_000n, 10n),
     );
     expect(rested.status).to.equal(RESULT_STATUS.rested);
-    const cancelled = await resultOf(funding, (use, id, expiresAt) =>
-      next.cancelOrder(
-        keyedCall(funding, use, PERP, id, expiresAt),
-        rested.orderSeq,
-      ),
+    const cancelled = await resultOf(
+      funding,
+      cancellingOrder(funding, rested.orderSeq),
     );
     expect(cancelled.cancelled).to.equal(1n);
 

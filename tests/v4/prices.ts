@@ -56,8 +56,8 @@ import {
   EXACT_MARGIN,
   NEXT_MARKET,
   afterLastAccepted,
+  cancellingOrder,
   cast,
-  keyedCall,
   marketOf,
   next,
   nextAddresses,
@@ -160,11 +160,9 @@ async function stopsNothingUnfinished(marketId: number): Promise<void> {
   expect((await balanceOf(destination)) - paid).to.equal(1n);
   const rested = await restingBid(PERP, taker);
   expect(rested.status).to.equal(RESULT_STATUS.rested);
-  const cancelled = await resultOf(taker, (use, id, expiresAt) =>
-    next.cancelOrder(
-      keyedCall(taker, use, PERP, id, expiresAt),
-      rested.orderSeq,
-    ),
+  const cancelled = await resultOf(
+    taker,
+    cancellingOrder(taker, rested.orderSeq),
   );
   expect(cancelled.cancelled).to.equal(1n);
 }
