@@ -9,6 +9,9 @@ use noirwire_orderbook_engine::{KIND_PERP, RISK_PAGES, RISK_ROWS_PER_PAGE};
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{at, exchange_account, live_exchange, refused_with, run, signer};
+use crate::instructions::setup::require_finalize_room;
+use crate::instructions::v4_exits::require_cancel_limit;
+use crate::instructions::v4_liquidation::ids_between;
 use crate::layout_tests::settings;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
@@ -133,6 +136,83 @@ fn a_market_id_past_55_is_refused_and_an_id_is_created_once() {
             create_market_id(root, market_id),
             refused_with(OrderbookError::AccountExists),
             "id {market_id}"
+        );
+    }
+}
+
+#[test]
+fn a_seventh_perp_below_id_8_is_finalized_on_the_next_layout_and_refused_on_the_current_one() {
+    let admin = Pubkey::new_unique();
+    for perp_markets in [0b0011_1111, 0b0111_1110] {
+        let current = Exchange {
+            perp_markets,
+            ..live_exchange(admin)
+        };
+        assert_eq!(
+            require_finalize_room(&current).map_err(ProgramError::from),
+            refused_with(OrderbookError::TooManyPerpMarkets),
+            "{perp_markets:#010b} on the current layout"
+        );
+        let next = Exchange {
+            perp_markets,
+            ..next_exchange(admin)
+        };
+        assert_eq!(
+            require_finalize_room(&next).map_err(ProgramError::from),
+            Ok(()),
+            "{perp_markets:#010b} on the next layout"
+        );
+    }
+    let five = Exchange {
+        perp_markets: 0b0001_1111,
+        ..live_exchange(admin)
+    };
+    assert_eq!(
+        require_finalize_room(&five).map_err(ProgramError::from),
+        Ok(())
+    );
+    let source = include_str!("instructions/setup.rs");
+    assert!(source.contains("require_finalize_room(&accounts.exchange)?;"));
+}
+
+#[test]
+fn cancel_all_on_the_next_layout_takes_a_limit_of_1_to_32() {
+    for max_cancels in [1, 2, 31, 32] {
+        assert_eq!(
+            require_cancel_limit(max_cancels).map_err(ProgramError::from),
+            Ok(()),
+            "{max_cancels}"
+        );
+    }
+    for max_cancels in [0, 33, 64, u32::MAX] {
+        assert_eq!(
+            require_cancel_limit(max_cancels).map_err(ProgramError::from),
+            refused_with(OrderbookError::CancelLimitInvalid),
+            "{max_cancels}"
+        );
+    }
+    let source = include_str!("instructions/v4_exits.rs");
+    assert!(source.contains(
+        "require_gate!(accounts.exchange, \"cancel_all_v4\")?;\n    require_cancel_limit(max_cancels)?;"
+    ));
+}
+
+#[test]
+fn a_reconcile_range_is_the_ids_from_its_first_to_its_last_and_lies_below_56() {
+    let page = |p: u32| 0xFFu64 << (8 * p);
+    assert_eq!(ids_between(0, 7).unwrap(), page(0));
+    assert_eq!(ids_between(8, 15).unwrap(), page(1));
+    assert_eq!(ids_between(48, 55).unwrap(), page(6));
+    assert_eq!(ids_between(55, 55).unwrap(), 1 << 55);
+    assert_eq!(ids_between(0, 55).unwrap(), (1 << 56) - 1);
+    assert_eq!(ids_between(3, 9).unwrap(), 0b11_1111_1000);
+    for (first, last) in [(8, 7), (0, 56), (56, 56), (55, 54), (0, u8::MAX)] {
+        assert_eq!(
+            ids_between(first, last)
+                .map(|_| ())
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::InvalidSettings),
+            "{first} to {last}"
         );
     }
 }

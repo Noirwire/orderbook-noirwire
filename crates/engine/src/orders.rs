@@ -868,7 +868,7 @@ fn rest_on_seat(
     price: u64,
     size: u64,
 ) -> EngineResult<u64> {
-    tx.claim_slot(ctx.taker, ctx.market)?;
+    tx.claim_slot(ctx.taker, ctx.market, false)?;
     tx.update(ctx.taker, |wide| rest_on_wide(wide, ctx, price, size))
 }
 
@@ -1091,7 +1091,7 @@ fn plan_place(
     let needs_slot =
         kind == MarketKind::Perp && (!order.reduce_only || seat.holds_slot(market_index)?);
     if needs_slot {
-        tx.claim_slot(trader.seat, market_index)?;
+        tx.claim_slot(trader.seat, market_index, false)?;
     }
 
     let maker_side = order.side.opposite();

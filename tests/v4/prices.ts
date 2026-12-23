@@ -7,6 +7,7 @@
  * market is the five-decimal one and whose seats hold positions on it.
  */
 import { expect } from "chai";
+import { PublicKey } from "@solana/web3.js";
 import {
   ACCOUNT_LEN,
   GROW_KIND,
@@ -22,6 +23,18 @@ import {
   growToFullSize,
   positionOn,
 } from "../../sdk/dist/index.js";
+import { observationIn } from "../../sdk/dist/operator/index.js";
+import { priceSync } from "../../ops/keeper-layout";
+import { finishedPerps } from "../../ops/keeper-reads";
+import {
+  afterOutcome,
+  marketIncident,
+  refusalOutcome,
+  roundWasGood,
+  syncDecision,
+  withIncident,
+  type SyncOutcome,
+} from "../../ops/upkeep";
 import {
   addresses,
   admin,
@@ -122,9 +135,68 @@ const restingBid = (marketId: number, trader: Trader) =>
   );
 
 /**
+ * One round of the crank over what the rollup holds now, decided by the crank's own
+ * reader and rules (`ops/crank.ts`): every bound source of a finished perp market, a
+ * sync sent for each whose price account holds a newer observation than the program
+ * recorded, each source's outcome with its market's incident, and whether the round
+ * was good enough to ping. Resolves to that, the markets the reader gave and each
+ * market whose source failed, with the program's refusal.
+ */
+async function crankRound(): Promise<{
+  good: boolean;
+  read: number[];
+  failed: string[];
+}> {
+  const held = {
+    get: async (address: PublicKey) => ({
+      data: await throughThePort(address),
+    }),
+    fresh: async () => {},
+    markBusy: () => {},
+  };
+  const { layout, finished } = await finishedPerps(addresses, held);
+  const syncPrice = priceSync(instructions, layout);
+  const clock = await rollupNow();
+  let streaks = new Map<string, number>();
+  const failed: string[] = [];
+  for (const { id, params, feed } of finished) {
+    const { binding, source } = feed;
+    if (binding.account.equals(PublicKey.default)) continue;
+    const price = await solana.getAccountInfo(binding.account);
+    const observation = price ? observationIn(price.data, binding.expo) : null;
+    const decision = syncDecision(
+      observation?.publishTime ?? null,
+      Number(source.publishTime),
+      clock,
+      Number(params.maxPriceAge),
+    );
+    let outcome: SyncOutcome = decision === "send" ? "synced" : decision;
+    let refusal = "";
+    if (decision === "send") {
+      await send(rollup, syncPrice(id, binding.account), stranger).catch(
+        (error: Error) => {
+          outcome = refusalOutcome(error.message);
+          refusal = /Error Code: (\w+)/.exec(error.message)?.[1] ?? "";
+        },
+      );
+    }
+    const name = `market ${id}`;
+    const incident = marketIncident((await marketOf(id)).oracleHealth);
+    streaks = afterOutcome(streaks, name, withIncident(outcome, incident));
+    if (streaks.get(name)) failed.push(`${name}: ${outcome} ${refusal}`);
+  }
+  return {
+    good: roundWasGood(streaks, false),
+    read: finished.map(({ id }) => id),
+    failed,
+  };
+}
+
+/**
  * Checks that perp market `marketId`, created and not yet finalised, holds up neither
- * a full shortfall sweep, which names it with the other perps, nor a withdrawal and an
- * order on another market by a seat that holds a position on `NEXT_MARKET`.
+ * a round of the crank, nor a full shortfall sweep, which names it with the other
+ * perps, nor a withdrawal and an order on another market by a seat that holds a
+ * position on `NEXT_MARKET`.
  */
 async function stopsNothingUnfinished(marketId: number): Promise<void> {
   const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
@@ -133,6 +205,21 @@ async function stopsNothingUnfinished(marketId: number): Promise<void> {
     (await throughThePort(addresses.market(marketId)))[READY_AT],
     "the market account is not ready yet",
   ).to.equal(0);
+  expect(
+    (await feedOf(marketId)).binding.account.equals(PublicKey.default),
+    "the market is bound to a price account",
+  ).to.equal(false);
+
+  const round = await crankRound();
+  expect(
+    [round.good, round.failed],
+    "a good round with no source failing",
+  ).to.deep.equal([true, []]);
+  expect(
+    round.read,
+    "the crank passes over the unfinished market",
+  ).to.not.include(marketId);
+  expect(round.read).to.include(NEXT_MARKET);
 
   const perpIds = Array.from({ length: 64 }, (_, id) => id).filter(
     (id) => (perpMask >> BigInt(id)) & 1n,

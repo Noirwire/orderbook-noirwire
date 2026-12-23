@@ -326,6 +326,10 @@ pub enum OrderbookError {
     ChainIncomplete = 198,
     #[msg("A pool page is not one of pages 1 to 8, is named twice, or the call leaves one out where it must name all eight")]
     PoolPageMismatch = 199,
+    #[msg("A market's maker or taker list cannot be switched on for an id of 8 or more, which no seat's list can name")]
+    AccessListUnavailable = 200,
+    #[msg("A cancel of every order cancels 1 to 32 orders a call")]
+    CancelLimitInvalid = 201,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -420,6 +424,7 @@ engine_errors!(
     RiskRowMissing,
     LeverageChangeUnsafe,
     ChainIncomplete,
+    AccessListUnavailable,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -521,6 +526,8 @@ mod tests {
             (OrderbookError::SignedOpenStillValid, 197),
             (OrderbookError::ChainIncomplete, 198),
             (OrderbookError::PoolPageMismatch, 199),
+            (OrderbookError::AccessListUnavailable, 200),
+            (OrderbookError::CancelLimitInvalid, 201),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

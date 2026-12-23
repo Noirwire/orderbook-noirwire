@@ -244,6 +244,22 @@ fn the_reserve_refuses_an_ordinary_claim_and_serves_a_privileged_one() {
     assert_eq!(pool.claim::<ExitKind>(1, true), Err(E::PoolFull));
 }
 
+/// Three slots free over a reserve of two: whichever order the claims come in, an
+/// ordinary claim beside a privileged one must still find the reserve untouched.
+#[test]
+fn admits_answers_for_ordinary_and_privileged_claims_in_any_order() {
+    let mut storage = Storage::with_capacity(4, 4, (8, 8), 2);
+    let mut pool = storage.pool();
+    position(&mut pool, 1);
+    assert_eq!(pool.admits::<PositionKind>(1, 0), Ok(()));
+    assert_eq!(pool.admits::<PositionKind>(2, 0), Err(E::PoolReserveOnly));
+    assert_eq!(pool.admits::<PositionKind>(0, 3), Ok(()));
+    assert_eq!(pool.admits::<PositionKind>(0, 4), Err(E::PoolFull));
+    assert_eq!(pool.admits::<PositionKind>(1, 1), Err(E::PoolReserveOnly));
+    pool.set_limits(2, 8);
+    assert_eq!(pool.admits::<PositionKind>(0, 2), Err(E::PoolKindLimit));
+}
+
 #[test]
 fn a_kind_stops_at_its_limit_while_the_other_kind_goes_on() {
     let mut storage = Storage::with_capacity(8, 8, (1, 3), 0);

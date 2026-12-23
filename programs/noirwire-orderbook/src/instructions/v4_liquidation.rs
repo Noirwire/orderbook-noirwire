@@ -8,7 +8,7 @@ use noirwire_orderbook_engine::{
     cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range,
     cover_shortfall_range_with_pool as engine_cover_range_with_pool,
     cover_shortfall_with_pool as engine_cover_with_pool, has_market, market_bit, EngineError,
-    LiquidationRequest, RiskRow, Trader,
+    LiquidationRequest, RiskRow, Trader, MARKET_IDS,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -316,18 +316,80 @@ fn finished_markets<'info>(
 /// same instruction. A perp market created but not yet finalized is named like the others
 /// and passed over.
 pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) -> Result<()> {
-    let accounts = &ctx.accounts;
-    require_gate!(accounts.exchange, "reconcile_shortfall_v4")?;
+    require_gate!(ctx.accounts.exchange, "reconcile_shortfall_v4")?;
+    let (pages, recorded) =
+        reconciled_markets(ctx.accounts, ctx.remaining_accounts, u64::MAX, count)?;
+    let now = Clock::get()?.unix_timestamp;
+    for (market_id, shortfall) in recorded {
+        refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+            Ok(with_shortfall(row, shortfall))
+        })?;
+    }
+    Ok(())
+}
+
+/// The market ids `first` to `last`, both included, as a mask: `InvalidSettings` unless
+/// `first <= last < 56`.
+pub(crate) fn ids_between(first: u8, last: u8) -> Result<u64> {
+    require!(
+        first <= last && usize::from(last) < MARKET_IDS,
+        OrderbookError::InvalidSettings
+    );
+    let width = u32::from(last.abs_diff(first)).saturating_add(1);
+    let ones = 1u64
+        .checked_shl(width)
+        .map_or(u64::MAX, |bit| bit.saturating_sub(1));
+    Ok(ones.checked_shl(u32::from(first)).unwrap_or(0))
+}
+
+/// `reconcile_shortfall_v4` over the perp markets of ids `first` to `last` alone, so any
+/// count of perps is covered by several calls, each naming only the markets of its range
+/// and the pages of their rows. The sweep of the seats is the same, shared by every form,
+/// and the call that reads the last seat lowers the records of its range's markets by
+/// what they record beyond all that flat seats owe, never more: the sum of every record
+/// stays at least what is owed, so a range never clears a debt that a market outside it
+/// still records, and a debt still owed keeps a record somewhere.
+pub fn reconcile_shortfall_range_v4(
+    ctx: Context<ReconcileShortfallV4>,
+    first: u8,
+    last: u8,
+    count: u16,
+) -> Result<()> {
+    require_gate!(ctx.accounts.exchange, "reconcile_shortfall_range_v4")?;
+    let range = ids_between(first, last)?;
+    let (pages, recorded) = reconciled_markets(ctx.accounts, ctx.remaining_accounts, range, count)?;
+    let now = Clock::get()?.unix_timestamp;
+    for (market_id, shortfall) in recorded {
+        refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+            Ok(with_shortfall(row, shortfall))
+        })?;
+    }
+    Ok(())
+}
+
+/// Each finished market's id and its uncovered shortfall after a sweep call.
+type MarketRecords = Vec<(u8, u64)>;
+
+/// The sweep of `reconcile_shortfall_v4` over the perp markets the root record names
+/// within `range`: `remaining` holds those markets by rising id, then exactly the pages of
+/// their rows, then the pool accounts once the root record turns the pool on. Returns the
+/// pages and each market's record after the call, for its row.
+fn reconciled_markets<'c, 'info>(
+    accounts: &ReconcileShortfallV4<'_>,
+    remaining: &'c [AccountInfo<'info>],
+    range: u64,
+    count: u16,
+) -> Result<(&'c [AccountInfo<'info>], MarketRecords)> {
     let (perp_mask, home_pages) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        (root.perp_mask, root.home_pages)
+        (root.perp_mask & range, root.home_pages)
     };
-    let named = (perp_mask.count_ones() as usize).min(ctx.remaining_accounts.len());
-    let (markets, after_markets) = ctx.remaining_accounts.split_at(named);
+    let named = (perp_mask.count_ones() as usize).min(remaining.len());
+    let (markets, after_markets) = remaining.split_at(named);
     let (pages, pool_accounts) = split_remaining(after_markets, home_pages);
     named_pages(pages, perp_mask)?;
     let (finished, markets) = finished_markets(perp_mask, markets)?;
-    let recorded: Vec<(u8, u64)> = {
+    let recorded: MarketRecords = {
         let mut loaded = every_perp_market(finished, &markets, load_market_mut::<MarketData>)?;
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
@@ -338,11 +400,5 @@ pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) ->
             .map(|market| (market.params.market_id, market.params.uncovered_shortfall))
             .collect()
     };
-    let now = Clock::get()?.unix_timestamp;
-    for (market_id, shortfall) in recorded {
-        refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
-            Ok(with_shortfall(row, shortfall))
-        })?;
-    }
-    Ok(())
+    Ok((pages, recorded))
 }

@@ -21,8 +21,10 @@ import {
   LIQUIDATION_STATUS,
   MARKET_IDS,
   MARKET_STATUS,
+  MarketReader,
   ORACLE_HEALTH,
   ORDER_TYPE,
+  RECONCILE_SEATS_PER_CALL,
   RESULT_KIND,
   RESULT_STATUS,
   RISK_PAGE_LEN,
@@ -36,9 +38,11 @@ import {
 } from "../../sdk/dist/index.js";
 import { riskPagesOf } from "../../ops/keeper-layout";
 import {
+  addresses,
   admin,
   balanceOf,
   fundingThroughThePort,
+  ledgerThroughThePort,
   rollup,
   rollupNow,
   send,
@@ -50,6 +54,7 @@ import {
   custodyMatchesLedger,
   custodyOf,
   exchangeBalance,
+  fundedWith,
   limits,
   mints,
   order,
@@ -211,6 +216,16 @@ const SHORTER_PRICE_AGE = 1_800n;
 const BLOCKED_BID = 140_000n;
 const BLOCKED_LOTS = 8n;
 
+/**
+ * The debtor's short on id 55: 70 lots sold at the mark, 134,900, need 944,300 of initial
+ * margin, inside its 1,000,000 less the 4,721 fee.
+ */
+const DEBTOR_LOTS = 70n;
+/** What the debt the rise of id 55 leaves exceeds the insurance and fee seats by, at least. */
+const BEYOND_RESERVES = 100_000n;
+/** Every takeover price of a short is above this. */
+const NO_FLOOR = 1n;
+
 /** Bytes of the next layout's statistics: a 16-byte header, the order and fill counts, then a volume and an open interest column per id. */
 const STATS4_VOLUME_AT = 32;
 const STATS4_OPEN_INTEREST_AT = STATS4_VOLUME_AT + 8 * MARKET_IDS;
@@ -253,6 +268,63 @@ const liquidating =
       ALL,
       ANY_PRICE,
     );
+
+/** `liquidate_v4` on id 55 against `target`'s short, by the liquidator, naming the four pages. */
+const liquidatingShortOn55 =
+  (target: Trader): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.liquidate(
+      {
+        ...keyedCall(story.liquidator, use, ID_55, clientOrderId, expiresAt),
+        riskPages: PAGES,
+      },
+      target.seat,
+      ALL,
+      NO_FLOOR,
+    );
+
+/**
+ * `reconcile_shortfall_range_v4` over ids `first` to `last` and the whole seat table,
+ * naming the perp markets of the root record in that range and the pages of their rows;
+ * the accounts its last call named.
+ */
+async function reconciledOver(first: number, last: number): Promise<number> {
+  const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
+  const ids = Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
+    (id) => id >= first && id <= last && (perpMask >> BigInt(id)) & 1n,
+  );
+  const tableSize = (await ledgerThroughThePort()).seats.length;
+  let named = 0;
+  for (let read = 0; read < tableSize; read += RECONCILE_SEATS_PER_CALL) {
+    const call = next.reconcileShortfallRange(
+      first,
+      last,
+      ids,
+      riskPagesOf(ids),
+      Math.min(RECONCILE_SEATS_PER_CALL, tableSize - read),
+    );
+    named = call.keys.length;
+    await send(rollup, call, stranger);
+  }
+  return named;
+}
+
+/** `deposit_v4` of `amount` nUSD into `trader`'s seat, which the trader is first given. */
+async function repaid(trader: Trader, amount: bigint): Promise<void> {
+  await fundedWith(trader, mints.nUSD, amount);
+  await send(
+    rollup,
+    next.deposit(
+      trader.owner.publicKey,
+      tokenAccount(trader, mints.nUSD),
+      custodyOf(mints.nUSD),
+      trader.owner.publicKey,
+      COLLATERAL,
+      amount,
+    ),
+    trader.owner,
+  );
+}
 
 describe("room for 56 markets on the next layout", () => {
   before(async () => {
@@ -462,6 +534,11 @@ describe("room for 56 markets on the next layout", () => {
       stats.readBigUInt64LE(STATS4_OPEN_INTEREST_AT + 8 * ID_55),
       "id 55's open interest",
     ).to.equal(30n);
+    const read = await new MarketReader(rollup, addresses.programId).stats();
+    expect(
+      [read.volume.length, read.volume[ID_55], read.openInterest[ID_55]],
+      "the client reads the next layout's statistics",
+    ).to.deep.equal([MARKET_IDS, 30n * PRICE, 30n]);
 
     expect(
       (await placedOnAll(second, ID_9, offer(PRICE, FIFTH_LOTS))).status,
@@ -790,6 +867,120 @@ describe("room for 56 markets on the next layout", () => {
     await withdrawing(blocked, USD, PAGES);
     expect((await balanceOf(destination)) - paid).to.equal(USD);
     expect((await seatOf(blocked)).collateral).to.equal(0n);
+  });
+
+  it("refuses switching a maker or taker list on for ids 8 and 55, which no seat's list can name, and switches both off", async () => {
+    const access = (
+      marketId: number,
+      makersListed: boolean,
+      takersListed: boolean,
+    ) =>
+      send(
+        rollup,
+        next.setMarketAccess(admin.publicKey, marketId, {
+          makersListed,
+          takersListed,
+        }),
+        admin,
+      );
+    for (const marketId of [ID_8, ID_55]) {
+      for (const [makers, takers] of [
+        [true, false],
+        [false, true],
+        [true, true],
+      ]) {
+        await refuses(
+          access(marketId, makers, takers),
+          "AccessListUnavailable",
+          `id ${marketId}, makers ${makers}, takers ${takers}`,
+        );
+      }
+      await access(marketId, false, false);
+      expect((await marketOf(marketId)).access).to.equal(0);
+    }
+  });
+
+  it("reconciles a shortfall on id 55 by the range form in two calls, ids 0 to 15 and 16 to 55, each naming its own markets and pages: neither lowers it while the debt is owed, once it is repaid the first leaves it and the second clears it, and withdrawals reopen", async () => {
+    const { second, liquidator } = story;
+    const debtor = await seatedWith(USD);
+    const mark = (await riskRowOnChain(ID_55)).mark;
+    expect(
+      (
+        await placedOnAll(
+          second,
+          ID_55,
+          order(SIDE.bid, ORDER_TYPE.postOnly, mark, DEBTOR_LOTS),
+        )
+      ).status,
+    ).to.equal(RESULT_STATUS.rested);
+    const sold = await placedOnAll(
+      debtor,
+      ID_55,
+      order(SIDE.ask, ORDER_TYPE.immediateOrCancel, mark, DEBTOR_LOTS),
+    );
+    expect([sold.status, sold.filled]).to.deep.equal([
+      RESULT_STATUS.filled,
+      DEBTOR_LOTS,
+    ]);
+
+    const reserved = await reserves();
+    const held = (await seatOf(debtor)).collateral;
+    const rise =
+      (held + reserved.insurance + reserved.fees + BEYOND_RESERVES) /
+        DEBTOR_LOTS +
+      1n;
+    await walkedTo(ID_55, mark + rise);
+    const { result } = await measured(liquidator, liquidatingShortOn55(debtor));
+    expect([result.kind, result.status, result.filled]).to.deep.equal([
+      RESULT_KIND.liquidate,
+      LIQUIDATION_STATUS.liquidated,
+      DEBTOR_LOTS,
+    ]);
+    const owing = await seatOf(debtor);
+    expect(positionOn(owing, ID_55).base, "flat").to.equal(0n);
+    const uncovered = -owing.collateral;
+    expect(
+      uncovered >= BEYOND_RESERVES,
+      "the debt beyond what the reserves paid",
+    ).to.equal(true);
+    expect(await reserves()).to.deep.equal({ insurance: 0n, fees: 0n });
+    const recorded = async () => [
+      (await marketOf(ID_55)).uncoveredShortfall,
+      (await riskRowOnChain(ID_55)).uncoveredShortfall,
+    ];
+    expect(await recorded()).to.deep.equal([uncovered, uncovered]);
+    await refuses(withdrawing(second, 1n, PAGES), "ShortfallOutstanding");
+
+    expect(
+      await reconciledOver(0, 15),
+      "ids 1, 3, 5, 7, 8 and 9 and pages 0 and 1",
+    ).to.equal(3 + 6 + 2);
+    expect(
+      await reconciledOver(16, 55),
+      "ids 17 and 55 and pages 2 and 6",
+    ).to.equal(3 + 2 + 2);
+    expect(await recorded(), "the debt is still owed").to.deep.equal([
+      uncovered,
+      uncovered,
+    ]);
+
+    await repaid(debtor, uncovered);
+    expect((await seatOf(debtor)).collateral).to.equal(0n);
+    await reconciledOver(0, 15);
+    expect(await recorded(), "id 55 is outside the range").to.deep.equal([
+      uncovered,
+      uncovered,
+    ]);
+    await refuses(withdrawing(second, 1n, PAGES), "ShortfallOutstanding");
+    await reconciledOver(16, 55);
+    expect(await recorded()).to.deep.equal([0n, 0n]);
+
+    const destination = tokenAccount(second, mints.nUSD);
+    const paid = await balanceOf(destination);
+    await withdrawing(second, 1n, PAGES);
+    expect((await balanceOf(destination)) - paid).to.equal(1n);
+    await resumingOnAll(ID_55);
+    expect((await riskRowOnChain(ID_55)).status).to.equal(MARKET_STATUS.active);
   });
 
   it("keeps custody equal to the ledger", async () => {

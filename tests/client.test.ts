@@ -1,5 +1,6 @@
 import { expect } from "chai";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import nacl from "tweetnacl";
 import {
   ComputeBudgetProgram,
@@ -16,9 +17,16 @@ import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
   Addresses,
+  AddressesV4,
+  EXCHANGE_LAYOUT,
+  EXCHANGE_LAYOUT_NEXT,
   Instructions,
+  MARKET_IDS,
   MAX_FIRES_PER_PASS,
   MAX_MARKETS,
+  MarketReader,
+  STATS4_LEN,
+  STATS4_TAG,
   MAX_OWNER_EXPIRY_AHEAD,
   MAX_PERP_MARKETS,
   ORDER_TYPE,
@@ -47,7 +55,9 @@ import {
   replaceKeysSignedTransaction,
   verifyOwnerSignature,
   bytesEqual,
+  decodeStats4,
   instructionData,
+  statsAccountOf,
   writtenSince,
   type OrderResult,
   type Socket,
@@ -1571,5 +1581,120 @@ describe("perpMarketIdsOf", () => {
     expect(
       perpMarketIdsOf({ perpMarkets: 1 << (MAX_MARKETS - 1) }),
     ).to.deep.equal([MAX_MARKETS - 1]);
+  });
+});
+
+describe("the public statistics on either layout", () => {
+  /** Where the exchange account keeps its layout word. */
+  const EXCHANGE_LAYOUT_AT = 536;
+  /** Where the statistics' columns start: after the header and the order and fill counts. */
+  const COLUMNS_AT = 32;
+  /** What the story's seat leaves on id 55 of the next layout: 30 lots bought at 150,000. */
+  const ID_55 = 55;
+  const VOLUME_55 = 4_500_000n;
+  const OPEN_INTEREST_55 = 30n;
+
+  const tagged = (tag: string, length: number) => {
+    const data = Buffer.alloc(length);
+    data.write(tag, "latin1");
+    data[8] = 1;
+    return data;
+  };
+  const exchangeOn = (layout: number) => {
+    const data = Buffer.alloc(596);
+    data.writeUInt32LE(layout, EXCHANGE_LAYOUT_AT);
+    return data;
+  };
+  const stats4 = () => {
+    const data = tagged(STATS4_TAG, STATS4_LEN);
+    data.writeBigUInt64LE(3n, 16);
+    data.writeBigUInt64LE(2n, 24);
+    data.writeBigUInt64LE(VOLUME_55, COLUMNS_AT + 8 * ID_55);
+    data.writeBigUInt64LE(
+      OPEN_INTEREST_55,
+      COLUMNS_AT + 8 * MARKET_IDS + 8 * ID_55,
+    );
+    return data;
+  };
+  const addresses = new Addresses();
+  const next = new AddressesV4();
+
+  /** A connection that holds the exchange at `layout` and both statistics accounts, the current layout's untouched. */
+  const connectionAt = (layout: number) => {
+    const held = new Map([
+      [addresses.exchange.toBase58(), exchangeOn(layout)],
+      [
+        addresses.stats.toBase58(),
+        tagged(ACCOUNT_TAG.stats, ACCOUNT_LEN.stats),
+      ],
+      [next.stats4.toBase58(), stats4()],
+    ]);
+    const listeners = new Map<string, (account: { data: Buffer }) => void>();
+    const removed: number[] = [];
+    const connection = {
+      getAccountInfo: async (address: PublicKey) => {
+        const data = held.get(address.toBase58());
+        return data ? { data } : null;
+      },
+      onAccountChange: (
+        address: PublicKey,
+        listener: (account: { data: Buffer }) => void,
+      ) => {
+        listeners.set(address.toBase58(), listener);
+        return listeners.size;
+      },
+      removeAccountChangeListener: async (id: number) => {
+        removed.push(id);
+      },
+    };
+    return {
+      reader: new MarketReader(connection as unknown as Connection),
+      listeners,
+      removed,
+    };
+  };
+
+  it("reads the next layout's own statistics once it is active, a column for each of 56 ids, and the current layout's before", async () => {
+    const after = await connectionAt(EXCHANGE_LAYOUT_NEXT).reader.stats();
+    expect([
+      after.orders,
+      after.fills,
+      after.volume.length,
+      after.volume[ID_55],
+      after.openInterest[ID_55],
+    ]).to.deep.equal([3n, 2n, MARKET_IDS, VOLUME_55, OPEN_INTEREST_55]);
+    expect(after.header.tag).to.equal(STATS4_TAG);
+
+    const before = await connectionAt(EXCHANGE_LAYOUT).reader.stats();
+    expect([before.volume.length, before.header.tag]).to.deep.equal([
+      MAX_MARKETS,
+      ACCOUNT_TAG.stats,
+    ]);
+    expect(statsAccountOf(EXCHANGE_LAYOUT_NEXT).address.toBase58()).to.equal(
+      next.stats4.toBase58(),
+    );
+    expect(() =>
+      decodeStats4(tagged(ACCOUNT_TAG.stats, ACCOUNT_LEN.stats)),
+    ).to.throw(/bytes of statistics/);
+  });
+
+  it("follows the statistics of either layout in one subscription, each read as its own", async () => {
+    const { reader, listeners, removed } = connectionAt(EXCHANGE_LAYOUT_NEXT);
+    const seen: bigint[][] = [];
+    const unsubscribe = reader.subscribeStats(({ openInterest }) =>
+      seen.push(openInterest),
+    );
+    expect([...listeners.keys()].sort()).to.deep.equal(
+      [addresses.stats.toBase58(), next.stats4.toBase58()].sort(),
+    );
+    listeners.get(next.stats4.toBase58())!({ data: stats4() });
+    expect(
+      seen.map((columns) => [columns.length, columns[ID_55]]),
+    ).to.deep.equal([[MARKET_IDS, OPEN_INTEREST_55]]);
+    await unsubscribe();
+    expect(removed).to.have.length(2);
+    expect(readFileSync("ops/network.ts", "utf8")).to.match(
+      /statsAccountOf\(layout, addresses\.programId\)/,
+    );
   });
 });

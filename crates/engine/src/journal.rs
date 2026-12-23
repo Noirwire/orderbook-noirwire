@@ -185,16 +185,28 @@ impl Tx<'_, '_, '_, '_> {
 
     /// RULES 6: makes sure the seat holds a slot of `market`: an inline one while one is
     /// free, else an overflow position, which the seat's home page must be able to grant
-    /// (`PoolFull`, `PoolReserveOnly`, `PoolKindLimit`). Without the pool, or with
-    /// `MAX_POSITIONS` markets held, `SlotsFull`.
-    pub(crate) fn claim_slot(&mut self, seat_index: u32, market: usize) -> EngineResult<()> {
+    /// (`PoolFull`, `PoolReserveOnly`, `PoolKindLimit`). A `privileged` claim, a
+    /// liquidation takeover's alone, may use the page's reserve, so it never meets
+    /// `PoolReserveOnly`. Without the pool, or with `MAX_POSITIONS` markets held,
+    /// `SlotsFull`.
+    pub(crate) fn claim_slot(
+        &mut self,
+        seat_index: u32,
+        market: usize,
+        privileged: bool,
+    ) -> EngineResult<()> {
         let mut wide = self.wide(seat_index)?;
-        if !wide.claim_inline(market)? {
+        let pooled = !wide.claim_inline(market)?;
+        if pooled {
             let store = self.overflow.as_deref().ok_or(EngineError::SlotsFull)?;
             wide.claim_overflow(market)?;
-            store.admit(seat_index)?;
+            store.admit(seat_index, privileged)?;
         }
-        self.put(seat_index, &wide)
+        self.put(seat_index, &wide)?;
+        match self.overflow.as_deref_mut() {
+            Some(store) if pooled && privileged => store.privilege(seat_index, market),
+            _ => Ok(()),
+        }
     }
 
     /// Edits the seat with its overflow positions in one step.

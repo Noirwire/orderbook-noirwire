@@ -120,6 +120,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("cover_shortfall_v4", Gate::NextOnly),
     ("cover_shortfall_range_v4", Gate::NextOnly),
     ("reconcile_shortfall_v4", Gate::NextOnly),
+    ("reconcile_shortfall_range_v4", Gate::NextOnly),
     ("fund_insurance_v4", Gate::NextOnly),
     ("move_fees_to_insurance_v4", Gate::NextOnly),
     ("collect_fees_v4", Gate::NextOnly),
@@ -140,6 +141,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("add_pool_page_v4", Gate::NextOnly),
     ("grow_pool_page_v4", Gate::NextOnly),
     ("dev_sidecar_v4", Gate::NextOnly),
+    ("dev_pool_reserve_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -722,7 +724,7 @@ mod tests {
 
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
-    const REWRITES_THE_ROW: [&str; 15] = [
+    const REWRITES_THE_ROW: [&str; 16] = [
         "create_market_v4",
         "publish_price_v4",
         "place_order_v4",
@@ -736,6 +738,7 @@ mod tests {
         "cover_shortfall_v4",
         "cover_shortfall_range_v4",
         "reconcile_shortfall_v4",
+        "reconcile_shortfall_range_v4",
         "update_funding_v4",
         "update_market_v4",
     ];
@@ -743,7 +746,7 @@ mod tests {
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 34] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 35] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -902,6 +905,10 @@ mod tests {
             "it creates or grows the sidecar and turns the pool on in the root record; no \
              market account is read or written",
         ),
+        (
+            "dev_pool_reserve_v4",
+            "it writes one pool page's reserve; no market account is read or written",
+        ),
     ];
 
     const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
@@ -973,6 +980,7 @@ mod tests {
                 "cover_shortfall_v4",
                 "cover_shortfall_range_v4",
                 "reconcile_shortfall_v4",
+                "reconcile_shortfall_range_v4",
                 "fund_insurance_v4",
                 "move_fees_to_insurance_v4",
                 "collect_fees_v4",
@@ -993,6 +1001,7 @@ mod tests {
                 "add_pool_page_v4",
                 "grow_pool_page_v4",
                 "dev_sidecar_v4",
+                "dev_pool_reserve_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

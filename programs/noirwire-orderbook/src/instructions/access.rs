@@ -1,7 +1,9 @@
 use anchor_lang::prelude::*;
 use core::cell::RefMut;
 use noirwire_orderbook_engine::{
-    set_market_access as engine_set_market_access, set_seat_access as engine_set_seat_access,
+    set_market_access as engine_set_market_access,
+    set_next_market_access as engine_set_next_market_access,
+    set_seat_access as engine_set_seat_access,
     set_seat_access_with_pool as engine_set_seat_access_with_pool, take_seat, OverflowStore,
     PerpBook, SeatAccess,
 };
@@ -46,6 +48,18 @@ pub(crate) fn switch_access(
 ) -> Result<()> {
     let mut market = load_mut::<MarketData>(market, Scope::Market(market_id))?;
     engine_set_market_access(&mut market.params, makers_listed, takers_listed).map_err(engine)
+}
+
+/// What `set_market_access_v4` writes to a market: `switch_access` under the next
+/// layout's rule, which never switches a list on for an id no seat's list can name.
+pub(crate) fn switch_next_access(
+    market: &AccountInfo,
+    market_id: u8,
+    makers_listed: bool,
+    takers_listed: bool,
+) -> Result<()> {
+    let mut market = load_mut::<MarketData>(market, Scope::Market(market_id))?;
+    engine_set_next_market_access(&mut market.params, makers_listed, takers_listed).map_err(engine)
 }
 
 /// The accounts of `move_fees_to_insurance`, with the same flags, and the owner's view.

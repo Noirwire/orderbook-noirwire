@@ -685,6 +685,59 @@ fn a_liquidator_whose_home_page_is_full_is_told_so_and_nothing_changes() {
     assert!(before == p.snapshot());
 }
 
+/// A page of `slots` slots, all of them the reserve, so only a privileged claim can take one.
+fn reserved_page(slots: u32) -> Vec<u64> {
+    let mut storage = page(slots);
+    Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage))
+        .unwrap()
+        .set_reserve(slots);
+    storage
+}
+
+/// The liquidator, seat 4, holds four markets inline and its home page 5 has two slots,
+/// both of them the reserve. Its own fifth market is refused; a takeover is not, until
+/// the page has no free slot at all, and a position it gives back frees its slot again.
+#[test]
+fn a_takeover_dips_into_the_reserve_that_an_ordinary_open_cannot_touch() {
+    let (mut p, a, b, liquidator) = underwater(8);
+    p.pages[4] = reserved_page(2);
+    for m in 6..10 {
+        p.trade(m, liquidator, b, MARK, 1);
+    }
+    assert_eq!(home_page(liquidator), Ok(5));
+    assert_eq!(p.available(5), 2);
+    assert_eq!(
+        p.place(4, liquidator, limit(Side::Bid, MARK - 100, 1)),
+        Err(EngineError::PoolReserveOnly)
+    );
+    assert_eq!(
+        p.liquidate(5, liquidator, a).unwrap().status,
+        LiquidationStatus::Liquidated
+    );
+    assert_eq!(p.available(5), 1);
+    assert_eq!(
+        p.liquidate(4, liquidator, a).unwrap().status,
+        LiquidationStatus::Liquidated
+    );
+    assert_eq!((p.available(5), p.count(liquidator)), (0, 2));
+    let before = p.snapshot();
+    assert_eq!(
+        p.liquidate(3, liquidator, a).unwrap().status,
+        LiquidationStatus::LiquidatorSlotsFull
+    );
+    assert!(before == p.snapshot());
+    let received = p.wide(liquidator).overflow.perp[1].base as u64;
+    p.trade(5, b, liquidator, 600, 10);
+    assert_eq!(p.available(5), 1);
+    p.trade(4, b, liquidator, MARK, received);
+    assert_eq!((p.available(5), p.count(liquidator)), (2, 0));
+    assert_eq!(p.header(5).reserve, 2);
+    assert_eq!(
+        p.place(4, liquidator, limit(Side::Bid, MARK - 100, 1)),
+        Err(EngineError::PoolReserveOnly)
+    );
+}
+
 #[test]
 fn a_liquidation_with_the_targets_home_page_full_still_lands() {
     let (mut p, a, _, liquidator) = underwater(2);

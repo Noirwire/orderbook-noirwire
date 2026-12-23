@@ -1,4 +1,5 @@
 import { PublicKey } from "@solana/web3.js";
+import { decodeHeader, type Stats } from "../accounts.js";
 import { Reader } from "../bytes.js";
 import {
   ORDER_KEYS,
@@ -20,6 +21,9 @@ export const MARKET_IDS = 56;
 
 /** The address seed of the next layout's statistics, which have a column for every market id. */
 export const STATS4_SEED = "stats4";
+export const STATS4_TAG = "nwstats4";
+/** The header, the order and fill counts, then a volume and an open interest column per id. */
+export const STATS4_LEN = 16 + 2 * 8 + 2 * 8 * MARKET_IDS;
 
 /** A risk page's address seed (followed by the page number), its length and its geometry. */
 export const RISK_SEED = "risk";
@@ -157,6 +161,20 @@ function checked(
     throw new Error(`expected a ${JSON.stringify(tag)} account`);
   }
   return reader;
+}
+
+/**
+ * The next layout's statistics, in the shape of the current layout's (`decodeStats`)
+ * with a column for each of the `MARKET_IDS` ids.
+ */
+export function decodeStats4(data: Uint8Array): Stats {
+  const reader = checked(data, STATS4_TAG, STATS4_LEN, "statistics");
+  reader.seek(HEADER_LEN);
+  const orders = reader.u64();
+  const fills = reader.u64();
+  const volume = Array.from({ length: MARKET_IDS }, () => reader.u64());
+  const openInterest = Array.from({ length: MARKET_IDS }, () => reader.u64());
+  return { header: decodeHeader(data), orders, fills, volume, openInterest };
 }
 
 export function decodeRoot4(data: Uint8Array): Root4 {
@@ -360,6 +378,8 @@ export type PoolPage = {
   bump: number;
   freeLen: number;
   livePositions: number;
+  /** Free slots that only a liquidation takeover's claim may take. */
+  reserve: number;
   /** Slots a claim may still take: the free list and the slots never handed out. */
   free: number;
   /** Every slot ever handed out, by index. */
@@ -468,6 +488,7 @@ export function decodePoolPage(data: Uint8Array): PoolPage {
   reader.u32();
   const freeLen = reader.u32();
   const livePositions = reader.u32();
+  const reserve = reader.skip(12).u32();
   return {
     ready,
     page,
@@ -475,6 +496,7 @@ export function decodePoolPage(data: Uint8Array): PoolPage {
     bump,
     freeLen,
     livePositions,
+    reserve,
     free: capacity - bump + freeLen,
     slots: Array.from({ length: bump }, (_, index) => poolSlot(data, index)),
   };

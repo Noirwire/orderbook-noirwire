@@ -120,6 +120,10 @@ pub enum EngineError {
     /// A seat's overflow positions are not exactly the chain its sidecar row records on its
     /// home page, or that page was not given.
     ChainIncomplete = 198,
+
+    /// A market's maker or taker list switched on for an id no seat's list can name: a
+    /// seat's lists are one bit per id 0 to 7.
+    AccessListUnavailable = 200,
 }
 
 impl EngineError {

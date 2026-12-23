@@ -2,7 +2,9 @@
 //! gates or the pause flag, so a trader can always leave.
 
 use anchor_lang::prelude::*;
+use noirwire_orderbook_engine::MAX_OPEN_ORDERS;
 
+use crate::errors::OrderbookError;
 use crate::instructions::trader::{keyed_owner, withdraw_core, AssetKind, WithdrawAccounts};
 use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
 use crate::layout::require_gate;
@@ -80,8 +82,17 @@ pub fn cancel_order_v4(
     )
 }
 
+/// Refuses a `cancel_all_v4` limit of 0 or above `MAX_OPEN_ORDERS`, every order a seat can
+/// rest on one market, with `CancelLimitInvalid`.
+pub(crate) fn require_cancel_limit(max_cancels: u32) -> Result<()> {
+    let within =
+        usize::try_from(max_cancels).is_ok_and(|limit| (1..=MAX_OPEN_ORDERS).contains(&limit));
+    require!(within, OrderbookError::CancelLimitInvalid);
+    Ok(())
+}
+
 /// `cancel_all` on the next layout: the same cancel of up to `max_cancels` of the
-/// trader's resting orders on one market.
+/// trader's resting orders on one market, where `max_cancels` is 1 to 32.
 pub fn cancel_all_v4(
     ctx: Context<CancelV4>,
     expires_at: i64,
@@ -92,6 +103,7 @@ pub fn cancel_all_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "cancel_all_v4")?;
+    require_cancel_limit(max_cancels)?;
     let (_, mut view, owner) = key_call_of(
         &accounts.view,
         accounts.order_key.key,

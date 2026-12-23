@@ -189,6 +189,21 @@ export class InstructionsV4 {
   }
 
   /**
+   * A test network's build only: the admin sets the reserve of pool page `page`, the free
+   * slots that only a liquidation takeover may claim.
+   */
+  devPoolReserve(admin: PublicKey, page: number, reserve: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.next.poolPage(page)),
+      ],
+      instructionData("dev_pool_reserve_v4").u32(page).u32(reserve).build(),
+    );
+  }
+
+  /**
    * A test network's build only: the admin moves an exchange of the current layout to the
    * next one, creating the root record, the next layout's statistics and risk page 0 with
    * a row for each of `marketIds`, which must be every market the exchange has, each
@@ -609,6 +624,38 @@ export class InstructionsV4 {
         ...this.poolMetas(poolPages),
       ],
       instructionData("reconcile_shortfall_v4").u16(count).build(),
+    );
+  }
+
+  /**
+   * `reconcileShortfall` over the perp markets of ids `first` to `last` alone.
+   * `perpMarketIds` must be every perp market of that range, in rising order, and
+   * `riskPages` the pages that hold their rows. The seats' sweep is the one every form
+   * shares; the call that reads the last seat lowers only the range's records, and never
+   * below what flat seats owe beyond the records outside it.
+   */
+  reconcileShortfallRange(
+    first: number,
+    last: number,
+    perpMarketIds: number[],
+    riskPages: number[],
+    count: number,
+    poolPages?: number[],
+  ) {
+    return this.instruction(
+      [
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        ...perpMarketIds.map((id) => writable(this.addresses.market(id))),
+        ...riskPages.map((page) => writable(this.next.riskPage(page))),
+        ...this.poolMetas(poolPages),
+      ],
+      instructionData("reconcile_shortfall_range_v4")
+        .u8(first)
+        .u8(last)
+        .u16(count)
+        .build(),
     );
   }
 

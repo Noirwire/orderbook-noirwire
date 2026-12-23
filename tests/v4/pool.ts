@@ -12,7 +12,8 @@
  * position is refused by the pool's own error, while reducing, closing, cancelling,
  * withdrawing and liquidating go on. The seat closes once its last pool position does.
  * A seat measured at four, eight and twelve positions fits, and a thirteenth market is
- * refused. Runs last: from here every order and liquidation names the sidecar and all
+ * refused. A page at its reserve refuses an ordinary new position while a liquidation
+ * takeover still claims there, until no slot is free at all. Runs last: from here every order and liquidation names the sidecar and all
  * eight pool pages.
  *
  * Every market here is created for this story, priced by the oracle at 150,000, and
@@ -249,6 +250,23 @@ const LAST_PAYOUT = 1_749_140n;
 
 /** Each measured market: 7 lots, at least 1,050,000 of notional. */
 const MEASURED_LOTS = 7n;
+
+/** The reserve the emptied home page is given once one of its three slots is held: the two left. */
+const RESERVE = 2;
+/**
+ * The seat taken over from the reserve buys 7 lots of five markets the second seat does
+ * not hold, the fifth in its home page: 525,000 of initial margin and 5 * 525 of fees.
+ */
+const RESERVE_TARGET_MARKETS = [E, ...MEASURED_ONLY.slice(0, 3), THIRTEENTH];
+const RESERVE_TARGET_COLLATERAL = 540_000n;
+/**
+ * The thirteenth market falls to 100,000: equity 540,000 - 2,625 - 7 * 50,000 = 187,375
+ * against a maintenance of 5% of 28 * 150,000 + 7 * 100,000 = 245,000. Two takeovers of
+ * one lot at a penalty of 1,500 each leave it at 184,375 against 230,000, still below.
+ */
+const RESERVE_FALL = 100_000n;
+/** A market the second seat holds nothing of, for its ordinary fifth. */
+const RESERVE_OPEN_MARKET = MEASURED_ONLY[5];
 
 const story = {} as {
   trader: Trader;
@@ -1433,6 +1451,120 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       "SlotsFull",
       "a thirteenth market",
     );
+  });
+
+  it("lets a liquidation takeover use a page's reserve that refuses every ordinary claim, until the page has no free slot at all, and gives the slot back when the position closes", async () => {
+    const { second } = story;
+    const home = homePageOf(story.trader.seat);
+    expect((await homePage(second)).page).to.equal(home);
+    expect((await homePage(second)).free, "the home page is empty").to.equal(
+      SMALL_PAGE_SLOTS,
+    );
+    expect(await inlineMarkets(second), "four markets held").to.deep.equal(
+      INLINE,
+    );
+    const counterparty = await seatOnPage(50n * USD, home, false);
+    const target = await seatOnPage(RESERVE_TARGET_COLLATERAL, home, true);
+    for (const id of RESERVE_TARGET_MARKETS) {
+      expect((await riskRowOnChain(id)).mark, `market ${id}`).to.equal(PRICE);
+      await bought(counterparty, target, id, MEASURED_LOTS);
+    }
+    expect(
+      (await chainOf(target)).map(({ marketId }) => marketId),
+      "the fifth market in a slot of the home page",
+    ).to.deep.equal([THIRTEENTH]);
+
+    const reserving = (signer: typeof admin, reserve: number) =>
+      send(
+        rollup,
+        next.devPoolReserve(signer.publicKey, home, reserve),
+        signer,
+      );
+    await refuses(reserving(stranger, RESERVE), "NotAdmin");
+    await reserving(admin, RESERVE);
+    let page = await homePage(second);
+    expect([page.free, page.reserve], "at exactly its reserve").to.deep.equal([
+      RESERVE,
+      RESERVE,
+    ]);
+    const refusedOpen = () =>
+      refuses(
+        ordered(
+          second,
+          RESERVE_OPEN_MARKET,
+          restingBid(RESTING_BID, RESTING_LOTS),
+        ),
+        "PoolReserveOnly",
+        "an ordinary fifth market",
+      );
+    await refusedOpen();
+
+    await walkedTo(THIRTEENTH, RESERVE_FALL);
+    const notional = (lots: bigint) => lots * PRICE;
+    const equity =
+      RESERVE_TARGET_COLLATERAL -
+      BigInt(RESERVE_TARGET_MARKETS.length) * feeOn(MEASURED_LOTS, PRICE) -
+      MEASURED_LOTS * (PRICE - RESERVE_FALL);
+    const maintenance =
+      ((notional(4n * MEASURED_LOTS) + MEASURED_LOTS * RESERVE_FALL) * MM_BPS) /
+      BPS;
+    expect([equity, maintenance], "below maintenance").to.deep.equal([
+      187_375n,
+      245_000n,
+    ]);
+
+    const [first, then, full] = RESERVE_TARGET_MARKETS;
+    for (const [taken, free] of [
+      [first, RESERVE - 1],
+      [then, 0],
+    ] as const) {
+      const takeover = await measured(
+        second,
+        liquidating(second, target, taken),
+      );
+      expect(
+        [takeover.result.status, takeover.result.filled],
+        `the takeover on ${taken}`,
+      ).to.deep.equal([LIQUIDATION_STATUS.liquidated, ONE]);
+      page = await homePage(second);
+      expect([page.free, page.reserve], `after ${taken}`).to.deep.equal([
+        free,
+        RESERVE,
+      ]);
+    }
+    expect(
+      (await chainOf(second)).map(({ marketId }) => marketId),
+      "both in reserve slots",
+    ).to.deep.equal([first, then]);
+
+    const unchanged = async () => [
+      await seatOf(second),
+      await seatOf(target),
+      await poolPageBytes(home),
+    ];
+    const before = await unchanged();
+    const refused = await measured(second, liquidating(second, target, full));
+    expect(refused.result.status, "no free slot at all").to.equal(
+      LIQUIDATION_STATUS.liquidatorSlotsFull,
+    );
+    expect(await unchanged()).to.deep.equal(before);
+
+    await soldBack(counterparty, second, first, MEASURED_LOTS, ONE);
+    expect((await homePage(second)).free, "one slot back").to.equal(1);
+    await soldBack(counterparty, second, then, MEASURED_LOTS, ONE);
+    page = await homePage(second);
+    expect([page.free, page.reserve], "the reserve whole again").to.deep.equal([
+      RESERVE,
+      RESERVE,
+    ]);
+    expect(await rowOf(second)).to.deep.equal({
+      overflowHead: null,
+      overflowCount: 0,
+    });
+    await refusedOpen();
+
+    await reserving(admin, 0);
+    expect((await homePage(second)).reserve).to.equal(0);
   });
 
   it("keeps custody equal to the ledger with every position in the pool counted", async () => {

@@ -682,7 +682,7 @@ describe("market settings on the next layout", () => {
     );
   });
 
-  it("(e) leaves a seat under maintenance alone while another market it holds has a stale row, and liquidates it once anyone sends the sync the keeper builds", async () => {
+  it("(e) leaves a seat under maintenance alone while another market it holds has a stale row, and liquidates it once anyone sends the sync the keeper builds, with both lists of the market on and naming neither seat", async () => {
     const { exposed } = story;
     const held = await seatOf(exposed);
     const equity =
@@ -788,6 +788,11 @@ describe("market settings on the next layout", () => {
       NEXT_PRICE,
     ]);
 
+    await accessOfPerp(true, true);
+    expect(
+      (await marketOf(PERP)).access,
+      "both lists on, and neither names the liquidator or the target",
+    ).to.equal(3);
     const landed = await attempted(story.liquidator, liquidating(exposed));
     const liquidated = await resultFor(story.liquidator, landed.clientOrderId);
     expect([
@@ -811,6 +816,7 @@ describe("market settings on the next layout", () => {
     expect(positionOn(await seatOf(story.liquidator), PERP).base).to.equal(
       -TAKEN_OVER,
     );
+    await accessOfPerp(false, false);
 
     await updating(NEXT_MARKET, { maxPriceAge: 3_600n });
     await resuming(NEXT_MARKET);
@@ -819,6 +825,36 @@ describe("market settings on the next layout", () => {
       3_600,
       MARKET_STATUS.active,
     ]);
+  });
+
+  it("(e) closes with a reduce-only order on a market whose taker list is on and does not name the seat, which the same order without the flag may not", async () => {
+    const { dealer, liquidator } = story;
+    await rested(
+      dealer,
+      PERP,
+      order(SIDE.ask, ORDER_TYPE.postOnly, DEALER_REST, LOTS),
+    );
+    await accessOfPerp(false, true);
+    expect((await marketOf(PERP)).access, "the taker list on").to.equal(2);
+    const closing = order(
+      SIDE.bid,
+      ORDER_TYPE.immediateOrCancel,
+      DEALER_REST,
+      LOTS,
+    );
+    await refuses(
+      attempted(liquidator, placing(liquidator, PERP, closing)),
+      "TakerNotListed",
+    );
+    const closed = await placed(liquidator, PERP, reduceOnly(closing));
+    expect([closed.status, closed.filled]).to.deep.equal([
+      RESULT_STATUS.filled,
+      LOTS,
+    ]);
+    expect(positionOn(await seatOf(liquidator), PERP).base).to.equal(
+      LOTS - TAKEN_OVER,
+    );
+    await accessOfPerp(false, false);
   });
 
   it("(f) refuses the current layout's market update and access calls with the layout error", async () => {

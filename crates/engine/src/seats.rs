@@ -871,3 +871,20 @@ pub fn set_market_access(
     *params = changed;
     Ok(())
 }
+
+/// RULES 3a on the next layout: `set_market_access`, except that a list is never switched
+/// on for a market id of 8 or more (`AccessListUnavailable`, which changes nothing). A
+/// seat's maker and taker lists hold one bit per id 0 to 7, so no seat could be listed
+/// there and the market would take no order a list reads. Switching both off is always
+/// allowed.
+pub fn set_next_market_access(
+    params: &mut MarketParams,
+    makers_listed: bool,
+    takers_listed: bool,
+) -> EngineResult<()> {
+    let switched_on = makers_listed || takers_listed;
+    if switched_on && usize::from(params.market_id) >= MARKETS {
+        return Err(EngineError::AccessListUnavailable);
+    }
+    set_market_access(params, makers_listed, takers_listed)
+}

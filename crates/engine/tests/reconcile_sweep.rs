@@ -133,6 +133,68 @@ fn a_count_larger_than_the_table_finishes_the_sweep_in_one_call() {
     assert_eq!(s.w.total_recorded(), s.w.flat_debt());
 }
 
+/// One whole sweep that names only the markets `named`, as a range of market ids does
+/// on the next layout, and what it removed. The records only fall, and their sum never
+/// ends below what flat seats owe.
+fn swept_over(w: &mut World, named: &[usize]) -> u64 {
+    let mut params: Vec<MarketParams> = named.iter().map(|&m| w.markets[m].params).collect();
+    let removed = {
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        reconcile_shortfall(&mut ledger, &mut params, u16::MAX).unwrap()
+    };
+    for (&m, after) in named.iter().zip(params) {
+        assert!(after.uncovered_shortfall <= w.markets[m].params.uncovered_shortfall);
+        w.markets[m].params = after;
+    }
+    assert!(w.total_recorded() >= w.flat_debt());
+    removed
+}
+
+/// A sweep over some of the markets lowers their records by what they record beyond all
+/// that flat seats owe, so it never clears a debt a market outside it records, and the
+/// sweeps over every part together clear every record once nothing is owed.
+#[test]
+fn a_sweep_over_some_markets_never_clears_what_another_market_still_records_owed() {
+    let mut s = scene(8);
+    let other = s.w.add_market(perp_params(1));
+    let debtor = s.debtor();
+    let owed = s.w.flat_debt();
+    assert_eq!(s.w.total_recorded(), owed, "setup: the debt is recorded");
+    const STALE: u64 = 40;
+    s.w.markets[other].params.uncovered_shortfall = STALE;
+    let records = |w: &World| {
+        [s.m, other]
+            .iter()
+            .map(|&m| w.markets[m].params.uncovered_shortfall)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        owed > STALE,
+        "setup: the debt is larger than the stale record"
+    );
+
+    assert_eq!(
+        swept_over(&mut s.w, &[other]),
+        0,
+        "the debt is not the other's"
+    );
+    assert_eq!(swept_over(&mut s.w, &[s.m]), 0, "nothing beyond the debt");
+    assert_eq!(records(&s.w), [owed, STALE]);
+
+    let half = owed / 2;
+    s.w.deposit(debtor, Asset::Collateral, half).unwrap();
+    assert_eq!(swept_over(&mut s.w, &[other]), 0);
+    assert_eq!(swept_over(&mut s.w, &[s.m]), half);
+    assert_eq!(records(&s.w), [owed - half, STALE]);
+
+    s.w.deposit(debtor, Asset::Collateral, owed - half).unwrap();
+    assert_eq!(s.w.flat_debt(), 0);
+    assert_eq!(swept_over(&mut s.w, &[s.m]), owed - half);
+    assert_eq!(records(&s.w), [0, STALE], "the other's record holds");
+    assert_eq!(swept_over(&mut s.w, &[other]), STALE);
+    assert_eq!(s.w.total_recorded(), 0);
+}
+
 #[test]
 fn a_count_of_zero_is_refused_and_changes_nothing() {
     let mut s = scene(8);

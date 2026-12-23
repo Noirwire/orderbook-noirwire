@@ -321,7 +321,8 @@ pub struct BodyUndo {
 }
 
 /// An overflow position this call opened, which gets its pool slot when the call
-/// succeeds and is dropped if it is empty by then.
+/// succeeds and is dropped if it is empty by then. A liquidation takeover's is
+/// `privileged`: its claim may use the page's reserve.
 #[derive(Clone, Copy)]
 struct Pending {
     seat: Option<u32>,
@@ -329,6 +330,7 @@ struct Pending {
     orders: u8,
     generation: u32,
     perp: PerpSlot,
+    privileged: bool,
 }
 
 const NO_PENDING: Pending = Pending {
@@ -337,6 +339,7 @@ const NO_PENDING: Pending = Pending {
     orders: 0,
     generation: 0,
     perp: EMPTY_SLOT,
+    privileged: false,
 };
 
 /// The sidecar rows and the pool pages one call was given.
@@ -607,19 +610,37 @@ impl<'a> OverflowStore<'a> {
     }
 
     /// Refuses, with the pool's own error, unless the seat's home page can grant one more
-    /// claim on top of the ones this call already holds there.
-    pub(crate) fn admit(&self, seat: u32) -> EngineResult<()> {
+    /// claim, `privileged` or not, on top of the ones this call already holds there.
+    pub(crate) fn admit(&self, seat: u32, privileged: bool) -> EngineResult<()> {
         let home = home_at(seat)?;
-        let mut held: u32 = 0;
+        let mut ordinary = u32::from(!privileged);
+        let mut reserved = u32::from(privileged);
         for pending in &self.pending {
             if let Some(other) = pending.seat {
                 if home_at(other)? == home {
-                    held = held.checked_add(1).ok_or(EngineError::MathOverflow)?;
+                    let held = if pending.privileged {
+                        &mut reserved
+                    } else {
+                        &mut ordinary
+                    };
+                    *held = held.checked_add(1).ok_or(EngineError::MathOverflow)?;
                 }
             }
         }
-        let claims = held.checked_add(1).ok_or(EngineError::MathOverflow)?;
-        self.page(seat)?.admits::<PositionKind>(claims)
+        self.page(seat)?.admits::<PositionKind>(ordinary, reserved)
+    }
+
+    /// Marks the position the seat opened on `market` in this call as a liquidation
+    /// takeover's, so its claim at commit may use the page's reserve.
+    pub(crate) fn privilege(&mut self, seat: u32, market: usize) -> EngineResult<()> {
+        let tag = slot_tag(market)?;
+        let pending = self
+            .pending
+            .iter_mut()
+            .find(|p| p.seat == Some(seat) && p.tag == tag)
+            .ok_or(EngineError::InvariantBroken)?;
+        pending.privileged = true;
+        Ok(())
     }
 
     /// Writes `overflow` back for the seat: each stored entry into its body, keeping the
@@ -715,6 +736,7 @@ impl<'a> OverflowStore<'a> {
             orders,
             generation,
             perp: *perp,
+            privileged: slot.privileged,
         };
         let changed = found.is_none()
             || slot.orders != orders
@@ -825,7 +847,7 @@ impl<'a> OverflowStore<'a> {
                 continue;
             }
             let page = self.page_mut(seat)?;
-            let handle = page.claim::<PositionKind>(seat, false)?;
+            let handle = page.claim::<PositionKind>(seat, pending.privileged)?;
             let body = page
                 .resolve_owned_mut(handle, seat)
                 .ok_or(EngineError::PoolStaleHandle)?;

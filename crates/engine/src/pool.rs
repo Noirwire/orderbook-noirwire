@@ -368,11 +368,15 @@ impl<'a> Pool<'a> {
             .map(|slot| &mut slot.body)
     }
 
-    /// Whether `claims` more unprivileged claims of kind `K` would all be granted now,
-    /// with the errors `claim` gives, in its order: the kind limit, a full pool, then the
-    /// reserve. Changes nothing.
-    pub fn admits<K: PoolKind>(&self, claims: u32) -> EngineResult<()> {
+    /// Whether `ordinary` more unprivileged claims and `privileged` more privileged claims
+    /// of kind `K` would all be granted now, in whatever order they are made, with the
+    /// errors `claim` gives, in its order: the kind limit, a full pool, then the reserve,
+    /// which only the unprivileged claims must leave untouched. Changes nothing.
+    pub fn admits<K: PoolKind>(&self, ordinary: u32, privileged: u32) -> EngineResult<()> {
         let available = self.available()?;
+        let claims = ordinary
+            .checked_add(privileged)
+            .ok_or(EngineError::MathOverflow)?;
         let live = self
             .header
             .live(K::CODE)
@@ -389,7 +393,7 @@ impl<'a> Pool<'a> {
             .reserve
             .checked_add(claims)
             .ok_or(EngineError::MathOverflow)?;
-        if available < floor {
+        if ordinary > 0 && available < floor {
             return Err(EngineError::PoolReserveOnly);
         }
         Ok(())

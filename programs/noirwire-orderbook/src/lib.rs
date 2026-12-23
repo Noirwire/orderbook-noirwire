@@ -686,6 +686,15 @@ pub mod noirwire_orderbook {
         instructions::reconcile_shortfall_v4(ctx, count)
     }
 
+    pub fn reconcile_shortfall_range_v4(
+        ctx: Context<ReconcileShortfallV4>,
+        first: u8,
+        last: u8,
+        count: u16,
+    ) -> Result<()> {
+        instructions::reconcile_shortfall_range_v4(ctx, first, last, count)
+    }
+
     pub fn fund_insurance_v4(ctx: Context<FundInsurance>, amount: u64) -> Result<()> {
         instructions::fund_insurance_v4(ctx, amount)
     }
@@ -818,5 +827,14 @@ pub mod noirwire_orderbook {
     #[cfg(feature = "test-oracle")]
     pub fn dev_sidecar_v4(ctx: Context<DevSidecarV4>) -> Result<()> {
         instructions::dev_sidecar_v4(ctx)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_pool_reserve_v4(
+        ctx: Context<DevPoolReserveV4>,
+        page: u32,
+        reserve: u32,
+    ) -> Result<()> {
+        instructions::dev_pool_reserve_v4(ctx, page, reserve)
     }
 }

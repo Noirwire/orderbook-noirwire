@@ -239,6 +239,29 @@ describe("exits on the next layout", () => {
     expect(slot.openOrders).to.equal(0);
   });
 
+  it("refuses a cancel of every order asked to cancel 0 or 33 orders, and takes 1", async () => {
+    const { sweeper } = cast.leaving;
+    for (const maxCancels of [0, 33]) {
+      await refuses(
+        attempted(
+          sweeper,
+          onPerp(sweeper, (keyed) => next.cancelAll(keyed, maxCancels)),
+        ),
+        "CancelLimitInvalid",
+        `a limit of ${maxCancels}`,
+      );
+    }
+    const one = await resultOf(
+      sweeper,
+      onPerp(sweeper, (keyed) => next.cancelAll(keyed, 1)),
+    );
+    expect([one.kind, one.status, one.cancelled]).to.deep.equal([
+      RESULT_KIND.cancelAll,
+      RESULT_STATUS.done,
+      0n,
+    ]);
+  });
+
   it("withdraws exactly up to the initial margin of a position valued through the risk page, refuses an atom more, and refuses the same amount once the mark has moved against it", async () => {
     const { maker, bounded } = cast.leaving;
     expect(

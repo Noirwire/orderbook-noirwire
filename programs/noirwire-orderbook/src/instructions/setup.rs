@@ -809,7 +809,7 @@ pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()
     finalize::<MarketData>(&accounts.market, scope, |market| {
         is_perp = market.params.kind == KIND_PERP;
         if is_perp && legacy_bit.is_some() {
-            require_perp_room(accounts.exchange.perp_markets)?;
+            require_finalize_room(&accounts.exchange)?;
         }
         Ok(())
     })?;
@@ -817,6 +817,16 @@ pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()
         ctx.accounts.exchange.perp_markets |= bit;
     }
     Ok(())
+}
+
+/// The room `finalize_market` requires for a perp market whose id has a bit in the
+/// exchange's byte of perps: the current layout's `MAX_PERP_MARKETS`, and none on the next
+/// layout, where `create_market_v4` admits any count of perps below id 56.
+pub(crate) fn require_finalize_room(exchange: &Exchange) -> Result<()> {
+    if exchange.is_next() {
+        return Ok(());
+    }
+    require_perp_room(exchange.perp_markets)
 }
 
 /// Refuses another perp market once the exchange has `MAX_PERP_MARKETS` of them.

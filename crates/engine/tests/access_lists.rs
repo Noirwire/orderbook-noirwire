@@ -1012,3 +1012,30 @@ fn set_market_access_is_perps_only_and_check_refuses_stray_bits() {
     spot.access = ACCESS_MAKERS_LISTED;
     assert_eq!(spot.check(), Err(E::InvalidMarketParams));
 }
+
+/// RULES 3a on the next layout: a seat's maker and taker lists hold one bit per id 0 to
+/// 7, so a market's list is switched on only there. Past it the switch is refused and
+/// changes nothing, and switching both off is always allowed.
+#[test]
+fn the_next_layout_switches_a_list_on_only_for_ids_a_seat_list_can_name() {
+    assert_eq!(E::AccessListUnavailable.code(), 200);
+    for market_id in [8u8, 9, 55] {
+        let mut params = perp_params(market_id);
+        let before = params;
+        for (makers, takers) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                set_next_market_access(&mut params, makers, takers),
+                Err(E::AccessListUnavailable),
+                "id {market_id}, makers {makers}, takers {takers}"
+            );
+            assert_eq!(params, before);
+        }
+        set_next_market_access(&mut params, false, false).unwrap();
+        assert_eq!(params.access, 0);
+    }
+    for market_id in [0u8, 7] {
+        let mut params = perp_params(market_id);
+        set_next_market_access(&mut params, true, true).unwrap();
+        assert_eq!(params.access, ACCESS_MAKERS_LISTED | ACCESS_TAKERS_LISTED);
+    }
+}

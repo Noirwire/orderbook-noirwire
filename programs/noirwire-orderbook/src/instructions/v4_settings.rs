@@ -6,7 +6,7 @@
 use anchor_lang::prelude::*;
 
 use crate::errors::engine;
-use crate::instructions::access::switch_access;
+use crate::instructions::access::switch_next_access;
 use crate::instructions::setup::{MarketLimits, UpdateMarket};
 use crate::instructions::v4_markets::AdministerMarketV4;
 use crate::layout::require_gate;
@@ -47,7 +47,9 @@ pub fn update_market_v4(
 
 /// `set_market_access` on the next layout: the same switches of a perp market's maker list
 /// and taker list. With the maker list off, which is how a market is created on the next
-/// layout, any seat may rest orders there. No risk row holds either switch.
+/// layout, any seat may rest orders there. No risk row holds either switch. A list is not
+/// switched on for an id of 8 or more (`AccessListUnavailable`), since a seat's lists name
+/// ids 0 to 7 alone.
 pub fn set_market_access_v4(
     ctx: Context<UpdateMarket>,
     market_id: u8,
@@ -55,7 +57,7 @@ pub fn set_market_access_v4(
     takers_listed: bool,
 ) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "set_market_access_v4")?;
-    switch_access(
+    switch_next_access(
         &ctx.accounts.market,
         market_id,
         makers_listed,

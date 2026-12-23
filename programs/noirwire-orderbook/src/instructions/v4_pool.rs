@@ -304,3 +304,37 @@ pub fn dev_sidecar_v4(ctx: Context<DevSidecarV4>) -> Result<()> {
     load_mut::<Root4Data>(&accounts.root4, Scope::Global)?.home_pages = HOME_PAGES_ON;
     Ok(())
 }
+
+#[cfg(feature = "test-oracle")]
+#[derive(Accounts)]
+#[instruction(page: u32)]
+pub struct DevPoolReserveV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, length and readiness.
+    #[account(mut, seeds = [POOL_SEED, &page.to_le_bytes()], bump)]
+    pub pool_page: UncheckedAccount<'info>,
+}
+
+/// The test seam for a page's reserve, which the root record's `pool_reserve` sets once
+/// the migration writes it (docs/next-layout/01-seats-pool-and-conditional-orders.md, 4
+/// and 9.6). Admin only, on the next layout: sets the reserve of ready pool page `page`,
+/// the free slots that only a liquidation takeover's claim may take, and nothing else.
+#[cfg(feature = "test-oracle")]
+pub fn dev_pool_reserve_v4(ctx: Context<DevPoolReserveV4>, page: u32, reserve: u32) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "dev_pool_reserve_v4")?;
+    let (stated, mut data) = ready_page(&accounts.pool_page)?;
+    require!(stated == page, OrderbookError::PoolPageMismatch);
+    let bytes = data
+        .get_mut(HEADER_LEN..)
+        .ok_or(OrderbookError::WrongSize)?;
+    Pool::from_bytes(bytes)
+        .map(|mut pool| pool.set_reserve(reserve))
+        .map_err(engine)
+}

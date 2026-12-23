@@ -88,8 +88,8 @@ pub use seats::{
     cover_shortfall_range_with_pool, cover_shortfall_with_pool, deposit, move_fees_to_insurance,
     open_reserved_seat, push_new_seats, reconcile_shortfall, reconcile_shortfall_with_pool,
     release_empty_seats, release_if_empty, reset_seat_epoch, resume_market, set_market_access,
-    set_seat_access, set_seat_access_with_pool, take_seat, withdraw, withdraw_with_pool, Asset,
-    Env, SeatAccess, Sha256,
+    set_next_market_access, set_seat_access, set_seat_access_with_pool, take_seat, withdraw,
+    withdraw_with_pool, Asset, Env, SeatAccess, Sha256,
 };
 pub use session::{
     answer, effective_session, funding_stale, guarded_initial_margin, initial_margin_bps, mark_age,

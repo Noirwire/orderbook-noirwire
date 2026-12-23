@@ -39,8 +39,11 @@ pub enum LiquidationStatus {
     /// RULES 8.4: the liquidator would not meet initial margin after the takeover.
     /// This can only happen when the target was liquidatable, so it is not an error.
     LiquidatorMarginInsufficient = 7,
-    /// RULES 6: the liquidator would need a slot for this market and all of its
-    /// `SEAT_SLOTS` hold something. Its own state, like the status before it.
+    /// RULES 6: the liquidator would need a slot for this market and has none to take:
+    /// all of its `SEAT_SLOTS` hold something and, with the pool, it holds `MAX_POSITIONS`
+    /// markets or its home page has no free slot or is at its kind limit. The page's
+    /// reserve never causes it, since a takeover claims privileged. Its own state, like
+    /// the status before it.
     LiquidatorSlotsFull = 8,
 }
 
@@ -384,14 +387,11 @@ fn take_as_liquidator(
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let active = risk.priced(market_index)?;
-    match tx.claim_slot(liquidator, market_index) {
+    match tx.claim_slot(liquidator, market_index, true) {
         Ok(()) => {}
-        Err(
-            EngineError::SlotsFull
-            | EngineError::PoolFull
-            | EngineError::PoolReserveOnly
-            | EngineError::PoolKindLimit,
-        ) => return Ok(Err(LiquidationStatus::LiquidatorSlotsFull)),
+        Err(EngineError::SlotsFull | EngineError::PoolFull | EngineError::PoolKindLimit) => {
+            return Ok(Err(LiquidationStatus::LiquidatorSlotsFull))
+        }
         Err(error) => return Err(error),
     }
     tx.update(liquidator, |taker| {
@@ -577,8 +577,9 @@ pub fn liquidate(
 
 /// `liquidate` with the pool: the target and the liquidator are valued with their
 /// overflow positions, a target's overflow position left empty gives its slot back, and
-/// a liquidator with no inline slot free receives the position as an overflow position.
-/// A liquidator whose home page cannot grant one gets `LiquidatorSlotsFull`, a status.
+/// a liquidator with no inline slot free receives the position as an overflow position,
+/// claimed privileged, so the page's reserve does not stop it. A liquidator whose home
+/// page has no free slot at all gets `LiquidatorSlotsFull`, a status.
 pub fn liquidate_with_pool(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
