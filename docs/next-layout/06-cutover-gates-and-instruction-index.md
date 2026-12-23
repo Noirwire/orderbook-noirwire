@@ -173,7 +173,7 @@ All headers of accounts this layout creates are 16 bytes: tag at 0..8 (ASCII), *
 
 ### 4.2 Root4 (seed `["root4"]`, tag `nwroot4_`, schema 1, length 256, rollup only)
 
-Public read, written by admin instructions only; the hot path reads it and never writes it. Rent (256 + 60) * 32 = 10,112 lamports (derived).
+Public read, written by admin instructions only, but for `pool_supply`, which `publish_pool_supply_v4` (anyone, file 01 12.9) writes and nothing else writes; the hot path reads it and never writes it. Rent (256 + 60) * 32 = 10,112 lamports (derived).
 
 | Offset | Size | Type | Field | Value or meaning |
 | --- | --- | --- | --- | --- |
@@ -202,9 +202,10 @@ Public read, written by admin instructions only; the hot path reads it and never
 | 88 | 4 | u32 | pool_reserve | 64. As built: not written; the pool's reserve is 0 unless the test seam `dev_pool_reserve_v4` sets a page's (4.4, file 01 4.1) |
 | 92 | 4 | | reserved | 0 (file 01 D2) |
 | 96 | 32 | [u8; 32] | session_authority | key allowed to call `set_session_v4` besides the admin (file 05, open point 3); all zero means none |
-| 128 | 128 | | reserved | 0 |
+| 128 | 64 | [u32; 16] | pool_supply | per pool page `p`, at `128 + 8 * (p - 1)`: `capacity`, then `open`, its free slots above its reserve, both as of the last `publish_pool_supply_v4` (file 01 12.9); all zero until the first. Taken from the reserved bytes that follow `session_authority` |
+| 192 | 64 | | reserved | 0 |
 
-Total 256 (derived: 128 + 128). Every u64 is at a multiple of 8 (16, 24, 48, 56, 64).
+Total 256 (derived: 128 + 64 + 64). Every u64 is at a multiple of 8 (16, 24, 48, 56, 64).
 
 The migration writes: `created_mask` and `perp_mask` from `Exchange.perp_markets` (u8) and the one migrating market, `gates` = 0, every other field its value above.
 
@@ -724,6 +725,7 @@ One row per instruction. Owner is the file that specifies the accounts. W counts
 | `extend_ledger_v4` 0ab68b72045a6881 | 06 (11.5) | admin | `New`; none beyond `core4` | 5 | 8 |
 | `add_pool_page_v4` 5b13f72003aed3a0 | 01 (12.8) | admin | `New`; none beyond `core4` | 5 | 8 |
 | `grow_pool_page_v4` c3a928af214fef47 | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 6 |
+| `publish_pool_supply_v4` | 01 (12.9) | anyone | `Exit`, runs while paused; none | 2 | 11 |
 | `add_heap_v4` 0015791ff0f0a55c | 01 (12.8) | admin | `New`; none beyond `core4` | 5 | 9 |
 | `grow_heap_v4` bbf5f9f10efa5352 | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 6 |
 | `set_trigger_v4` | 01 (12.3) | order key | `New`, runs while paused; bit 2, which needs 1 and 0 | 18 | 28 (all 7 risk pages and the pool, as built) |

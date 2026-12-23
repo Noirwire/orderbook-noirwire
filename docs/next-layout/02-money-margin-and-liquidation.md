@@ -301,7 +301,7 @@ Equity is invariant under funding settlement (2.2), margin does not depend on `q
 
 ### 5.4 Per-fire and liquidation checkpoints
 
-Each fire of `fire_triggers_v4` and each takeover of `liquidate_range_v4` is a step with its own journal checkpoint (the seats it touched, with their bucket cash). A step that ends in a status restores only itself. A hard error restores the whole transaction.
+Each fire of `fire_triggers_v4` and each takeover of `liquidate_range_v4` is a step with its own journal checkpoint (the seats it touched, with their bucket cash). A step that ends in a status restores only itself, and so does a takeover of a range that fails inside the engine before it commits: that seat is passed over with nothing recorded and the range goes on (`attempt_liquidation`, `crates/engine/src/liquidation.rs`). A hard error, a commit that fails among them, restores the whole transaction.
 
 ### 5.5 Valuation cache (8.3 replaced)
 
@@ -456,7 +456,7 @@ Consequences (derived):
 
 | Field | Stored type | Bound | Argument |
 | --- | --- | --- | --- |
-| `collateral`, bucket `cash` | i64 | `<= 2^62` in magnitude | H4; a close-to-flat conversion `collateral + quote` is narrowed to i64 only (it cannot fail: `2^62 + 2^61 < 2^63`), not re-checked against `BALANCE_CAP`, so a close is never refused (code `crates/engine/src/margin.rs:187-191` keeps its narrowing; the cap check applies to every other credit). The narrowing never fails: `|collateral| <= 2^62` and `|quote| <= 2^62` sum to less than `2^63` |
+| `collateral`, bucket `cash` | i64 | `<= 2^62` in magnitude | H4; a close-to-flat conversion `collateral + quote` goes through `credit_signed` like every other credit (code `crates/engine/src/margin.rs`, `apply_trade`), so it holds the cap too: a fill that would book a close past it fails that side's fill check (a maker's order is released, a taker's remainder cancelled), a target's takeover that would is `NotLiquidatable`, and a liquidator's fails the call (RULES 0 and 12). The sum itself never overflows: `|collateral| <= 2^62` and `|quote| <= 2^62` sum to less than `2^63` |
 | `quote` | i64 | `<= 2^61 + 2^53` after a fill, `<= 2^62` after a funding settlement | H5; one fill adds at most `price * size < 2^36 * 2^17 = 2^53` |
 | funding payment | i128 temp, narrowed into `quote` | `|base| * |F - checkpoint|` | per hourly step `F` moves by at most `ceil(mark * 100 / 10,000 / 8) + 1 <= 2^25.4` (file 05 6.1: one step is bounded by the ceiling, not the exact rate); with `|base| <= 2^17` the payment is below `2^42.4` per step of one position. With H7 `abs(F - checkpoint) <= 2^41` for the whole life of the market, so the payment of one position is at most `2^17 * 2^41 = 2^58` however long it stays open (at constant mark `2^35`, one side `2^17` lots and 100 bp per 8 hours the transfer alone would otherwise reach `2^60` in 204,800 hours and `2^63` in 1,638,400 hours; H7 stops the index at `2^40` first). `2^61 + 2^53 + 2^58 < 2^62`, so every settlement narrows `quote - payment` to i64 |
 | `funding_index` (book, row) | i64 | `<= 2^40` by H7 | a step that would pass the limit is refused |
@@ -675,7 +675,7 @@ They hold after every instruction. They extend RULES.md section 13.
 - **M15 Scan safety.** `sweep_surplus <= recorded - flat debts` at the time it is applied (flat debts counted exactly: `cross_open == 0` for cross, `base == 0` for a bucket); a pending sweep applies only while `sweep_epoch = debt_epoch`; a scan never starts over a pending sweep; the apply order is physical page 0 first.
 - **M16 House registry.** Registry entries and sidecar house flags agree on `(seat, incarnation)`.
 - **M17 Headroom.** Every stored field is within the bounds of 8.2; every i64 narrowing in a close, a liquidation, a takeover and a funding settlement succeeds under H1 to H7.
-- **M18 Gates.** Clearing a gate never blocks cancel, reduce, close, withdraw, liquidate, cover, reconcile. Nor does it let a reduce grow anyone: while a gate is clear or the exchange paused, and on a reduce-only market, a fill may only shrink its maker: each fill is capped at the size that brings the maker to flat, never through it, and a resting order whose maker the fill would grow is skipped and stays resting untouched while matching goes on to the next one within the order's limit and the step limit (file 07 R1).
+- **M18 Gates.** Clearing a gate never blocks cancel, reduce, close, withdraw, liquidate, cover, reconcile. Nor does it let a reduce grow anyone: while a gate is clear or the exchange paused, and on a reduce-only market, a fill may only shrink its maker: each fill is capped at the size that brings the maker to flat, never through it, and a resting order whose maker the fill would grow is skipped and stays resting untouched while matching goes on to the next one within the order's limit; a skip is not a step but spends the order's walk budget, `MAX_SKIPS` (file 07 R1).
 - **M19 Journal.** After a refused call every seat and every bucket cash is byte-identical to its state before the call.
 - **M20 Fill order.** The maker's and the taker's checks run on copies; a fill that fails either is never partially applied.
 

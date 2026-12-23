@@ -11,9 +11,11 @@ these exceptions:
   outcome like any other refusal there. A fill that does not fit the maker's balances
   counts as the maker failing its fill check, and one that does not fit the taker's,
   its fee, or the fee or insurance seat's balance as the taker failing (section 4).
-  Arithmetic that does not fit in a liquidation, once the target has been looked at,
-  ends as a "nothing to liquidate" or "liquidator margin insufficient" status (section
-  8).
+  Arithmetic that does not fit on the target's side of a liquidation, once the target
+  has been looked at, ends as a "nothing to liquidate" status (section 8). On the
+  liquidator's side it fails the call and changes nothing, so a fault of the engine
+  never reads as a liquidator short of margin; a ranged sweep passes over that seat
+  instead, records nothing for it and goes on (section 8).
 - Funding's totals and index skip what does not fit (section 7).
 - The public statistics in `Stats` (the order count, the fill count and each market's
   volume) and the filled notional and fee that an order result reports to its sender
@@ -498,8 +500,9 @@ names a seat by number and is tried blind. Whether the target existed, had a pos
 or was healthy must not be visible to the public: those cases succeed, change nothing,
 and the result is written where only the liquidator can read it. That includes the
 liquidator lacking the margin to take the position, which only happens when the target
-was liquidatable. An error can come only from who the caller is, a pause, or invalid
-arguments. A blocked liquidator is refused with `SeatBlocked`, decided before the
+was liquidatable. An error can come only from who the caller is, a pause, invalid
+arguments, or a takeover that fails inside the engine on the liquidator's side
+(section 0), which a ranged sweep passes over, going on to the next seat. A blocked liquidator is refused with `SeatBlocked`, decided before the
 target is looked at, because a takeover grows the liquidator's position. The lists
 play no other part: any seat that is not blocked may liquidate, and any seat may be
 liquidated (section 3a).
@@ -1005,10 +1008,12 @@ takes a smaller lot), and no market an `open_interest_cap` above
 `MAX_OPEN_INTEREST_CAP` = 2^24 lots, about 16.8 million. A position is at most its
 market's open interest, so a seat holding the cap on all four of its slots, valued at
 `MAX_PRICE`, holds 4 * 2^24 * 2^35 = 2^61 of notional, within `BALANCE_CAP` = 2^62, the
-most a token balance may hold. Deposits, fees, penalties and insurance keep collateral
-within `BALANCE_CAP` in either direction; realised profit is booked without that
-check, so a winner's collateral can end above it, and a withdrawal brings it back
-under. From that, the widest arithmetic fits with room:
+most a token balance may hold. Deposits, fees, penalties, insurance and realised
+profit and loss keep collateral within `BALANCE_CAP` in either direction: a fill whose
+closed position would book its quote past the cap fails that side's fill check (a
+maker's order is released, a taker's remainder cancelled, section 4), a target's
+takeover that would do so is "nothing to liquidate", and a liquidator's fails the call
+(section 0). From that, the widest arithmetic fits with room:
 
 - Maintenance margin times 10,000 (sections 6 and 8) is below 2^62 * 10,000 < 2^76.
 - Initial margin times 10,000 also counts resting orders, which the open interest
