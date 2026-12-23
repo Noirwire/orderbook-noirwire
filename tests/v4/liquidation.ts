@@ -136,6 +136,14 @@ const HELD_MARK = 119_900n;
 /** Where `maker` bids for 40 lots, which `paused` sells into reduce-only while the exchange is paused. */
 const REDUCED_AT = 119_800n;
 const REDUCED_LOTS = 40n;
+/** Where `maker` bids for 20 lots that `paused` sells into in halves: 800 under the mark of 119,800, inside the 400 bps crossing band of 4,792. */
+const BELOW_MARK = 119_000n;
+const BELOW_LOTS = 10n;
+/** 5 bps of 10 * 119,000 = 1,190,000, of which a fifth, 119, is insurance's. */
+const BELOW_FEE = 595n;
+const BELOW_FEE_TO_INSURANCE = 119n;
+/** 4,800 under the mark: past the crossing band, where the lowest ask on the tick is 115,100. */
+const PAST_BAND = 115_000n;
 
 /** The admin's nUSD token account, from the gap on. */
 let adminUsd: PublicKey;
@@ -682,6 +690,124 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       ],
       admin,
     );
+  });
+
+  it("stops new risk under the pause alone and under the closed switch alone, never a reduce, a liquidation or a cover, and a reduce-only sell below the mark fills at its own price", async () => {
+    const { paused, maker, funding } = seats;
+    expect((await riskRowOnChain(PERP)).mark).to.equal(REDUCED_AT);
+    await placedAs(
+      RESULT_STATUS.rested,
+      maker,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.postOnly, BELOW_MARK, 2n * BELOW_LOTS),
+      "the bid `paused` sells into below the mark",
+    );
+    const equityAtTheMark = async () => {
+      const seat = await seatOf(paused);
+      const { base, quote } = positionOn(seat, PERP);
+      return seat.collateral + base * REDUCED_AT + quote;
+    };
+    const sellingBelowTheMark = async (expected: bigint, when: string) => {
+      const before = await equityAtTheMark();
+      const reserved = await reserves();
+      const sold = await placed(paused, PERP, {
+        ...order(
+          SIDE.ask,
+          ORDER_TYPE.immediateOrCancel,
+          BELOW_MARK,
+          BELOW_LOTS,
+        ),
+        reduceOnly: true,
+      });
+      expect(
+        [sold.status, sold.filled, sold.filledNotional, sold.fee],
+        `${when}: 10 lots at the bid's 119,000, not at the mark`,
+      ).to.deep.equal([
+        RESULT_STATUS.filled,
+        BELOW_LOTS,
+        BELOW_LOTS * BELOW_MARK,
+        BELOW_FEE,
+      ]);
+      const after = await equityAtTheMark();
+      expect(
+        after,
+        `${when}: the equity falls by 800 on each of 10 lots and by the fee`,
+      ).to.equal(before - BELOW_LOTS * (REDUCED_AT - BELOW_MARK) - BELOW_FEE);
+      expect(after).to.equal(expected);
+      expect(await reserves()).to.deep.equal({
+        insurance: reserved.insurance + BELOW_FEE_TO_INSURANCE,
+        fees: reserved.fees + BELOW_FEE - BELOW_FEE_TO_INSURANCE,
+      });
+    };
+    const coverChangesNothing = async () => {
+      const held = (await ledgerThroughThePort()).seats;
+      await send(rollup, next.coverShortfall(PERP, paused.seat), stranger);
+      expect((await ledgerThroughThePort()).seats).to.deep.equal(held);
+    };
+    /*
+     * The rules: an order that is not reduce-only is refused with ExchangePaused while
+     * the exchange is paused and with FeatureGateClosed while the core switch is closed;
+     * funding stops while the exchange is paused and reads no switch; a reduce-only
+     * order, a liquidation and a cover stop for neither. A reduce-only order fills at
+     * the price it meets, which may be worse than the mark by up to the crossing band and
+     * no further: at 119,800 the band's 4,792 puts the lowest ask at 115,008.
+     *
+     * `paused` holds 39 lots (quote -7,088,273) on 2,883,604: at 119,800 its equity is
+     * 2,883,604 - 7,088,273 + 4,672,200 = 467,531. Each sale of 10 lots at 119,000 takes
+     * 10 * 800 + 595 = 8,595 off it: 458,936, then 450,341, each well above the
+     * maintenance of 5% of 29 or 19 lots at 119,800 (173,710 and 113,810).
+     */
+    await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
+    expect((await exchangeOnChain()).paused).to.equal(true);
+    expect(await gatesOnChain()).to.equal(CORE4);
+    await refuses(
+      placed(funding, PERP, bid(REDUCED_AT, 10n)),
+      "ExchangePaused",
+      "an order that is not reduce-only, while paused with the switch open",
+    );
+    await refuses(
+      send(rollup, next.updateFunding(UNFINISHED), stranger),
+      "ExchangePaused",
+      "funding while paused with the switch open",
+    );
+    await refuses(
+      placed(paused, PERP, {
+        ...order(SIDE.ask, ORDER_TYPE.immediateOrCancel, PAST_BAND, BELOW_LOTS),
+        reduceOnly: true,
+      }),
+      "PriceOutsideBand",
+      "a reduce-only ask past the crossing band",
+    );
+    await sellingBelowTheMark(458_936n, "while paused");
+    await leftAlone(paused);
+    await coverChangesNothing();
+
+    await send(
+      rollup,
+      [
+        instructions.setPaused(admin.publicKey, false),
+        next.setFeatures(admin.publicKey, 0),
+      ],
+      admin,
+    );
+    expect((await exchangeOnChain()).paused).to.equal(false);
+    expect(await gatesOnChain()).to.equal(0);
+    await refuses(
+      placed(funding, PERP, bid(REDUCED_AT, 10n)),
+      "FeatureGateClosed",
+      "an order that is not reduce-only, with the switch closed and the exchange running",
+    );
+    const { index } = await fundingThroughThePort(UNFINISHED);
+    await send(rollup, next.updateFunding(UNFINISHED), stranger);
+    expect(
+      (await fundingThroughThePort(UNFINISHED)).index,
+      "funding runs with the switch closed, and with no fill off the mark it moves nothing",
+    ).to.equal(index);
+    await sellingBelowTheMark(450_341n, "with the switch closed");
+    await leftAlone(paused);
+    await coverChangesNothing();
+    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    expect(await gatesOnChain()).to.equal(CORE4);
   });
 
   it("pays a gap's bad debt from the insurance seat first, then from the fee seat, and records what is left on the market and in its row in the same transaction", async () => {

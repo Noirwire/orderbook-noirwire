@@ -90,6 +90,63 @@ fn a_seat_closes_only_when_it_holds_nothing() {
     assert_eq!(w.deposit(a, Asset::Collateral, 1), Err(E::SeatNotOpen));
 }
 
+/// A holding by name and how to put it, alone, on an empty seat.
+type Holding = (&'static str, fn(&mut Seat));
+
+/// Each holding alone keeps a seat open, including a resting order with no balance
+/// beside it, a state no instruction can reach (an order rests only on the collateral
+/// or the tokens it reserves), so only the seat's bytes can show it is refused for itself.
+#[test]
+fn any_one_holding_alone_keeps_a_seat_from_closing() {
+    let mut w = World::new(4, 2);
+    let a = w.open();
+    let at = a as usize;
+    let empty = w.seats[at];
+    let holdings: [Holding; 9] = [
+        ("collateral", |seat| seat.collateral = 1),
+        ("collateral owed", |seat| seat.collateral = -1),
+        ("an available token", |seat| seat.spot[0].available = 1),
+        ("a locked token", |seat| seat.spot[0].locked = 1),
+        ("a position's base", |seat| {
+            seat.slot_markets[0] = 1;
+            seat.perp[0].base = 1;
+        }),
+        ("a position's quote", |seat| {
+            seat.slot_markets[0] = 1;
+            seat.perp[0].quote = -1;
+        }),
+        ("an open bid", |seat| {
+            seat.slot_markets[0] = 1;
+            seat.perp[0].open_bid_lots = 1;
+            seat.slot_orders[0] = 1;
+        }),
+        ("an open ask", |seat| {
+            seat.slot_markets[0] = 1;
+            seat.perp[0].open_ask_lots = 1;
+            seat.slot_orders[0] = 1;
+        }),
+        ("a resting order counted on its slot", |seat| {
+            seat.slot_markets[0] = 1;
+            seat.slot_orders[0] = 1;
+        }),
+    ];
+    let owner = w.key(a);
+    for (holding, hold) in holdings {
+        hold(&mut w.seats[at]);
+        let trader = Trader {
+            seat: a,
+            owner: &owner,
+        };
+        assert_eq!(
+            close_seat(&mut ledger(&mut w.header, &mut w.seats), trader),
+            Err(E::SeatNotEmpty),
+            "{holding}"
+        );
+        w.seats[at] = empty;
+    }
+    assert_eq!(w.close(a), Ok(()));
+}
+
 #[test]
 fn s13_3_only_the_owner_can_trade_cancel_withdraw_snapshot_or_close_a_seat() {
     let (mut w, m, a, b) = spot_world();

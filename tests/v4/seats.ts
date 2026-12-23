@@ -52,6 +52,7 @@ import {
   SEAT_CLOSED,
   SECONDS_PER_DAY,
   TRADER_RENT,
+  UNFINISHED,
   USD,
   attempted,
   call,
@@ -69,8 +70,9 @@ import {
   tokenAccount,
   type Trader,
 } from "../orderbook/world";
-import { PERP_WITH_SHARES } from "./liquidation-seats";
+import { PERP_WITH_SHARES, UNFINISHED_LIMITS } from "./liquidation-seats";
 import {
+  cancelled,
   cancellingOrder,
   exchangeOnChain,
   gatesOnChain,
@@ -79,9 +81,11 @@ import {
   onPerp,
   placed,
   placing,
+  rested,
   resultOf,
   riskRowOnChain,
   seatOf,
+  walkedTo,
   withdrawing,
 } from "./tracer";
 
@@ -107,6 +111,31 @@ const FEE_TO_INSURANCE = 100n;
 const MOVABLE = 1_900_000n;
 /** What the maker moves back, leaving 1,000,000 in collateral and 1,000,000 in its nUSD balance. */
 const MOVED_BACK = 900_000n;
+/** Where `UNFINISHED` is marked while a seat here holds it. */
+const UNFINISHED_PRICE = 150_000n;
+/** The taker fee on 10 lots of `UNFINISHED` at 150,000: 5 bps of 1,500,000. */
+const UNFINISHED_FEE = 750n;
+/** What a seat holding both markets keeps in its nUSD balance while one of them goes stale. */
+const SPOT_PART = 100_000n;
+/**
+ * The least collateral an ask of 10 lots at 100,100 rests on, with no position and no
+ * spot balance. The order reserves its taker fee, 5 bps of 1,001,000 rounded up, 501, and
+ * initial margin counts it as filled at the mark, 10% of 10 * 100,000 = 100,000: equity
+ * less 501 must be at least 100,000.
+ */
+const ORDER_BACKING = 100_501n;
+/**
+ * Where `PERP`'s mark must be for a long of 10 lots bought at 100,000 to back itself with
+ * no collateral: 10 * M - 1,000,000 >= 10% of 10 * M, so M >= 111,111.1. At 111,112 the
+ * equity is 111,120 against 111,112 of initial margin.
+ */
+const HIGH = 111_112n;
+/** On the tick, 12 under `HIGH`, where that long is sold back. */
+const SOLD_BACK_AT = 111_100n;
+/** 5 bps of 10 * 111,100 = 1,111,000 is 555.5, rounded up. */
+const SOLD_BACK_FEE = 556n;
+/** Deposited before the sale back, so its fee is paid from collateral. */
+const TOP_UP = 1_000n;
 
 const story = {} as {
   /** Opens with the owner signing, rests on `PERP` and replaces its keys. */
@@ -115,6 +144,8 @@ const story = {} as {
   taker: Trader;
   /** A view opened under the daily seat limit that never takes a seat. */
   idle: Trader;
+  /** Rests the orders the seats that hold one thing at a time trade against. */
+  counter: Trader;
 };
 
 /** The compute units the signed call used, reported against the seat table's size. */
@@ -288,6 +319,28 @@ const viewBytes = async (trader: Trader) =>
 
 const closing = (trader: Trader) =>
   send(rollup, next.closeTrader(trader.owner.publicKey), trader.owner);
+
+/** `close_trader_v4` is refused with `SeatNotEmpty` while the seat holds `holding`, and changes neither the seat nor the view. */
+async function closeRefused(trader: Trader, holding: string): Promise<void> {
+  const seat = await seatOf(trader);
+  const view = await viewBytes(trader);
+  await refuses(closing(trader), "SeatNotEmpty", holding);
+  expect(await seatOf(trader)).to.deep.equal(seat);
+  expect(await viewBytes(trader)).to.deep.equal(view);
+}
+
+/** The collateral, the nUSD balance and the `PERP` position of a seat, with its resting order count there. */
+async function holdings(trader: Trader) {
+  const seat = await seatOf(trader);
+  const position = positionOn(seat, PERP);
+  return {
+    collateral: seat.collateral,
+    spot: seat.spot[NUSD].available,
+    base: position.base,
+    quote: position.quote,
+    orders: position.openOrders,
+  };
+}
 
 describe("new traders on the next layout", () => {
   before(async () => {
@@ -478,6 +531,114 @@ describe("new traders on the next layout", () => {
     ).to.deep.equal([1_000_000n, 1_000_000n]);
   });
 
+  it("refuses moving collateral out without the page too, and a move either way while another market the seat holds has a row older than its max price age, while a seat holding nothing there still moves", async () => {
+    const { maker } = story;
+    const unmoved = await seatOf(maker);
+    await refuses(
+      attempted(maker, moving(maker, false, 1n, [])),
+      "RiskPageMismatch",
+      "out of collateral with no risk page, which leaves out PERP's row",
+    );
+    expect(await seatOf(maker)).to.deep.equal(unmoved);
+
+    const counter = await seatedWith(DEPOSIT);
+    story.counter = counter;
+    const both = await seatedWith(DEPOSIT);
+    await rested(
+      counter,
+      PERP,
+      order(SIDE.ask, ORDER_TYPE.postOnly, PRICE, LOTS),
+    );
+    const onPerpMarket = await placed(
+      both,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.limit, PRICE, LOTS),
+    );
+    expect([onPerpMarket.filled, onPerpMarket.fee]).to.deep.equal([LOTS, FEE]);
+    await walkedTo(UNFINISHED, UNFINISHED_PRICE);
+    await movedTo(UNFINISHED, UNFINISHED_PRICE);
+    await rested(
+      counter,
+      UNFINISHED,
+      order(SIDE.ask, ORDER_TYPE.postOnly, UNFINISHED_PRICE, LOTS),
+    );
+    const onUnfinished = await placed(
+      both,
+      UNFINISHED,
+      order(SIDE.bid, ORDER_TYPE.limit, UNFINISHED_PRICE, LOTS),
+    );
+    expect(
+      [onUnfinished.filled, onUnfinished.fee],
+      "10 lots at 150,000 and 5 bps of 1,500,000",
+    ).to.deep.equal([LOTS, UNFINISHED_FEE]);
+    await resultOf(both, moving(both, false, SPOT_PART));
+
+    const old = BigInt(await rollupNow()) - UNFINISHED_LIMITS.maxPriceAge - 1n;
+    await send(
+      rollup,
+      [
+        next.resetPrice(admin.publicKey, UNFINISHED, UNFINISHED_PRICE, old),
+        next.resumeMarket(admin.publicKey, UNFINISHED, [0]),
+      ],
+      admin,
+    );
+    const stale = await riskRowOnChain(UNFINISHED);
+    expect([stale.mark, stale.publishTime, stale.status]).to.deep.equal([
+      UNFINISHED_PRICE,
+      old,
+      MARKET_STATUS.active,
+    ]);
+    const perpRow = await riskRowOnChain(PERP);
+    expect(
+      BigInt(await rollupNow()) - perpRow.publishTime <=
+        PERP_WITH_SHARES.maxPriceAge,
+      "PERP's own row is fresh, so only UNFINISHED's age is in question",
+    ).to.equal(true);
+
+    /*
+     * The rule: a move between balances debits one of them as a withdrawal does, and a
+     * withdrawal values every market the seat holds a position on from its row, refusing
+     * with StalePrice while any of those rows is older than its market's max price age.
+     * That holds in both directions, since moving into collateral debits the spot
+     * balance through the same check, and it reads the age of no market the seat holds
+     * nothing on. Page 0 is named every time.
+     */
+    const held = await seatOf(both);
+    expect(
+      [held.collateral, held.spot[NUSD].available],
+      "2,000,000 less the fees of 500 and 750, and 100,000 moved to the nUSD balance",
+    ).to.deep.equal([DEPOSIT - FEE - UNFINISHED_FEE - SPOT_PART, SPOT_PART]);
+    await refuses(
+      attempted(both, moving(both, false, 1n)),
+      "StalePrice",
+      "out of collateral, with UNFINISHED's page named",
+    );
+    await refuses(
+      attempted(both, moving(both, true, 1n)),
+      "StalePrice",
+      "into collateral",
+    );
+    expect(await seatOf(both), "the refusals change nothing").to.deep.equal(
+      held,
+    );
+    const makerHeld = await holdings(maker);
+    await resultOf(maker, moving(maker, false, 1n));
+    await resultOf(maker, moving(maker, true, 1n));
+    expect(
+      await holdings(maker),
+      "the maker holds nothing on UNFINISHED and moves both ways",
+    ).to.deep.equal(makerHeld);
+
+    await movedTo(UNFINISHED, UNFINISHED_PRICE);
+    expect((await riskRowOnChain(UNFINISHED)).publishTime > old).to.equal(true);
+    await resultOf(both, moving(both, true, SPOT_PART));
+    const fresh = await seatOf(both);
+    expect([fresh.collateral, fresh.spot[NUSD].available]).to.deep.equal([
+      DEPOSIT - FEE - UNFINISHED_FEE,
+      0n,
+    ]);
+  });
+
   it("counts the views it opens against the daily seat limit and refuses the one past it with DailySeatLimitReached", async () => {
     const cap = (maxSeatsPerDay: number) =>
       send(
@@ -666,6 +827,172 @@ describe("new traders on the next layout", () => {
     expect(fresh.collateral).to.equal(USD);
     expect(fresh.spot[NUSD].available).to.equal(0n);
     expect(positionOn(fresh, PERP).base).to.equal(0n);
+  });
+
+  it("refuses to close a seat for each holding alone: an order with only the collateral it rests on, collateral, a spot balance, and a position with nothing else", async () => {
+    const { counter } = story;
+    const { trader: lone } = await openedOnNext();
+    await fundedWith(lone, mints.nUSD, ORDER_BACKING + TOP_UP);
+    await depositing(lone, ORDER_BACKING - 1n);
+    lone.seat = (await viewThroughThePort(lone.owner.publicKey)).seat;
+    expect(lone.seat).to.not.equal(NO_SEAT);
+
+    const ask = order(SIDE.ask, ORDER_TYPE.postOnly, ABOVE, LOTS);
+    await refuses(
+      placed(lone, PERP, ask),
+      "InsufficientMargin",
+      "100,500: one atom short of the margin and the fee the ask reserves",
+    );
+    await depositing(lone, 1n);
+    const orderSeq = await rested(lone, PERP, ask);
+    expect(
+      await holdings(lone),
+      "the least an order rests on: the order, and exactly the collateral it reserves",
+    ).to.deep.equal({
+      collateral: ORDER_BACKING,
+      spot: 0n,
+      base: 0n,
+      quote: 0n,
+      orders: 1,
+    });
+    await closeRefused(lone, "an order and the collateral it rests on");
+
+    await cancelled(lone, orderSeq);
+    expect(await holdings(lone)).to.deep.equal({
+      collateral: ORDER_BACKING,
+      spot: 0n,
+      base: 0n,
+      quote: 0n,
+      orders: 0,
+    });
+    await closeRefused(lone, "collateral alone");
+
+    await resultOf(lone, moving(lone, false, ORDER_BACKING));
+    expect(await holdings(lone)).to.deep.equal({
+      collateral: 0n,
+      spot: ORDER_BACKING,
+      base: 0n,
+      quote: 0n,
+      orders: 0,
+    });
+    await closeRefused(lone, "a spot balance alone");
+
+    await resultOf(lone, moving(lone, true, ORDER_BACKING));
+    await rested(
+      counter,
+      PERP,
+      order(SIDE.ask, ORDER_TYPE.postOnly, PRICE, LOTS),
+    );
+    const bought = await placed(
+      lone,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.limit, PRICE, LOTS),
+    );
+    expect([bought.status, bought.filled, bought.fee]).to.deep.equal([
+      RESULT_STATUS.filled,
+      LOTS,
+      FEE,
+    ]);
+    await walkedTo(PERP, HIGH);
+    await withdrawing(lone, ORDER_BACKING - FEE);
+    expect(
+      await holdings(lone),
+      "100,501 less the fee of 500 withdrawn whole, which the profit at 111,112 backs",
+    ).to.deep.equal({
+      collateral: 0n,
+      spot: 0n,
+      base: LOTS,
+      quote: -NOTIONAL,
+      orders: 0,
+    });
+    await closeRefused(lone, "a position alone");
+
+    await rested(
+      counter,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.postOnly, SOLD_BACK_AT, LOTS),
+    );
+    await depositing(lone, TOP_UP);
+    const sold = await placed(lone, PERP, {
+      ...order(SIDE.ask, ORDER_TYPE.immediateOrCancel, SOLD_BACK_AT, LOTS),
+      reduceOnly: true,
+    });
+    expect([sold.status, sold.filled, sold.fee]).to.deep.equal([
+      RESULT_STATUS.filled,
+      LOTS,
+      SOLD_BACK_FEE,
+    ]);
+    const left = TOP_UP - SOLD_BACK_FEE + LOTS * SOLD_BACK_AT - NOTIONAL;
+    expect(
+      await holdings(lone),
+      "1,000 less the fee of 556, and 1,111,000 for what cost 1,000,000",
+    ).to.deep.equal({
+      collateral: left,
+      spot: 0n,
+      base: 0n,
+      quote: 0n,
+      orders: 0,
+    });
+    await withdrawing(lone, left);
+    expect((await ledgerThroughThePort()).seats[lone.seat].status).to.equal(
+      SEAT_CLOSED,
+    );
+    await closing(lone);
+    expect(
+      await rollup.getAccountInfo(addresses.view(lone.owner.publicKey)),
+    ).to.equal(null);
+    await walkedTo(PERP, PRICE);
+  });
+
+  it("reopens a closed view with the keys its owner retired when the owner's signed open is sent again before it expires: the open message carries no counter", async () => {
+    const owner = Keypair.generate();
+    const first = OrderKeyManager.fresh(orderKeySeed()).publicKeys;
+    const expiresAt = BigInt((await rollupNow()) + 90);
+    const message = ownerActionMessage(
+      "open",
+      PROGRAM_ID,
+      owner.publicKey,
+      first,
+      expiresAt,
+    );
+    const signedOpen = () => [
+      instructions.openTraderProof(
+        owner.publicKey,
+        first,
+        expiresAt,
+        nacl.sign.detached(message, owner.secretKey),
+      ),
+      next.openTraderSigned(gate.publicKey, owner.publicKey, first, expiresAt),
+    ];
+    const view = () => viewThroughThePort(owner.publicKey);
+    await send(rollup, signedOpen(), gate);
+    expect((await view()).orderKeys.map(String)).to.deep.equal(
+      first.map(String),
+    );
+
+    const rotated = OrderKeyManager.fresh(orderKeySeed()).publicKeys;
+    await send(rollup, next.setOrderKeys(owner.publicKey, rotated), owner);
+    const replaced = await view();
+    expect(replaced.orderKeys.map(String)).to.deep.equal(rotated.map(String));
+    expect(replaced.ownerNonce).to.equal(1);
+    await send(rollup, next.closeTrader(owner.publicKey), owner);
+    expect(
+      await rollup.getAccountInfo(addresses.view(owner.publicKey)),
+    ).to.equal(null);
+
+    /*
+     * The rules bound an owner's signed open by its expiry alone: its text carries no
+     * counter, and the counter that makes a signed key replacement stale lives in the
+     * view, which closing removed. So the same proof, sent again in a new transaction the
+     * gate signs before the expiry passes, is accepted, and it opens the view again with
+     * the keys the owner retired, its counter back at zero and no seat.
+     */
+    expect(BigInt(await rollupNow()) < expiresAt).to.equal(true);
+    await send(rollup, signedOpen(), gate);
+    const reopened = await view();
+    expect(reopened.orderKeys.map(String)).to.deep.equal(first.map(String));
+    expect([reopened.ownerNonce, reopened.seat]).to.deep.equal([0, NO_SEAT]);
+    await send(rollup, next.closeTrader(owner.publicKey), owner);
   });
 
   it("refuses the current layout's open, deposit, key, sync, transfer and close with the layout error", async () => {
