@@ -206,7 +206,7 @@ Vector (the old text pays twice): ring capacity 128; seqs 1 to 128 are deposited
 
 ## 5. Rollup instructions
 
-Common: `inbox_credit_v4` needs gate bit 8 set (else `FeatureGateClosed` 195) and `cursor.mode` equal to 1 (else `InboxModeInvalid`). `acknowledge_sweep_v4` and `set_inbox_mode_v4` are admin calls behind no gate (class `Exit`), so a switched-off route can always be wound down. The unsuffixed `deposit` is replaced by `deposit_v4` (section 6).
+Common: `inbox_credit_v4` needs gate bit 8 set (else `FeatureGateClosed`, 194 as built) and `cursor.mode` equal to 1 (else `InboxModeInvalid`). `acknowledge_sweep_v4` and `set_inbox_mode_v4` are admin calls behind no gate (class `Exit`), so a switched-off route can always be wound down. The unsuffixed `deposit` is replaced by `deposit_v4` (section 6).
 
 ### 5.1 The ring rule (base side, restated for readers of the cursor)
 
