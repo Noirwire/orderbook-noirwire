@@ -16,7 +16,9 @@ use crate::instructions::trading::{
 use crate::instructions::treasury::{every_perp_market, reconcile};
 use crate::instructions::v4_trading::PlaceOrderV4;
 use crate::layout::require_gate;
-use crate::loader::{load, load_market_mut, load_mut, load_next_ledger_mut, Scope};
+use crate::loader::{
+    is_unready, load, load_market_mut, load_mut, load_next_ledger_mut, stated_market_id, Scope,
+};
 use crate::market::{exit_env, MarketAccounts};
 use crate::risk::RiskTable;
 use crate::state::{Exchange, MarketData, StatsData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
@@ -253,10 +255,37 @@ pub struct ReconcileShortfallV4<'info> {
     pub ledger: UncheckedAccount<'info>,
 }
 
+/// The market accounts `named` with the ones `create_market_v4` made and `finalize_market`
+/// has not yet marked ready set aside, and the perp markets of `perp_markets` the rest
+/// must be. An unfinished market is checked like any market account but for its
+/// readiness, must be a perp of the root record and is named once; it holds no order and
+/// no position, so a reconcile reads nothing of it.
+fn finished_markets<'info>(
+    perp_markets: u8,
+    named: &[AccountInfo<'info>],
+) -> Result<(u8, Vec<AccountInfo<'info>>)> {
+    let mut unfinished: u8 = 0;
+    let mut finished = Vec::with_capacity(named.len());
+    for account in named {
+        let market_id = stated_market_id(account)?;
+        if !is_unready::<MarketData>(account, Scope::Market(market_id))? {
+            finished.push(account.clone());
+            continue;
+        }
+        let bit = 1u8
+            .checked_shl(u32::from(market_id))
+            .filter(|bit| perp_markets & bit != 0 && unfinished & bit == 0)
+            .ok_or(OrderbookError::MalformedRemainingAccounts)?;
+        unfinished |= bit;
+    }
+    Ok((perp_markets & !unfinished, finished))
+}
+
 /// `reconcile_shortfall` on the next layout: reads the next `count` seats of the table, and
 /// on the call that reads the last seat lowers the records of every perp market the root
 /// record names to what flat seats still owe; each market's row takes its record in the
-/// same instruction.
+/// same instruction. A perp market created but not yet finalized is named like the others
+/// and passed over.
 pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_shortfall_v4")?;
@@ -264,8 +293,9 @@ pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) ->
     let perp_markets = u8::try_from(perp_mask).map_err(|_| OrderbookError::MathOverflow)?;
     let named = (perp_markets.count_ones() as usize).min(ctx.remaining_accounts.len());
     let (markets, pages) = ctx.remaining_accounts.split_at(named);
+    let (finished, markets) = finished_markets(perp_markets, markets)?;
     let recorded: Vec<(u8, u64)> = {
-        let mut loaded = every_perp_market(perp_markets, markets, load_market_mut::<MarketData>)?;
+        let mut loaded = every_perp_market(finished, &markets, load_market_mut::<MarketData>)?;
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         reconcile(&mut ledger, &mut loaded, count)?;
         loaded

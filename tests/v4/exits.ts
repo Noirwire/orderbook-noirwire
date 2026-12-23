@@ -8,6 +8,7 @@
  * dislocated and the first perp market (`PERP`) marked at 147,000.
  */
 import { expect } from "chai";
+import { TransactionInstruction } from "@solana/web3.js";
 import {
   CORE4,
   MARKET_STATUS,
@@ -21,10 +22,18 @@ import {
   type CancelV4Call,
   type OrderInput,
 } from "../../sdk/dist/index.js";
-import { admin, balanceOf, instructions, rollup, send } from "../support";
+import {
+  addresses,
+  admin,
+  balanceOf,
+  instructions,
+  rollup,
+  send,
+} from "../support";
 import {
   COLLATERAL,
   PERP,
+  SPOT,
   attempted,
   call,
   custodyOf,
@@ -86,6 +95,22 @@ const cancelling =
   ): KeyedBuild =>
   (use, clientOrderId, expiresAt) =>
     build(keyedCall(trader, use, PERP, clientOrderId, expiresAt));
+
+/**
+ * `instruction` with its last account, the one risk page it names, swapped for
+ * `SPOT`'s market account, which it names nowhere else. `SPOT` is market 0, so the
+ * account states the id of a page that exists, and only its kind is wrong.
+ */
+function withMarketAsPage(
+  instruction: TransactionInstruction,
+): TransactionInstruction {
+  const keys = [...instruction.keys];
+  keys[keys.length - 1] = {
+    ...keys[keys.length - 1],
+    pubkey: addresses.market(SPOT),
+  };
+  return new TransactionInstruction({ ...instruction, keys });
+}
 
 /** `withdraw_by_key_v4` of `amount` collateral, signed by one of `trader`'s order keys. */
 const withdrawingByKey = (trader: Trader, amount: bigint) =>
@@ -310,6 +335,53 @@ describe("exits on the next layout", () => {
     await refuses(
       withdrawing(cast.leaving.bounded[1], 1n, []),
       "RiskPageMismatch",
+    );
+  });
+
+  it("refuses a withdrawal and an order that name the same risk page twice, or a market account where a page goes", async () => {
+    const { sweeper, bounded } = cast.leaving;
+    await refuses(
+      withdrawing(bounded[1], 1n, [0, 0]),
+      "DuplicateMarket",
+      "a withdrawal naming page 0 twice",
+    );
+    await refuses(
+      placed(sweeper, PERP, restingBid(140_000n), [0, 0]),
+      "DuplicateMarket",
+      "an order naming page 0 twice",
+    );
+    await refuses(
+      send(
+        rollup,
+        withMarketAsPage(
+          next.withdraw(
+            bounded[1].owner.publicKey,
+            tokenAccount(bounded[1], mints.nUSD),
+            custodyOf(mints.nUSD),
+            COLLATERAL,
+            1n,
+            [0],
+          ),
+        ),
+        bounded[1].owner,
+      ),
+      "WrongKind",
+      "a withdrawal naming a market account as its page",
+    );
+    await refuses(
+      attempted(sweeper, (use, clientOrderId, expiresAt) =>
+        withMarketAsPage(
+          next.placeOrder(
+            {
+              ...keyedCall(sweeper, use, PERP, clientOrderId, expiresAt),
+              riskPages: [0],
+            },
+            restingBid(140_000n),
+          ),
+        ),
+      ),
+      "WrongKind",
+      "an order naming a market account as its page",
     );
   });
 

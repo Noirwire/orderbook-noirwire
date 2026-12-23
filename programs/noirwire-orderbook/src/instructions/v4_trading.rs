@@ -7,7 +7,7 @@ use crate::errors::engine;
 use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
-use crate::market::{env, MarketAccounts};
+use crate::market::{env, exit_env, MarketAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
     Exchange, StatsData, TapeData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED,
@@ -52,11 +52,16 @@ pub struct PlaceOrderV4<'info> {
     pub stats: UncheckedAccount<'info>,
 }
 
-/// `place_order` on the next layout, through the same matching. It opens risk, so it is
-/// refused with `FeatureGateClosed` while the core switch is off. A perp market's order is
-/// valued against every perp market the root record names, each from its risk row in a
-/// page the transaction passes, and the traded market from its own accounts. The traded
-/// market's row is then rewritten from its accounts, in the same instruction.
+/// `place_order` on the next layout, through the same matching. An order that opens risk
+/// is refused with `FeatureGateClosed` while the core switch is off and with
+/// `ExchangePaused` while the exchange is paused. A reduce-only order is neither: it only
+/// lowers the seat's position (it never rests, is clipped to the position and is refused
+/// where it would grow or flip it, as on the current layout), and clearing a gate never
+/// blocks a reduce (docs/next-layout/02-money-margin-and-liquidation.md, M18). A perp
+/// market's order is valued against every perp market the root record names, each from
+/// its risk row in a page the transaction passes, and the traded market from its own
+/// accounts. The traded market's row is then rewritten from its accounts, in the same
+/// instruction.
 pub fn place_order_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -69,7 +74,9 @@ pub fn place_order_v4(
     require_gate!(accounts.exchange, "place_order_v4")?;
     let (created_mask, perp_mask) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        root.require_core()?;
+        if !order.reduce_only {
+            root.require_core()?;
+        }
         (root.created_mask, root.perp_mask)
     };
     let (now, mut view, owner) = key_call_of(
@@ -107,7 +114,11 @@ pub fn place_order_v4(
         Some(market_id),
     )?;
     {
-        let env = env(&accounts.exchange, now, &risk.markets);
+        let env = if new_order.reduce_only {
+            exit_env(&accounts.exchange, now, &risk.markets)
+        } else {
+            env(&accounts.exchange, now, &risk.markets)
+        };
         let mut placement = Placement {
             env: &env,
             trader,

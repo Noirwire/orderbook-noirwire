@@ -66,7 +66,11 @@ import {
   tokenAccount,
   type Trader,
 } from "../orderbook/world";
-import { LIQUIDATION_COLLATERAL, seats } from "./liquidation-seats";
+import {
+  LIQUIDATION_COLLATERAL,
+  UNFINISHED_LIMITS,
+  seats,
+} from "./liquidation-seats";
 import {
   NEXT_MARKET,
   exchangeOnChain,
@@ -78,6 +82,7 @@ import {
   nextAddresses,
   placed,
   placing,
+  resultOf,
   riskRowOnChain,
   seatOf,
   withdrawing,
@@ -120,6 +125,14 @@ const FEES_LEFT = 5_000n;
 const FUNDED_INSURANCE = 100_000n;
 /** The admin's own nUSD: the 100,000 it puts into insurance before the gap, and the under 395,000 the gap leaves uncovered (400,000 less the fee seat's 5,000 and what insurance pays). */
 const ADMIN_FUNDS = 500_000n;
+
+/** Where the admin resets `UNFINISHED` with a publish time past its max price age, which puts `crossed` under maintenance. */
+const STALE_CROSS_MARK = 151_000n;
+/** Where `PERP` is held while `UNFINISHED`'s row is stale: 121,262 less 1,362, within one publish. */
+const HELD_MARK = 119_900n;
+/** Where `maker` bids for 40 lots, which `paused` sells into reduce-only while the exchange is paused. */
+const REDUCED_AT = 119_800n;
+const REDUCED_LOTS = 40n;
 
 /** The admin's nUSD token account, from the gap on. */
 let adminUsd: PublicKey;
@@ -259,7 +272,7 @@ async function tookOver(target: Trader, takeover: Takeover): Promise<string> {
   return signature;
 }
 
-const collecting = (amount: bigint) =>
+const collecting = (amount: bigint, riskPages = [0]) =>
   send(
     rollup,
     next.collectFees(
@@ -268,10 +281,16 @@ const collecting = (amount: bigint) =>
       custodyOf(mints.nUSD),
       COLLATERAL,
       amount,
-      [0],
+      riskPages,
     ),
     admin,
   );
+
+/** A reduce-only immediate-or-cancel order on `PERP` at 119,800. */
+const reducing = (side: number, lots: bigint): OrderInput => ({
+  ...order(side, ORDER_TYPE.immediateOrCancel, REDUCED_AT, lots),
+  reduceOnly: true,
+});
 
 const fundingInsurance = (amount: bigint) =>
   send(
@@ -488,8 +507,102 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     ).to.equal(-CROSS_LOTS);
   });
 
+  it("holds a seat with a position on a market whose row is older than its max price age: no withdrawal, no order that is not reduce-only and no liquidation until the row is fresh, while seats that hold nothing there go on", async () => {
+    const { crossed, longA, funding } = seats;
+    const old = BigInt(await rollupNow()) - UNFINISHED_LIMITS.maxPriceAge - 1n;
+    await send(
+      rollup,
+      [
+        next.resetPrice(admin.publicKey, UNFINISHED, STALE_CROSS_MARK, old),
+        next.resumeMarket(admin.publicKey, UNFINISHED, [0]),
+      ],
+      admin,
+    );
+    const row = await riskRowOnChain(UNFINISHED);
+    expect([row.mark, row.publishTime, row.status]).to.deep.equal([
+      STALE_CROSS_MARK,
+      old,
+      MARKET_STATUS.active,
+    ]);
+
+    /*
+     * `crossed` holds 60 lots of PERP (quote -14,400,000 + 40 * 120,049 = -9,598,040)
+     * and is short 100 of UNFINISHED (quote 15,000,000) on 3,500,000. At 121,262 and
+     * 151,000 its equity is 3,500,000 - 9,598,040 + 7,275,720 + 15,000,000 - 15,100,000
+     * = 1,077,680, under the maintenance of 5% of (7,275,720 + 15,100,000) = 1,118,786.
+     * UNFINISHED's row is stale, so it is not liquidatable, and the result says only that
+     * there is nothing to liquidate.
+     */
+    await leftAlone(crossed);
+    await refuses(withdrawing(crossed, 1n), "StalePrice", "its withdrawal");
+    await refuses(
+      placed(
+        crossed,
+        PERP,
+        order(SIDE.bid, ORDER_TYPE.postOnly, 110_000n, 10n),
+      ),
+      "StalePrice",
+      "its order",
+    );
+
+    const destination = tokenAccount(funding, mints.nUSD);
+    const paid = await balanceOf(destination);
+    await withdrawing(funding, 1n);
+    expect((await balanceOf(destination)) - paid).to.equal(1n);
+    const rested = await placed(
+      funding,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.postOnly, 110_000n, 10n),
+    );
+    expect(rested.status).to.equal(RESULT_STATUS.rested);
+    const cancelled = await resultOf(funding, (use, id, expiresAt) =>
+      next.cancelOrder(
+        keyedCall(funding, use, PERP, id, expiresAt),
+        rested.orderSeq,
+      ),
+    );
+    expect(cancelled.cancelled).to.equal(1n);
+
+    await movedTo(PERP, HELD_MARK);
+    /*
+     * `longA` holds 79 lots of PERP alone (quote -11,878,971) on 2,880,015: at 119,900
+     * its equity is 2,880,015 - 11,878,971 + 9,472,100 = 473,144, under 5% of 9,472,100
+     * = 473,605. Back to maintenance plus the buffer takes
+     * ceil((79 * 119,900 * 600 - 473,144 * 10,000) / (119,900 * 600 - 1,199 * 10,000))
+     *   = ceil(951,820,000 / 59,950,000) = 16 lots,
+     * at 119,900 less ceil(1% of 119,900) = 1,199: 118,701, and floor(16 * 1,199 / 2) =
+     * 9,592 to the insurance seat.
+     */
+    await tookOver(longA, { lots: 16n, price: 118_701n, toInsurance: 9_592n });
+
+    await movedTo(UNFINISHED, STALE_CROSS_MARK);
+    expect((await riskRowOnChain(UNFINISHED)).publishTime > old).to.equal(true);
+    /*
+     * Fresh, the row lets `crossed` be liquidated. At 119,900 and 151,000 its equity is
+     * 3,500,000 - 9,598,040 + 7,194,000 - 100,000 = 995,960 against 5% of
+     * (7,194,000 + 15,100,000) = 1,114,700. Back to maintenance plus the buffer on PERP
+     * takes ceil((1,114,700 * 10,000 + 60 * 119,900 * 100 - 995,960 * 10,000) / 59,950,000)
+     *   = ceil(1,906,800,000 / 59,950,000) = 32 lots,
+     * at 118,701, and floor(32 * 1,199 / 2) = 19,184 to the insurance seat.
+     */
+    await tookOver(crossed, {
+      lots: 32n,
+      price: 118_701n,
+      toInsurance: 19_184n,
+    });
+    await movedTo(UNFINISHED, CROSS_LOSS_MARK);
+    expect((await riskRowOnChain(UNFINISHED)).mark).to.equal(CROSS_LOSS_MARK);
+  });
+
   it("does the same, and covers and sweeps shortfalls, while the exchange is paused and the core switch is closed, which stop orders and funding", async () => {
     const { paused } = seats;
+    await placedAs(
+      RESULT_STATUS.rested,
+      seats.maker,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.postOnly, REDUCED_AT, REDUCED_LOTS),
+      "the bid `paused` sells into reduce-only below",
+    );
     await send(
       rollup,
       [
@@ -537,6 +650,52 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       -14_400_000n + 21n * 119_987n,
     );
 
+    await movedTo(PERP, REDUCED_AT);
+    /*
+     * At 119,800 `paused` is liquidatable again: 79 lots, quote -11,880,273, equity
+     * 2,886,000 - 11,880,273 + 79 * 119,800 = 469,927 under 5% of 9,464,200 = 473,210.
+     * Its own order that only reduces lands first; one that does not is refused. The
+     * refused ones are 10 lots, 1,198,000 of notional, above the 1,000,000 minimum.
+     */
+    await refuses(
+      placed(paused, PERP, bid(REDUCED_AT, 10n)),
+      "FeatureGateClosed",
+      "an order that is not reduce-only",
+    );
+    await refuses(
+      placed(paused, PERP, reducing(SIDE.bid, 10n)),
+      "ReduceOnlyWouldIncrease",
+      "a reduce-only bid on a long",
+    );
+    const beforeReducing = await seatOf(paused);
+    const reserved = await reserves();
+    const reduced = await placed(
+      paused,
+      PERP,
+      reducing(SIDE.ask, REDUCED_LOTS),
+    );
+    expect(reduced.status).to.equal(RESULT_STATUS.filled);
+    expect(reduced.filled).to.equal(REDUCED_LOTS);
+    expect(reduced.filledNotional).to.equal(REDUCED_LOTS * REDUCED_AT);
+    /* 5 bps of 40 * 119,800 = 4,792,000 is 2,396, of which floor(2,396 / 5) = 479 is insurance's. */
+    expect(reduced.fee).to.equal(2_396n);
+    const after = await seatOf(paused);
+    expect(after.collateral).to.equal(beforeReducing.collateral - 2_396n);
+    expect(positionOn(after, PERP).base).to.equal(79n - REDUCED_LOTS);
+    expect(positionOn(after, PERP).quote).to.equal(
+      positionOn(beforeReducing, PERP).quote + REDUCED_LOTS * REDUCED_AT,
+    );
+    expect(await reserves()).to.deep.equal({
+      insurance: reserved.insurance + 479n,
+      fees: reserved.fees + 2_396n - 479n,
+    });
+    /*
+     * 2,883,604 - 7,088,273 + 39 * 119,800 = 467,531 of equity against 5% of 4,672,200
+     * = 233,610: nothing is left to liquidate.
+     */
+    await leftAlone(paused);
+    await rowMatchesMarket(PERP);
+
     await send(
       rollup,
       [
@@ -552,6 +711,33 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     adminUsd = await funded(admin, mints.nUSD, ADMIN_FUNDS);
     const start = await reserves();
     expect(start.fees > MOVED_FEES + FEES_LEFT).to.equal(true);
+    const usd = custodyOf(mints.nUSD);
+    const byStranger = [
+      [
+        "fund_insurance_v4",
+        next.fundInsurance(stranger.publicKey, adminUsd, usd, 1n),
+      ],
+      [
+        "move_fees_to_insurance_v4",
+        next.moveFeesToInsurance(stranger.publicKey, 1n),
+      ],
+      [
+        "collect_fees_v4",
+        next.collectFees(
+          stranger.publicKey,
+          adminUsd,
+          usd,
+          COLLATERAL,
+          1n,
+          [0],
+        ),
+      ],
+    ] as const;
+    for (const [name, instruction] of byStranger) {
+      await refuses(send(rollup, instruction, stranger), "NotAdmin", name);
+    }
+    await refuses(collecting(1n, []), "RiskPageMismatch", "no risk page");
+    expect(await reserves()).to.deep.equal(start);
     await send(
       rollup,
       next.moveFeesToInsurance(admin.publicKey, MOVED_FEES),
@@ -592,9 +778,24 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     /*
      * The small one owes 390,000 - 10 * 144,000 + 10 * 100,000 = -50,000: with no
      * equity it pays no penalty, so all 10 lots go at the mark, and the insurance seat
-     * pays the 50,000.
+     * pays the 50,000. It is liquidated while the exchange is paused and the core
+     * switch open, and the large one below while the switch is closed and the exchange
+     * not paused: each alone stops no liquidation.
      */
+    await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
+    expect((await exchangeOnChain()).paused).to.equal(true);
+    expect(await gatesOnChain()).to.equal(CORE4);
     const { result: smallResult } = await liquidation(small);
+    await send(
+      rollup,
+      [
+        instructions.setPaused(admin.publicKey, false),
+        next.setFeatures(admin.publicKey, 0),
+      ],
+      admin,
+    );
+    expect((await exchangeOnChain()).paused).to.equal(false);
+    expect(await gatesOnChain()).to.equal(0);
     expect(smallResult.status).to.equal(LIQUIDATION_STATUS.liquidated);
     expect(smallResult.filled).to.equal(GAPPED_LOTS[0]);
     expect(smallResult.filledNotional).to.equal(GAPPED_LOTS[0] * GAP_MARK);
@@ -635,6 +836,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
         ),
     );
     await reportedUnits("liquidate_range_v4", signature);
+    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
     const swept = await resultFor(seats.liquidator, clientOrderId);
     expect(swept.kind).to.equal(RESULT_KIND.liquidateRange);
     expect(swept.status).to.equal(RESULT_STATUS.done);
@@ -675,22 +877,40 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       "ShortfallOutstanding",
     );
 
+    await send(
+      rollup,
+      [
+        next.setFeatures(admin.publicKey, 0),
+        instructions.setPaused(admin.publicKey, true),
+      ],
+      admin,
+    );
+    expect((await seatOf(large)).collateral).to.equal(-recorded);
     await reconciledWhole();
     expect(
       (await marketOf(PERP)).uncoveredShortfall,
-      "a full sweep finds the same debt the record holds",
+      "a full sweep while paused and closed finds the same debt the record holds",
     ).to.equal(recorded);
     await rowMatchesMarket(PERP);
 
     const half = recorded / 2n;
     await fundingInsurance(half);
     await send(rollup, next.coverShortfallRange(PERP, large.seat, 1), stranger);
-    expect((await riskRowOnChain(PERP)).uncoveredShortfall).to.equal(
-      recorded - half,
-    );
+    expect(
+      (await riskRowOnChain(PERP)).uncoveredShortfall,
+      "a cover while paused and closed pays the seat that owes",
+    ).to.equal(recorded - half);
     expect((await seatOf(large)).collateral).to.equal(half - recorded);
     expect((await reserves()).insurance).to.equal(0n);
     await rowMatchesMarket(PERP);
+    await send(
+      rollup,
+      [
+        instructions.setPaused(admin.publicKey, false),
+        next.setFeatures(admin.publicKey, CORE4),
+      ],
+      admin,
+    );
 
     await fundingInsurance(recorded - half);
     await send(rollup, next.coverShortfall(PERP, large.seat), stranger);

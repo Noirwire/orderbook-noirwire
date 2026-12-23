@@ -4,7 +4,7 @@ use core::cell::RefMut;
 use noirwire_orderbook_engine::{
     self as engine_api, Asset, EngineError, Env, Fill, Fills, Journal, JournalEntry,
     LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind, NewOrder, OrderType,
-    RangeOutcome, RangeRequest, Side, Trader, LIQUIDATION_JOURNAL_ENTRIES,
+    RangeOutcome, RangeRequest, Seat, Side, Trader, LIQUIDATION_JOURNAL_ENTRIES,
     PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 
@@ -367,30 +367,32 @@ pub fn cancel_order(
     require_gate!(accounts.exchange, "cancel_order")?;
     let (_, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let mut loaded = MarketAccounts::load(
-        &accounts.market,
-        &accounts.book,
-        &accounts.price_feed,
-        market_id,
-    )?;
     cancel_one(
         &mut ledger,
         &mut view,
         &owner,
-        &mut loaded,
+        || {
+            MarketAccounts::load(
+                &accounts.market,
+                &accounts.book,
+                &accounts.price_feed,
+                market_id,
+            )
+        },
         client_order_id,
         order_seq,
     )
 }
 
-/// What `cancel_order` and `cancel_order_v4` do once the key is used and the ledger and
-/// the market are loaded: cancels the seat's order `order_seq`, snapshots the seat into
-/// the view and records the result there.
-pub(crate) fn cancel_one(
+/// What `cancel_order` and `cancel_order_v4` do once the key is used and the ledger is
+/// loaded: refuses a view that holds no seat, then loads the market with `market`,
+/// cancels the seat's order `order_seq`, snapshots the seat into the view and records
+/// the result there.
+pub(crate) fn cancel_one<'m>(
     ledger: &mut LedgerAccount,
     view: &mut ViewData,
     owner: &[u8; 32],
-    loaded: &mut MarketAccounts,
+    market: impl FnOnce() -> Result<MarketAccounts<'m>>,
     client_order_id: u64,
     order_seq: u64,
 ) -> Result<()> {
@@ -398,6 +400,7 @@ pub(crate) fn cancel_one(
         seat: seated_index(view, &ledger.seats)?,
         owner,
     };
+    let mut loaded = market()?;
     let mut market = loaded.as_engine();
     let cancelled = {
         let mut seats = ledger.engine();
@@ -439,30 +442,32 @@ pub fn cancel_all(
     require_gate!(accounts.exchange, "cancel_all")?;
     let (_, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let mut loaded = MarketAccounts::load(
-        &accounts.market,
-        &accounts.book,
-        &accounts.price_feed,
-        market_id,
-    )?;
     cancel_seat_orders(
         &mut ledger,
         &mut view,
         &owner,
-        &mut loaded,
+        || {
+            MarketAccounts::load(
+                &accounts.market,
+                &accounts.book,
+                &accounts.price_feed,
+                market_id,
+            )
+        },
         client_order_id,
         max_cancels,
     )
 }
 
-/// What `cancel_all` and `cancel_all_v4` do once the key is used and the ledger and the
-/// market are loaded: cancels up to `max_cancels` of the seat's orders on the market,
-/// snapshots the seat into the view and records the result there.
-pub(crate) fn cancel_seat_orders(
+/// What `cancel_all` and `cancel_all_v4` do once the key is used and the ledger is
+/// loaded: refuses a view that holds no seat, then loads the market with `market`,
+/// cancels up to `max_cancels` of the seat's orders there, snapshots the seat into the
+/// view and records the result there.
+pub(crate) fn cancel_seat_orders<'m>(
     ledger: &mut LedgerAccount,
     view: &mut ViewData,
     owner: &[u8; 32],
-    loaded: &mut MarketAccounts,
+    market: impl FnOnce() -> Result<MarketAccounts<'m>>,
     client_order_id: u64,
     max_cancels: u32,
 ) -> Result<()> {
@@ -470,6 +475,7 @@ pub(crate) fn cancel_seat_orders(
         seat: seated_index(view, &ledger.seats)?,
         owner,
     };
+    let mut loaded = market()?;
     let mut market = loaded.as_engine();
     let cancelled = {
         let mut seats = ledger.engine();
@@ -504,25 +510,19 @@ pub fn sync_view(
     require_gate!(accounts.exchange, "sync_view")?;
     let (now, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
     let ledger = load_ledger(&accounts.exchange, &accounts.ledger)?;
-    if !is_seated(&view, &ledger.seats) {
-        unseat(&mut view);
+    let Some(mut loaded) = snapshot_view(&mut view, &ledger.seats, &owner, || {
+        MarketAccounts::load(
+            &accounts.market,
+            &accounts.book,
+            &accounts.price_feed,
+            market_id,
+        )
+    })?
+    else {
         return push_result(&mut view, result(client_order_id, RESULT_SYNC));
-    }
-    let trader = Trader {
-        seat: view.seat,
-        owner: &owner,
     };
-    let mut loaded = MarketAccounts::load(
-        &accounts.market,
-        &accounts.book,
-        &accounts.price_feed,
-        market_id,
-    )?;
-    let risk = loaded.risk();
-    let usable_mark = risk.usable_mark(now);
+    let usable_mark = loaded.risk().usable_mark(now);
     let market = loaded.as_engine();
-    engine_api::snapshot_seat(&ledger.seats, &market, trader, &mut view.snapshot)
-        .map_err(engine)?;
     if market.params.check().map_err(engine)? == MarketKind::Perp {
         let mut data = load_triggers_mut(&accounts.triggers, market_id)?;
         let seat = ledger
@@ -540,6 +540,31 @@ pub fn sync_view(
         )?;
     }
     push_result(&mut view, result(client_order_id, RESULT_SYNC))
+}
+
+/// What `sync_view` and `sync_view_v4` do once the key is used and the ledger is loaded.
+/// A view that holds no seat, or whose seat was released and maybe taken by another
+/// owner, is repaired (no index, a snapshot of nothing) and no market is loaded. Otherwise
+/// the market is loaded with `market` and the seat and its orders there are copied into
+/// the view; the market is returned for what the layout adds to the snapshot.
+pub(crate) fn snapshot_view<'m>(
+    view: &mut ViewData,
+    seats: &[Seat],
+    owner: &[u8; 32],
+    market: impl FnOnce() -> Result<MarketAccounts<'m>>,
+) -> Result<Option<MarketAccounts<'m>>> {
+    if !is_seated(view, seats) {
+        unseat(view);
+        return Ok(None);
+    }
+    let trader = Trader {
+        seat: view.seat,
+        owner,
+    };
+    let mut loaded = market()?;
+    engine_api::snapshot_seat(seats, &loaded.as_engine(), trader, &mut view.snapshot)
+        .map_err(engine)?;
+    Ok(Some(loaded))
 }
 
 /// RULES 8 through the engine. Every refusal is an outcome, because each one
@@ -862,40 +887,69 @@ pub fn transfer_between_balances(
     market_id: u8,
     transfer: TransferInput,
 ) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "transfer_between_balances")?;
+    let (now, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
+    let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let exchange = &accounts.exchange;
+    move_between_balances(
+        exchange,
+        &mut ledger,
+        &mut view,
+        &owner,
+        now,
+        || {
+            let mut risk = RiskTable::new();
+            risk.set(
+                market_id,
+                MarketAccounts::load(
+                    &accounts.market,
+                    &accounts.book,
+                    &accounts.price_feed,
+                    market_id,
+                )?
+                .risk(),
+            )?;
+            risk.add_remaining(ctx.remaining_accounts)?;
+            risk.require_all(exchange.perp_markets)?;
+            Ok(risk)
+        },
+        client_order_id,
+        transfer,
+    )
+}
+
+/// What `transfer_between_balances` and `transfer_between_balances_v4` do once the key is
+/// used and the ledger is loaded: a view that holds no seat and a token outside the
+/// collateral's custody are refused, the risk of every perp market is read through
+/// `risk_of`, then one balance is debited through the engine's withdrawal checks, the
+/// other credited, and the result recorded in the view. The layout supplies `risk_of`;
+/// nothing else differs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_between_balances(
+    exchange: &Exchange,
+    ledger: &mut LedgerAccount,
+    view: &mut ViewData,
+    owner: &[u8; 32],
+    now: i64,
+    risk_of: impl FnOnce() -> Result<RiskTable>,
+    client_order_id: u64,
+    transfer: TransferInput,
+) -> Result<()> {
     let TransferInput {
         to_collateral,
         spot_token,
         amount,
     } = transfer;
-    let accounts = &ctx.accounts;
-    require_gate!(accounts.exchange, "transfer_between_balances")?;
-    let (now, mut view, owner) = key_call(accounts, expires_at, &replacement)?;
-    let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let seat = seated_index(&view, &ledger.seats)?;
-    let trader = Trader {
-        seat,
-        owner: &owner,
-    };
-    let exchange = &accounts.exchange;
+    let seat = seated_index(view, &ledger.seats)?;
+    let trader = Trader { seat, owner };
     exchange.require_collateral_custody(spot_token)?;
     let (from, to) = if to_collateral {
         (Asset::Spot(spot_token), Asset::Collateral)
     } else {
         (Asset::Collateral, Asset::Spot(spot_token))
     };
-    let mut risk = RiskTable::new();
-    risk.set(
-        market_id,
-        MarketAccounts::load(
-            &accounts.market,
-            &accounts.book,
-            &accounts.price_feed,
-            market_id,
-        )?
-        .risk(),
-    )?;
-    risk.add_remaining(ctx.remaining_accounts)?;
-    risk.require_all(exchange.perp_markets)?;
+    let risk = risk_of()?;
     let env = env(exchange, now, &risk.markets);
     {
         let mut seats = ledger.engine();
@@ -903,7 +957,7 @@ pub fn transfer_between_balances(
         engine_api::deposit(&mut seats, seat, to, amount).map_err(engine)?;
     }
     refresh_seat(
-        &mut view,
+        view,
         seat,
         ledger
             .seats
@@ -911,7 +965,7 @@ pub fn transfer_between_balances(
             .ok_or(OrderbookError::SeatOutOfRange)?,
     );
     push_result(
-        &mut view,
+        view,
         OrderResult {
             filled: amount,
             ..result(client_order_id, RESULT_TRANSFER)

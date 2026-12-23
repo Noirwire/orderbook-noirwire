@@ -153,7 +153,7 @@ Every check before P25 depends on no book contents and changes nothing when it f
 | --- | --- | --- |
 | P0 | decode: the account list loads (count, owners, sizes, seeds); the data decodes completely: discriminator, every fixed field present, `exits_len * 48` bytes follow and nothing more | the framework's instruction-data error; account errors of the loader |
 | P1 | `expires_at` window: `now <= expires_at` and `expires_at - now <= 60`, before the key swap (code `trading.rs:30-39`) | live `Expired`, `ExpiryTooFar` |
-| P2 | layout is NWX4 (NWX3: 175; NWM4: 218); exchange not paused; `core4` set | `LayoutNotActive` 175; `MigrationActive` 218; `ExchangePaused` 30; 195 |
+| P2 | layout is NWX4 (NWX3: 175; NWM4: 218); for an order that is not `reduce_only`, exchange not paused and `core4` set. A reduce-only order reads neither: clearing a gate never blocks a reduce (file 02 M18) | `LayoutNotActive` 175; `MigrationActive` 218; `ExchangePaused` 30; 195 |
 | P3 | view schema 1; signer is one of the four order keys; replacement valid and swapped in; the view holds a seat the ledger confirms (`seated_index`) | `ViewUpgradeRequired` 225; live `NotOrderKey`, `InvalidOrderKey` and `NotSeated` (`view.rs`) |
 | P4 | `market_id` below 56, set in `Root4.created_mask`; every account of the call is the market's own (`market`, `ext`, `book`, `tape`, `heap`, risk pages, home pages, sidecar); the sidecar row's incarnation matches the seat | `MarketIdOutOfRange` 271; `MarketMismatch` 4; `PageMismatch` 183; `SidecarMismatch` 222 |
 | P5 | field ranges: `side`, `order_type`, `entry_kind`, `margin_mode`, `reduce_only` in range; `order_flags & 0xFE == 0`; `exits_len` at most 8 | `InvalidOrderFlags` 33; `ExitLimit` 186 for `exits_len > 8` |
@@ -342,9 +342,11 @@ Error numbers 325 and 326 are unassigned; the result kind 12 is unused.
 
 Signer: the owner, or an order key of the view (the owner needs no key and no swap; `replacement` must then be zero; an order key signer must give a valid replacement). Accounts: signer (s, w), view (w), exchange, root4, ledger (r), sidecar (r), home page (r), market (r), market_ext (r), book (r), heap (r), the market's risk page (r). `W` = 2, accounts 12, **keys 13** (derived; the heap is read for the exit views). Discriminator `4e2e3b8fcef72889`.
 
-Arguments: `expires_at`, `replacement`, `client_order_id`, `market_id` (49 bytes) and `exit_cursor u16`: 8 + 49 + 2 = **59 bytes** (derived). Gate `core4`.
+Arguments: `expires_at`, `replacement`, `client_order_id`, `market_id` (49 bytes) and `exit_cursor u16`: 8 + 49 + 2 = **59 bytes** (derived). Gate: none (the `Exit` row of file 06 3.2).
 
 Work as live (`trading.rs:439`): if the view's recorded seat does not confirm against the ledger (the seat was released and may have been taken by another owner), it clears the index and writes a snapshot of nothing; it **does not search** for the owner's seat (the index is written where a seat is taken: the deposit credit and `set_seat_access_v4`, 10.5). Otherwise it writes the snapshot below and one result (`RESULT_SYNC` 4). A view whose snapshot region is all zero (never synced, or just upgraded from schema 0) decodes as "not yet synced": `flags` bit 0 clear and `captured_at` 0. A client treats that as "call `sync_view_v4`", never as an empty position. It reads and never writes the ledger, sidecar, page and heap, so it conflicts with no other view and takes no write lock the trading writer needs.
+
+As built (`instructions/v4_seats.rs`), before the sidecar, the heap, the seat pages and the schema 1 view exist: `sync_view_v4` takes the accounts of the cancels (order key (s), view (w), exchange, ledger (w), market (w), book (w), price feed; no root4) and the live `sync_view` arguments (`expires_at`, `replacement`, `client_order_id`, `market_id`, 57 bytes with the discriminator). An order key signs it, as live. It writes the live snapshot and one `RESULT_SYNC` result through the live path (`snapshot_view`, `instructions/trading.rs`), and no trigger status, the next layout having no triggers yet.
 
 **The snapshot (3,632 bytes, view bytes 1,216 to 4,848).**
 
@@ -410,13 +412,17 @@ The view is created at 4,856 bytes (schema 1, file 06 8). Users never pay rent: 
 
 Loaded bytes: exchange 596 + root4 256 (the new view is empty) under 0.1 MB. Compute about 100,000 to 130,000 units (estimate: the permission program call dominates).
 
+Both are `Admission` rows of file 06 3.2: a clear `core4` refuses them with `FeatureGateClosed`, and a paused exchange with `ExchangePaused`. As built (`instructions/v4_seats.rs`), with the accounts and arguments above: they run the live open (`open_trader_core`, `instructions/trader.rs`; the signed form first checks the proof with `check_open_proof`), so the view is the live one (`ViewData`, 3,736 bytes; schema 1 does not exist yet) and the open counts against the same daily seat limit.
+
 ### 10.2 `close_trader_v4`
 
-Signer: owner. Accounts: owner (s, w), exchange (w, refund), root4, ledger (w), sidecar (w), view (w), permission (w), permission_program, rent vault (w), magic_program. `W` = owner, exchange, ledger, sidecar, view, permission, vault = **7**, accounts 10, **keys 11**. No arguments, data 8 bytes, discriminator `eb7a0cf2c89e6e41`. Gate `core4`.
+Signer: owner. Accounts: owner (s, w), exchange (w, refund), root4, ledger (w), sidecar (w), view (w), permission (w), permission_program, rent vault (w), magic_program. `W` = owner, exchange, ledger, sidecar, view, permission, vault = **7**, accounts 10, **keys 11**. No arguments, data 8 bytes, discriminator `eb7a0cf2c89e6e41`. Gate: none (the `Exit` row of file 06 3.2).
 
 Work: if the view holds a seat, require `holds_nothing_v4` (file 01): collateral 0, spot 0, every slot empty, bucket cash 0 and exit counts 0, `overflow_count` 0, `extra` 0, `shared_count` 0, no resting order; else `SeatNotEmpty` 15. A sidecar flag bit 0, 1, 2 or 4 (house, vault, shared budget, escrow) set is also `SeatNotEmpty` 15: the house registration, the vault module and the budget account are closed by their own calls first. **A blocked seat cannot be closed** (`SeatBlocked` 90): an admin block follows the owner and is not shed by closing and reopening; the admin unblocks first. The release clears the seat's `taker_mask` (an owner leaving takes off its own list entry) and puts the seat on the free list; the sidecar incarnation is not reset (the next take adds 1). Then the permission and the view are closed and the rent goes to the exchange. A view that holds no seat, or a seat since taken by another owner, touches no seat (live, `trader.rs:355`).
 
 Loaded bytes: ledger and sidecar 14,900,688 + exchange 596 + root4 256 + view 4,856 = 14,906,396 plus the permission account (under 1 KiB, not sized here). Compute about 100,000 (estimate).
+
+As built (`instructions/v4_seats.rs`), before the sidecar exists: the accounts of the live `close_trader`, owner (s), exchange (w), ledger (w), view (w), permission (w), permission_program, rent vault (w), magic_program, with no root4 and no sidecar. It runs the live close (`close_own_trader`, `instructions/trader.rs`): whether the seat holds anything is read from the seat's own bytes (collateral, every spot balance, and each of its four slots' position, open lots and resting orders), so a position or an order on a market whose accounts the call does not name is still `SeatNotEmpty`. A blocked seat that holds nothing closes, as live: no `SeatBlocked`.
 
 ### 10.3 `set_order_keys_v4`, `set_order_keys_signed_v4`
 
@@ -424,7 +430,9 @@ As live (`trader.rs:237`, `:263`): replaces the four order keys and raises `owne
 
 `set_order_keys_v4` (`6d676c4fd5858923`): owner (s, w), exchange, root4, ledger (w), view (w). `W` 3, accounts 5, **keys 6**. Arguments `order_keys [Pubkey; 4]` 128, data **136**.
 
-`set_order_keys_signed_v4` (`d1b4d368dee04b59`): the owner is a read-only account and not a signer; a **relayer pays and signs**. Accounts: payer (s, w), owner (r), exchange, root4, ledger (w), view (w), instructions sysvar (r). `W` = payer, ledger, view = **3**, accounts 7, **keys 8** with the program when the payer is distinct from every other account; the Ed25519 instruction adds its program id as a 9th key of the transaction. The sysvar is read by `owner_auth::verify` against the message `owner_auth::message(open = false, owner, order_keys, nonce, expires_at)`; the call checks `owner_auth::check_expiry(expires_at)` and `nonce == owner_nonce` (`WrongOwnerNonce`), then resets. Arguments `order_keys` 128, `nonce u32` 4, `expires_at i64` 8, data **148**. Gate `core4`. Refusals as live: key list invalid, `NotViewOwner`, `WrongOwnerNonce`, `SeatEpochExhausted` 94. Loaded bytes: ledger 10,485,616 + exchange 596 + root4 256 + view 4,856 = **10,491,324**. Compute about 20,000 to 30,000 (estimate).
+`set_order_keys_signed_v4` (`d1b4d368dee04b59`): the owner is a read-only account and not a signer; a **relayer pays and signs**. Accounts: payer (s, w), owner (r), exchange, root4, ledger (w), view (w), instructions sysvar (r). `W` = payer, ledger, view = **3**, accounts 7, **keys 8** with the program when the payer is distinct from every other account; the Ed25519 instruction adds its program id as a 9th key of the transaction. The sysvar is read by `owner_auth::verify` against the message `owner_auth::message(open = false, owner, order_keys, nonce, expires_at)`; the call checks `owner_auth::check_expiry(expires_at)` and `nonce == owner_nonce` (`WrongOwnerNonce`), then resets. Arguments `order_keys` 128, `nonce u32` 4, `expires_at i64` 8, data **148**. Gate: none for either form (the `Exit` row of file 06 3.2). Refusals as live: key list invalid, `NotViewOwner`, `WrongOwnerNonce`, `SeatEpochExhausted` 94. Loaded bytes: ledger 10,485,616 + exchange 596 + root4 256 + view 4,856 = **10,491,324**. Compute about 20,000 to 30,000 (estimate).
+
+As built (`instructions/v4_seats.rs`): both take the accounts of the live calls, with no root4. `set_order_keys_v4` lists owner (s), view (w), exchange, ledger (w). `set_order_keys_signed_v4` lists owner (r), view (w), instructions sysvar (r), exchange, ledger (w), and no payer account: whoever pays the transaction fee relays it. Both run the live reset (`replace_own_keys`, `replace_signed_keys`, `instructions/trader.rs`) on the next layout's ledger.
 
 ### 10.4 `release_empty_seats_v4`
 
@@ -477,14 +485,14 @@ Compute figures are estimates.
 | `place_order_v4` (8 pages, budget) | order key | `core4`; 1 for a claim; 2 exits; 3 stop entry; 4 isolated claim; 5 shared | 18 | 29 (28 without a budget) | 19,610,552 | 49,054,844 | 950,000 |
 | `cancel_order_v4` | order key | none after activation (never refused) | 7 | 11 | 15,631,632 | 19,658,196 | 100,000 |
 | `cancel_all_v4` | order key | none after activation (never refused) | 7 | 11 | 15,631,632 | 19,658,196 | 165,000 |
-| `sync_view_v4` | owner or order key | `core4` | 2 | 13 | 15,632,688 | 19,659,252 | 50,000 |
+| `sync_view_v4` | owner or order key | none | 2 | 13 | 15,632,688 | 19,659,252 | 50,000 |
 | `vault_place_v4` (8 pages) | bot key | `core4`; 1, 2 as place | 17 | 28 | 19,610,944 | 49,055,236 | 950,000 |
 | `vault_cancel_v4` | bot key or admin | none after activation (never refused) | 6 | 11 | 15,632,152 | 19,658,716 | 100,000 to 165,000 |
 | `open_trader_v4` | gate key and owner | `core4` | 5 | 10 | under 0.1 MB | n/a | 100,000 |
 | `open_trader_signed_v4` | gate key (owner read only) | `core4` | 5 | 11 (12 with the Ed25519 program) | under 0.1 MB | n/a | 130,000 |
-| `close_trader_v4` | owner | `core4` | 7 | 11 | 14,906,396 plus the permission account | n/a | 100,000 |
-| `set_order_keys_v4` | owner | `core4` | 3 | 6 | 10,491,324 | n/a | 20,000 |
-| `set_order_keys_signed_v4` | relayer payer (owner read only) | `core4` | 3 | 8 (9 with the Ed25519 program) | 10,491,324 | n/a | 30,000 |
+| `close_trader_v4` | owner | none | 7 | 11 | 14,906,396 plus the permission account | n/a | 100,000 |
+| `set_order_keys_v4` | owner | none | 3 | 6 | 10,491,324 | n/a | 20,000 |
+| `set_order_keys_signed_v4` | relayer payer (owner read only) | none | 3 | 8 (9 with the Ed25519 program) | 10,491,324 | n/a | 30,000 |
 | `release_empty_seats_v4` | anyone | none | 3 | 6 | 14,901,540 | n/a | 819,200 |
 | `set_seat_access_v4` | admin | `core4` | 4 | 7 | 14,906,396 | n/a | 30,000 |
 | `set_market_access_v4` | admin | `core4` | 2 | 5 | under 0.1 MB | n/a | 5,000 |

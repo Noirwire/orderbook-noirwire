@@ -4,6 +4,7 @@ import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
   EXCHANGE_LAYOUT,
+  EXCHANGE_LAYOUT_NEXT,
   EXCHANGE_LAYOUT_PRE_ACTIVATION,
   EXTEND_SEATS_PER_CALL,
   GROWTH_STEP,
@@ -821,7 +822,7 @@ describe("decodeLedger", () => {
   });
 });
 
-type Layout = "unmigrated" | "preActivation" | "live";
+type Layout = "unmigrated" | "preActivation" | "live" | "next";
 
 function exchangeBytes(state: {
   layout: Layout;
@@ -833,6 +834,7 @@ function exchangeBytes(state: {
     unmigrated: 0,
     preActivation: EXCHANGE_LAYOUT_PRE_ACTIVATION,
     live: EXCHANGE_LAYOUT,
+    next: EXCHANGE_LAYOUT_NEXT,
   }[state.layout];
   const writer = new Writer()
     .bytes(new Uint8Array(8))
@@ -905,6 +907,19 @@ describe("decodeExchange", () => {
     );
     expect(EXCHANGE_LAYOUT).to.equal(
       new DataView(new TextEncoder().encode("NWX3").buffer).getUint32(0, true),
+    );
+  });
+
+  it("reads the next layout's word with the capacity of its ledger, which is the live layout's", () => {
+    const next = decodeExchange(
+      exchangeBytes({ layout: "next", capacity: 4_096 }),
+    );
+    expect(next.layout).to.equal(EXCHANGE_LAYOUT_NEXT);
+    expect(next.layoutState).to.equal("unmigrated");
+    expect(next.seatCapacity).to.equal(4_096);
+    expect(liveSeatCapacity(next)).to.equal(4_096);
+    expect(EXCHANGE_LAYOUT_NEXT).to.equal(
+      new DataView(new TextEncoder().encode("NWX4").buffer).getUint32(0, true),
     );
   });
 

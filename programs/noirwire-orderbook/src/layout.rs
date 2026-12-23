@@ -125,6 +125,14 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("collect_fees_v4", Gate::NextOnly),
     ("update_funding_v4", Gate::NextOnly),
     ("schedule_funding_v4", Gate::NextOnly),
+    ("open_trader_v4", Gate::NextOnly),
+    ("open_trader_signed_v4", Gate::NextOnly),
+    ("deposit_v4", Gate::NextOnly),
+    ("set_order_keys_v4", Gate::NextOnly),
+    ("set_order_keys_signed_v4", Gate::NextOnly),
+    ("sync_view_v4", Gate::NextOnly),
+    ("transfer_between_balances_v4", Gate::NextOnly),
+    ("close_trader_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -240,6 +248,7 @@ mod tests {
         include_str!("instructions/v4_liquidation.rs"),
         include_str!("instructions/v4_markets.rs"),
         include_str!("instructions/v4_prices.rs"),
+        include_str!("instructions/v4_seats.rs"),
         include_str!("instructions/v4_trading.rs"),
         include_str!("instructions/v4_treasury.rs"),
     ];
@@ -724,7 +733,7 @@ mod tests {
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 20] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 28] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -816,6 +825,45 @@ mod tests {
             "it hands the scheduler a task and writes no account of its own; each run of the \
              task is an update_funding_v4, which sets the row",
         ),
+        (
+            "open_trader_v4",
+            "it creates a view and its permission and counts the exchange's daily seats; no \
+             market account is read or written",
+        ),
+        (
+            "open_trader_signed_v4",
+            "it creates a view and its permission and counts the exchange's daily seats; no \
+             market account is read or written",
+        ),
+        (
+            "deposit_v4",
+            "it credits a seat and moves tokens into custody; no market account is read or \
+             written",
+        ),
+        (
+            "set_order_keys_v4",
+            "it writes the view's order keys and the seat's key epoch, which no row holds",
+        ),
+        (
+            "set_order_keys_signed_v4",
+            "it writes the view's order keys and nonce and the seat's key epoch, which no row \
+             holds",
+        ),
+        (
+            "sync_view_v4",
+            "it reads the seat and one market's book into the view; no market account is \
+             written",
+        ),
+        (
+            "transfer_between_balances_v4",
+            "it reads the rows and moves collateral between two balances of one seat; no \
+             market account is written",
+        ),
+        (
+            "close_trader_v4",
+            "it puts an empty seat back on the free list and closes the view; no market \
+             account is read or written",
+        ),
     ];
 
     const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
@@ -892,6 +940,14 @@ mod tests {
                 "collect_fees_v4",
                 "update_funding_v4",
                 "schedule_funding_v4",
+                "open_trader_v4",
+                "open_trader_signed_v4",
+                "deposit_v4",
+                "set_order_keys_v4",
+                "set_order_keys_signed_v4",
+                "sync_view_v4",
+                "transfer_between_balances_v4",
+                "close_trader_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

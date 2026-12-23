@@ -19,11 +19,13 @@ use crate::growth_tests::{
     refused_with, run, signer, write,
 };
 use crate::instructions::trader::{credit_view, debit_view};
+use crate::instructions::trading::{cancel_one, cancel_seat_orders};
 use crate::loader::active::{load_ledger, load_ledger_mut};
 use crate::loader::LedgerAccount;
+use crate::market::MarketAccounts;
 use crate::state::{
-    BookData, Exchange, Header, RollupAccount, ViewData, MIN_SEATS, NO_SEAT, PERMISSION_SEED,
-    READY, RELEASE_SEATS_PER_CALL, VIEW_SEED,
+    BookData, Exchange, Header, MarketData, RollupAccount, ViewData, LAYOUT_V4, MIN_SEATS, NO_SEAT,
+    PERMISSION_SEED, READY, RELEASE_SEATS_PER_CALL, VIEW_SEED,
 };
 use crate::view::{is_seated, seated_index, unseat};
 
@@ -315,6 +317,45 @@ fn a_seat_the_sweep_released_and_another_owner_took_is_not_the_old_owners() {
     assert_eq!(repaired.used, 1, "the repair keeps what the view did");
 }
 
+/// Market 0's market account, created but not finalized, with a book and a price feed
+/// that are never read.
+fn unready_market() -> [AccountInfo<'static>; 3] {
+    let (key, bump) = Pubkey::find_program_address(&[MarketData::SEED, &[0]], &crate::ID);
+    let market = account(key, crate::ID, MarketData::LEN, false, true);
+    write(
+        &market,
+        0,
+        bytemuck::bytes_of(&header_of(MarketData::TAG, bump, 0)),
+    );
+    let never_read = || account(Pubkey::new_unique(), crate::ID, 0, false, true);
+    [market, never_read(), never_read()]
+}
+
+#[test]
+fn a_cancel_by_a_view_without_a_seat_is_refused_as_unseated_before_the_market_is_read() {
+    let info = ledger_of(MIN_SEATS);
+    let mut ledger = load_ledger_mut(&info).unwrap();
+    let mut view = view_of(1);
+    let owner = view.owner;
+    let [market, book, feed] = unready_market();
+    let load = || MarketAccounts::load(&market, &book, &feed, 0);
+    assert_eq!(
+        load().err().unwrap(),
+        error!(OrderbookError::NotReady),
+        "the market alone is refused as not ready"
+    );
+    assert_eq!(
+        cancel_one(&mut ledger, &mut view, &owner, load, 1, 1).unwrap_err(),
+        error!(OrderbookError::NotSeated),
+        "cancel_order"
+    );
+    assert_eq!(
+        cancel_seat_orders(&mut ledger, &mut view, &owner, load, 1, 32).unwrap_err(),
+        error!(OrderbookError::NotSeated),
+        "cancel_all"
+    );
+}
+
 #[test]
 fn a_full_table_refuses_only_the_deposit_that_would_take_a_seat() {
     let info = ledger_of(MIN_SEATS);
@@ -514,6 +555,87 @@ fn closing_a_funded_seat_is_refused_and_the_admin_closes_only_views_that_never_t
     );
     assert_ne!(before.0, bytes_of(&ledger));
     assert_eq!(before.1, bytes_of(&view_info));
+}
+
+#[test]
+fn closing_on_the_next_layout_refuses_a_seat_with_a_position_or_an_order_on_a_market_it_names_no_account_of(
+) {
+    let admin = Pubkey::new_unique();
+    let owner = Pubkey::new_unique();
+    let ledger = ledger_of(MIN_SEATS);
+    let exchange = exchange_account(Exchange {
+        layout: LAYOUT_V4,
+        ..live_exchange(admin)
+    });
+    let mut view = view_with_owner(owner.to_bytes());
+    credit(
+        0,
+        &mut view,
+        &mut load_ledger_mut(&ledger).unwrap(),
+        Asset::Collateral,
+        5,
+    )
+    .unwrap();
+    let seat = view.seat as usize;
+    let view_info = view_account(&view);
+    let close = |name: &str, data: Vec<u8>| {
+        let mut accounts = vec![signer(owner), exchange.clone(), ledger.clone()];
+        accounts.extend(closing_accounts(&view_info));
+        (name.to_owned(), run(accounts, data))
+    };
+    let closing = || {
+        [
+            close(
+                "close_trader_v4",
+                crate::instruction::CloseTraderV4 {}.data(),
+            ),
+            close("close_trader", crate::instruction::CloseTrader {}.data()),
+        ]
+    };
+    let unchanged = || {
+        let before = (bytes_of(&ledger), bytes_of(&view_info));
+        let tried = closing();
+        assert_eq!(before, (bytes_of(&ledger), bytes_of(&view_info)));
+        tried
+    };
+    let refusals = |next: OrderbookError| {
+        [
+            ("close_trader_v4".to_owned(), refused_with(next)),
+            (
+                "close_trader".to_owned(),
+                refused_with(OrderbookError::LayoutAlreadyActive),
+            ),
+        ]
+    };
+
+    assert_eq!(
+        unchanged(),
+        refusals(OrderbookError::SeatNotEmpty),
+        "funded"
+    );
+
+    let on_market_three = |set: &dyn Fn(&mut Seat)| {
+        let mut data = load_ledger_mut(&ledger).unwrap();
+        let stored = &mut data.seats[seat];
+        stored.collateral = 0;
+        stored.slot_markets[0] = 3 + 1;
+        set(stored);
+    };
+    on_market_three(&|seat| seat.perp[0].base = 1);
+    assert_eq!(
+        unchanged(),
+        refusals(OrderbookError::SeatNotEmpty),
+        "a long on market 3, whose accounts are not named"
+    );
+    on_market_three(&|seat| {
+        seat.perp[0].base = 0;
+        seat.slot_orders[0] = 1;
+    });
+    assert_eq!(
+        unchanged(),
+        refusals(OrderbookError::SeatNotEmpty),
+        "a resting order on market 3"
+    );
 }
 
 fn book_of(market_id: u8) -> AccountInfo<'static> {

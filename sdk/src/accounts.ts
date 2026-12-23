@@ -420,7 +420,7 @@ export type Exchange = {
   seatsDay: bigint;
   /** The views opened on `seatsDay`. */
   seatsOpened: number;
-  /** The trader seats the ledger can hold, or null unless the exchange is pre-activation or live. */
+  /** The trader seats the ledger can hold, or null unless the exchange is pre-activation, live or on the next layout. */
   seatCapacity: number | null;
   /** The raw layout word; `EXCHANGE_LAYOUT` once live, `EXCHANGE_LAYOUT_PRE_ACTIVATION` before. */
   layout: number;
@@ -960,7 +960,8 @@ function layoutStateOf(word: number): ExchangeLayoutState {
 
 /**
  * The exchange's seat capacity, or an error when the exchange does not carry
- * a layout with one (`preActivation` and `live` do).
+ * a layout with one (`preActivation`, `live` and the next layout, whose seats
+ * are the live layout's, do).
  */
 export function liveSeatCapacity(exchange: Exchange): number {
   if (exchange.seatCapacity !== null) return exchange.seatCapacity;
@@ -1007,7 +1008,10 @@ export function decodeExchange(data: Uint8Array): Exchange {
   const minSeatDeposit = reader.u64();
   reader.skip(16);
   const layoutState = layoutStateOf(layout);
-  const seatCapacity = layoutState === "unmigrated" ? null : capacityWord;
+  const seatCapacity =
+    layoutState === "unmigrated" && layout !== EXCHANGE_LAYOUT_NEXT
+      ? null
+      : capacityWord;
   const tokens = registered.map((token, index) => ({
     ...token,
     custodyVisibility: CUSTODY_VISIBILITIES[(publicCustody >> index) & 1],

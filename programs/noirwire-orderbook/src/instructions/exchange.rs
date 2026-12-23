@@ -83,8 +83,11 @@ pub fn update_exchange(ctx: Context<AdministerExchange>, settings: ExchangeUpdat
     settings.apply_to(&mut ctx.accounts.exchange)
 }
 
-/// While paused, no order is placed, no funding advances and no liquidation
-/// runs. Cancels and withdrawals stay open.
+/// While paused, no order that opens risk is placed and no funding advances, and
+/// cancels and withdrawals stay open. On the current layout no liquidation runs
+/// either. On the next layout everything that only lowers risk still runs:
+/// liquidations, shortfall covers and reconciles, and reduce-only orders
+/// (docs/next-layout/02-money-margin-and-liquidation.md, M18).
 pub fn set_paused(ctx: Context<AdministerExchange>, paused: bool) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "set_paused")?;
     ctx.accounts.exchange.paused = paused;

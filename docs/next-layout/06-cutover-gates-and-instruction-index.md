@@ -123,7 +123,7 @@ A bit set means the feature is enabled. No bit is set by the migration. **Readin
 | Exit, stops when paused | `fire_triggers_v4`, `update_funding_v4` | run | run | refused (`ExchangePaused`): the old rule that a pause stops funding (code `instructions/exchange.rs:86`) |
 | Admission | every other `New` row of 11.4: orders, `deposit_v4`, `open_trader*`, `transfer_between_balances_v4`, `move_isolated_v4` inflow, `set_trigger_v4`, markets and setters, `vault_init_v4`, `vault_bootstrap_v4`, `vault_request_deposit_v4`, `vault_place_v4`, `inbox_credit_v4`, `enable_shared_budget_v4` | refused (195) | refused (195) if its bit or a prerequisite is clear | refused (`ExchangePaused`) |
 
-A liquidation only lowers risk, so it runs while the exchange is paused (file 02 10.2 item 1). The treasury calls keep the live rules (`instructions/treasury.rs`, `instructions/trader.rs`): admin only, and neither the pause nor `core4` stops them, so the operator can stock insurance and cover a shortfall while new activity is shut.
+A liquidation only lowers risk, so it runs while the exchange is paused (file 02 10.2 item 1). So does a reduce-only order: the Admission refusals of `place_order_v4`, a clear `core4` and the pause, hold only an order that is not reduce-only (file 07 P2). The treasury calls keep the live rules (`instructions/treasury.rs`, `instructions/trader.rs`): admin only, and neither the pause nor `core4` stops them, so the operator can stock insurance and cover a shortfall while new activity is shut.
 
 A reduction, a cancel, a withdrawal and a claim never test a feature bit. A withdrawal that needs a fresh mark still needs one; that is margin, not a gate.
 
@@ -137,7 +137,7 @@ Files 02 to 05 use these bits and no others (file 05 names no gate of its own: m
 4. Prerequisites for the new bit, all refused with `FeatureOrder`: `core4` needs `Migration.step` 5, 6 or 7 (activation happened; **retirement is not a prerequisite**, 9.3); the other bits need the prerequisites of the dependency list above to be set.
 5. A call that sets a bit may not be in the same transaction as `set_custody_cap_v4` (a cap change and a feature change are never atomic). The program checks only that the setting call changes nothing but `gates`; the same-transaction rule is enforced by listing neither the meter nor the cursor in this instruction, so the owner's tool refuses to build it (a tooling rule, not a program rule).
 
-As built (`instructions/v4_features.rs`): bit 0 is the only bit defined, and a call naming any other bit is refused with `InvalidSettings`; the accounts are admin (s), exchange (r) and root4 (w), with no migration record, the next layout itself being the proof of activation. Only `place_order_v4` and `create_market_v4` read `core4` (`Root4Data::require_core`); every other `_v4` instruction of the build, the price calls and admin setters included, reads no feature bit.
+As built (`instructions/v4_features.rs`): bit 0 is the only bit defined, and a call naming any other bit is refused with `InvalidSettings`; the accounts are admin (s), exchange (r) and root4 (w), with no migration record, the next layout itself being the proof of activation. Only `place_order_v4` (for an order that is not reduce-only), `create_market_v4`, `open_trader_v4`, `open_trader_signed_v4`, `deposit_v4` and `transfer_between_balances_v4` read `core4` (`Root4Data::require_core`); every other `_v4` instruction of the build, the price calls and admin setters included, reads no feature bit.
 
 ### 3.3 Which old instructions stay callable, by stage
 

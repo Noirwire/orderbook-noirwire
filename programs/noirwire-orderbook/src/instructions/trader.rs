@@ -125,13 +125,12 @@ pub fn open_trader_signed(
     expires_at: i64,
 ) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "open_trader_signed")?;
-    owner_auth::check_expiry(expires_at)?;
     let owner = ctx.accounts.owner.key();
-    let message = owner_auth::message(true, &owner, &order_keys, None, expires_at);
-    owner_auth::verify(
+    check_open_proof(
         &ctx.accounts.instructions.to_account_info(),
         &owner,
-        message.as_bytes(),
+        &order_keys,
+        expires_at,
     )?;
     let accounts = &mut ctx.accounts;
     open_trader_core(
@@ -147,8 +146,25 @@ pub fn open_trader_signed(
     )
 }
 
+/// The owner's authority to open a view without signing the transaction: `expires_at` is
+/// within its window and the instruction before this one is the owner's Ed25519 signature
+/// over the open message for `order_keys`.
+pub(crate) fn check_open_proof(
+    instructions: &AccountInfo,
+    owner: &Pubkey,
+    order_keys: &[Pubkey; ORDER_KEYS],
+    expires_at: i64,
+) -> Result<()> {
+    owner_auth::check_expiry(expires_at)?;
+    let message = owner_auth::message(true, owner, order_keys, None, expires_at);
+    owner_auth::verify(instructions, owner, message.as_bytes())
+}
+
+/// What every open does once its owner is known: refused while the exchange is paused,
+/// counted against the daily seat limit, then the view is created with its owner-only
+/// permission and its order keys.
 #[allow(clippy::too_many_arguments)]
-fn open_trader_core<'info>(
+pub(crate) fn open_trader_core<'info>(
     exchange: &mut Account<'info, Exchange>,
     view_info: &AccountInfo<'info>,
     permission: &AccountInfo<'info>,
@@ -203,6 +219,17 @@ pub struct OwnView<'info> {
     pub ledger: UncheckedAccount<'info>,
 }
 
+/// `reset_keys_on` on the current layout's ledger.
+#[cfg(test)]
+pub(crate) fn reset_keys(
+    exchange: &Exchange,
+    ledger: &AccountInfo,
+    view: &mut ViewData,
+    order_keys: &[Pubkey; ORDER_KEYS],
+) -> Result<()> {
+    reset_keys_on(load_ledger_mut, exchange, ledger, view, order_keys)
+}
+
 /// RULES 12: replaces all four order keys of the view, and kills every trigger the seat
 /// holds with them. Security: a trigger the owner's leaked key set must not outlive the
 /// reset of that key. A trigger record carries the seat's epoch, so moving the seat to
@@ -211,15 +238,16 @@ pub struct OwnView<'info> {
 /// holds no seat, or whose seat was released and maybe taken by another owner, rotates
 /// only its own keys: its index may name someone else's seat, which is never written.
 /// A seated reset also refreshes the view's copy of the seat, which drops the cached
-/// trigger status.
-pub(crate) fn reset_keys(
+/// trigger status. The layout supplies `load_ledger`, and nothing else differs.
+pub(crate) fn reset_keys_on(
+    load_ledger: LoadLedger,
     exchange: &Exchange,
     ledger: &AccountInfo,
     view: &mut ViewData,
     order_keys: &[Pubkey; ORDER_KEYS],
 ) -> Result<()> {
     check_order_keys(&Pubkey::new_from_array(view.owner), order_keys)?;
-    let mut data = load_ledger_mut(exchange, ledger)?;
+    let mut data = load_ledger(exchange, ledger)?;
     if is_seated(view, &data.seats) {
         reset_seat_epoch(&mut data.engine(), trader(view)).map_err(engine)?;
         let index = view.seat;
@@ -237,10 +265,26 @@ pub(crate) fn reset_keys(
 pub fn set_order_keys(ctx: Context<OwnView>, order_keys: [Pubkey; ORDER_KEYS]) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "set_order_keys")?;
+    replace_own_keys(accounts, load_ledger_mut, &order_keys)
+}
+
+/// What `set_order_keys` and `set_order_keys_v4` do once the gate has passed: the signer
+/// must own the view, then `reset_keys` runs on the ledger `load_ledger` loads.
+pub(crate) fn replace_own_keys(
+    accounts: &OwnView,
+    load_ledger: LoadLedger,
+    order_keys: &[Pubkey; ORDER_KEYS],
+) -> Result<()> {
     let owner = accounts.owner.key();
     let mut view = load_mut::<ViewData>(&accounts.view, Scope::Owner(&owner))?;
     require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
-    reset_keys(&accounts.exchange, &accounts.ledger, &mut view, &order_keys)
+    reset_keys_on(
+        load_ledger,
+        &accounts.exchange,
+        &accounts.ledger,
+        &mut view,
+        order_keys,
+    )
 }
 
 #[derive(Accounts)]
@@ -267,19 +311,34 @@ pub fn set_order_keys_signed(
     expires_at: i64,
 ) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "set_order_keys_signed")?;
-    owner_auth::check_expiry(expires_at)?;
-    let accounts = &ctx.accounts;
-    reset_keys_signed(
-        &accounts.exchange,
-        &accounts.ledger,
-        &accounts.view,
-        &accounts.instructions,
-        &accounts.owner.key(),
+    replace_signed_keys(
+        ctx.accounts,
+        load_ledger_mut,
         &SignedKeys {
             order_keys,
             nonce,
             expires_at,
         },
+    )
+}
+
+/// What `set_order_keys_signed` and `set_order_keys_signed_v4` do once the gate has
+/// passed: the expiry is accepted, then `reset_keys_signed` runs on the ledger
+/// `load_ledger` loads.
+pub(crate) fn replace_signed_keys(
+    accounts: &OwnViewSigned,
+    load_ledger: LoadLedger,
+    signed: &SignedKeys,
+) -> Result<()> {
+    owner_auth::check_expiry(signed.expires_at)?;
+    reset_keys_signed_on(
+        load_ledger,
+        &accounts.exchange,
+        &accounts.ledger,
+        &accounts.view,
+        &accounts.instructions,
+        &accounts.owner.key(),
+        signed,
     )
 }
 
@@ -290,10 +349,33 @@ pub(crate) struct SignedKeys {
     pub expires_at: i64,
 }
 
-/// The part of the signed key replacement that needs no clock: the owner's proof in the
-/// instruction before this one, the view's owner and nonce, then `reset_keys`. A refusal
-/// at any step changes nothing.
+/// `reset_keys_signed_on` on the current layout's ledger.
+#[cfg(test)]
 pub(crate) fn reset_keys_signed(
+    exchange: &Exchange,
+    ledger: &AccountInfo,
+    view: &AccountInfo,
+    instructions: &AccountInfo,
+    owner: &Pubkey,
+    signed: &SignedKeys,
+) -> Result<()> {
+    reset_keys_signed_on(
+        load_ledger_mut,
+        exchange,
+        ledger,
+        view,
+        instructions,
+        owner,
+        signed,
+    )
+}
+
+/// The part of the signed key replacement that needs no clock: the owner's proof in the
+/// instruction before this one, the view's owner and nonce, then `reset_keys_on`. A
+/// refusal at any step changes nothing. The layout supplies `load_ledger`, and nothing
+/// else differs.
+pub(crate) fn reset_keys_signed_on(
+    load_ledger: LoadLedger,
     exchange: &Exchange,
     ledger: &AccountInfo,
     view: &AccountInfo,
@@ -315,7 +397,7 @@ pub(crate) fn reset_keys_signed(
         view.owner_nonce == signed.nonce,
         OrderbookError::WrongOwnerNonce
     );
-    reset_keys(exchange, ledger, &mut view, &signed.order_keys)
+    reset_keys_on(load_ledger, exchange, ledger, &mut view, &signed.order_keys)
 }
 
 #[derive(Accounts)]
@@ -355,11 +437,23 @@ pub struct CloseTrader<'info> {
 pub fn close_trader(ctx: Context<CloseTrader>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "close_trader")?;
+    close_own_trader(accounts, load_ledger_mut, ctx.bumps.view)
+}
+
+/// What `close_trader` and `close_trader_v4` do once the gate has passed, on the ledger
+/// `load_ledger` loads. Whether the seat holds anything is read from the seat alone: its
+/// balances, its position on every market and its count of resting orders are all in its
+/// own bytes, so no market account is needed to refuse a seat with a position.
+pub(crate) fn close_own_trader(
+    accounts: &CloseTrader,
+    load_ledger: LoadLedger,
+    view_bump: u8,
+) -> Result<()> {
     let owner = accounts.owner.key();
     {
         let view = load_mut::<ViewData>(&accounts.view, Scope::Owner(&owner))?;
         require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
-        let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+        let mut ledger = load_ledger(&accounts.exchange, &accounts.ledger)?;
         if is_seated(&view, &ledger.seats) {
             let mut seats = ledger.engine();
             close_seat(&mut seats, trader(&view)).map_err(engine)?;
@@ -376,7 +470,7 @@ pub fn close_trader(ctx: Context<CloseTrader>) -> Result<()> {
         &accounts.view,
         &permission,
         &owner,
-        ctx.bumps.view,
+        view_bump,
     )
 }
 
@@ -505,25 +599,57 @@ pub struct Deposit<'info> {
 pub fn deposit_tokens(ctx: Context<Deposit>, asset: AssetKind, amount: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "deposit")?;
-    let (token_index, pool) = asset.resolve(&accounts.exchange);
-    let token = custody_leg(
-        &accounts.exchange,
-        token_index,
-        &accounts.custody_authority,
-        &accounts.custody,
-        &accounts.token_program,
-    )?;
-    checked_holding(&accounts.from, &token.mint, accounts.depositor.key)?;
-
-    transfer_in(
-        &accounts.from,
-        &accounts.custody,
-        &accounts.depositor,
+    deposit_core(
+        &DepositAccounts {
+            depositor: &accounts.depositor,
+            exchange: &accounts.exchange,
+            ledger: &accounts.ledger,
+            view: &accounts.view,
+            custody_authority: &accounts.custody_authority,
+            custody: &accounts.custody,
+            from: &accounts.from,
+            token_program: &accounts.token_program,
+        },
+        load_ledger_mut,
+        asset,
         amount,
+    )
+}
+
+/// The accounts every deposit pays in through and credits.
+pub(crate) struct DepositAccounts<'a, 'info> {
+    pub depositor: &'a AccountInfo<'info>,
+    pub exchange: &'a Account<'info, Exchange>,
+    pub ledger: &'a AccountInfo<'info>,
+    pub view: &'a AccountInfo<'info>,
+    pub custody_authority: &'a AccountInfo<'info>,
+    pub custody: &'a AccountInfo<'info>,
+    pub from: &'a AccountInfo<'info>,
+    pub token_program: &'a AccountInfo<'info>,
+}
+
+/// RULES 11 and 12: every deposit's rules, whichever layout it runs under. The layout
+/// supplies `load_ledger`; nothing else differs.
+pub(crate) fn deposit_core(
+    accounts: &DepositAccounts<'_, '_>,
+    load_ledger: LoadLedger,
+    asset: AssetKind,
+    amount: u64,
+) -> Result<()> {
+    let (token_index, pool) = asset.resolve(accounts.exchange);
+    let token = custody_leg(
+        accounts.exchange,
+        token_index,
+        accounts.custody_authority,
+        accounts.custody,
+        accounts.token_program,
     )?;
-    require_within_ceiling(token_account(&accounts.custody)?.amount)?;
-    let mut view = load_view_mut(&accounts.view)?;
-    let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    checked_holding(accounts.from, &token.mint, accounts.depositor.key)?;
+
+    transfer_in(accounts.from, accounts.custody, accounts.depositor, amount)?;
+    require_within_ceiling(token_account(accounts.custody)?.amount)?;
+    let mut view = load_view_mut(accounts.view)?;
+    let mut ledger = load_ledger(accounts.exchange, accounts.ledger)?;
     let mut seats = ledger.engine();
     credit_view(
         accounts.exchange.min_seat_deposit,

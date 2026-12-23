@@ -14,6 +14,7 @@ import {
   MARKET_STATUS,
   ORACLE_HEALTH,
   ORDER_TYPE,
+  RECONCILE_SEATS_PER_CALL,
   RESULT_STATUS,
   SIDE,
   decodePriceFeed,
@@ -24,6 +25,7 @@ import {
 import {
   addresses,
   admin,
+  balanceOf,
   instructions,
   ledgerThroughThePort,
   publicTape,
@@ -36,10 +38,12 @@ import {
 import {
   MARK,
   PERP,
+  mints,
   order,
   perpMarket,
   refuses,
   stranger,
+  tokenAccount,
   type Trader,
 } from "../orderbook/world";
 import {
@@ -53,11 +57,14 @@ import {
   NEXT_MARKET,
   afterLastAccepted,
   cast,
+  keyedCall,
   marketOf,
   next,
   nextAddresses,
   placed,
+  resultOf,
   riskRowOnChain,
+  withdrawing,
 } from "./tracer";
 
 const NEW_MARKET = 5;
@@ -71,6 +78,8 @@ const FILL_LOTS = 10n;
 /** A resting bid below every ask, so it crosses nothing. */
 const RESTING_BID = 140_000n;
 const BPS = 10_000n;
+/** The byte of an account's header that says it is ready. */
+const READY_AT = 8;
 
 const { baseLot: LOT, limits } = perpMarket();
 
@@ -111,6 +120,55 @@ const restingBid = (marketId: number, trader: Trader) =>
     order(SIDE.bid, ORDER_TYPE.postOnly, RESTING_BID, FILL_LOTS),
   );
 
+/**
+ * Checks that perp market `marketId`, created and not yet finalised, holds up neither
+ * a full shortfall sweep, which names it with the other perps, nor a withdrawal and an
+ * order on another market by a seat that holds a position on `NEXT_MARKET`.
+ */
+async function stopsNothingUnfinished(marketId: number): Promise<void> {
+  const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
+  expect((perpMask >> BigInt(marketId)) & 1n).to.equal(1n);
+  expect(
+    (await throughThePort(addresses.market(marketId)))[READY_AT],
+    "the market account is not ready yet",
+  ).to.equal(0);
+
+  const perpIds = Array.from({ length: 64 }, (_, id) => id).filter(
+    (id) => (perpMask >> BigInt(id)) & 1n,
+  );
+  const tableSize = (await ledgerThroughThePort()).seats.length;
+  for (let read = 0; read < tableSize; read += RECONCILE_SEATS_PER_CALL) {
+    await send(
+      rollup,
+      next.reconcileShortfall(
+        perpIds,
+        [0],
+        Math.min(RECONCILE_SEATS_PER_CALL, tableSize - read),
+      ),
+      stranger,
+    );
+  }
+
+  const { taker } = cast;
+  expect(
+    positionOn((await ledgerThroughThePort()).seats[taker.seat], NEXT_MARKET)
+      .base,
+  ).to.not.equal(0n);
+  const destination = tokenAccount(taker, mints.nUSD);
+  const paid = await balanceOf(destination);
+  await withdrawing(taker, 1n);
+  expect((await balanceOf(destination)) - paid).to.equal(1n);
+  const rested = await restingBid(PERP, taker);
+  expect(rested.status).to.equal(RESULT_STATUS.rested);
+  const cancelled = await resultOf(taker, (use, id, expiresAt) =>
+    next.cancelOrder(
+      keyedCall(taker, use, PERP, id, expiresAt),
+      rested.orderSeq,
+    ),
+  );
+  expect(cancelled.cancelled).to.equal(1n);
+}
+
 describe("prices on the next layout", () => {
   const served = {} as Awaited<ReturnType<typeof nextFixturesOnSolana>>;
 
@@ -148,6 +206,7 @@ describe("prices on the next layout", () => {
       ),
       admin,
     );
+    await stopsNothingUnfinished(NEW_MARKET);
     await growToFullSize(
       rollup,
       admin,

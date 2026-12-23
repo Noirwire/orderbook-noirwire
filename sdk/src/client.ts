@@ -99,6 +99,12 @@ export type TraderClientOptions = {
   push?: boolean;
   /** Opens the websocket. The runtime's own `WebSocket` by default. */
   socket?: SocketFactory;
+  /**
+   * What the client builds its instructions with. `new Instructions(programId)`
+   * by default; a caller on the next layout passes builders that make the
+   * `_v4` forms of the calls it sends.
+   */
+  instructions?: Instructions;
 };
 
 /** What `confirmSeat` found: the view as `sync_view` left it, and whether it holds a seat. */
@@ -292,7 +298,7 @@ export class TraderClient {
     options: TraderClientOptions = {},
   ) {
     this.reader = reader;
-    this.instructions = new Instructions(programId);
+    this.instructions = options.instructions ?? new Instructions(programId);
     this.addresses = this.instructions.addresses;
     this.blockhashes = new BlockhashCache(connection);
     this.clock = new RollupClock(connection);

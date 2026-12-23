@@ -467,6 +467,17 @@ pub fn unready_header<T: RollupAccount>(account: &AccountInfo, scope: Scope<'_>)
     unready_header_of(account, scope, T::TAG, T::SEED)
 }
 
+/// Whether an account of kind `T`, checked like any load (owner, address, kind and
+/// market id) but for its size and readiness, is not ready yet.
+pub(crate) fn is_unready<T: RollupAccount>(
+    account: &AccountInfo,
+    scope: Scope<'_>,
+) -> Result<bool> {
+    let data = account.try_borrow_data()?;
+    let header = checked_header(account, scope, &data, T::TAG, T::SEED)?;
+    Ok(header.ready != READY)
+}
+
 #[inline(never)]
 fn unready_header_of(
     account: &AccountInfo,

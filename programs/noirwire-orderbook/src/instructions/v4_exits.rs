@@ -14,7 +14,7 @@ use crate::state::{
 };
 use crate::v4::{Root4Data, ROOT4_SEED};
 
-/// The accounts of `cancel_order_v4` and `cancel_all_v4`.
+/// The accounts of `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4`.
 #[derive(Accounts)]
 #[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
 pub struct CancelV4<'info> {
@@ -39,7 +39,7 @@ pub struct CancelV4<'info> {
 }
 
 impl<'info> CancelV4<'info> {
-    fn market(&self, market_id: u8) -> Result<MarketAccounts<'_>> {
+    pub(crate) fn market(&self, market_id: u8) -> Result<MarketAccounts<'_>> {
         MarketAccounts::load(&self.market, &self.book, &self.price_feed, market_id)
     }
 }
@@ -67,7 +67,7 @@ pub fn cancel_order_v4(
         &mut ledger,
         &mut view,
         &owner,
-        &mut accounts.market(market_id)?,
+        || accounts.market(market_id),
         client_order_id,
         order_seq,
     )
@@ -96,17 +96,17 @@ pub fn cancel_all_v4(
         &mut ledger,
         &mut view,
         &owner,
-        &mut accounts.market(market_id)?,
+        || accounts.market(market_id),
         client_order_id,
         max_cancels,
     )
 }
 
-/// The next layout's risk table for a withdrawal: every perp market the root record
-/// names, each from its row in the risk pages `pages`. A perp market whose page is not
-/// among them is refused, so a withdrawal is never valued without a market the seat may
-/// hold a position on.
-fn perp_rows(root4: &AccountInfo, pages: &[AccountInfo]) -> Result<RiskTable> {
+/// The next layout's risk table for a withdrawal or a move between balances: every perp
+/// market the root record names, each from its row in the risk pages `pages`. A perp
+/// market whose page is not among them is refused, so a debit is never valued without a
+/// market the seat may hold a position on.
+pub(crate) fn perp_rows(root4: &AccountInfo, pages: &[AccountInfo]) -> Result<RiskTable> {
     let root = load::<Root4Data>(root4, Scope::Global)?;
     let mut risk = RiskTable::new();
     risk.add_pages(pages, root.created_mask, root.perp_mask, None)?;

@@ -16,6 +16,7 @@ pub mod v4_funding;
 pub mod v4_liquidation;
 pub mod v4_markets;
 pub mod v4_prices;
+pub mod v4_seats;
 pub mod v4_trading;
 pub mod v4_treasury;
 
@@ -37,5 +38,6 @@ pub use v4_funding::*;
 pub use v4_liquidation::*;
 pub use v4_markets::*;
 pub use v4_prices::*;
+pub use v4_seats::*;
 pub use v4_trading::*;
 pub use v4_treasury::*;

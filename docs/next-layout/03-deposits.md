@@ -290,6 +290,8 @@ Rules, in this order (the order is the security order of the code today: tokens 
 
 Loaded bytes (derived): ledger 10,485,616, sidecar 4,415,072, view 4,856, meter 88, root4 256, exchange 596, custody 165, from 165 = 14,906,814 (14.2 MiB).
 
+As built (`instructions/v4_seats.rs`), before the meter, the sidecar and the inbox exist: `deposit_v4` lists depositor (s), exchange, root4, ledger (w), view (w, the beneficiary's), custody authority, custody (w), from (w), token program, and takes the live `deposit` arguments (`asset u8`, `amount u64`), so a spot token deposits as live. It runs the live deposit (`deposit_core`, `instructions/trader.rs`): rules 2, 3, 4 and 6 in that order, with a zero amount refused at the credit (`ZeroAmount`); rules 5 and 7 wait for the meter. It is an `Admission` row of file 06 3.2: a clear `core4` refuses it with `FeatureGateClosed`, and a paused exchange with `ExchangePaused`.
+
 Tokens that reach custody any other way are `custody surplus`: reported by the reconciliation, never credited (7.1).
 
 ### 6.3 How USDC gets out

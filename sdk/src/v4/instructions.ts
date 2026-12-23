@@ -52,8 +52,33 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> & {
   riskPages: number[];
 };
 
-/** What `cancel_order_v4` and `cancel_all_v4` take: an order key's usual call, with no risk markets. */
+/** What `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4` take: an order key's usual call, with no risk markets. */
 export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets">;
+
+/**
+ * What `transfer_between_balances_v4` takes: an order key's usual call with no market,
+ * and the risk pages, by number, that hold the row of every perp market the exchange has.
+ */
+export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> & {
+  riskPages: number[];
+};
+
+const INSTRUCTIONS_SYSVAR = new PublicKey(
+  "Sysvar1nstructions1111111111111111111111111",
+);
+
+/** An account the rollup creates or closes with its owner-only permission: the account, then the permission. */
+const sealed = (account: PublicKey): Meta[] => [
+  writable(account),
+  writable(permissionPdaFromAccount(account)),
+];
+
+/** The data of an instruction that opens with the four order keys. */
+const withOrderKeys = (name: string, orderKeys: PublicKey[]) => {
+  const data = instructionData(name);
+  for (const key of orderKeys) data.pubkey(key);
+  return data;
+};
 
 /** Builds the instructions of the next layout, with the accounts in the program's order. */
 export class InstructionsV4 {
@@ -579,6 +604,157 @@ export class InstructionsV4 {
       ...this.current.custodyLeg(token, to),
       ...this.riskPageMetas(riskPages),
     ];
+  }
+
+  /** The permission program, the rollup's rent vault and the magic program, which create and close a view. */
+  private rollupPrograms(): Meta[] {
+    return [
+      readonly(PERMISSION_PROGRAM_ID),
+      writable(EPHEMERAL_VAULT_ID),
+      readonly(MAGIC_PROGRAM_ID),
+    ];
+  }
+
+  /**
+   * `openTrader` on the next layout: creates the owner's view, which takes no seat until
+   * the first deposit. Refused while the core switch is closed or the exchange is paused,
+   * and counted against the daily seat limit.
+   */
+  openTrader(gate: PublicKey, owner: PublicKey, orderKeys: PublicKey[]) {
+    return this.instruction(
+      [
+        signer(gate),
+        signer(owner),
+        writable(this.addresses.exchange),
+        readonly(this.next.root4),
+        ...sealed(this.addresses.view(owner)),
+        ...this.rollupPrograms(),
+      ],
+      withOrderKeys("open_trader_v4", orderKeys).build(),
+    );
+  }
+
+  /**
+   * `openTraderSigned` on the next layout: `openTrader` for an owner who does not sign the
+   * transaction. Send it after the owner's proof, `Instructions.openTraderProof`.
+   */
+  openTraderSigned(
+    gate: PublicKey,
+    owner: PublicKey,
+    orderKeys: PublicKey[],
+    expiresAt: bigint,
+  ) {
+    return this.instruction(
+      [
+        signer(gate),
+        readonly(owner),
+        writable(this.addresses.exchange),
+        readonly(this.next.root4),
+        readonly(INSTRUCTIONS_SYSVAR),
+        ...sealed(this.addresses.view(owner)),
+        ...this.rollupPrograms(),
+      ],
+      withOrderKeys("open_trader_signed_v4", orderKeys).i64(expiresAt).build(),
+    );
+  }
+
+  /**
+   * `deposit` on the next layout: credits the seat of `owner` out of the depositor's token
+   * account `from`, by the same rules. Refused while the core switch is closed or the
+   * exchange is paused.
+   */
+  deposit(
+    depositor: PublicKey,
+    from: PublicKey,
+    token: CustodyToken,
+    owner: PublicKey,
+    asset: AssetKind,
+    amount: bigint,
+  ) {
+    return this.instruction(
+      [
+        signer(depositor),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.addresses.view(owner)),
+        ...this.current.custodyLeg(token, from),
+      ],
+      assetKind(instructionData("deposit_v4"), asset).u64(amount).build(),
+    );
+  }
+
+  /** `setOrderKeys` on the next layout, with its accounts. */
+  setOrderKeys(owner: PublicKey, orderKeys: PublicKey[]) {
+    return this.instruction(
+      this.current.setOrderKeys(owner, orderKeys).keys,
+      withOrderKeys("set_order_keys_v4", orderKeys).build(),
+    );
+  }
+
+  /**
+   * `setOrderKeysSigned` on the next layout, with its accounts. Send it after the owner's
+   * proof, `Instructions.setOrderKeysProof`.
+   */
+  setOrderKeysSigned(
+    owner: PublicKey,
+    orderKeys: PublicKey[],
+    nonce: number,
+    expiresAt: bigint,
+  ) {
+    return this.instruction(
+      this.current.setOrderKeysSigned(owner, orderKeys, nonce, expiresAt).keys,
+      withOrderKeys("set_order_keys_signed_v4", orderKeys)
+        .u32(nonce)
+        .i64(expiresAt)
+        .build(),
+    );
+  }
+
+  /** `syncView` on the next layout, with the accounts of the cancels. */
+  syncView(call: CancelV4Call) {
+    return this.instruction(
+      this.cancelMetas(call),
+      orderKeyCall(instructionData("sync_view_v4"), call).build(),
+    );
+  }
+
+  /**
+   * `transferBetweenBalances` on the next layout: names no market, and values the debit
+   * against the risk pages in `call.riskPages`, as `withdraw` does.
+   */
+  transferBetweenBalances(
+    call: TransferV4Call,
+    toCollateral: boolean,
+    spotToken: number,
+    amount: bigint,
+  ) {
+    return this.instruction(
+      [
+        signer(call.orderKey),
+        writable(this.addresses.view(call.owner)),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        ...this.riskPageMetas(call.riskPages),
+      ],
+      instructionData("transfer_between_balances_v4")
+        .i64(call.expiresAt)
+        .pubkey(call.replacement)
+        .u64(call.clientOrderId)
+        .bool(toCollateral)
+        .u8(spotToken)
+        .u64(amount)
+        .build(),
+    );
+  }
+
+  /** `closeTrader` on the next layout, with its accounts. */
+  closeTrader(owner: PublicKey) {
+    return this.instruction(
+      this.current.closeTrader(owner).keys,
+      instructionData("close_trader_v4").build(),
+    );
   }
 
   /** `withdrawByKey` on the next layout, with the risk pages `withdraw` takes. */

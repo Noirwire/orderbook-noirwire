@@ -709,4 +709,69 @@ pub mod noirwire_orderbook {
     ) -> Result<()> {
         instructions::schedule_funding_v4(ctx, market_id, task_id, interval_ms, iterations)
     }
+
+    pub fn open_trader_v4(
+        ctx: Context<OpenTraderV4>,
+        order_keys: [Pubkey; ORDER_KEYS],
+    ) -> Result<()> {
+        instructions::open_trader_v4(ctx, order_keys)
+    }
+
+    pub fn open_trader_signed_v4(
+        ctx: Context<OpenTraderSignedV4>,
+        order_keys: [Pubkey; ORDER_KEYS],
+        expires_at: i64,
+    ) -> Result<()> {
+        instructions::open_trader_signed_v4(ctx, order_keys, expires_at)
+    }
+
+    pub fn deposit_v4(ctx: Context<DepositV4>, asset: AssetKind, amount: u64) -> Result<()> {
+        instructions::deposit_v4(ctx, asset, amount)
+    }
+
+    pub fn set_order_keys_v4(
+        ctx: Context<OwnView>,
+        order_keys: [Pubkey; ORDER_KEYS],
+    ) -> Result<()> {
+        instructions::set_order_keys_v4(ctx, order_keys)
+    }
+
+    pub fn set_order_keys_signed_v4(
+        ctx: Context<OwnViewSigned>,
+        order_keys: [Pubkey; ORDER_KEYS],
+        nonce: u32,
+        expires_at: i64,
+    ) -> Result<()> {
+        instructions::set_order_keys_signed_v4(ctx, order_keys, nonce, expires_at)
+    }
+
+    pub fn sync_view_v4(
+        ctx: Context<CancelV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+    ) -> Result<()> {
+        instructions::sync_view_v4(ctx, expires_at, replacement, client_order_id, market_id)
+    }
+
+    pub fn transfer_between_balances_v4(
+        ctx: Context<TransferV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        transfer: TransferInput,
+    ) -> Result<()> {
+        instructions::transfer_between_balances_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            transfer,
+        )
+    }
+
+    pub fn close_trader_v4(ctx: Context<CloseTrader>) -> Result<()> {
+        instructions::close_trader_v4(ctx)
+    }
 }
