@@ -5,13 +5,15 @@
  * reserve: an open the page cannot fit is refused, so a page is grown before
  * that supply runs low, one `grow_pool_page_v4` of at most `POOL_GROW_SLOTS`
  * slots a call. A page is sealed: only the program reads it on a hosted
- * rollup, so only a network whose port serves it (the local one) shows its
- * supply, and anything else says it cannot be read instead of guessing.
+ * rollup, so its supply is read from the page where the network serves it (the
+ * local one) and otherwise from the root record, where `publish_pool_supply_v4`
+ * copies it; with neither, it says it cannot be read instead of guessing.
  */
 import {
   POOL_GROW_SLOTS,
   POOL_PAGES,
   decodePoolPage,
+  type Root4,
 } from "../sdk/dist/index.js";
 import { applyRequested } from "./administering";
 
@@ -21,7 +23,8 @@ export const POOL_ALERT_FREE_PERCENT = 30;
 export type PageSupply = {
   page: number;
   capacity: number;
-  reserve: number;
+  /** The page's reserve, or null when the supply was read from the root record, which does not publish it. */
+  reserve: number | null;
   /** Free slots above the reserve: what every claim but a liquidation takeover's may take. */
   open: number;
 };
@@ -41,6 +44,24 @@ export function pageSupply(
   };
 }
 
+/**
+ * What the root record publishes of page `page`, or null before the first
+ * `publish_pool_supply_v4`, when every page reads as no slots at all.
+ */
+export function publishedSupply(
+  page: number,
+  root: Root4 | null,
+): PageSupply | null {
+  const published = root?.poolSupply[page - 1];
+  if (!published || published.capacity === 0) return null;
+  return {
+    page,
+    capacity: published.capacity,
+    reserve: null,
+    open: published.open,
+  };
+}
+
 const percentOpen = ({ open, capacity }: PageSupply) =>
   capacity === 0 ? 0 : Math.floor((open * 100) / capacity);
 
@@ -51,9 +72,13 @@ export const pageRunsLow = (supply: PageSupply) =>
 /** One line for page `page`, from what was read of it. */
 export function pageLine(page: number, supply: PageSupply | null): string {
   if (supply === null) {
-    return `page ${page}: not readable here (a pool page is sealed: only the program reads it, so only a network whose port serves it shows its free slots)`;
+    return `page ${page}: not readable here (a pool page is sealed: only the program reads it, so only a network whose port serves it shows its free slots, and the root record holds none published for it)`;
   }
-  const line = `page ${page}: ${supply.open} of ${supply.capacity} slots free above a reserve of ${supply.reserve} (${percentOpen(supply)}%)`;
+  const above =
+    supply.reserve === null
+      ? "its reserve, as last published"
+      : `a reserve of ${supply.reserve}`;
+  const line = `page ${page}: ${supply.open} of ${supply.capacity} slots free above ${above} (${percentOpen(supply)}%)`;
   return pageRunsLow(supply)
     ? `${line}, under ${POOL_ALERT_FREE_PERCENT}%: grow it`
     : line;
@@ -66,6 +91,27 @@ export function pageAlert(supply: PageSupply): string | null {
     `pool page ${supply.page}: ALERT, ${supply.open} of ${supply.capacity} slots free above its reserve, under ${POOL_ALERT_FREE_PERCENT}%: ` +
     `an open the page cannot fit is refused. Grow it with the pool-pages target, PAGE=${supply.page} APPLY=yes, up to ${POOL_GROW_SLOTS} slots a call`
   );
+}
+
+/**
+ * The alert lines while the pool is on, from what was read of each page: one
+ * for each page that runs low, and one of their own when no page could be
+ * read, so a keeper that cannot watch the pages never reads as one whose pages
+ * are fine.
+ */
+export function poolAlerts(supplies: (PageSupply | null)[]): string[] {
+  const read = supplies.filter(
+    (supply): supply is PageSupply => supply !== null,
+  );
+  if (read.length === 0) {
+    return [
+      "pool pages: ALERT, the pool is on and no page's supply can be read (publish_pool_supply_v4 failed, or the root record holds none), so an open a full page cannot fit may already be refused",
+    ];
+  }
+  return read.flatMap((supply) => {
+    const line = pageAlert(supply);
+    return line === null ? [] : [line];
+  });
 }
 
 type Settings = Record<string, string | undefined>;

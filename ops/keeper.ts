@@ -117,6 +117,7 @@
 import { Connection, type Keypair } from "@solana/web3.js";
 import {
   AddressesV4,
+  InstructionsV4,
   MARKET_STATUS,
   ORDER_KEYS,
   ORDER_TYPE,
@@ -129,9 +130,11 @@ import {
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TraderClient,
   clockOf,
+  decodeRoot4,
   decodeView,
   positionOn,
   type OrderResult,
+  type Root4,
 } from "../sdk/dist/index.js";
 import {
   errorLine,
@@ -168,7 +171,7 @@ import {
   type PerpMarket,
 } from "./keeper-reads";
 import { keepOrderKeys, keyAt, orderKeysFor, readingAs } from "./keys";
-import { pageAlert, pageSupply } from "./poolpages";
+import { poolAlerts, publishedSupply } from "./pool-supply";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
 import { sweepCursorOf } from "./triggercursor";
@@ -648,43 +651,42 @@ async function released(
   );
 }
 
-/** Whether the keeper has said that the pool pages cannot be read here, which it says once. */
-let poolPagesUnreadSaid = false;
-
 /**
- * Reads the eight pool pages while the pool is on, with the release sweep's
- * cadence, and says an alert for each whose free slots above its reserve run
- * low (`pageAlert`). Resolves to whether one does, which stands as an alert
- * until the next read. The pages are read through the watch like every other
- * account. A page is sealed, so where the network does not serve it the keeper
- * says once that it cannot watch the pages, and alerts nothing.
+ * While the pool is on, with the release sweep's cadence, has the program copy
+ * the eight pool pages' supply into the root record (`publish_pool_supply_v4`,
+ * since a page is sealed and only the program reads it), reads it there, and
+ * says the alerts of `poolAlerts`: one for each page whose free slots above its
+ * reserve run low, and one when no page's supply can be read. Resolves to
+ * whether there is any, which stands as an alert until the next read. A
+ * publish that fails leaves only an older figure, which is not read.
  */
-async function poolPagesLow(on: Target): Promise<boolean> {
+async function poolPagesLow(on: Target, owner: Keypair): Promise<boolean> {
   const { addresses, programId } = on.instructions;
   if (!(await heldPerpMarketIds(addresses, rollupWatch)).poolOn) return false;
   const next = new AddressesV4(programId);
-  let low = false;
-  let unread = 0;
-  for (const page of POOL_PAGE_NUMBERS) {
-    const account = await rollupWatch.get(next.poolPage(page));
-    const supply = pageSupply(page, account?.data ?? null);
-    if (supply === null) {
-      unread += 1;
-      continue;
-    }
-    const alertLine = pageAlert(supply);
-    if (alertLine) {
-      console.log(`${at()} ${alertLine}`);
-      low = true;
-    }
+  const published = await send(
+    await sendingAs(on, owner),
+    new InstructionsV4(programId).publishPoolSupply(),
+    owner,
+  )
+    .then(() => true)
+    .catch((error: Error) => {
+      console.log(
+        `${at()} publishing the pool pages' supply failed: ${errorLine(error)}`,
+      );
+      return false;
+    });
+  let root: Root4 | null = null;
+  if (published) {
+    await rollupWatch.fresh([next.root4]);
+    const account = await rollupWatch.get(next.root4);
+    root = account ? decodeRoot4(account.data) : null;
   }
-  if (unread > 0 && !poolPagesUnreadSaid) {
-    poolPagesUnreadSaid = true;
-    console.log(
-      `${at()} ${unread} of the pool pages are not readable here: they are sealed, so the keeper cannot watch their free slots`,
-    );
-  }
-  return low;
+  const alerts = poolAlerts(
+    POOL_PAGE_NUMBERS.map((page) => publishedSupply(page, root)),
+  );
+  for (const line of alerts) console.log(`${at()} ${line}`);
+  return alerts.length > 0;
 }
 
 /**
@@ -1138,13 +1140,14 @@ async function keeper(on: Target): Promise<void> {
           .finally(() => {
             releasing = false;
           });
-        void poolPagesLow(on)
+        void poolPagesLow(on, owner)
           .then((low) => {
             poolLow = low;
           })
-          .catch((error: Error) =>
-            console.log(`${at()} pool page read failed: ${errorLine(error)}`),
-          );
+          .catch((error: Error) => {
+            console.log(`${at()} pool supply read failed: ${errorLine(error)}`);
+            poolLow = true;
+          });
       }
       failed = sweep.failed || socketFault;
       alert = sweep.alert || triggerSweep.failing;

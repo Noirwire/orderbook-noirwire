@@ -6,7 +6,9 @@
  * Without PAGE it prints each page's free slots above its reserve and sends
  * nothing; a page whose supply is under 30 percent of its slots says to grow
  * it. A page is sealed, so only a network whose port serves it (the local
- * one) shows its supply; elsewhere each page reads as not readable here.
+ * one) shows its supply from the page; elsewhere it shows what the root record
+ * holds as last published (`publish_pool_supply_v4`, which the keeper sends),
+ * and a page with neither reads as not readable here.
  *
  * With PAGE it grows that page by SLOTS slots (80 unless given) with
  * `grow_pool_page_v4`, paid by the exchange, as the admin. The call is
@@ -21,19 +23,29 @@ import {
   AddressesV4,
   InstructionsV4,
   POOL_PAGE_NUMBERS,
+  decodeRoot4,
 } from "../sdk/dist/index.js";
 import { rollupIsRunBy, run, sendingAs, type Target } from "./deployment";
 import { DRY_RUN_LINE, adminSigner } from "./administering";
 import { shown } from "./leaving";
 import { exchangeInRollup } from "./market";
-import { growRequest, pageLine, pageSupply } from "./poolpages";
+import {
+  growRequest,
+  pageLine,
+  pageSupply,
+  publishedSupply,
+} from "./pool-supply";
 import { deployedAsBuilt } from "./program";
 import { send, simulatedError } from "./sending";
 
+/** Page `page`'s supply from the page where the network serves it, else as the root record last published it. */
 async function supplyOf(on: Target, page: number) {
   const next = new AddressesV4(on.instructions.programId);
   const account = await on.rollup.getAccountInfo(next.poolPage(page));
-  return pageSupply(page, account?.data ?? null);
+  const read = pageSupply(page, account?.data ?? null);
+  if (read !== null) return read;
+  const root = await on.rollup.getAccountInfo(next.root4);
+  return publishedSupply(page, root ? decodeRoot4(root.data) : null);
 }
 
 run(async (on) => {

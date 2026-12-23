@@ -307,7 +307,9 @@ import {
   pageLine,
   pageRunsLow,
   pageSupply,
-} from "../ops/poolpages";
+  poolAlerts,
+  publishedSupply,
+} from "../ops/pool-supply";
 import { markchecked } from "../ops/markchecking";
 import { upgradeAuthorityCheckLine } from "../ops/handover";
 import { ROUND_TRIP_LAMPORTS, seatWithdrawalUnconfirmed } from "../ops/exiting";
@@ -5792,6 +5794,51 @@ describe("the pool pages, without a network", () => {
     expect(pageSupply(5, null)).to.equal(null);
     expect(pageLine(5, null)).to.match(
       /^page 5: not readable here \(a pool page is sealed/,
+    );
+  });
+
+  /** A root record whose published supply holds `supply` for pages 1, 2 and so on, zero after. */
+  const rootWith = (...supply: { capacity: number; open: number }[]) => ({
+    ready: true,
+    createdMask: 0n,
+    perpMask: 0n,
+    gates: 0,
+    homePages: 8,
+    poolSupply: POOL_PAGE_NUMBERS.map(
+      (page) => supply[page - 1] ?? { capacity: 0, open: 0 },
+    ),
+  });
+
+  it("reads a page's supply from the root record where the page is sealed, and nothing before the first publish", () => {
+    const root = rootWith(
+      { capacity: 4_400, open: 3_336 },
+      { capacity: 4_400, open: 436 },
+    );
+    expect(publishedSupply(1, root)).to.deep.equal({
+      page: 1,
+      capacity: 4_400,
+      reserve: null,
+      open: 3_336,
+    });
+    expect(pageLine(1, publishedSupply(1, root))).to.equal(
+      "page 1: 3336 of 4400 slots free above its reserve, as last published (75%)",
+    );
+    expect(pageAlert(publishedSupply(2, root)!)).to.match(
+      /^pool page 2: ALERT, 436 of 4400 slots free above its reserve, under 30%/,
+    );
+    expect(publishedSupply(3, root), "never published").to.equal(null);
+    expect(publishedSupply(1, null), "no root record").to.equal(null);
+  });
+
+  it("alerts on each page that runs low, and when the pool is on and no page's supply can be read", () => {
+    const fine = { page: 1, capacity: 100, reserve: null, open: 50 };
+    const low = { page: 2, capacity: 100, reserve: null, open: 10 };
+    expect(poolAlerts([fine, null])).to.deep.equal([]);
+    expect(poolAlerts([fine, low])).to.deep.equal([pageAlert(low)]);
+    const [unread, ...rest] = poolAlerts(POOL_PAGE_NUMBERS.map(() => null));
+    expect(rest).to.deep.equal([]);
+    expect(unread).to.match(
+      /^pool pages: ALERT, the pool is on and no page's supply can be read/,
     );
   });
 
