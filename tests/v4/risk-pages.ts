@@ -11,14 +11,7 @@ import {
   type MarketLimits,
   type MarketSettings,
 } from "../../sdk/dist/index.js";
-import {
-  addresses,
-  admin,
-  instructions,
-  rollup,
-  send,
-  throughThePort,
-} from "../support";
+import { addresses, admin, rollup, send, throughThePort } from "../support";
 import { perpMarket } from "../orderbook/world";
 import { next, nextAddresses } from "./tracer";
 
@@ -69,9 +62,5 @@ export async function grownAndFinalised(marketId: number): Promise<void> {
     addresses.tape(marketId),
     ACCOUNT_LEN.tape,
   );
-  await send(
-    rollup,
-    instructions.finalizeMarket(admin.publicKey, marketId),
-    admin,
-  );
+  await send(rollup, next.finalizeMarket(admin.publicKey, marketId), admin);
 }

@@ -124,6 +124,10 @@ pub enum EngineError {
     /// A market's maker or taker list switched on for an id no seat's list can name: a
     /// seat's lists are one bit per id 0 to 7.
     AccessListUnavailable = 200,
+
+    /// A reconcile call on the next layout names no market that records a shortfall, so it
+    /// could only move the sweep every caller shares.
+    NoShortfallRecorded = 202,
 }
 
 impl EngineError {

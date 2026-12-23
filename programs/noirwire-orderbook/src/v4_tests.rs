@@ -246,14 +246,16 @@ fn the_next_layouts_statistics_have_a_column_for_ids_0_to_55() {
 /// The risk pages as the calls of the next layout take them.
 mod pages {
     use super::*;
-    use noirwire_orderbook_engine::{init_risk_page, EngineError};
+    use bytemuck::Zeroable;
+    use noirwire_orderbook_engine::{init_risk_page, BookHeader, EngineError, Price, RiskRow};
 
     use crate::errors::engine;
     use crate::growth_tests::{account, write};
+    use crate::instructions::setup::require_created_perp;
     use crate::loader::stated_market_id;
     use crate::state::{MarketData, RollupAccount};
-    use crate::trigger_tests::market_stamped;
-    use crate::v4::{named_pages, page_of, RiskPageData};
+    use crate::trigger_tests::{market_stamped, perp_params};
+    use crate::v4::{named_pages, page_of, put_row, RiskPageData};
 
     /// Risk page `page`, ready, with no row present.
     fn page(page: u8) -> AccountInfo<'static> {
@@ -380,6 +382,65 @@ mod pages {
             "a page past the last"
         );
     }
+
+    /// A perp the current layout created before activation and never finalized has no
+    /// bit in the root record's created mask and no row: on the next layout it is not
+    /// finalized, while the current layout reads neither account.
+    #[test]
+    fn a_perp_is_finalized_on_the_next_layout_only_once_its_id_is_created_with_a_row() {
+        let admin = Pubkey::new_unique();
+        let market_id = 3;
+        let created = |exchange: &Exchange, rows: &[AccountInfo<'static>]| {
+            require_created_perp(exchange, market_id, rows).map_err(ProgramError::from)
+        };
+        assert_eq!(
+            created(&live_exchange(admin), &[]),
+            Ok(()),
+            "current layout"
+        );
+
+        let next = next_exchange(admin);
+        let root = root4(CORE4);
+        let unrowed = page(0);
+        assert_eq!(
+            created(&next, &[]),
+            refused_with(OrderbookError::MalformedRemainingAccounts),
+            "no root record and no page"
+        );
+        assert_eq!(
+            created(&next, &[root.clone(), unrowed.clone()]),
+            Err(engine(EngineError::RiskRowMissing).into()),
+            "created on the current layout"
+        );
+
+        load_mut::<Root4Data>(&root, Scope::Global)
+            .unwrap()
+            .created_mask = 1 << market_id;
+        assert_eq!(
+            created(&next, &[root.clone(), unrowed]),
+            Err(engine(EngineError::RiskPageMismatch).into()),
+            "a created bit with no row on the page"
+        );
+        let rowed = page(0);
+        let row = RiskRow::default()
+            .mirrored(
+                &perp_params(market_id),
+                &Price::zeroed(),
+                &BookHeader::zeroed(),
+            )
+            .unwrap();
+        put_row(&rowed, market_id, &row, 0).unwrap();
+        assert_eq!(created(&next, &[root.clone(), rowed.clone()]), Ok(()));
+        assert_eq!(
+            created(&next, &[rowed, root]),
+            Err(error!(OrderbookError::WrongKind).into()),
+            "the two accounts swapped"
+        );
+        let source = include_str!("instructions/setup.rs");
+        assert!(source.contains(
+            "require_created_perp(&accounts.exchange, market_id, ctx.remaining_accounts)?;"
+        ));
+    }
 }
 
 fn set_features(
@@ -437,6 +498,50 @@ fn the_core_switch_is_bit_zero_of_the_gates() {
         closed.require_core(),
         Err(error!(OrderbookError::FeatureGateClosed))
     );
+}
+
+mod sidecar {
+    use super::*;
+
+    use crate::growth_tests::write;
+    use crate::pool::{ready_sidecar, sidecar_len, SidecarData};
+    use crate::state::{RollupAccount, HEADER_LEN};
+    use crate::trigger_tests::stamped;
+
+    /// A ready sidecar `rows` rows long whose prefix states `capacity` and `rows_ready`.
+    fn sidecar(rows: usize, capacity: u32, rows_ready: u32) -> AccountInfo<'static> {
+        let info = stamped(
+            SidecarData::TAG,
+            SidecarData::SEED,
+            &[],
+            0,
+            sidecar_len(rows).unwrap(),
+        );
+        write(&info, HEADER_LEN, &capacity.to_le_bytes());
+        write(&info, HEADER_LEN + 4, &rows_ready.to_le_bytes());
+        info
+    }
+
+    #[test]
+    fn a_sidecar_is_read_only_when_its_length_and_prefix_both_hold_every_seat() {
+        let seats = 16;
+        let read = |info: AccountInfo<'static>| ready_sidecar(&info, seats).map(|_| ());
+        assert_eq!(read(sidecar(seats, 16, 16)), Ok(()));
+        for (rows, capacity, rows_ready, what) in [
+            (seats, 15, 16, "a prefix stating one seat fewer"),
+            (seats, 17, 16, "a prefix stating one seat more"),
+            (seats, 16, 15, "a row not set up"),
+            (seats, 0, 0, "a prefix never written"),
+            (seats + 1, 17, 17, "a row more than the ledger has seats"),
+            (seats - 1, 15, 15, "a row fewer than the ledger has seats"),
+        ] {
+            assert_eq!(
+                read(sidecar(rows, capacity, rows_ready)),
+                Err(error!(OrderbookError::WrongSize)),
+                "{what}"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "test-oracle")]

@@ -172,8 +172,43 @@ fn view(order: &Order, side: Side) -> OrderView {
     }
 }
 
-/// RULES 13.10: fills `out` with the caller's own seat and open orders. Read-only.
+/// RULES 13.10: fills `out` with the caller's own seat and open orders. Read-only. With
+/// the pool, `overflow`, a seat that holds the snapshot's market there has that position
+/// laid in an `OverflowPositionBlock`, so the view shows the seat's position on the market
+/// it is synced on wherever it is kept.
 pub fn snapshot_seat(
+    seats: &[Seat],
+    market: &MarketMut<'_>,
+    overflow: Option<&OverflowStore<'_>>,
+    trader: Trader<'_>,
+    out: &mut SeatSnapshot,
+) -> EngineResult<()> {
+    inline_snapshot(seats, market, trader, out)?;
+    let Some(overflow) = overflow else {
+        return Ok(());
+    };
+    let wide = wide_of(trader.seat, owned_seat(seats, trader)?, Some(overflow))?;
+    let market_id = market.params.market_id;
+    let at = usize::from(market_id);
+    if let Some(At::Overflow(_)) = wide.locate(at)? {
+        let block = OverflowPositionBlock {
+            tag: OVERFLOW_POSITION_TAG,
+            market_id,
+            order_count: wide.open_order_count(at)?,
+            _padding: [0; 5],
+            position: *wide.slot(at)?,
+        };
+        let bytes = bytemuck::bytes_of(&block);
+        out._seat_reserved
+            .get_mut(..bytes.len())
+            .ok_or(EngineError::InvariantBroken)?
+            .copy_from_slice(bytes);
+    }
+    Ok(())
+}
+
+/// The seat's inline part of `snapshot_seat`: its row and its orders on `market`.
+fn inline_snapshot(
     seats: &[Seat],
     market: &MarketMut<'_>,
     trader: Trader<'_>,
@@ -199,36 +234,5 @@ pub fn snapshot_seat(
     snapshot.market_id = market.params.market_id;
     snapshot.layout = SNAPSHOT_LAYOUT_IDENTITY;
     *out = snapshot;
-    Ok(())
-}
-
-/// `snapshot_seat` for a seat that may hold positions in the pool: when it holds the
-/// snapshot's market there, that position is laid in an `OverflowPositionBlock`, so the
-/// view shows the seat's position on the market it is synced on wherever it is kept.
-pub fn snapshot_seat_with_pool(
-    seats: &[Seat],
-    market: &MarketMut<'_>,
-    overflow: &OverflowStore<'_>,
-    trader: Trader<'_>,
-    out: &mut SeatSnapshot,
-) -> EngineResult<()> {
-    snapshot_seat(seats, market, trader, out)?;
-    let wide = wide_of(trader.seat, owned_seat(seats, trader)?, Some(overflow))?;
-    let market_id = market.params.market_id;
-    let at = usize::from(market_id);
-    if let Some(At::Overflow(_)) = wide.locate(at)? {
-        let block = OverflowPositionBlock {
-            tag: OVERFLOW_POSITION_TAG,
-            market_id,
-            order_count: wide.open_order_count(at)?,
-            _padding: [0; 5],
-            position: *wide.slot(at)?,
-        };
-        let bytes = bytemuck::bytes_of(&block);
-        out._seat_reserved
-            .get_mut(..bytes.len())
-            .ok_or(EngineError::InvariantBroken)?
-            .copy_from_slice(bytes);
-    }
     Ok(())
 }

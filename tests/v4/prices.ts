@@ -194,8 +194,9 @@ async function crankRound(): Promise<{
 
 /**
  * Checks that perp market `marketId`, created and not yet finalised, holds up neither
- * a round of the crank, nor a full shortfall sweep, which names it with the other
- * perps, nor a withdrawal and an order on another market by a seat that holds a
+ * a round of the crank, nor the accounts of a full shortfall sweep, which names it with
+ * the other perps (with no record to lower, the sweep is then refused for that alone),
+ * nor a withdrawal and an order on another market by a seat that holds a
  * position on `NEXT_MARKET`.
  */
 async function stopsNothingUnfinished(marketId: number): Promise<void> {
@@ -224,18 +225,15 @@ async function stopsNothingUnfinished(marketId: number): Promise<void> {
   const perpIds = Array.from({ length: 64 }, (_, id) => id).filter(
     (id) => (perpMask >> BigInt(id)) & 1n,
   );
-  const tableSize = (await ledgerThroughThePort()).seats.length;
-  for (let read = 0; read < tableSize; read += RECONCILE_SEATS_PER_CALL) {
-    await send(
+  await refuses(
+    send(
       rollup,
-      next.reconcileShortfall(
-        perpIds,
-        [0],
-        Math.min(RECONCILE_SEATS_PER_CALL, tableSize - read),
-      ),
+      next.reconcileShortfall(perpIds, [0], RECONCILE_SEATS_PER_CALL),
       stranger,
-    );
-  }
+    ),
+    "NoShortfallRecorded",
+    "the sweep's accounts pass, the unfinished market among them, and only the absence of a record refuses it",
+  );
 
   const { taker } = cast;
   expect(
@@ -305,11 +303,7 @@ describe("prices on the next layout", () => {
       addresses.tape(NEW_MARKET),
       ACCOUNT_LEN.tape,
     );
-    await send(
-      rollup,
-      instructions.finalizeMarket(admin.publicKey, NEW_MARKET),
-      admin,
-    );
+    await send(rollup, next.finalizeMarket(admin.publicKey, NEW_MARKET), admin);
     const feed = await feedOf(NEW_MARKET);
     expect(feed.binding.account.equals(served.threeDecimals.address)).to.equal(
       true,

@@ -18,6 +18,7 @@
 import { expect } from "chai";
 import {
   CORE4,
+  LEDGER_PREFIX,
   LIQUIDATION_STATUS,
   MARKET_IDS,
   MARKET_STATUS,
@@ -240,6 +241,8 @@ const story = {} as {
   helper: Trader;
   liquidator: Trader;
   blocked: Trader;
+  /** The debt on id 55 its debtor repaid, which id 55 still records. */
+  repaid: bigint;
 };
 
 /** An order on `marketId` valued against the pages of every perp market. */
@@ -289,18 +292,12 @@ const liquidatingShortOn55 =
  * the accounts its last call named.
  */
 async function reconciledOver(first: number, last: number): Promise<number> {
-  const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
-  const ids = Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
-    (id) => id >= first && id <= last && (perpMask >> BigInt(id)) & 1n,
-  );
   const tableSize = (await ledgerThroughThePort()).seats.length;
   let named = 0;
   for (let read = 0; read < tableSize; read += RECONCILE_SEATS_PER_CALL) {
-    const call = next.reconcileShortfallRange(
+    const call = await reconcileRange(
       first,
       last,
-      ids,
-      riskPagesOf(ids),
       Math.min(RECONCILE_SEATS_PER_CALL, tableSize - read),
     );
     named = call.keys.length;
@@ -308,6 +305,31 @@ async function reconciledOver(first: number, last: number): Promise<number> {
   }
   return named;
 }
+
+/**
+ * One `reconcile_shortfall_range_v4` call over ids `first` to `last` that reads `count`
+ * seats, naming the perp markets of the root record in that range and the pages of
+ * their rows.
+ */
+async function reconcileRange(first: number, last: number, count: number) {
+  const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
+  const ids = Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
+    (id) => id >= first && id <= last && (perpMask >> BigInt(id)) & 1n,
+  );
+  return next.reconcileShortfallRange(
+    first,
+    last,
+    ids,
+    riskPagesOf(ids),
+    count,
+  );
+}
+
+/** Id 55's recorded shortfall, on its market account and on its risk row. */
+const recordedOn55 = async () => [
+  (await marketOf(ID_55)).uncoveredShortfall,
+  (await riskRowOnChain(ID_55)).uncoveredShortfall,
+];
 
 /** `deposit_v4` of `amount` nUSD into `trader`'s seat, which the trader is first given. */
 async function repaid(trader: Trader, amount: bigint): Promise<void> {
@@ -900,7 +922,7 @@ describe("room for 56 markets on the next layout", () => {
     }
   });
 
-  it("reconciles a shortfall on id 55 by the range form in two calls, ids 0 to 15 and 16 to 55, each naming its own markets and pages: neither lowers it while the debt is owed, once it is repaid the first leaves it and the second clears it, and withdrawals reopen", async () => {
+  it("records a shortfall on id 55 that the range of ids 16 to 55, naming its own markets and pages, does not lower while the debt is owed", async () => {
     const { second, liquidator } = story;
     const debtor = await seatedWith(USD);
     const mark = (await riskRowOnChain(ID_55)).mark;
@@ -944,36 +966,55 @@ describe("room for 56 markets on the next layout", () => {
       "the debt beyond what the reserves paid",
     ).to.equal(true);
     expect(await reserves()).to.deep.equal({ insurance: 0n, fees: 0n });
-    const recorded = async () => [
-      (await marketOf(ID_55)).uncoveredShortfall,
-      (await riskRowOnChain(ID_55)).uncoveredShortfall,
-    ];
-    expect(await recorded()).to.deep.equal([uncovered, uncovered]);
+    expect(await recordedOn55()).to.deep.equal([uncovered, uncovered]);
     await refuses(withdrawing(second, 1n, PAGES), "ShortfallOutstanding");
 
-    expect(
-      await reconciledOver(0, 15),
-      "ids 1, 3, 5, 7, 8 and 9 and pages 0 and 1",
-    ).to.equal(3 + 6 + 2);
     expect(
       await reconciledOver(16, 55),
       "ids 17 and 55 and pages 2 and 6",
     ).to.equal(3 + 2 + 2);
-    expect(await recorded(), "the debt is still owed").to.deep.equal([
+    expect(await recordedOn55(), "the debt is still owed").to.deep.equal([
       uncovered,
       uncovered,
     ]);
 
     await repaid(debtor, uncovered);
     expect((await seatOf(debtor)).collateral).to.equal(0n);
-    await reconciledOver(0, 15);
-    expect(await recorded(), "id 55 is outside the range").to.deep.equal([
-      uncovered,
-      uncovered,
-    ]);
+    story.repaid = uncovered;
+  });
+
+  it("a reconcile range in which no market records a shortfall is refused", async () => {
+    const { second } = story;
+    const tableSize = (await ledgerThroughThePort()).seats.length;
+    const firstPart = Math.ceil(tableSize / 2);
+    const sweep = async () =>
+      (await throughThePort(addresses.ledger)).slice(0, LEDGER_PREFIX);
+    await send(rollup, await reconcileRange(16, 55, firstPart), stranger);
+    const begun = await sweep();
+    expect(
+      (await reconcileRange(0, 15, tableSize)).keys.length,
+      "ids 1, 3, 5, 7, 8 and 9 and pages 0 and 1",
+    ).to.equal(3 + 6 + 2);
+    for (const [first, last] of [
+      [0, 15],
+      [54, 54],
+    ]) {
+      await refuses(
+        send(rollup, await reconcileRange(first, last, tableSize), stranger),
+        "NoShortfallRecorded",
+        `ids ${first} to ${last}`,
+      );
+      expect(await sweep(), "the sweep did not move").to.deep.equal(begun);
+    }
+    expect(await recordedOn55()).to.deep.equal([story.repaid, story.repaid]);
     await refuses(withdrawing(second, 1n, PAGES), "ShortfallOutstanding");
-    await reconciledOver(16, 55);
-    expect(await recorded()).to.deep.equal([0n, 0n]);
+
+    await send(
+      rollup,
+      await reconcileRange(16, 55, tableSize - firstPart),
+      stranger,
+    );
+    expect(await recordedOn55()).to.deep.equal([0n, 0n]);
 
     const destination = tokenAccount(second, mints.nUSD);
     const paid = await balanceOf(destination);

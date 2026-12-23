@@ -507,6 +507,7 @@ impl World {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             withdraw(
                 &mut ledger,
+                None,
                 &env,
                 Trader { seat, owner: &key },
                 asset,
@@ -559,6 +560,7 @@ impl World {
                 &mut ledger,
                 &mut view,
                 &mut journal,
+                None,
                 &env,
                 Trader { seat, owner: &key },
                 &new_order,
@@ -663,6 +665,7 @@ impl World {
             set_seat_access(
                 &mut ledger,
                 &mut books,
+                None,
                 Trader {
                     seat,
                     owner: &owner,
@@ -933,6 +936,7 @@ impl World {
             cancel_order(
                 &mut ledger,
                 &mut view,
+                None,
                 Trader { seat, owner: &key },
                 order_seq,
             )
@@ -959,6 +963,7 @@ impl World {
             cancel_all(
                 &mut ledger,
                 &mut view,
+                None,
                 Trader { seat, owner: &key },
                 max_cancels,
             )
@@ -1040,7 +1045,7 @@ impl World {
         let was_liquidatable = self
             .seats
             .get(target as usize)
-            .map(|seat| is_liquidatable(seat, &self.risks(), market, self.now));
+            .map(|seat| Wide::inline(*seat).is_liquidatable(&self.risks(), market, self.now));
         let cap = self.liquidation_cap(market, target, request.size);
         let seats_before = self.seats.clone();
         let bytes_before = self.bytes();
@@ -1055,6 +1060,7 @@ impl World {
                 &mut ledger,
                 &mut view,
                 &mut journal,
+                None,
                 &env,
                 Trader {
                     seat: liquidator,
@@ -1134,7 +1140,7 @@ impl World {
     pub fn cover_shortfall(&mut self, market: usize, seat: u32) -> EngineResult<u64> {
         self.guarded(|w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
-            cover_shortfall(&mut ledger, &mut w.markets[market].params, seat)
+            cover_shortfall(&mut ledger, &mut w.markets[market].params, None, seat)
         })
     }
 
@@ -1241,6 +1247,7 @@ impl World {
             &mut ledger,
             &mut view,
             &mut journal,
+            None,
             &env,
             Trader {
                 seat: liquidator,
@@ -1259,8 +1266,13 @@ impl World {
         count: u16,
     ) -> EngineResult<u64> {
         let mut ledger = ledger(&mut self.header, &mut self.seats);
-        let result =
-            cover_shortfall_range(&mut ledger, &mut self.markets[market].params, start, count);
+        let result = cover_shortfall_range(
+            &mut ledger,
+            &mut self.markets[market].params,
+            None,
+            start,
+            count,
+        );
         self.check_invariants();
         result
     }
@@ -1344,7 +1356,13 @@ impl World {
         let state = &mut self.markets[market];
         let view = state.as_mut();
         let mut out = SeatSnapshot::zeroed();
-        let result = snapshot_seat(&self.seats, &view, Trader { seat, owner: &key }, &mut out);
+        let result = snapshot_seat(
+            &self.seats,
+            &view,
+            None,
+            Trader { seat, owner: &key },
+            &mut out,
+        );
         never_refused_by_the_lists(&result);
         result.map(|()| out)
     }
@@ -1365,20 +1383,28 @@ impl World {
         self.seat(seat).collateral
     }
 
+    /// The seat as the pool-aware valuation reads it: a seat of this world holds no
+    /// overflow position.
+    pub fn wide(&self, seat: u32) -> Wide {
+        Wide::inline(*self.seat(seat))
+    }
+
     pub fn equity(&self, seat: u32) -> i128 {
-        equity(self.seat(seat), &self.risks()).unwrap()
+        self.wide(seat).equity(&self.risks()).unwrap()
     }
 
     pub fn initial_margin(&self, seat: u32) -> i128 {
-        initial_margin(self.seat(seat), &self.risks()).unwrap()
+        self.wide(seat).initial_margin(&self.risks()).unwrap()
     }
 
     pub fn maintenance_margin(&self, seat: u32) -> i128 {
-        maintenance_margin(self.seat(seat), &self.risks()).unwrap()
+        self.wide(seat).maintenance_margin(&self.risks()).unwrap()
     }
 
     pub fn is_liquidatable(&self, seat: u32, market: usize) -> bool {
-        is_liquidatable(self.seat(seat), &self.risks(), market, self.now).unwrap()
+        self.wide(seat)
+            .is_liquidatable(&self.risks(), market, self.now)
+            .unwrap()
     }
 
     /// RULES 13, everything the engine can see.

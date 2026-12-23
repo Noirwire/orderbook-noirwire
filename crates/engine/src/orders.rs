@@ -65,12 +65,25 @@ pub enum MinimumNotional {
 
 /// Whether the exchange takes new risk. The next layout stops it while the exchange is
 /// paused or its core switch is closed (`docs/next-layout/07-orders-seats-and-trader-calls.md`,
-/// P2), when only reduce-only orders run, and each of them fills a resting order only
-/// when the fill does not take that order's maker further from flat either.
+/// P2), when only reduce-only orders run, and each of their fills may only shrink its
+/// maker (R1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trading {
     Open,
     Stopped,
+}
+
+impl Trading {
+    /// The next layout's matching on the market `params` describes: a market whose status
+    /// is reduce-only takes no new risk either, so its reduce-only orders match as under
+    /// the exchange's stop (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R1).
+    pub fn on_market(self, params: &MarketParams) -> Trading {
+        if params.status == STATUS_REDUCE_ONLY {
+            Trading::Stopped
+        } else {
+            self
+        }
+    }
 }
 
 /// RULES 2: a market order's price is its worst acceptable price.
@@ -240,6 +253,72 @@ struct PartialFill {
     locked: u64,
 }
 
+/// The resting orders a stopped match walked past and leaves on the book. Matching meets
+/// the maker side's orders best first, one a step, so step `k` met the order at
+/// `len - 1 - k`. Bit `k` of `kept` says that order stays on the book, and bit `k` of
+/// `filled` that step `k` made a fill, which for a kept order filled it to its maker's
+/// flat. A call takes at most `MAX_FILLS` steps, so 32 bits hold every step.
+#[derive(Clone, Copy, Default)]
+struct Passed {
+    kept: u32,
+    filled: u32,
+}
+
+const _: () = assert!(MAX_FILLS <= u32::BITS as usize);
+
+fn step_bit(step: u32) -> EngineResult<u32> {
+    1u32.checked_shl(step).ok_or(EngineError::InvariantBroken)
+}
+
+impl Passed {
+    fn keep(&mut self, step: u32) -> EngineResult<()> {
+        self.kept |= step_bit(step)?;
+        Ok(())
+    }
+
+    fn fill(&mut self, step: u32) -> EngineResult<()> {
+        self.filled |= step_bit(step)?;
+        Ok(())
+    }
+
+    fn count(&self) -> usize {
+        usize::try_from(self.kept.count_ones()).unwrap_or(usize::MAX)
+    }
+
+    /// Moves the kept orders down to sit just above the `unreached` orders the match never
+    /// met, in their order on the side, each less the fill its step made. A kept order's
+    /// position is at or above `unreached` and above the one written before it, so none
+    /// is overwritten before it is moved. Only a perp order is ever filled and kept, and a
+    /// perp order locks nothing, so its lock stays as it is.
+    fn restore(&self, orders: &mut [Order], len: usize, unreached: usize, fills: &[Fill]) {
+        let mut to = unreached;
+        let mut left = self.kept;
+        while let Some(step) = (u32::BITS - 1).checked_sub(left.leading_zeros()) {
+            let bit = step_bit(step).unwrap_or(0);
+            left &= !bit;
+            let position = index(step)
+                .ok()
+                .and_then(|step| len.checked_sub(1)?.checked_sub(step));
+            let Some(mut order) = position.and_then(|at| orders.get(at).copied()) else {
+                continue;
+            };
+            if self.filled & bit != 0 {
+                let earlier_fills = self.filled & bit.wrapping_sub(1);
+                let made = index(earlier_fills.count_ones())
+                    .ok()
+                    .and_then(|at| fills.get(at));
+                if let Some(fill) = made {
+                    order.remaining = order.remaining.saturating_sub(fill.size);
+                }
+            }
+            if let Some(slot) = orders.get_mut(to) {
+                *slot = order;
+            }
+            to = to.saturating_add(1);
+        }
+    }
+}
+
 /// How a resting remainder finds room on its own side.
 #[derive(Clone, Copy)]
 enum Room {
@@ -254,9 +333,11 @@ struct PlacePlan {
     outcome: PlaceOutcome,
     maker_side: Side,
     maker_len: usize,
-    maker_keep: usize,
+    /// The maker side's orders once the call ends: the ones matching never reached, then
+    /// the ones it passed.
     maker_count: u32,
     partial: Option<PartialFill>,
+    passed: Passed,
     room: Room,
     own_count: u32,
     rest: Option<(usize, Order)>,
@@ -273,9 +354,13 @@ enum Planned {
 }
 
 impl PlacePlan {
-    fn apply(&self, market: &mut MarketMut<'_>) {
+    fn apply(&self, market: &mut MarketMut<'_>, fills: &[Fill]) {
         let (makers, maker_count) = market.side_mut(self.maker_side);
-        truncate(makers, self.maker_len, self.maker_keep);
+        let kept = index(self.maker_count).unwrap_or(self.maker_len);
+        let unreached = kept.saturating_sub(self.passed.count());
+        self.passed
+            .restore(makers, self.maker_len, unreached, fills);
+        truncate(makers, self.maker_len, kept);
         if let Some(partial) = self.partial {
             if let Some(order) = makers.get_mut(partial.position) {
                 order.remaining = partial.remaining;
@@ -951,16 +1036,14 @@ fn shrinks(side: Side, base: i64) -> bool {
     }
 }
 
-/// Whether trading `size` lots on `side` takes a position of `base` lots further from
-/// zero.
-fn grows(side: Side, base: i64, size: u64) -> EngineResult<bool> {
-    let size = i64::try_from(size).map_err(|_| EngineError::MathOverflow)?;
-    let after = match side {
-        Side::Bid => base.checked_add(size),
-        Side::Ask => base.checked_sub(size),
+/// The most lots trading on `side` can take a position of `base` lots toward zero without
+/// passing it: none when any trade on `side` grows the position.
+fn toward_flat(side: Side, base: i64) -> u64 {
+    if shrinks(side, base) {
+        base.unsigned_abs()
+    } else {
+        0
     }
-    .ok_or(EngineError::MathOverflow)?;
-    Ok(after.unsigned_abs() > base.unsigned_abs())
 }
 
 /// RULES 3.4: the price `order`'s notional is judged at under `minimum`, or `None` when
@@ -1148,6 +1231,8 @@ fn plan_place(
     let mut truncated = false;
     let mut taker_failed = false;
     let mut partial = None;
+    let mut passed = Passed::default();
+    let shrink_only = trading == Trading::Stopped && kind == MarketKind::Perp;
     let mut next_fill_seq = market.book.next_fill_seq;
     let mut open_interest = market.book.open_interest;
     let mark = market.price.price;
@@ -1175,6 +1260,7 @@ fn plan_place(
             truncated = true;
             break;
         }
+        let step = steps;
         steps = steps.checked_add(1).ok_or(EngineError::MathOverflow)?;
         let breaches_band = breaches_crossing_band(maker_side, maker.price, mark, params.band_bps)?;
         let barred = !tx.seat(maker.seat)?.may_make(params);
@@ -1185,16 +1271,15 @@ fn plan_place(
             cursor = position;
             continue;
         }
-        let size = remaining.min(maker.remaining);
-        let grows_maker = trading == Trading::Stopped
-            && kind == MarketKind::Perp
-            && grows(
-                maker_side,
-                tx.wide(maker.seat)?.slot(market_index)?.base,
-                size,
-            )?;
-        if grows_maker {
-            break;
+        let mut size = remaining.min(maker.remaining);
+        if shrink_only {
+            let room = toward_flat(maker_side, tx.wide(maker.seat)?.slot(market_index)?.base);
+            if room == 0 {
+                passed.keep(step)?;
+                cursor = position;
+                continue;
+            }
+            size = size.min(room);
         }
         let verdict = try_fill(tx, &ctx, &risk, &maker, size, open_interest)?;
         let (fee, locked_after) = match verdict {
@@ -1228,6 +1313,7 @@ fn plan_place(
             maker_seat: maker.seat,
             taker_seat: trader.seat,
         })?;
+        passed.fill(step)?;
         next_fill_seq = increment(next_fill_seq)?;
         fee_paid = fee_paid.checked_add(fee).ok_or(EngineError::MathOverflow)?;
         filled = filled.checked_add(size).ok_or(EngineError::MathOverflow)?;
@@ -1243,6 +1329,9 @@ fn plan_place(
             .checked_sub(size)
             .ok_or(EngineError::InvariantBroken)?;
         if size == maker.remaining {
+            cursor = position;
+        } else if remaining > 0 {
+            passed.keep(step)?;
             cursor = position;
         } else {
             partial = Some(PartialFill {
@@ -1349,9 +1438,13 @@ fn plan_place(
         open_interest,
         maker_side,
         maker_len: makers.len(),
-        maker_keep: cursor,
-        maker_count: count(cursor)?,
+        maker_count: count(
+            cursor
+                .checked_add(passed.count())
+                .ok_or(EngineError::MathOverflow)?,
+        )?,
         partial,
+        passed,
         room: match evicted {
             Some(evicted) => Room::Evicts { evicted },
             None => Room::Free { len: own.len() },
@@ -1388,6 +1481,7 @@ pub fn place_order(
         ledger,
         market,
         journal,
+        None,
         env,
         trader,
         order,
@@ -1398,60 +1492,18 @@ pub fn place_order(
 }
 
 /// `place_order` with the order held to its market's minimum by `minimum`, while the
-/// exchange takes new risk or, under `Trading::Stopped`, only fills that take no maker
-/// further from flat: matching stops at the first resting order such a fill would, which
-/// stays on the book as it was.
-#[allow(clippy::too_many_arguments)]
-pub fn place_order_under(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    journal: &mut Journal<'_>,
-    env: &Env<'_>,
-    trader: Trader<'_>,
-    order: &NewOrder,
-    minimum: MinimumNotional,
-    trading: Trading,
-    fills: &mut Fills,
-) -> EngineResult<PlaceOutcome> {
-    place(
-        ledger, market, journal, None, env, trader, order, minimum, trading, fills,
-    )
-}
-
-/// `place_order_under` with the pool: the sender and every maker it meets are valued
-/// with their overflow positions, and a market beyond the sender's inline slots opens an
-/// overflow position on its home page (`docs/next-layout/01-seats-pool-and-conditional-orders.md`,
+/// exchange takes new risk or, under `Trading::Stopped`, only fills that shrink their
+/// maker: each perp fill is capped where its maker is flat, and a resting order whose
+/// maker it would grow is skipped and stays on the book as it was, while matching goes on
+/// within the price and step limits. A skipped order counts as a step.
+///
+/// With the pool, `overflow`, the sender and every maker it meets are valued with their
+/// overflow positions, and a market beyond the sender's inline slots opens an overflow
+/// position on its home page (`docs/next-layout/01-seats-pool-and-conditional-orders.md`,
 /// 9). A home page that cannot grant it refuses the order with the pool's error before
 /// anything changes.
 #[allow(clippy::too_many_arguments)]
-pub fn place_order_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    journal: &mut Journal<'_>,
-    overflow: &mut OverflowStore<'_>,
-    env: &Env<'_>,
-    trader: Trader<'_>,
-    order: &NewOrder,
-    minimum: MinimumNotional,
-    trading: Trading,
-    fills: &mut Fills,
-) -> EngineResult<PlaceOutcome> {
-    place(
-        ledger,
-        market,
-        journal,
-        Some(overflow),
-        env,
-        trader,
-        order,
-        minimum,
-        trading,
-        fills,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn place(
+pub fn place_order_under(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     journal: &mut Journal<'_>,
@@ -1484,7 +1536,7 @@ fn place(
     };
     match journal.conclude(ledger.seats, overflow, accepted) {
         Ok(plan) => {
-            plan.apply(market);
+            plan.apply(market, fills.as_slice());
             Ok(plan.outcome)
         }
         Err(error) => {
@@ -1496,29 +1548,10 @@ fn place(
 
 /// RULES 5: cancels one resting order by its sequence number and returns what it had
 /// locked. Never blocked by a pause or a stale price (RULES 9). An order of another
-/// trader is reported as not found, so a sequence number reveals nothing.
+/// trader is reported as not found, so a sequence number reveals nothing. With the pool,
+/// `overflow`, the seat may rest the order on an overflow position, and a position left
+/// empty gives its pool slot back.
 pub fn cancel_order(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    trader: Trader<'_>,
-    order_seq: u64,
-) -> EngineResult<()> {
-    cancel_one(ledger, market, None, trader, order_seq)
-}
-
-/// `cancel_order` for a seat that may rest the order on an overflow position. A
-/// position left empty gives its pool slot back.
-pub fn cancel_order_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    overflow: &mut OverflowStore<'_>,
-    trader: Trader<'_>,
-    order_seq: u64,
-) -> EngineResult<()> {
-    cancel_one(ledger, market, Some(overflow), trader, order_seq)
-}
-
-fn cancel_one(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     overflow: Option<&mut OverflowStore<'_>>,
@@ -1545,28 +1578,9 @@ fn cancel_one(
 }
 
 /// Cancels up to `max_cancels` of the trader's resting orders on one market, bids
-/// first, best price first within a side. Returns how many were cancelled.
+/// first, best price first within a side. Returns how many were cancelled. With the
+/// pool, `overflow`, the seat may rest the orders on an overflow position.
 pub fn cancel_all(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    trader: Trader<'_>,
-    max_cancels: u32,
-) -> EngineResult<u32> {
-    cancel_many(ledger, market, None, trader, max_cancels)
-}
-
-/// `cancel_all` for a seat that may rest the orders on an overflow position.
-pub fn cancel_all_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    overflow: &mut OverflowStore<'_>,
-    trader: Trader<'_>,
-    max_cancels: u32,
-) -> EngineResult<u32> {
-    cancel_many(ledger, market, Some(overflow), trader, max_cancels)
-}
-
-fn cancel_many(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     overflow: Option<&mut OverflowStore<'_>>,

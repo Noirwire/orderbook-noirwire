@@ -384,6 +384,7 @@ fn a_range_refuses_a_liquidator_that_is_not_the_owner_of_its_seat() {
         &mut ledger,
         &mut market,
         &mut journal,
+        None,
         &env,
         Trader {
             seat: staged.liquidator,

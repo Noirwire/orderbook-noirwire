@@ -80,6 +80,7 @@ fn check_invariants(pool: &Pool) -> Result<(), &'static str> {
             continue;
         }
         let cleared = slot.header.kind == 0
+            && slot.header.flags == 0
             && slot.header.owner_seat == 0
             && slot.body.iter().all(|byte| *byte == 0);
         match slot.header.tag {
@@ -155,6 +156,8 @@ fn the_layouts_have_their_documented_sizes() {
     assert_eq!(size_of::<SlotHeader>(), 16);
     assert_eq!(size_of::<PoolSlot>(), 128);
     assert_eq!(POOL_BODY_SIZE, 112);
+    assert_eq!(core::mem::offset_of!(SlotHeader, flags), 2);
+    assert_eq!(SLOT_FROM_RESERVE, 1);
     assert_eq!(core::mem::offset_of!(SlotHeader, generation), 4);
     assert_eq!(core::mem::offset_of!(SlotHeader, next_free), 8);
     assert_eq!(core::mem::offset_of!(SlotHeader, owner_seat), 12);
@@ -244,6 +247,31 @@ fn the_reserve_refuses_an_ordinary_claim_and_serves_a_privileged_one() {
     assert_eq!(pool.claim::<ExitKind>(1, true), Err(E::PoolFull));
 }
 
+/// Byte 2 of a slot's header: bit 0 marks a slot taken from the reserve.
+fn reserve_mark(pool: &Pool, index: usize) -> u8 {
+    bytemuck::bytes_of(&pool.slots()[index].header)[2]
+}
+
+/// Four slots and a reserve of two. A privileged claim that finds a slot above the
+/// reserve takes it unmarked, as an ordinary claim does; one that finds only the reserve
+/// marks the slot it takes. The release that frees the slot clears the mark, so the
+/// slot's next claim starts unmarked.
+#[test]
+fn a_slot_taken_from_the_reserve_is_marked_until_it_is_released() {
+    let mut storage = Storage::with_capacity(4, 4, (4, 4), 2);
+    let mut pool = storage.pool();
+    pool.claim::<PositionKind>(1, false).unwrap();
+    pool.claim::<PositionKind>(2, true).unwrap();
+    let reserved = pool.claim::<PositionKind>(3, true).unwrap();
+    assert_eq!([0, 1, 2].map(|index| reserve_mark(&pool, index)), [0, 0, 1]);
+    pool.release(reserved).unwrap();
+    assert_eq!(reserve_mark(&pool, 2), 0);
+    pool.set_reserve(0);
+    let again = pool.claim::<PositionKind>(4, false).unwrap();
+    assert_eq!((again.index, reserve_mark(&pool, 2)), (2, 0));
+    storage.check().unwrap();
+}
+
 /// Three slots free over a reserve of two: whichever order the claims come in, an
 /// ordinary claim beside a privileged one must still find the reserve untouched.
 #[test]
@@ -258,6 +286,24 @@ fn admits_answers_for_ordinary_and_privileged_claims_in_any_order() {
     assert_eq!(pool.admits::<PositionKind>(1, 1), Err(E::PoolReserveOnly));
     pool.set_limits(2, 8);
     assert_eq!(pool.admits::<PositionKind>(0, 2), Err(E::PoolKindLimit));
+}
+
+/// A reserve as large as its field holds: a privileged claim that `claim` grants is
+/// admitted, and an ordinary one is refused for the reserve. Neither reads as a failed
+/// sum, so a liquidation is not turned away by arithmetic.
+#[test]
+fn admits_takes_a_reserve_at_the_largest_value_without_overflowing() {
+    let mut storage = Storage::with_capacity(4, 4, (8, 8), u32::MAX);
+    let mut pool = storage.pool();
+    assert_eq!(pool.admits::<PositionKind>(0, 1), Ok(()));
+    assert_eq!(pool.admits::<PositionKind>(0, 4), Ok(()));
+    assert_eq!(pool.admits::<PositionKind>(1, 0), Err(E::PoolReserveOnly));
+    assert_eq!(pool.admits::<PositionKind>(1, 1), Err(E::PoolReserveOnly));
+    assert_eq!(
+        pool.claim::<PositionKind>(1, false),
+        Err(E::PoolReserveOnly)
+    );
+    assert!(pool.claim::<PositionKind>(1, true).is_ok());
 }
 
 #[test]

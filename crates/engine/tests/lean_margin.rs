@@ -140,7 +140,7 @@ impl Case {
         };
         self.collateral = 0;
         let (seat, risks) = self.seat();
-        let wanted = equity(&seat, &risks).ok().zip(
+        let wanted = Wide::inline(seat).equity(&risks).ok().zip(
             maintenance_times_bps(&self)
                 .map(|m| m.div_euclid(BPS) + i128::from(!tuning.whole_atoms && m % BPS != 0)),
         );
@@ -469,17 +469,20 @@ fn run_case(model: &mut LeanProcess, case: &Case) -> Result<(), String> {
         )
     };
     let text = |r: EngineResult<i128>| r.map(|v| v.to_string());
+    let wide = Wide::inline(seat);
     for (name, got) in [
-        ("equity", text(equity(&seat, &risks))),
-        ("initial", text(initial_margin(&seat, &risks))),
-        ("maintenance", text(maintenance_margin(&seat, &risks))),
+        ("equity", text(wide.equity(&risks))),
+        ("initial", text(wide.initial_margin(&risks))),
+        ("maintenance", text(wide.maintenance_margin(&risks))),
     ] {
         judge(name, got, &answer(&block, name)?).map_err(failure)?;
     }
     compare(case, &block).map_err(failure)?;
     if let Some(target) = case.target {
         let lean = answer(&block, "liquidatable")?;
-        let got = is_liquidatable(&seat, &risks, target, NOW).map(|b| u8::from(b).to_string());
+        let got = wide
+            .is_liquidatable(&risks, target, NOW)
+            .map(|b| u8::from(b).to_string());
         if let Ok(bit) = &got {
             count(match bit.as_str() {
                 "1" => LIQUIDATABLE,

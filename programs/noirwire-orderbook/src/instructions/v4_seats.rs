@@ -243,7 +243,7 @@ pub fn set_order_keys_signed_v4(
 /// view's trigger status stays clear: the next layout keeps no trigger book. The remaining
 /// accounts, if any, are the sidecar and the pool pages the seat's slots live on: with
 /// them, a position the seat keeps in the pool on that market is copied too, as
-/// `snapshot_seat_with_pool` lays it out; without them the view shows the seat's count of
+/// `snapshot_seat` lays it out with the pool; without them the view shows the seat's count of
 /// such positions and no position on that market.
 pub fn sync_view_v4(
     ctx: Context<CancelV4>,

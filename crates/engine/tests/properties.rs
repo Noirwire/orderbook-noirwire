@@ -377,7 +377,7 @@ fn first_underwater(w: &World, market: usize) -> Option<u32> {
     (0..SEAT_CAPACITY).find(|seat| {
         let state = w.seat(*seat);
         let holds = state.perp()[market].base != 0;
-        holds && state.is_open() && is_liquidatable(state, &risks, market, w.now) == Ok(true)
+        holds && state.is_open() && w.wide(*seat).is_liquidatable(&risks, market, w.now) == Ok(true)
     })
 }
 

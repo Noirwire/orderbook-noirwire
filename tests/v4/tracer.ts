@@ -510,9 +510,18 @@ describe("the next layout's skeleton", () => {
       addresses.tape(NEXT_MARKET),
       ACCOUNT_LEN.tape,
     );
+    await refuses(
+      send(
+        rollup,
+        instructions.finalizeMarket(admin.publicKey, NEXT_MARKET),
+        admin,
+      ),
+      "MalformedRemainingAccounts",
+      "a perp is finalized on the next layout only with its root record and risk page",
+    );
     await send(
       rollup,
-      instructions.finalizeMarket(admin.publicKey, NEXT_MARKET),
+      next.finalizeMarket(admin.publicKey, NEXT_MARKET),
       admin,
     );
     await sentWith(

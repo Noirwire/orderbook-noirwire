@@ -42,8 +42,9 @@ pub enum LiquidationStatus {
     /// RULES 6: the liquidator would need a slot for this market and has none to take:
     /// all of its `SEAT_SLOTS` hold something and, with the pool, it holds `MAX_POSITIONS`
     /// markets or its home page has no free slot or is at its kind limit. The page's
-    /// reserve never causes it, since a takeover claims privileged. Its own state, like
-    /// the status before it.
+    /// reserve causes it only when the takeover finds no free slot above the reserve and
+    /// the liquidator already holds a slot taken from it: one seat holds at most one
+    /// reserve slot at a time. Its own state, like the status before it.
     LiquidatorSlotsFull = 8,
 }
 
@@ -373,10 +374,10 @@ fn insurance_share_of_penalty(
 /// RULES 8.3a and 8.4 on the liquidator's seat: it receives the position, hands the
 /// insurance seat its share of the penalty and must then meet initial margin. Returns
 /// that share, or the status that stops it: `LiquidatorSlotsFull` when it has no slot
-/// for this market, `LiquidatorMarginInsufficient` when the margin is not met. Whatever
-/// stops the liquidator here, an arithmetic limit included, is reached only once the
-/// target was found liquidatable, so the caller reports all of it as a status and never
-/// as an error.
+/// for this market, `LiquidatorMarginInsufficient` when the margin is not met. Only those
+/// two are statuses: any other error, a broken invariant or an arithmetic limit such as
+/// the liquidator's funding overflowing its quote, fails the call, so that no fault of
+/// the engine reads as a keeper that only needs more collateral.
 fn take_as_liquidator(
     tx: &mut Tx<'_, '_, '_, '_>,
     market: &MarketMut<'_>,
@@ -389,9 +390,12 @@ fn take_as_liquidator(
     let active = risk.priced(market_index)?;
     match tx.claim_slot(liquidator, market_index, true) {
         Ok(()) => {}
-        Err(EngineError::SlotsFull | EngineError::PoolFull | EngineError::PoolKindLimit) => {
-            return Ok(Err(LiquidationStatus::LiquidatorSlotsFull))
-        }
+        Err(
+            EngineError::SlotsFull
+            | EngineError::PoolFull
+            | EngineError::PoolKindLimit
+            | EngineError::PoolReserveOnly,
+        ) => return Ok(Err(LiquidationStatus::LiquidatorSlotsFull)),
         Err(error) => return Err(error),
     }
     tx.update(liquidator, |taker| {
@@ -495,13 +499,9 @@ fn plan_liquidation(
     };
 
     let penalty_to_insurance =
-        match take_as_liquidator(tx, market, &risk, liquidator.seat, &takeover) {
-            Ok(Ok(penalty)) => penalty,
-            Ok(Err(status)) => return Ok(Planned::NothingDone(status)),
-            Err(_) => {
-                let status = LiquidationStatus::LiquidatorMarginInsufficient;
-                return Ok(Planned::NothingDone(status));
-            }
+        match take_as_liquidator(tx, market, &risk, liquidator.seat, &takeover)? {
+            Ok(penalty) => penalty,
+            Err(status) => return Ok(Planned::NothingDone(status)),
         };
 
     let Ok(paid) = settle_shortfall(tx, target) else {
@@ -564,43 +564,15 @@ fn plan_liquidation(
 /// An `Err` comes only from: a liquidator that is not the seat's owner, whose seat is
 /// not open or is reserved, a paused exchange or market, or invalid arguments. A
 /// liquidator that would not meet initial margin afterwards is a status too.
-pub fn liquidate(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    journal: &mut Journal<'_>,
-    env: &Env<'_>,
-    liquidator: Trader<'_>,
-    request: &LiquidationRequest,
-) -> EngineResult<LiquidationOutcome> {
-    liquidate_one(ledger, market, journal, None, env, liquidator, request)
-}
-
-/// `liquidate` with the pool: the target and the liquidator are valued with their
+///
+/// With the pool, `overflow`, the target and the liquidator are valued with their
 /// overflow positions, a target's overflow position left empty gives its slot back, and
 /// a liquidator with no inline slot free receives the position as an overflow position,
-/// claimed privileged, so the page's reserve does not stop it. A liquidator whose home
-/// page has no free slot at all gets `LiquidatorSlotsFull`, a status.
-pub fn liquidate_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    journal: &mut Journal<'_>,
-    overflow: &mut OverflowStore<'_>,
-    env: &Env<'_>,
-    liquidator: Trader<'_>,
-    request: &LiquidationRequest,
-) -> EngineResult<LiquidationOutcome> {
-    liquidate_one(
-        ledger,
-        market,
-        journal,
-        Some(overflow),
-        env,
-        liquidator,
-        request,
-    )
-}
-
-fn liquidate_one(
+/// an ordinary claim while its home page has a free slot above the reserve and else a
+/// privileged one, which the reserve does not stop while the liquidator holds no other
+/// reserve slot. A liquidator whose home page has no free slot at all, or that would need
+/// a second reserve slot, gets `LiquidatorSlotsFull`, a status.
+pub fn liquidate(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     journal: &mut Journal<'_>,
@@ -688,40 +660,9 @@ pub struct RangeOutcome {
 /// any target seat is read, with the errors `liquidate` gives, and a stale price
 /// ends the sweep at its start. So no refusal and no status of the sweep depends on
 /// whether a target seat holds a position; only the takeovers do, and those the
-/// liquidator makes itself. Seats it passes over leave no trace.
+/// liquidator makes itself. Seats it passes over leave no trace. With the pool,
+/// `overflow`, each takeover is made as `liquidate` makes it with the pool.
 pub fn liquidate_range(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    journal: &mut Journal<'_>,
-    env: &Env<'_>,
-    liquidator: Trader<'_>,
-    request: &RangeRequest,
-) -> EngineResult<RangeOutcome> {
-    liquidate_many(ledger, market, journal, None, env, liquidator, request)
-}
-
-/// `liquidate_range` with the pool, each takeover as `liquidate_with_pool` makes it.
-pub fn liquidate_range_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    market: &mut MarketMut<'_>,
-    journal: &mut Journal<'_>,
-    overflow: &mut OverflowStore<'_>,
-    env: &Env<'_>,
-    liquidator: Trader<'_>,
-    request: &RangeRequest,
-) -> EngineResult<RangeOutcome> {
-    liquidate_many(
-        ledger,
-        market,
-        journal,
-        Some(overflow),
-        env,
-        liquidator,
-        request,
-    )
-}
-
-fn liquidate_many(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     journal: &mut Journal<'_>,
@@ -770,7 +711,7 @@ fn liquidate_many(
             size: request.size,
             worst_price: request.worst_price,
         };
-        let result = liquidate_one(
+        let result = liquidate(
             ledger,
             market,
             journal,

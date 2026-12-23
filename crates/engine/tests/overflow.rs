@@ -16,7 +16,7 @@ const LOTS: u64 = 10;
 const COUNTERPARTY: u64 = 10_000_000;
 
 /// The sidecar rows, the eight pool pages and the undo scratch beside a `World`. Every
-/// call goes through the `_with_pool` entry points; a refused call must leave every byte
+/// call passes the pool to its entry point; a refused call must leave every byte
 /// of all of them as it was, and after every call the ledger, the books and the pool
 /// must agree (`check`).
 struct Pooled {
@@ -158,11 +158,11 @@ impl Pooled {
             let mut view = w.markets[m].as_mut();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let mut journal = Journal::new(&mut w.journal);
-            place_order_with_pool(
+            place_order_under(
                 &mut ledger,
                 &mut view,
                 &mut journal,
-                store,
+                Some(store),
                 &env,
                 Trader { seat, owner: &key },
                 &order,
@@ -187,9 +187,9 @@ impl Pooled {
             let risks = risks_of(w);
             let env = env_of(w.now, &risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
-            withdraw_with_pool(
+            withdraw(
                 &mut ledger,
-                store,
+                Some(store),
                 &env,
                 Trader { seat, owner: &key },
                 Asset::Collateral,
@@ -205,10 +205,10 @@ impl Pooled {
         self.guarded(|w, store| {
             let mut view = w.markets[m].as_mut();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
-            cancel_order_with_pool(
+            cancel_order(
                 &mut ledger,
                 &mut view,
-                store,
+                Some(store),
                 Trader { seat, owner: &key },
                 order_seq,
             )
@@ -234,11 +234,11 @@ impl Pooled {
             let mut view = w.markets[m].as_mut();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let mut journal = Journal::new(&mut w.journal);
-            liquidate_with_pool(
+            liquidate(
                 &mut ledger,
                 &mut view,
                 &mut journal,
-                store,
+                Some(store),
                 &env,
                 Trader {
                     seat: liquidator,
@@ -431,12 +431,18 @@ fn a_view_synced_on_an_overflow_market_shows_that_position() {
             seat: a,
             owner: &key,
         };
-        snapshot_seat_with_pool(&w.seats, &w.markets[5].as_mut(), store, trader, &mut shown)
-            .unwrap();
-        snapshot_seat_with_pool(
+        snapshot_seat(
+            &w.seats,
+            &w.markets[5].as_mut(),
+            Some(store),
+            trader,
+            &mut shown,
+        )
+        .unwrap();
+        snapshot_seat(
             &w.seats,
             &w.markets[2].as_mut(),
-            store,
+            Some(store),
             trader,
             &mut inline_market,
         )
@@ -467,6 +473,7 @@ fn a_call_without_the_pool_never_reads_a_seat_with_overflow_as_inline_only() {
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         withdraw(
             &mut ledger,
+            None,
             &env,
             Trader {
                 seat: a,
@@ -606,7 +613,9 @@ fn underwater(page_slots: u32) -> (Pooled, u32, u32, u32) {
     p.set_mark(5, 600);
     let risks = risks_of(&p.w);
     assert!(p.wide(a).is_liquidatable(&risks, 0, p.w.now).unwrap());
-    assert!(!is_liquidatable(&p.w.seats[a as usize], &risks, 0, p.w.now).unwrap());
+    assert!(!Wide::inline(p.w.seats[a as usize])
+        .is_liquidatable(&risks, 0, p.w.now)
+        .unwrap());
     (p, a, b, liquidator)
 }
 
@@ -694,11 +703,19 @@ fn reserved_page(slots: u32) -> Vec<u64> {
     storage
 }
 
+/// Byte 2 of a slot's header: bit 0 marks a slot taken from the page's reserve.
+fn reserve_mark(slot: &PoolSlot) -> u8 {
+    bytemuck::bytes_of(&slot.header)[2]
+}
+
 /// The liquidator, seat 4, holds four markets inline and its home page 5 has two slots,
-/// both of them the reserve. Its own fifth market is refused; a takeover is not, until
-/// the page has no free slot at all, and a position it gives back frees its slot again.
+/// both of them the reserve. Its own fifth market is refused; its first takeover is not
+/// and takes a reserve slot, marked. A second takeover that would need the reserve is
+/// refused while the liquidator holds that slot, and nothing changes. Once the position
+/// is closed the slot and its mark are given back, and the next takeover may use the
+/// reserve again.
 #[test]
-fn a_takeover_dips_into_the_reserve_that_an_ordinary_open_cannot_touch() {
+fn a_takeover_dips_into_the_reserve_once_and_waits_for_that_slot_to_come_back() {
     let (mut p, a, b, liquidator) = underwater(8);
     p.pages[4] = reserved_page(2);
     for m in 6..10 {
@@ -714,27 +731,86 @@ fn a_takeover_dips_into_the_reserve_that_an_ordinary_open_cannot_touch() {
         p.liquidate(5, liquidator, a).unwrap().status,
         LiquidationStatus::Liquidated
     );
-    assert_eq!(p.available(5), 1);
+    assert_eq!((p.available(5), p.count(liquidator)), (1, 1));
+    let before = p.snapshot();
+    assert_eq!(
+        p.liquidate(4, liquidator, a).unwrap().status,
+        LiquidationStatus::LiquidatorSlotsFull
+    );
+    assert!(before == p.snapshot());
+    assert_eq!(reserve_mark(&p.slot(5, 0)), 1);
+
+    p.trade(5, b, liquidator, 600, 10);
+    assert_eq!((p.available(5), p.count(liquidator)), (2, 0));
+    assert_eq!(reserve_mark(&p.slot(5, 0)), 0);
     assert_eq!(
         p.liquidate(4, liquidator, a).unwrap().status,
         LiquidationStatus::Liquidated
     );
-    assert_eq!((p.available(5), p.count(liquidator)), (0, 2));
-    let before = p.snapshot();
-    assert_eq!(
-        p.liquidate(3, liquidator, a).unwrap().status,
-        LiquidationStatus::LiquidatorSlotsFull
-    );
-    assert!(before == p.snapshot());
-    let received = p.wide(liquidator).overflow.perp[1].base as u64;
-    p.trade(5, b, liquidator, 600, 10);
-    assert_eq!(p.available(5), 1);
+    assert_eq!((p.available(5), p.count(liquidator)), (1, 1));
+    assert_eq!(reserve_mark(&p.slot(5, 0)), 1);
+    let received = p.wide(liquidator).overflow.perp[0].base as u64;
     p.trade(4, b, liquidator, MARK, received);
     assert_eq!((p.available(5), p.count(liquidator)), (2, 0));
     assert_eq!(p.header(5).reserve, 2);
     assert_eq!(
         p.place(4, liquidator, limit(Side::Bid, MARK - 100, 1)),
         Err(EngineError::PoolReserveOnly)
+    );
+}
+
+/// Page 5 has three slots and a reserve of two. The liquidator's first takeover finds a
+/// free slot above the reserve and takes it as an ordinary claim, unmarked; so its
+/// second, which finds only the reserve, may still take a reserve slot.
+#[test]
+fn a_takeover_with_room_above_the_reserve_takes_an_ordinary_slot_and_counts_against_nothing() {
+    let (mut p, a, b, liquidator) = underwater(8);
+    p.pages[4] = page(3);
+    Pool::from_bytes(bytemuck::cast_slice_mut(&mut p.pages[4]))
+        .unwrap()
+        .set_reserve(2);
+    for m in 6..10 {
+        p.trade(m, liquidator, b, MARK, 1);
+    }
+    assert_eq!(
+        p.liquidate(5, liquidator, a).unwrap().status,
+        LiquidationStatus::Liquidated
+    );
+    assert_eq!(p.available(5), 2);
+    assert_eq!(reserve_mark(&p.slot(5, 0)), 0);
+    assert_eq!(
+        p.liquidate(4, liquidator, a).unwrap().status,
+        LiquidationStatus::Liquidated
+    );
+    assert_eq!((p.available(5), p.count(liquidator)), (1, 2));
+    assert_eq!(
+        [reserve_mark(&p.slot(5, 0)), reserve_mark(&p.slot(5, 1))],
+        [0, 1]
+    );
+}
+
+/// The liquidator holds a reserve slot of page 5. With the page's reserve lowered to
+/// zero its own order on a new market is an ordinary claim above the reserve, and the
+/// mark does not touch it.
+#[test]
+fn a_seat_holding_a_reserve_slot_still_makes_ordinary_claims_above_the_reserve() {
+    let (mut p, a, b, liquidator) = underwater(8);
+    p.pages[4] = reserved_page(2);
+    for m in 6..10 {
+        p.trade(m, liquidator, b, MARK, 1);
+    }
+    p.liquidate(5, liquidator, a).unwrap();
+    assert_eq!(reserve_mark(&p.slot(5, 0)), 1);
+    Pool::from_bytes(bytemuck::cast_slice_mut(&mut p.pages[4]))
+        .unwrap()
+        .set_reserve(0);
+    assert!(p
+        .place(4, liquidator, limit(Side::Bid, MARK - 100, 1))
+        .is_ok());
+    assert_eq!((p.available(5), p.count(liquidator)), (0, 2));
+    assert_eq!(
+        [reserve_mark(&p.slot(5, 0)), reserve_mark(&p.slot(5, 1))],
+        [1, 0]
     );
 }
 
@@ -800,12 +876,12 @@ fn a_debtor_with_an_overflow_position_is_not_covered_as_flat() {
     p.w.custody_collateral -= 6_050;
     let paid = p.with_store(|w, store| {
         let mut ledger = ledger(&mut w.header, &mut w.seats);
-        cover_shortfall_with_pool(&mut ledger, &mut w.markets[0].params, store, a)
+        cover_shortfall(&mut ledger, &mut w.markets[0].params, Some(store), a)
     });
     assert_eq!(paid, Ok(0));
     let mut alone = p.w.clone();
     let mut alone_ledger = ledger(&mut alone.header, &mut alone.seats);
-    let inline_only = cover_shortfall(&mut alone_ledger, &mut alone.markets[0].params, a);
+    let inline_only = cover_shortfall(&mut alone_ledger, &mut alone.markets[0].params, None, a);
     assert_eq!(inline_only, Ok(0), "not read as flat without the pool");
     assert!(alone.seats == p.w.seats);
     let flat_debtor = p.open();
@@ -813,7 +889,12 @@ fn a_debtor_with_an_overflow_position_is_not_covered_as_flat() {
     p.w.custody_collateral -= 50;
     let paid = p.with_store(|w, store| {
         let mut ledger = ledger(&mut w.header, &mut w.seats);
-        cover_shortfall_with_pool(&mut ledger, &mut w.markets[0].params, store, flat_debtor)
+        cover_shortfall(
+            &mut ledger,
+            &mut w.markets[0].params,
+            Some(store),
+            flat_debtor,
+        )
     });
     assert_eq!(paid, Ok(50), "the same debt on a flat seat is covered");
 }

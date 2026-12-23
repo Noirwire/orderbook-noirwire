@@ -351,8 +351,11 @@ export const RESULT_STATUS = {
  * changed nothing: no such seat, no position, not below maintenance margin, or
  * a liquidation price beyond the worst price, which is only compared once the
  * target is below maintenance. A liquidator cannot tell them apart.
- * `liquidatorSlotsFull` is the liquidator's own state: its seat already holds
- * positions or orders on four other markets, so it cannot take this one over.
+ * `liquidatorSlotsFull` is the liquidator's own state: it has no slot to take
+ * this market into. Its four slots hold other markets and, with the pool, it
+ * already holds the most markets a seat may, or its home page has no free slot,
+ * or the page is down to its reserve while the liquidator already holds one
+ * reserve slot (one per seat at a time).
  */
 export const LIQUIDATION_STATUS = {
   liquidated: 1,

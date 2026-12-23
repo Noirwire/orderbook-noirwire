@@ -1,8 +1,10 @@
-//! Reduce-only orders while the next layout stops new risk (the exchange paused or its
-//! core switch closed): a fill may take neither side further from flat. A resting order
-//! whose maker such a fill would grow is never filled; matching stops in front of it, it
-//! stays on the book as it was, and the rest of the reduce-only order is cancelled.
-//! While the exchange takes new risk the same order fills it as before.
+//! Reduce-only orders while the next layout stops new risk (the exchange paused, its
+//! core switch closed, or the market reduce-only): a fill may only shrink its maker. Each
+//! fill is capped at the size that brings that maker to flat, never through it, and a
+//! resting order whose maker the fill would grow is skipped: it stays on the book as it
+//! was, and matching goes on to the next order within the price limit and the step
+//! limit. While the exchange takes new risk the same order fills in price and time order
+//! as before.
 
 mod common;
 
@@ -21,65 +23,249 @@ fn world() -> (World, usize, u32, u32, u32) {
     (w, m, long, short, flat)
 }
 
+/// A new seat short `lots`, sold to `buyer`.
+fn short_by(w: &mut World, m: usize, buyer: u32, lots: u64) -> u32 {
+    let seat = funded(w, PLENTY);
+    buy_from(w, m, buyer, seat, MARK, lots);
+    seat
+}
+
 fn base(w: &World, seat: u32, m: usize) -> i64 {
     w.seats[seat as usize].slot(m).unwrap().base
 }
 
+/// The resting bids of `seat`, best first.
+fn bids_of(w: &World, m: usize, seat: u32) -> Vec<Order> {
+    w.markets[m]
+        .resting(Side::Bid)
+        .into_iter()
+        .filter(|order| order.seat == seat)
+        .collect()
+}
+
+/// The fills of the last order: (maker, price, size).
+fn fills(w: &World) -> Vec<(u32, u64, u64)> {
+    w.fills
+        .as_slice()
+        .iter()
+        .map(|fill| (fill.maker_seat, fill.price, fill.size))
+        .collect()
+}
+
+fn sale(price: u64, size: u64) -> NewOrder {
+    reduce_only(ioc(Side::Ask, price, size))
+}
+
 #[test]
-fn under_a_stop_a_reduce_only_sale_stops_at_a_bid_that_would_grow_its_maker_and_leaves_it_resting()
-{
+fn under_a_stop_a_reduce_only_sale_skips_a_flat_makers_bid_on_top_and_fills_the_short_behind_it() {
     let (mut w, m, long, short, flat) = world();
     w.place(m, flat, post_only(Side::Bid, MARK, 4)).unwrap();
     w.place(m, short, post_only(Side::Bid, MARK - 10, 10))
+        .unwrap();
+    let flat_bid = bids_of(&w, m, flat);
+    let flat_seat = w.seats[flat as usize];
+    w.trading = Trading::Stopped;
+
+    let sold = w.place(m, long, sale(MARK - 10, 10)).unwrap();
+
+    assert_eq!(sold.status, PlaceStatus::Filled);
+    assert_eq!(sizes(&sold), (10, 0, 0));
+    assert_eq!(sold.filled_notional, 10 * (MARK - 10));
+    assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
+    assert_eq!(
+        w.markets[m].resting(Side::Bid),
+        flat_bid,
+        "the flat seat's bid stays on top, byte for byte, and is the only bid left"
+    );
+    assert_eq!(
+        w.seats[flat as usize], flat_seat,
+        "the flat seat is untouched"
+    );
+    assert_eq!([base(&w, long, m), base(&w, short, m)], [0, 0]);
+}
+
+#[test]
+fn under_a_stop_a_reduce_only_buy_skips_a_flat_makers_offer_and_buys_from_the_long_behind_it() {
+    let (mut w, m, long, short, flat) = world();
+    w.place(m, flat, post_only(Side::Ask, MARK, 4)).unwrap();
+    w.place(m, long, post_only(Side::Ask, MARK + 10, 10))
+        .unwrap();
+    let flat_offer = w.markets[m].resting(Side::Ask)[0];
+    w.trading = Trading::Stopped;
+
+    let bought = w
+        .place(m, short, reduce_only(ioc(Side::Bid, MARK + 10, 10)))
+        .unwrap();
+
+    assert_eq!(sizes(&bought), (10, 0, 0));
+    assert_eq!(fills(&w), vec![(long, MARK + 10, 10)]);
+    assert_eq!(w.markets[m].resting(Side::Ask), vec![flat_offer]);
+    assert_eq!([base(&w, short, m), base(&w, flat, m)], [0, 0]);
+}
+
+#[test]
+fn under_a_stop_a_fill_is_capped_where_its_maker_is_flat_and_the_rest_of_its_bid_stays_resting() {
+    let (mut w, m, long, _, _) = world();
+    let four = short_by(&mut w, m, long, 4);
+    w.place(m, four, post_only(Side::Bid, MARK, 10)).unwrap();
+    let before = bids_of(&w, m, four)[0];
+    w.trading = Trading::Stopped;
+
+    let sold = w.place(m, long, sale(MARK, 10)).unwrap();
+
+    assert_eq!(sold.status, PlaceStatus::RemainderCancelled);
+    assert_eq!(sizes(&sold), (4, 0, 6));
+    assert_eq!(fills(&w), vec![(four, MARK, 4)]);
+    assert_eq!([base(&w, long, m), base(&w, four, m)], [10, 0]);
+    assert_eq!(
+        bids_of(&w, m, four),
+        vec![Order {
+            remaining: 6,
+            ..before
+        }],
+        "the bid keeps its price, its sequence and the 6 lots its maker can no longer take"
+    );
+}
+
+#[test]
+fn under_a_stop_a_sale_smaller_than_the_bid_stops_its_maker_at_flat_and_never_flips_it() {
+    let (mut w, m, long, _, _) = world();
+    let four = short_by(&mut w, m, long, 4);
+    w.place(m, four, post_only(Side::Bid, MARK, 10)).unwrap();
+    w.trading = Trading::Stopped;
+
+    let sold = w.place(m, long, sale(MARK, 8)).unwrap();
+
+    assert_eq!(sold.status, PlaceStatus::RemainderCancelled);
+    assert_eq!(sizes(&sold), (4, 0, 4));
+    assert_eq!(
+        [base(&w, long, m), base(&w, four, m)],
+        [10, 0],
+        "the maker short 4 buys 4 and is flat, not long 4"
+    );
+    assert_eq!(bids_of(&w, m, four)[0].remaining, 6);
+}
+
+#[test]
+fn under_a_stop_matching_goes_on_past_a_bid_filled_to_its_makers_flat() {
+    let (mut w, m, long, short, _) = world();
+    let four = short_by(&mut w, m, long, 4);
+    w.place(m, four, post_only(Side::Bid, MARK, 10)).unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 10, 10))
+        .unwrap();
+    w.trading = Trading::Stopped;
+
+    let sold = w.place(m, long, sale(MARK - 10, 10)).unwrap();
+
+    assert_eq!(sold.status, PlaceStatus::Filled);
+    assert_eq!(sizes(&sold), (10, 0, 0));
+    assert_eq!(sold.filled_notional, 4 * MARK + 6 * (MARK - 10));
+    assert_eq!(fills(&w), vec![(four, MARK, 4), (short, MARK - 10, 6)]);
+    assert_eq!(
+        [base(&w, long, m), base(&w, four, m), base(&w, short, m)],
+        [4, 0, -4]
+    );
+    let left: Vec<(u32, u64, u64)> = w.markets[m]
+        .resting(Side::Bid)
+        .iter()
+        .map(|order| (order.seat, order.price, order.remaining))
+        .collect();
+    assert_eq!(left, vec![(four, MARK, 6), (short, MARK - 10, 4)]);
+}
+
+#[test]
+fn under_a_stop_a_maker_filled_to_flat_has_its_next_bid_skipped_whole() {
+    let (mut w, m, long, short, _) = world();
+    let four = short_by(&mut w, m, long, 4);
+    w.place(m, four, post_only(Side::Bid, MARK, 4)).unwrap();
+    w.place(m, four, post_only(Side::Bid, MARK - 10, 3))
+        .unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 20, 10))
+        .unwrap();
+    let second = bids_of(&w, m, four)[1];
+    w.trading = Trading::Stopped;
+
+    let sold = w.place(m, long, sale(MARK - 20, 10)).unwrap();
+
+    assert_eq!(sizes(&sold), (10, 0, 0));
+    assert_eq!(fills(&w), vec![(four, MARK, 4), (short, MARK - 20, 6)]);
+    assert_eq!(base(&w, four, m), 0);
+    assert_eq!(bids_of(&w, m, four), vec![second]);
+}
+
+#[test]
+fn under_a_stop_a_skipped_bid_never_takes_the_sale_past_its_price_limit() {
+    let (mut w, m, long, short, flat) = world();
+    w.place(m, flat, post_only(Side::Bid, MARK, 4)).unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 20, 10))
         .unwrap();
     let bids = w.markets[m].resting(Side::Bid);
     let seats = w.seats.clone();
     w.trading = Trading::Stopped;
 
-    let sold = w
-        .place(m, long, reduce_only(ioc(Side::Ask, MARK - 10, 10)))
-        .unwrap();
+    let sold = w.place(m, long, sale(MARK - 10, 10)).unwrap();
 
     assert_eq!(sold.status, PlaceStatus::RemainderCancelled);
     assert_eq!(sizes(&sold), (0, 0, 10));
-    assert_eq!(sold.fee_paid, 0);
-    assert_eq!(
-        w.markets[m].resting(Side::Bid),
-        bids,
-        "the bid of the flat seat stays on top, whole, and the short's behind it"
-    );
+    assert_eq!(w.markets[m].resting(Side::Bid), bids);
     for seat in [long, short, flat] {
         assert_eq!(w.seats[seat as usize], seats[seat as usize], "seat {seat}");
     }
 }
 
 #[test]
-fn under_a_stop_a_reduce_only_sale_fills_the_bids_that_shrink_their_makers_and_stops_at_the_first_that_grows(
-) {
+fn under_a_stop_every_bid_walked_past_counts_against_the_step_limit() {
     let (mut w, m, long, short, flat) = world();
-    w.place(m, short, post_only(Side::Bid, MARK, 4)).unwrap();
-    w.place(m, flat, post_only(Side::Bid, MARK - 10, 6))
+    let other_flat = funded(&mut w, PLENTY);
+    w.place(m, flat, post_only(Side::Bid, MARK, 2)).unwrap();
+    w.place(m, other_flat, post_only(Side::Bid, MARK, 2))
         .unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 10, 10))
+        .unwrap();
+    let bids = w.markets[m].resting(Side::Bid);
+    w.trading = Trading::Stopped;
+    let mut room_for_one_more = w.clone();
+    w.max_steps = 2;
+
+    let stopped = w.place(m, long, sale(MARK - 10, 10)).unwrap();
+
+    assert_eq!(stopped.status, PlaceStatus::RemainderCancelledStepLimit);
+    assert!(stopped.truncated);
+    assert_eq!(sizes(&stopped), (0, 0, 10));
+    assert_eq!(w.markets[m].resting(Side::Bid), bids);
+
+    room_for_one_more.max_steps = 3;
+    let sold = room_for_one_more
+        .place(m, long, sale(MARK - 10, 10))
+        .unwrap();
+    assert_eq!(sold.status, PlaceStatus::Filled);
+    assert_eq!(fills(&room_for_one_more), vec![(short, MARK - 10, 10)]);
+    assert_eq!(
+        room_for_one_more.markets[m].resting(Side::Bid),
+        bids[..2].to_vec(),
+        "both flat bids stay on top in their time order"
+    );
+}
+
+#[test]
+fn under_a_stop_the_sellers_own_bid_is_still_cancelled_as_a_self_trade_first() {
+    let (mut w, m, long, short, _) = world();
+    w.place(m, long, post_only(Side::Bid, MARK, 2)).unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 10, 10))
+        .unwrap();
+    let mut open = w.clone();
     w.trading = Trading::Stopped;
 
-    let sold = w
-        .place(m, long, reduce_only(ioc(Side::Ask, MARK - 10, 10)))
-        .unwrap();
+    let stopped = w.place(m, long, sale(MARK - 10, 10)).unwrap();
+    let opened = open.place(m, long, sale(MARK - 10, 10)).unwrap();
 
-    assert_eq!(sold.status, PlaceStatus::RemainderCancelled);
-    assert_eq!(sizes(&sold), (4, 0, 6));
-    assert_eq!(sold.filled_notional, 4 * MARK);
-    assert_eq!(
-        [base(&w, long, m), base(&w, short, m), base(&w, flat, m)],
-        [6, -6, 0],
-        "the short bought 4 of its 10 back and the flat seat bought nothing"
+    assert_eq!(stopped, opened);
+    assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
+    assert!(
+        bids_of(&w, m, long).is_empty(),
+        "the seller's own bid is gone"
     );
-    let bids = w.markets[m].resting(Side::Bid);
-    assert_eq!(bids.len(), 1);
-    assert_eq!(
-        (bids[0].seat, bids[0].price, bids[0].remaining),
-        (flat, MARK - 10, 6)
-    );
+    assert_eq!(w.bytes(), open.bytes());
 }
 
 #[test]
@@ -88,13 +274,46 @@ fn under_a_stop_a_bid_that_takes_its_short_maker_exactly_flat_fills() {
     w.place(m, short, post_only(Side::Bid, MARK, 10)).unwrap();
     w.trading = Trading::Stopped;
 
-    let sold = w
-        .place(m, long, reduce_only(ioc(Side::Ask, MARK, 10)))
-        .unwrap();
+    let sold = w.place(m, long, sale(MARK, 10)).unwrap();
 
     assert_eq!(sold.status, PlaceStatus::Filled);
     assert_eq!(sizes(&sold), (10, 0, 0));
     assert_eq!([base(&w, long, m), base(&w, short, m)], [0, 0]);
+}
+
+#[test]
+fn with_the_stop_off_the_same_book_fills_in_price_and_time_order_as_an_ordinary_sale_does() {
+    let (mut w, m, long, short, flat) = world();
+    let four = short_by(&mut w, m, long, 4);
+    w.place(m, flat, post_only(Side::Bid, MARK, 4)).unwrap();
+    w.place(m, four, post_only(Side::Bid, MARK, 10)).unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 10, 10))
+        .unwrap();
+    let mut stopped = w.clone();
+    stopped.trading = Trading::Stopped;
+    let mut ordinary = w.clone();
+    assert_eq!(w.trading, Trading::Open);
+
+    let reduced = w.place(m, long, sale(MARK - 10, 14)).unwrap();
+    let sold = ordinary
+        .place(m, long, ioc(Side::Ask, MARK - 10, 14))
+        .unwrap();
+
+    assert_eq!(fills(&w), vec![(flat, MARK, 4), (four, MARK, 10)]);
+    assert_eq!(
+        [base(&w, flat, m), base(&w, four, m), base(&w, long, m)],
+        [4, 6, 0],
+        "outside a stop the flat seat buys and the short 4 ends long 6"
+    );
+    assert_eq!(reduced, sold);
+    assert_eq!(w.bytes(), ordinary.bytes());
+
+    let under_stop = stopped.place(m, long, sale(MARK - 10, 14)).unwrap();
+    assert_eq!(sizes(&under_stop), (14, 0, 0));
+    assert_eq!(
+        fills(&stopped),
+        vec![(four, MARK, 4), (short, MARK - 10, 10)]
+    );
 }
 
 #[test]
@@ -103,11 +322,40 @@ fn while_the_exchange_takes_new_risk_the_same_sale_fills_the_bid_that_grows_its_
     w.place(m, flat, post_only(Side::Bid, MARK, 4)).unwrap();
     assert_eq!(w.trading, Trading::Open);
 
-    let sold = w
-        .place(m, long, reduce_only(ioc(Side::Ask, MARK - 10, 10)))
-        .unwrap();
+    let sold = w.place(m, long, sale(MARK - 10, 10)).unwrap();
 
     assert_eq!(sold.status, PlaceStatus::RemainderCancelled);
     assert_eq!(sizes(&sold), (4, 0, 6));
     assert_eq!([base(&w, long, m), base(&w, flat, m)], [6, 4]);
+}
+
+#[test]
+fn a_reduce_only_market_stops_the_next_layouts_matching_whatever_the_exchange_does() {
+    let mut active = perp_params(0);
+    active.status = STATUS_ACTIVE;
+    let mut restricted = active;
+    restricted.status = STATUS_REDUCE_ONLY;
+
+    assert_eq!(Trading::Open.on_market(&active), Trading::Open);
+    assert_eq!(Trading::Stopped.on_market(&active), Trading::Stopped);
+    assert_eq!(Trading::Open.on_market(&restricted), Trading::Stopped);
+    assert_eq!(Trading::Stopped.on_market(&restricted), Trading::Stopped);
+}
+
+#[test]
+fn on_a_reduce_only_market_a_stale_flat_bid_is_skipped_and_its_maker_never_grows() {
+    let (mut w, m, long, short, flat) = world();
+    w.place(m, flat, post_only(Side::Bid, MARK, 4)).unwrap();
+    w.place(m, short, post_only(Side::Bid, MARK - 10, 10))
+        .unwrap();
+    let flat_bid = bids_of(&w, m, flat);
+    w.markets[m].params.status = STATUS_REDUCE_ONLY;
+    w.trading = Trading::Open.on_market(&w.markets[m].params);
+
+    let sold = w.place(m, long, sale(MARK - 10, 10)).unwrap();
+
+    assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
+    assert_eq!(sizes(&sold), (10, 0, 0));
+    assert_eq!(base(&w, flat, m), 0, "the flat maker never grows");
+    assert_eq!(w.markets[m].resting(Side::Bid), flat_bid);
 }

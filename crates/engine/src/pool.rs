@@ -21,6 +21,9 @@ pub const SLOT_LIVE: u8 = 2;
 pub const POOL_KIND_POSITION: u8 = 1;
 pub const POOL_KIND_EXIT: u8 = 2;
 
+/// `SlotHeader.flags` bit 0: a privileged claim took the slot from the page's reserve.
+pub const SLOT_FROM_RESERVE: u8 = 1;
+
 /// Counters and settings of a pool. `bump` is the number of slots ever handed out:
 /// slots `0..bump` are live, free-listed or retired, slots `bump..capacity` are zero.
 /// `free_head` and the slot links count from 1, so 0 means none.
@@ -45,7 +48,11 @@ pub struct PoolHeader {
 pub struct SlotHeader {
     pub tag: u8,
     pub kind: u8,
-    pub _padding: [u8; 2],
+    /// `SLOT_FROM_RESERVE` while the slot's claim took it from the reserve; set by that
+    /// claim and cleared by the release that frees the slot, so it lasts as long as the
+    /// claim.
+    pub flags: u8,
+    pub _padding: u8,
     /// Rises by one each time the slot is released; a claim leaves it alone.
     pub generation: u32,
     pub next_free: u32,
@@ -229,7 +236,9 @@ impl<'a> Pool<'a> {
 
     /// Takes the free list head, or else the next never-used slot, and makes it live.
     /// The kind limit, then a full pool, then the reserve are checked in that order; the
-    /// reserve is skipped when `privileged`. The slot's generation is left as it was.
+    /// reserve is skipped when `privileged`, and a privileged claim that finds no free
+    /// slot above the reserve marks the slot it takes `SLOT_FROM_RESERVE`. The slot's
+    /// generation is left as it was.
     /// A head that is not a free-listed slot below `bump`, or a list whose length
     /// disagrees with its links, is `PoolCorrupt`.
     pub fn claim<K: PoolKind>(
@@ -245,7 +254,8 @@ impl<'a> Pool<'a> {
         if available == 0 {
             return Err(EngineError::PoolFull);
         }
-        if !privileged && available <= self.header.reserve {
+        let from_reserve = available <= self.header.reserve;
+        if from_reserve && !privileged {
             return Err(EngineError::PoolReserveOnly);
         }
         let live = live.checked_add(1).ok_or(EngineError::MathOverflow)?;
@@ -291,6 +301,7 @@ impl<'a> Pool<'a> {
         let generation = slot.header.generation;
         slot.header.tag = SLOT_LIVE;
         slot.header.kind = K::CODE;
+        slot.header.flags = if from_reserve { SLOT_FROM_RESERVE } else { 0 };
         slot.header.next_free = 0;
         slot.header.owner_seat = owner_seat;
         slot.body = [0; POOL_BODY_SIZE];
@@ -303,7 +314,7 @@ impl<'a> Pool<'a> {
 
     /// Frees the slot the handle names, or refuses with `PoolStaleHandle` when that slot
     /// is not live with the handle's kind and generation. The slot's generation rises
-    /// by one and its body, kind and owner are cleared. A slot whose generation is
+    /// by one and its body, kind, flags and owner are cleared. A slot whose generation is
     /// already `u32::MAX` is retired instead: it stays out of the free list for good.
     pub fn release<K: PoolKind>(&mut self, handle: Handle<K>) -> EngineResult<()> {
         let live = self.header.live(K::CODE);
@@ -328,10 +339,18 @@ impl<'a> Pool<'a> {
             None => slot.header.tag = SLOT_UNUSED,
         }
         slot.header.kind = 0;
+        slot.header.flags = 0;
         slot.header.owner_seat = 0;
         slot.body = [0; POOL_BODY_SIZE];
         *self.header.live_mut(K::CODE) = live;
         Ok(())
+    }
+
+    /// Whether the live slot the handle names was taken from the reserve, and `None`
+    /// when no live slot has the handle's kind and generation.
+    pub fn from_reserve<K: PoolKind>(&self, handle: Handle<K>) -> Option<bool> {
+        let slot = self.slots.get(live_index(self.header.bump, handle)?)?;
+        names_slot(slot, handle).then_some(slot.header.flags & SLOT_FROM_RESERVE != 0)
     }
 
     /// The record body of the live slot the handle names, and nothing otherwise.
@@ -371,7 +390,10 @@ impl<'a> Pool<'a> {
     /// Whether `ordinary` more unprivileged claims and `privileged` more privileged claims
     /// of kind `K` would all be granted now, in whatever order they are made, with the
     /// errors `claim` gives, in its order: the kind limit, a full pool, then the reserve,
-    /// which only the unprivileged claims must leave untouched. Changes nothing.
+    /// which only the unprivileged claims must leave untouched. The reserve is weighed only
+    /// when an unprivileged claim is made, and a reserve and claims past `u32::MAX` read as
+    /// past every page's slots, so no reserve turns a privileged claim into an arithmetic
+    /// error. Changes nothing.
     pub fn admits<K: PoolKind>(&self, ordinary: u32, privileged: u32) -> EngineResult<()> {
         let available = self.available()?;
         let claims = ordinary
@@ -388,12 +410,12 @@ impl<'a> Pool<'a> {
         if available < claims {
             return Err(EngineError::PoolFull);
         }
-        let floor = self
+        let leaves_the_reserve = self
             .header
             .reserve
             .checked_add(claims)
-            .ok_or(EngineError::MathOverflow)?;
-        if ordinary > 0 && available < floor {
+            .is_some_and(|floor| available >= floor);
+        if ordinary > 0 && !leaves_the_reserve {
             return Err(EngineError::PoolReserveOnly);
         }
         Ok(())

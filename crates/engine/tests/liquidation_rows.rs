@@ -275,6 +275,7 @@ fn liquidated(
             &mut seats,
             &mut view,
             &mut journal,
+            None,
             &env,
             Trader {
                 seat: liquidator,
@@ -309,38 +310,39 @@ proptest! {
         let paged = spread_rows(&w, &ids);
         prop_assert_eq!(&paged, &spread_accounts);
         for &target in &targets {
-            let seat = w.seat(target);
-            let moved = respread(seat, &ids);
-            let valued = equity(&moved, &paged);
-            prop_assert_eq!(&valued, &equity(&moved, &spread_accounts));
-            prop_assert_eq!(&valued, &equity(seat, &accounts));
+            let seat = w.wide(target);
+            let moved = Wide::inline(respread(w.seat(target), &ids));
+            let valued = moved.equity(&paged);
+            prop_assert_eq!(&valued, &moved.equity(&spread_accounts));
+            prop_assert_eq!(&valued, &seat.equity(&accounts));
             prop_assert_eq!(
-                initial_margin(&moved, &paged),
-                initial_margin(seat, &accounts)
+                moved.initial_margin(&paged),
+                seat.initial_margin(&accounts)
             );
             prop_assert_eq!(
-                maintenance_margin(&moved, &paged),
-                maintenance_margin(seat, &accounts)
+                moved.maintenance_margin(&paged),
+                seat.maintenance_margin(&accounts)
             );
             for (market, &id) in ids.iter().enumerate() {
                 prop_assert_eq!(
-                    is_liquidatable(&moved, &paged, usize::from(id), w.now),
-                    is_liquidatable(seat, &accounts, market, w.now)
+                    moved.is_liquidatable(&paged, usize::from(id), w.now),
+                    seat.is_liquidatable(&accounts, market, w.now)
                 );
             }
         }
         for &target in &targets {
+            let wide = w.wide(target);
             let seat = w.seat(target);
-            prop_assert_eq!(equity(seat, &rows), equity(seat, &accounts));
-            prop_assert_eq!(initial_margin(seat, &rows), initial_margin(seat, &accounts));
+            prop_assert_eq!(wide.equity(&rows), wide.equity(&accounts));
+            prop_assert_eq!(wide.initial_margin(&rows), wide.initial_margin(&accounts));
             prop_assert_eq!(
-                maintenance_margin(seat, &rows),
-                maintenance_margin(seat, &accounts)
+                wide.maintenance_margin(&rows),
+                wide.maintenance_margin(&accounts)
             );
             for market in 0..markets.len() {
                 prop_assert_eq!(
-                    is_liquidatable(seat, &rows, market, w.now),
-                    is_liquidatable(seat, &accounts, market, w.now)
+                    wide.is_liquidatable(&rows, market, w.now),
+                    wide.is_liquidatable(&accounts, market, w.now)
                 );
                 if seat.slot(market).is_ok_and(|slot| slot.base != 0) {
                     prop_assert_eq!(
@@ -395,7 +397,7 @@ fn the_cases_reach_both_verdicts_and_a_takeover() {
     let (rows, accounts) = (from_rows(&w), from_accounts(&w));
     let verdicts: Vec<bool> = targets
         .iter()
-        .map(|&target| is_liquidatable(w.seat(target), &rows, 0, w.now).unwrap())
+        .map(|&target| w.wide(target).is_liquidatable(&rows, 0, w.now).unwrap())
         .collect();
     assert_eq!(
         verdicts,

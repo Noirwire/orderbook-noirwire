@@ -84,6 +84,7 @@ import {
   placed,
   placing,
   rested,
+  restricting,
   resuming,
   riskRowOnChain,
   seatOf,
@@ -632,10 +633,14 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     const held = (await ledgerThroughThePort()).seats;
     const row = await riskRowOnChain(PERP);
     await send(rollup, next.coverShortfall(PERP, paused.seat), stranger);
-    await reconciledWhole();
+    await refuses(
+      reconciledWhole(),
+      "NoShortfallRecorded",
+      "a sweep is refused only because no market records a shortfall",
+    );
     expect(
       (await ledgerThroughThePort()).seats,
-      "a cover and a sweep run too, and with nothing owed change nothing",
+      "a cover runs too, and with nothing owed changes nothing",
     ).to.deep.equal(held);
     expect(await riskRowOnChain(PERP)).to.deep.equal(row);
     expect(positionOn(await seatOf(paused), PERP).quote).to.equal(
@@ -706,14 +711,14 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     );
   });
 
-  it("stops new risk under the pause alone and under the closed switch alone, never a reduce, a liquidation or a cover, and a reduce-only sell below the mark fills at its own price", async () => {
+  it("stops new risk under the pause alone and under the closed switch alone, never a reduce, a liquidation or a cover, and a reduce-only sell below the mark fills at its own price, there and on a reduce-only market, past a bid that would grow its maker", async () => {
     const { paused, maker, funding } = seats;
     expect((await riskRowOnChain(PERP)).mark).to.equal(REDUCED_AT);
     await placedAs(
       RESULT_STATUS.rested,
       maker,
       PERP,
-      order(SIDE.bid, ORDER_TYPE.postOnly, BELOW_MARK, 2n * BELOW_LOTS),
+      order(SIDE.bid, ORDER_TYPE.postOnly, BELOW_MARK, 3n * BELOW_LOTS),
       "the bid `paused` sells into below the mark",
     );
     const equityAtTheMark = async () => {
@@ -759,29 +764,27 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       ).to.deep.equal([true, makerShort + BELOW_LOTS]);
     };
     /*
-     * The liquidator's bid, which a fill would grow, is passed over under a stop: the
-     * sale meets it first, fills nothing, and its remainder is cancelled; the bid stays
-     * on the book whole, which its cancel shows, and no seat changes.
+     * The liquidator's bid, which a fill would grow, is skipped under a stop: the sale
+     * meets it first, passes it and sells into the maker's bid behind it. The
+     * liquidator's seat does not change, its 10 lots stay open, and its cancel shows the
+     * bid still on the book whole.
      */
-    const passingOverTheGrowingBid = async (when: string) => {
-      const before = (await ledgerThroughThePort()).seats;
-      const sold = await placed(paused, PERP, {
-        ...order(
-          SIDE.ask,
-          ORDER_TYPE.immediateOrCancel,
-          BELOW_MARK,
-          BELOW_LOTS,
-        ),
-        reduceOnly: true,
-      });
+    const sellingPastTheGrowingBid = async (
+      expected: bigint,
+      when: string,
+      bidSeq: bigint,
+    ) => {
+      const before = await seatOf(seats.liquidator);
+      await sellingBelowTheMark(expected, when);
       expect(
-        [sold.status, sold.filled, sold.cancelled, sold.fee],
-        `${when}: the sale stops in front of the bid that would grow its maker`,
-      ).to.deep.equal([RESULT_STATUS.remainderCancelled, 0n, BELOW_LOTS, 0n]);
-      const after = (await ledgerThroughThePort()).seats;
-      for (const seat of [paused, seats.liquidator, maker]) {
-        expect(after[seat.seat], when).to.deep.equal(before[seat.seat]);
-      }
+        await seatOf(seats.liquidator),
+        `${when}: the skipped bid's maker is untouched`,
+      ).to.deep.equal(before);
+      await cancelled(seats.liquidator, bidSeq);
+      expect(
+        positionOn(await seatOf(seats.liquidator), PERP).openBidLots,
+        `${when}: the cancel frees the skipped bid's whole 10 lots`,
+      ).to.equal(positionOn(before, PERP).openBidLots - BELOW_LOTS);
     };
     const growingBid = () =>
       rested(
@@ -804,8 +807,10 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
      *
      * `paused` holds 39 lots (quote -7,088,273) on 2,883,604: at 119,800 its equity is
      * 2,883,604 - 7,088,273 + 4,672,200 = 467,531. Each sale of 10 lots at 119,000 takes
-     * 10 * 800 + 595 = 8,595 off it: 458,936, then 450,341, each well above the
-     * maintenance of 5% of 29 or 19 lots at 119,800 (173,710 and 113,810).
+     * 10 * 800 + 595 = 8,595 off it: 458,936, then 450,341, then 441,746, each well
+     * above the maintenance of 5% of 29, 19 or 9 lots at 119,800 (173,710, 113,810 and
+     * 53,910). A reduce-only market stops new risk as a stop does: its reduce-only sale
+     * passes the growing bid too.
      */
     const pausedBid = await growingBid();
     await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
@@ -829,9 +834,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       "PriceOutsideBand",
       "a reduce-only ask past the crossing band",
     );
-    await passingOverTheGrowingBid("while paused");
-    await cancelled(seats.liquidator, pausedBid);
-    await sellingBelowTheMark(458_936n, "while paused");
+    await sellingPastTheGrowingBid(458_936n, "while paused", pausedBid);
     await leftAlone(paused);
     await coverChangesNothing();
 
@@ -851,13 +854,34 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       (await fundingThroughThePort(UNFINISHED)).index,
       "funding runs with the switch closed, and with no fill off the mark it moves nothing",
     ).to.equal(index);
-    await passingOverTheGrowingBid("with the switch closed");
-    await cancelled(seats.liquidator, closedBid);
-    await sellingBelowTheMark(450_341n, "with the switch closed");
+    await sellingPastTheGrowingBid(
+      450_341n,
+      "with the switch closed",
+      closedBid,
+    );
     await leftAlone(paused);
     await coverChangesNothing();
     await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
     expect(await gatesOnChain()).to.equal(CORE4);
+
+    const restrictedBid = await growingBid();
+    await restricting(PERP, MARKET_STATUS.reduceOnly);
+    expect((await riskRowOnChain(PERP)).status).to.equal(
+      MARKET_STATUS.reduceOnly,
+    );
+    await refuses(
+      placed(funding, PERP, bid(REDUCED_AT, 10n)),
+      "MarketReduceOnly",
+      "an order that is not reduce-only, on a reduce-only market of a running exchange",
+    );
+    await sellingPastTheGrowingBid(
+      441_746n,
+      "on a reduce-only market",
+      restrictedBid,
+    );
+    await leftAlone(paused);
+    await resuming(PERP);
+    expect((await riskRowOnChain(PERP)).status).to.equal(MARKET_STATUS.active);
   });
 
   it("pays a gap's bad debt from the insurance seat first, then from the fee seat, and records what is left on the market and in its row in the same transaction", async () => {

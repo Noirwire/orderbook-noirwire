@@ -679,6 +679,7 @@ fn a_seat_past_the_first_2048_trades_and_is_liquidated_through_a_range() {
             &mut engine,
             &mut market,
             &mut journal,
+            None,
             &env(&risks),
             Trader {
                 seat: liquidator,

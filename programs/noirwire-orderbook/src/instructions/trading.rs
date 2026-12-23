@@ -268,32 +268,18 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_>) -> Result<()> {
     let mut market = placement.loaded.as_engine();
     let ledger = &mut *placement.ledger;
     let outcome = {
-        let mut seats = ledger.engine();
-        match placement.overflow.as_deref_mut() {
-            Some(overflow) => engine_api::place_order_with_pool(
-                &mut seats,
-                &mut market,
-                &mut journal,
-                overflow,
-                placement.env,
-                placement.trader,
-                placement.order,
-                placement.minimum,
-                placement.trading,
-                &mut fills,
-            ),
-            None => engine_api::place_order_under(
-                &mut seats,
-                &mut market,
-                &mut journal,
-                placement.env,
-                placement.trader,
-                placement.order,
-                placement.minimum,
-                placement.trading,
-                &mut fills,
-            ),
-        }
+        engine_api::place_order_under(
+            &mut ledger.engine(),
+            &mut market,
+            &mut journal,
+            placement.overflow.as_deref_mut(),
+            placement.env,
+            placement.trader,
+            placement.order,
+            placement.minimum,
+            placement.trading,
+            &mut fills,
+        )
         .map_err(engine)?
     };
     record_fills(
@@ -326,11 +312,7 @@ fn snapshot(
     trader: Trader<'_>,
     out: &mut SeatSnapshot,
 ) -> Result<()> {
-    match overflow {
-        Some(overflow) => engine_api::snapshot_seat_with_pool(seats, market, overflow, trader, out),
-        None => engine_api::snapshot_seat(seats, market, trader, out),
-    }
-    .map_err(engine)
+    engine_api::snapshot_seat(seats, market, overflow, trader, out).map_err(engine)
 }
 
 /// Appends each fill to the public tape and moves the public counters.
@@ -463,19 +445,13 @@ pub(crate) fn cancel_one_in<'m>(
     };
     let mut loaded = market()?;
     let mut market = loaded.as_engine();
-    let cancelled = {
-        let mut seats = ledger.engine();
-        match overflow.as_deref_mut() {
-            Some(overflow) => engine_api::cancel_order_with_pool(
-                &mut seats,
-                &mut market,
-                overflow,
-                trader,
-                order_seq,
-            ),
-            None => engine_api::cancel_order(&mut seats, &mut market, trader, order_seq),
-        }
-    };
+    let cancelled = engine_api::cancel_order(
+        &mut ledger.engine(),
+        &mut market,
+        overflow.as_deref_mut(),
+        trader,
+        order_seq,
+    );
     let outcome = match cancelled {
         Ok(()) => OrderResult {
             order_seq,
@@ -573,20 +549,14 @@ pub(crate) fn cancel_seat_orders_in<'m>(
     };
     let mut loaded = market()?;
     let mut market = loaded.as_engine();
-    let cancelled = {
-        let mut seats = ledger.engine();
-        match overflow.as_deref_mut() {
-            Some(overflow) => engine_api::cancel_all_with_pool(
-                &mut seats,
-                &mut market,
-                overflow,
-                trader,
-                max_cancels,
-            ),
-            None => engine_api::cancel_all(&mut seats, &mut market, trader, max_cancels),
-        }
-        .map_err(engine)?
-    };
+    let cancelled = engine_api::cancel_all(
+        &mut ledger.engine(),
+        &mut market,
+        overflow.as_deref_mut(),
+        trader,
+        max_cancels,
+    )
+    .map_err(engine)?;
     snapshot(
         &ledger.seats,
         &market,
@@ -772,29 +742,16 @@ pub(crate) fn liquidated_once(
     let mut journal = Journal::new(&mut entries);
     let mut market = liquidation.loaded.as_engine();
     let ledger = &mut *liquidation.ledger;
-    let outcome = {
-        let mut seats = ledger.engine();
-        match liquidation.overflow.as_deref_mut() {
-            Some(overflow) => engine_api::liquidate_with_pool(
-                &mut seats,
-                &mut market,
-                &mut journal,
-                overflow,
-                liquidation.env,
-                liquidation.liquidator,
-                request,
-            ),
-            None => engine_api::liquidate(
-                &mut seats,
-                &mut market,
-                &mut journal,
-                liquidation.env,
-                liquidation.liquidator,
-                request,
-            ),
-        }
-    };
-    let outcome = outcome.map_err(engine)?;
+    let outcome = engine_api::liquidate(
+        &mut ledger.engine(),
+        &mut market,
+        &mut journal,
+        liquidation.overflow.as_deref_mut(),
+        liquidation.env,
+        liquidation.liquidator,
+        request,
+    )
+    .map_err(engine)?;
     if outcome.status == LiquidationStatus::Liquidated {
         // Security: a liquidation moves no public volume or fill counter, so
         // a prober cannot read its success from the stats. Open interest is
@@ -831,29 +788,16 @@ pub(crate) fn swept_range(
     let mut journal = Journal::new(&mut entries);
     let mut market = liquidation.loaded.as_engine();
     let ledger = &mut *liquidation.ledger;
-    let outcome = {
-        let mut seats = ledger.engine();
-        match liquidation.overflow.as_deref_mut() {
-            Some(overflow) => engine_api::liquidate_range_with_pool(
-                &mut seats,
-                &mut market,
-                &mut journal,
-                overflow,
-                liquidation.env,
-                liquidation.liquidator,
-                request,
-            ),
-            None => engine_api::liquidate_range(
-                &mut seats,
-                &mut market,
-                &mut journal,
-                liquidation.env,
-                liquidation.liquidator,
-                request,
-            ),
-        }
-    };
-    let outcome = outcome.map_err(engine)?;
+    let outcome = engine_api::liquidate_range(
+        &mut ledger.engine(),
+        &mut market,
+        &mut journal,
+        liquidation.overflow.as_deref_mut(),
+        liquidation.env,
+        liquidation.liquidator,
+        request,
+    )
+    .map_err(engine)?;
     if outcome.taken > 0 {
         publish_open_interest(
             liquidation.stats,
@@ -1105,13 +1049,7 @@ pub(crate) fn move_between_balances(
     let env = env(exchange, now, &risk.markets);
     {
         let mut seats = ledger.engine();
-        match overflow {
-            Some(overflow) => {
-                engine_api::withdraw_with_pool(&mut seats, overflow, &env, trader, from, amount)
-            }
-            None => engine_api::withdraw(&mut seats, &env, trader, from, amount),
-        }
-        .map_err(engine)?;
+        engine_api::withdraw(&mut seats, overflow, &env, trader, from, amount).map_err(engine)?;
         engine_api::deposit(&mut seats, seat, to, amount).map_err(engine)?;
     }
     refresh_seat(

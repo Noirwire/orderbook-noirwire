@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use core::cell::{Ref, RefMut};
 use noirwire_orderbook_engine::{
-    Env, Incident, MarketMut, MarketRisk, RiskRow, KIND_PERP, ORDERS_PER_SIDE,
+    Env, Incident, MarketMut, MarketRisk, RiskRow, Trading, KIND_PERP, ORDERS_PER_SIDE,
 };
 
 use crate::errors::engine;
@@ -80,6 +80,12 @@ impl<'a> MarketAccounts<'a> {
 
     pub(crate) fn is_perp(&self) -> bool {
         self.market.params.kind == KIND_PERP
+    }
+
+    /// How the next layout matches on this market while the exchange matches as `exchange`
+    /// says: a reduce-only market stops it as the exchange's own stop does.
+    pub(crate) fn trading(&self, exchange: Trading) -> Trading {
+        exchange.on_market(&self.market.params)
     }
 
     /// RULES 9: the market's last price incident, kept after it ends.

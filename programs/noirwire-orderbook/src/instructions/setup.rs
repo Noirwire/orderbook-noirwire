@@ -1,8 +1,8 @@
 use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
-    open_reserved_seat, push_new_seats, EngineError, MarketParams, SourceBinding, FEE_SEAT,
-    INSURANCE_SEAT, KIND_PERP, KIND_SPOT, MARKET_IDS, ORACLE_HEALTHY, ORDERS_PER_SIDE,
+    market_bit, open_reserved_seat, push_new_seats, EngineError, MarketParams, SourceBinding,
+    FEE_SEAT, INSURANCE_SEAT, KIND_PERP, KIND_SPOT, MARKET_IDS, ORACLE_HEALTHY, ORDERS_PER_SIDE,
     STATUS_PAUSED, STATUS_REDUCE_ONLY,
 };
 
@@ -23,6 +23,7 @@ use crate::state::{
     MAX_FUNDING_CAP_BPS, MAX_FUNDING_INTERVAL, MAX_MARKETS, MAX_PERP_MARKETS, MAX_PRICE_AGE,
     MAX_SEATS, MIN_SEATS, PERMISSION_SEED, PRICE_SEED, STATS_SEED, TAPE_SEED, TRIGGER_SEED,
 };
+use crate::v4::{read_rows, Root4Data};
 
 pub const GROW_LEDGER: u8 = 0;
 pub const GROW_BOOK: u8 = 1;
@@ -787,11 +788,14 @@ pub struct FinalizeMarket<'info> {
 }
 
 /// Marks a market's four accounts ready once the book and the tape have their
-/// full size, and starts the funding clock. A seventh perp market is refused
-/// (`MAX_PERP_MARKETS`), so the accounts a liquidation or a withdrawal names stay within
-/// a transaction's limits. A perp whose id is past the exchange's byte of perps, which
-/// only the next layout creates, is recorded in the root record alone: the byte is
-/// neither counted nor written for it.
+/// full size, and starts the funding clock. On the current layout a seventh perp market
+/// is refused (`MAX_PERP_MARKETS`), so the accounts a liquidation or a withdrawal names
+/// stay within a transaction's limits; the next layout checks no count, as
+/// `create_market_v4` admits any below id 56, and instead finalizes only a perp that call
+/// made (`require_created_perp`: the root record and the page of its row follow the
+/// call's accounts). A perp whose id is past the exchange's byte of perps, which only the
+/// next layout creates, is recorded in the root record alone: the byte is neither counted
+/// nor written for it.
 pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "finalize_market")?;
@@ -808,6 +812,9 @@ pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()
     let mut is_perp = false;
     finalize::<MarketData>(&accounts.market, scope, |market| {
         is_perp = market.params.kind == KIND_PERP;
+        if is_perp {
+            require_created_perp(&accounts.exchange, market_id, ctx.remaining_accounts)?;
+        }
         if is_perp && legacy_bit.is_some() {
             require_finalize_room(&accounts.exchange)?;
         }
@@ -816,6 +823,30 @@ pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()
     if let Some(bit) = legacy_bit.filter(|_| is_perp) {
         ctx.accounts.exchange.perp_markets |= bit;
     }
+    Ok(())
+}
+
+/// On the next layout a perp is finalized only once `create_market_v4` made it: its id in
+/// the root record's created mask and its row present on its risk page, which `rows`
+/// holds after the call's own accounts, the root record first. A perp the current layout
+/// created before activation and never finalized has neither, and finalized it would read
+/// ready with no row, which no call of the next layout can trade: `RiskRowMissing`, or
+/// `RiskPageMismatch` for a page whose rows disagree with the mask. The current layout
+/// reads neither account.
+pub(crate) fn require_created_perp(
+    exchange: &Exchange,
+    market_id: u8,
+    rows: &[AccountInfo],
+) -> Result<()> {
+    if !exchange.is_next() {
+        return Ok(());
+    }
+    let [root4, page] = rows else {
+        return err!(OrderbookError::MalformedRemainingAccounts);
+    };
+    let created_mask = load::<Root4Data>(root4, Scope::Global)?.created_mask;
+    let bit = market_bit(market_id).ok_or(engine(EngineError::RiskRowMissing))?;
+    read_rows(core::slice::from_ref(page), created_mask, bit, bit)?;
     Ok(())
 }
 

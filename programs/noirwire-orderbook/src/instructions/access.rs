@@ -3,9 +3,7 @@ use core::cell::RefMut;
 use noirwire_orderbook_engine::{
     set_market_access as engine_set_market_access,
     set_next_market_access as engine_set_next_market_access,
-    set_seat_access as engine_set_seat_access,
-    set_seat_access_with_pool as engine_set_seat_access_with_pool, take_seat, OverflowStore,
-    PerpBook, SeatAccess,
+    set_seat_access as engine_set_seat_access, take_seat, OverflowStore, PerpBook, SeatAccess,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -210,13 +208,13 @@ fn write_seat_access(
         taker_markets,
         blocked,
     };
-    let mut seats = ledger.engine();
-    match overflow {
-        Some(overflow) => {
-            engine_set_seat_access_with_pool(&mut seats, perp_books, overflow, trader(view), access)
-        }
-        None => engine_set_seat_access(&mut seats, perp_books, trader(view), access),
-    }
+    engine_set_seat_access(
+        &mut ledger.engine(),
+        perp_books,
+        overflow,
+        trader(view),
+        access,
+    )
     .map_err(engine)?;
     Ok(())
 }

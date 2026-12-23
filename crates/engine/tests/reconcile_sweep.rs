@@ -195,6 +195,119 @@ fn a_sweep_over_some_markets_never_clears_what_another_market_still_records_owed
     assert_eq!(s.w.total_recorded(), 0);
 }
 
+/// One next-layout reconcile call over the markets `named`, which writes their records
+/// back only when it is not refused.
+fn range_call(w: &mut World, named: &[usize], count: u16) -> EngineResult<u64> {
+    let mut params: Vec<MarketParams> = named.iter().map(|&m| w.markets[m].params).collect();
+    let removed = {
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        reconcile_shortfall_named(&mut ledger, &mut params, None, count)?
+    };
+    for (&m, after) in named.iter().zip(params) {
+        w.markets[m].params = after;
+    }
+    Ok(removed)
+}
+
+/// Four seats read two a call. Between two calls over the market that records the debt,
+/// a call over a range that records nothing (none at all, or a market whose record is
+/// zero) would read the rest of the table, finish the sweep, apply to no market and
+/// start the next one, so the record of a debt already repaid would never come down.
+/// It is refused before it moves the sweep, and the record reaches zero.
+#[test]
+fn a_range_that_records_no_shortfall_is_refused_before_it_moves_the_sweep() {
+    let mut w = World::new(4, 8);
+    let m = w.add_market(perp_params(0));
+    let quiet = w.add_market(perp_params(1));
+    let maker = funded(&mut w, 1_000_000_000);
+    let debtor = funded(&mut w, DEBTOR_FUNDS);
+    buy_from(&mut w, m, debtor, maker, 1_000, LOTS);
+    w.set_price(m, 700);
+    let recorded = w.liquidate(m, maker, debtor, LOTS).unwrap().uncovered;
+    assert!(recorded > 0, "setup: a shortfall is recorded");
+    let owed = w.flat_debt();
+    w.deposit(debtor, Asset::Collateral, owed).unwrap();
+    assert_eq!(w.flat_debt(), 0);
+
+    assert_eq!(range_call(&mut w, &[m], 2), Ok(0));
+    assert_eq!(w.header.reconcile_cursor, 2);
+    let header = w.header;
+    for named in [&[][..], &[quiet][..]] {
+        assert_eq!(
+            range_call(&mut w, named, 2),
+            Err(E::NoShortfallRecorded),
+            "{named:?}"
+        );
+        assert_eq!(w.header, header);
+    }
+    assert_eq!(range_call(&mut w, &[m], 2), Ok(recorded));
+    assert_eq!(w.markets[m].params.uncovered_shortfall, 0);
+    assert_eq!(w.header.reconcile_cursor, 0);
+}
+
+/// Two ranges that each name a market recording a debt since repaid, their calls strictly
+/// alternated, both reach zero within two sweeps: the range whose call finishes the first
+/// sweep lowers its own record to zero, its calls are refused from then on, and the
+/// other's calls finish the next sweep.
+#[test]
+fn two_alternating_ranges_both_clear_a_repaid_record_within_two_sweeps() {
+    let mut w = World::new(4, 8);
+    let a = w.add_market(perp_params(0));
+    let b = w.add_market(perp_params(1));
+    w.markets[a].params.uncovered_shortfall = 40;
+    w.markets[b].params.uncovered_shortfall = 60;
+    assert_eq!(w.flat_debt(), 0);
+
+    assert_eq!(range_call(&mut w, &[a], 2), Ok(0));
+    assert_eq!(range_call(&mut w, &[b], 2), Ok(60), "b finishes the sweep");
+    assert_eq!(range_call(&mut w, &[a], 2), Ok(0), "a starts the next one");
+    assert_eq!(
+        range_call(&mut w, &[b], 2),
+        Err(E::NoShortfallRecorded),
+        "b records nothing now"
+    );
+    assert_eq!(range_call(&mut w, &[a], 2), Ok(40));
+    assert_eq!(w.total_recorded(), 0);
+}
+
+/// On the next layout a call that names every perp market is refused too while none
+/// records a shortfall. A sweep that a cover leaves in the middle of the table waits
+/// there; the next recorded shortfall moves the debt epoch, so the calls that finish the
+/// waiting sweep apply nothing, and the sweep after it lowers the record.
+#[test]
+fn a_sweep_left_with_no_record_waits_and_costs_the_next_shortfall_one_more_sweep() {
+    let mut s = scene(8);
+    let first = s.debtor();
+    let every = [s.m];
+    assert_eq!(range_call(&mut s.w, &every, 3), Ok(0));
+    assert_eq!(s.cursor(), 3);
+    let owed_first = u64::try_from(-s.w.collateral(first)).unwrap();
+    s.w.deposit(INSURANCE_SEAT, Asset::Collateral, owed_first)
+        .unwrap();
+    s.w.cover_shortfall(s.m, first).unwrap();
+    assert_eq!(s.w.total_recorded(), 0, "setup: the cover paid the debt");
+    let header = s.w.header;
+    assert_eq!(range_call(&mut s.w, &every, 3), Err(E::NoShortfallRecorded));
+    assert_eq!(s.w.header, header);
+
+    let second = s.debtor();
+    let recorded = s.w.total_recorded();
+    s.w.deposit(second, Asset::Collateral, s.w.flat_debt())
+        .unwrap();
+    assert_eq!(range_call(&mut s.w, &every, 3), Ok(0));
+    assert_eq!(
+        range_call(&mut s.w, &every, 3),
+        Ok(0),
+        "the stale sweep ends"
+    );
+    assert_eq!(s.cursor(), 0);
+    for _ in 0..2 {
+        assert_eq!(range_call(&mut s.w, &every, 3), Ok(0));
+    }
+    assert_eq!(range_call(&mut s.w, &every, 3), Ok(recorded));
+    assert_eq!(s.w.total_recorded(), 0);
+}
+
 #[test]
 fn a_count_of_zero_is_refused_and_changes_nothing() {
     let mut s = scene(8);

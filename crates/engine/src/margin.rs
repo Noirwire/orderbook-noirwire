@@ -2,8 +2,8 @@ use crate::error::{EngineError, EngineResult};
 use crate::math::{add, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
 use crate::overflow::Wide;
 use crate::state::{
-    BookHeader, MarketKind, MarketParams, PerpSlot, Price, Seat, Side, EMPTY_SLOT,
-    ORACLE_DISLOCATED, ORACLE_HEALTHY,
+    BookHeader, MarketKind, MarketParams, PerpSlot, Price, Side, EMPTY_SLOT, ORACLE_DISLOCATED,
+    ORACLE_HEALTHY,
 };
 
 /// What a margin calculation needs to know about one market. The caller builds one per
@@ -383,42 +383,16 @@ fn round_up_to_atoms(times_bps: i128) -> EngineResult<i128> {
     }
 }
 
-/// RULES 6: equity in quote atoms, with unpaid funding counted as already paid, of a
-/// seat that holds no overflow position. `Wide::equity` values one that may.
-pub fn equity(seat: &Seat, markets: &[MarketRisk]) -> EngineResult<i128> {
-    Wide::inline(*seat).equity(markets)
-}
-
-/// RULES 6: initial margin in quote atoms, rounded up, of a seat that holds no overflow
-/// position. For whole-atom equity, `equity >= initial_margin` is exactly the
-/// unrounded comparison.
-pub fn initial_margin(seat: &Seat, markets: &[MarketRisk]) -> EngineResult<i128> {
-    Wide::inline(*seat).initial_margin(markets)
-}
-
-/// RULES 6: maintenance margin in quote atoms, rounded up, of a seat that holds no
-/// overflow position.
-pub fn maintenance_margin(seat: &Seat, markets: &[MarketRisk]) -> EngineResult<i128> {
-    Wide::inline(*seat).maintenance_margin(markets)
-}
-
-/// RULES 8: `Wide::is_liquidatable` for a seat that holds no overflow position.
-pub fn is_liquidatable(
-    seat: &Seat,
-    markets: &[MarketRisk],
-    market: usize,
-    now: i64,
-) -> EngineResult<bool> {
-    Wide::inline(*seat).is_liquidatable(markets, market, now)
-}
-
 impl Wide {
-    /// RULES 6: equity in quote atoms over every position, inline and overflow.
+    /// RULES 6: equity in quote atoms over every position, inline and overflow, with
+    /// unpaid funding counted as already paid. There is no form that takes a `Seat`
+    /// alone: it would value a seat's inline positions and leave its pool positions out.
     pub fn equity(&self, markets: &[MarketRisk]) -> EngineResult<i128> {
         equity_of(self, &Risk::new(markets))
     }
 
-    /// RULES 6: initial margin in quote atoms, rounded up.
+    /// RULES 6: initial margin in quote atoms, rounded up. For whole-atom equity,
+    /// `equity >= initial_margin` is exactly the unrounded comparison.
     pub fn initial_margin(&self, markets: &[MarketRisk]) -> EngineResult<i128> {
         round_up_to_atoms(margin_times_bps(
             self,

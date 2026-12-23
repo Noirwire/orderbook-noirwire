@@ -294,6 +294,23 @@ export class InstructionsV4 {
     );
   }
 
+  /**
+   * `finalize_market` on the next layout: the live call's accounts, then the root
+   * record and the risk page of the market's row, which the program reads to
+   * finalize only a perp `create_market_v4` made.
+   */
+  finalizeMarket(admin: PublicKey, marketId: number) {
+    const live = this.current.finalizeMarket(admin, marketId);
+    return this.instruction(
+      [
+        ...live.keys,
+        readonly(this.next.root4),
+        readonly(this.next.riskPageOf(marketId)),
+      ],
+      live.data,
+    );
+  }
+
   /** A test network's build only: `publishPrice` on the next layout, which also writes the market's risk row. */
   publishPrice(
     oracle: PublicKey,

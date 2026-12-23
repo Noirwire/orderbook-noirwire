@@ -668,7 +668,7 @@ fn apply(f: &mut Fuzz, op: &Op, seen: &mut Seen) {
             let underwater = (FIRST_TRADER..SEAT_CAPACITY).find(|&seat| {
                 seat != liquidator
                     && f.w.seat(seat).is_open()
-                    && is_liquidatable(f.w.seat(seat), &risks, market, f.w.now) == Ok(true)
+                    && f.w.wide(seat).is_liquidatable(&risks, market, f.w.now) == Ok(true)
             });
             if let Some(target) = underwater {
                 liquidate(f, market, liquidator, target, size, seen);

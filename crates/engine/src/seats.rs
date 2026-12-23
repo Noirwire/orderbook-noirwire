@@ -375,27 +375,9 @@ pub(crate) fn seats_in_range(seat_count: usize, start: u32, count: u16) -> core:
 /// RULES 8.6: `cover_shortfall` for each seat in `start..start + count` that exists,
 /// in order, and the sum of what was paid. A seat that does not qualify adds nothing,
 /// so the sweep of a whole table is the same calls in ranges a transaction can afford.
+/// With the pool, `overflow`, each seat is read as `cover_shortfall` reads it with the
+/// pool.
 pub fn cover_shortfall_range(
-    ledger: &mut LedgerMut<'_>,
-    params: &mut MarketParams,
-    start: u32,
-    count: u16,
-) -> EngineResult<u64> {
-    cover_range_in(ledger, params, None, start, count)
-}
-
-/// `cover_shortfall_range` with the pool, each seat as `cover_shortfall_with_pool` reads it.
-pub fn cover_shortfall_range_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    params: &mut MarketParams,
-    overflow: &OverflowStore<'_>,
-    start: u32,
-    count: u16,
-) -> EngineResult<u64> {
-    cover_range_in(ledger, params, Some(overflow), start, count)
-}
-
-fn cover_range_in(
     ledger: &mut LedgerMut<'_>,
     params: &mut MarketParams,
     overflow: Option<&OverflowStore<'_>>,
@@ -404,7 +386,7 @@ fn cover_range_in(
 ) -> EngineResult<u64> {
     let mut total = 0u64;
     for seat in seats_in_range(ledger.seats.len(), start, count) {
-        let paid = cover_in(ledger, params, overflow, seat)?;
+        let paid = cover_shortfall(ledger, params, overflow, seat)?;
         total = total.checked_add(paid).ok_or(EngineError::MathOverflow)?;
     }
     Ok(total)
@@ -416,27 +398,9 @@ fn cover_range_in(
 /// same. Returns what was paid. A seat that does not qualify is not an error: nothing
 /// changes and zero is returned, so the call reveals nothing about the seat. A seat that
 /// holds an overflow position is not read as flat without the pool, so it does not
-/// qualify here; `cover_shortfall_with_pool` reads it whole.
+/// qualify without `overflow`; with the pool it is read whole, and one that holds a
+/// position on an overflow market is not flat and is not covered.
 pub fn cover_shortfall(
-    ledger: &mut LedgerMut<'_>,
-    params: &mut MarketParams,
-    seat: u32,
-) -> EngineResult<u64> {
-    cover_in(ledger, params, None, seat)
-}
-
-/// `cover_shortfall` with the pool: a seat that holds a position on an overflow market
-/// is not flat and is not covered.
-pub fn cover_shortfall_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    params: &mut MarketParams,
-    overflow: &OverflowStore<'_>,
-    seat: u32,
-) -> EngineResult<u64> {
-    cover_in(ledger, params, Some(overflow), seat)
-}
-
-fn cover_in(
     ledger: &mut LedgerMut<'_>,
     params: &mut MarketParams,
     overflow: Option<&OverflowStore<'_>>,
@@ -517,15 +481,28 @@ pub fn reconcile_shortfall(
     reconcile_in(ledger, markets, None, count)
 }
 
-/// `reconcile_shortfall` with the pool: a seat counts as flat only when no overflow
+/// `reconcile_shortfall` on the next layout, whose calls may name only some of the perp
+/// markets (a range of ids). With the pool, a seat counts as flat only when no overflow
 /// position holds a position either.
-pub fn reconcile_shortfall_with_pool(
+///
+/// The sweep is shared by every caller and every range, and the call that reads the last
+/// seat applies it to its own markets alone. A call in which no market records a
+/// shortfall could lower nothing, but it would still move the sweep, and by finishing it
+/// take from another range the completion that range was reading toward, so a record of a
+/// debt since repaid would stay. Such a call is `NoShortfallRecorded` and changes nothing.
+/// The form that names every perp market is refused the same way: with no record there is
+/// nothing to lower, and a sweep left in the middle of the table waits until a record
+/// exists again.
+pub fn reconcile_shortfall_named(
     ledger: &mut LedgerMut<'_>,
     markets: &mut [MarketParams],
-    overflow: &OverflowStore<'_>,
+    overflow: Option<&OverflowStore<'_>>,
     count: u16,
 ) -> EngineResult<u64> {
-    reconcile_in(ledger, markets, Some(overflow), count)
+    if markets.iter().all(|market| market.uncovered_shortfall == 0) {
+        return Err(EngineError::NoShortfallRecorded);
+    }
+    reconcile_in(ledger, markets, overflow, count)
 }
 
 fn reconcile_in(
@@ -608,31 +585,9 @@ pub fn resume_market(params: &mut MarketParams, markets: &[MarketParams]) -> Eng
 /// of at least initial margin, and is refused for everyone while any market in
 /// `env.markets` has a recorded uncovered shortfall or, RULES 9, any perp in it is not
 /// healthy. RULES 9: a stale or dislocated feed on any market where the trader holds a
-/// perp position blocks every withdrawal.
+/// perp position blocks every withdrawal. With the pool, `overflow`, the margin check
+/// values the overflow positions too, and their funding is settled with the inline ones.
 pub fn withdraw(
-    ledger: &mut LedgerMut<'_>,
-    env: &Env<'_>,
-    trader: Trader<'_>,
-    asset: Asset,
-    amount: u64,
-) -> EngineResult<()> {
-    withdraw_in(ledger, None, env, trader, asset, amount)
-}
-
-/// `withdraw` with the pool: the margin check values the overflow positions too, and
-/// their funding is settled with the inline ones.
-pub fn withdraw_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    overflow: &mut OverflowStore<'_>,
-    env: &Env<'_>,
-    trader: Trader<'_>,
-    asset: Asset,
-    amount: u64,
-) -> EngineResult<()> {
-    withdraw_in(ledger, Some(overflow), env, trader, asset, amount)
-}
-
-fn withdraw_in(
     ledger: &mut LedgerMut<'_>,
     overflow: Option<&mut OverflowStore<'_>>,
     env: &Env<'_>,
@@ -786,28 +741,9 @@ fn plan_book_cancel(
 /// cleared maker bit whose book is not among them is refused with
 /// `MarketDataMissing`, and one whose book does not hold every order the seat counts
 /// there with `InvariantBroken`. No price, no pause and no settings are read: this
-/// works on any market at any time.
+/// works on any market at any time. With the pool, `overflow`, the seat may rest orders
+/// on overflow positions.
 pub fn set_seat_access(
-    ledger: &mut LedgerMut<'_>,
-    books: &mut [PerpBook<'_>],
-    trader: Trader<'_>,
-    access: SeatAccess,
-) -> EngineResult<u32> {
-    access_in(ledger, books, None, trader, access)
-}
-
-/// `set_seat_access` for a seat that may rest orders on overflow positions.
-pub fn set_seat_access_with_pool(
-    ledger: &mut LedgerMut<'_>,
-    books: &mut [PerpBook<'_>],
-    overflow: &mut OverflowStore<'_>,
-    trader: Trader<'_>,
-    access: SeatAccess,
-) -> EngineResult<u32> {
-    access_in(ledger, books, Some(overflow), trader, access)
-}
-
-fn access_in(
     ledger: &mut LedgerMut<'_>,
     books: &mut [PerpBook<'_>],
     overflow: Option<&mut OverflowStore<'_>>,

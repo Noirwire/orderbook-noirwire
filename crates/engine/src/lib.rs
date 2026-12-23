@@ -55,14 +55,14 @@ pub use journal::{
     Journal, JournalEntry, LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 pub use liquidation::{
-    liquidate, liquidate_range, liquidate_range_with_pool, liquidate_with_pool, LiquidationOutcome,
-    LiquidationRequest, LiquidationStatus, RangeOutcome, RangeRequest,
+    liquidate, liquidate_range, LiquidationOutcome, LiquidationRequest, LiquidationStatus,
+    RangeOutcome, RangeRequest,
 };
-pub use margin::{equity, initial_margin, is_liquidatable, maintenance_margin, MarketRisk};
+pub use margin::MarketRisk;
 pub use orders::{
-    cancel_all, cancel_all_with_pool, cancel_order, cancel_order_with_pool, place_order,
-    place_order_under, place_order_with_pool, receipt, Fill, Fills, MinimumNotional, NewOrder,
-    OrderType, PlaceOutcome, PlaceStatus, Trading, ROLE_MAKER, ROLE_TAKER,
+    cancel_all, cancel_order, place_order, place_order_under, receipt, Fill, Fills,
+    MinimumNotional, NewOrder, OrderType, PlaceOutcome, PlaceStatus, Trading, ROLE_MAKER,
+    ROLE_TAKER,
 };
 pub use overflow::{
     home_page, BodyUndo, Overflow, OverflowStore, Wide, HOME_PAGES, MAX_POSITIONS, NO_OVERFLOW,
@@ -71,7 +71,7 @@ pub use overflow::{
 pub use pool::{
     ExitHandle, ExitKind, Handle, Pool, PoolHeader, PoolKind, PoolSlot, PositionHandle,
     PositionKind, SlotHeader, POOL_BODY_SIZE, POOL_HEADER_SIZE, POOL_KIND_EXIT, POOL_KIND_POSITION,
-    POOL_SLOT_HEADER_SIZE, POOL_SLOT_SIZE, SLOT_FREE, SLOT_LIVE, SLOT_UNUSED,
+    POOL_SLOT_HEADER_SIZE, POOL_SLOT_SIZE, SLOT_FREE, SLOT_FROM_RESERVE, SLOT_LIVE, SLOT_UNUSED,
 };
 pub use price::{
     check_quote, observed_mark, price_scale, publish_price, reset_price, sync_source, Observation,
@@ -84,12 +84,11 @@ pub use risk_page::{
     RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
 pub use seats::{
-    close_seat, collect_fees, cover_shortfall, cover_shortfall_range,
-    cover_shortfall_range_with_pool, cover_shortfall_with_pool, deposit, move_fees_to_insurance,
-    open_reserved_seat, push_new_seats, reconcile_shortfall, reconcile_shortfall_with_pool,
-    release_empty_seats, release_if_empty, reset_seat_epoch, resume_market, set_market_access,
-    set_next_market_access, set_seat_access, set_seat_access_with_pool, take_seat, withdraw,
-    withdraw_with_pool, Asset, Env, SeatAccess, Sha256,
+    close_seat, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
+    move_fees_to_insurance, open_reserved_seat, push_new_seats, reconcile_shortfall,
+    reconcile_shortfall_named, release_empty_seats, release_if_empty, reset_seat_epoch,
+    resume_market, set_market_access, set_next_market_access, set_seat_access, take_seat, withdraw,
+    Asset, Env, SeatAccess, Sha256,
 };
 pub use session::{
     answer, effective_session, funding_stale, guarded_initial_margin, initial_margin_bps, mark_age,
@@ -102,11 +101,10 @@ pub use shared_fill::{
     max_fill_interval, shared_clip, shared_fill_passes, FillInterval, SharedFillState,
 };
 pub use snapshot::{
-    clear_trigger_status, snapshot_seat, snapshot_seat_with_pool, write_trigger_status, OrderView,
-    OverflowPositionBlock, SeatSnapshot, TriggerStatusBlock, OVERFLOW_POSITION_TAG,
-    SNAPSHOT_LAYOUT_IDENTITY, SNAPSHOT_LAYOUT_SLOTS, TRIGGER_STATUS_ARMED,
-    TRIGGER_STATUS_BLOCKED_BY_RESTING_ORDERS, TRIGGER_STATUS_GONE, TRIGGER_STATUS_TAG,
-    TRIGGER_STATUS_UNFILLABLE,
+    clear_trigger_status, snapshot_seat, write_trigger_status, OrderView, OverflowPositionBlock,
+    SeatSnapshot, TriggerStatusBlock, OVERFLOW_POSITION_TAG, SNAPSHOT_LAYOUT_IDENTITY,
+    SNAPSHOT_LAYOUT_SLOTS, TRIGGER_STATUS_ARMED, TRIGGER_STATUS_BLOCKED_BY_RESTING_ORDERS,
+    TRIGGER_STATUS_GONE, TRIGGER_STATUS_TAG, TRIGGER_STATUS_UNFILLABLE,
 };
 pub use state::*;
 pub use trigger_heap::{

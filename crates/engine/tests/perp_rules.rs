@@ -1093,6 +1093,31 @@ fn s8_the_liquidator_must_meet_initial_margin_afterwards() {
     assert_eq!(w.initial_margin(poor), 93);
 }
 
+/// The liquidator holds one lot long on a second market whose funding index stands at
+/// its largest value. Settling that funding when the liquidator receives the position
+/// overflows its quote: an arithmetic error inside the takeover, not a shortfall of the
+/// liquidator's margin, so the call fails with it and changes nothing, where a status
+/// would tell the keeper to add collateral.
+#[test]
+fn s8_a_takeover_that_overflows_fails_instead_of_reading_as_short_of_margin() {
+    let mut w = World::new(10, 8);
+    let m = w.add_market(perp_params(0));
+    let other = w.add_market(perp_params(1));
+    let a = funded(&mut w, COLLATERAL);
+    let b = funded(&mut w, COLLATERAL);
+    let d = thin_long(&mut w, m, b);
+    let liquidator = funded(&mut w, COLLATERAL);
+    go_long(&mut w, other, liquidator, a, 1_000, 1);
+    w.markets[other].book.funding_index = i64::MAX;
+    w.set_price(m, 930);
+    assert!(w.is_liquidatable(d, m));
+
+    let before = w.bytes();
+    assert_eq!(w.liquidate(m, liquidator, d, 10), Err(E::MathOverflow));
+    assert!(before == w.bytes());
+    assert_eq!(w.slot(d, m).base, 10);
+}
+
 #[test]
 fn s8_self_liquidation_and_a_market_without_a_position_are_refused() {
     let mut w = World::new(10, 8);

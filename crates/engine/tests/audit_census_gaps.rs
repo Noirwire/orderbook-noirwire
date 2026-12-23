@@ -80,7 +80,7 @@ fn g1_a_position_on_a_market_the_caller_left_out_refuses_every_decision_that_val
     for asset in [Asset::Collateral, Asset::Spot(QUOTE)] {
         let mut seats = ledger(&mut w.header, &mut w.seats);
         assert_eq!(
-            withdraw(&mut seats, &env, trader, asset, 1),
+            withdraw(&mut seats, None, &env, trader, asset, 1),
             Err(E::MarketDataMissing),
             "a withdrawal, or the debited side of a transfer between balances, of {asset:?}"
         );
@@ -113,6 +113,7 @@ fn g1_a_position_on_a_market_the_caller_left_out_refuses_every_decision_that_val
             &mut seats,
             &mut market,
             &mut journal,
+            None,
             &env,
             trader,
             &request,
@@ -156,6 +157,7 @@ fn g1_a_target_valued_on_a_market_left_out_is_nothing_to_liquidate_and_never_an_
         &mut seats,
         &mut market,
         &mut journal,
+        None,
         &env,
         Trader {
             seat: keeper,

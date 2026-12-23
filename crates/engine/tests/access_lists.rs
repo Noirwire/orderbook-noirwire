@@ -673,7 +673,7 @@ fn a_cleared_maker_bit_whose_book_is_missing_is_refused_and_changes_nothing() {
             seat: maker,
             owner: &key,
         };
-        set_seat_access(&mut ledger, &mut [], trader, access(0, 0, false))
+        set_seat_access(&mut ledger, &mut [], None, trader, access(0, 0, false))
     };
     assert_eq!(refused, Err(E::MarketDataMissing));
     assert!(w.bytes() == before);
@@ -683,7 +683,7 @@ fn a_cleared_maker_bit_whose_book_is_missing_is_refused_and_changes_nothing() {
             seat: maker,
             owner: &key,
         };
-        set_seat_access(&mut ledger, &mut [], trader, access(1, 0, true))
+        set_seat_access(&mut ledger, &mut [], None, trader, access(1, 0, true))
     };
     assert_eq!(kept, Ok(maker), "no maker bit cleared, no book needed");
 }
@@ -721,7 +721,13 @@ fn a_book_under_another_markets_id_is_refused_and_changes_nothing() {
             seat: maker,
             owner: &key,
         };
-        set_seat_access(&mut ledger, &mut books, trader, access(0b01, 0, false))
+        set_seat_access(
+            &mut ledger,
+            &mut books,
+            None,
+            trader,
+            access(0b01, 0, false),
+        )
     };
     assert_eq!(refused, Err(E::InvariantBroken));
     assert!(w.bytes() == before);

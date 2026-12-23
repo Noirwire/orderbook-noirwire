@@ -64,6 +64,7 @@ const ROOT4_HOME_PAGES_AT = 36;
 const ROW_HEAD_AT = 96;
 const ROW_COUNT_AT = 120;
 const SLOT_BODY_AT = 16;
+const SLOT_FROM_RESERVE = 1;
 const BODY_NEXT_AT = 48;
 const BODY_GENERATION_AT = 64;
 const BODY_ORDERS_AT = 73;
@@ -362,6 +363,11 @@ export type PoolSlot = {
   tag: number;
   /** 1 a position. */
   kind: number;
+  /**
+   * A liquidation takeover took the slot from the page's reserve. One seat
+   * holds at most one such slot; the release that frees the slot clears it.
+   */
+  fromReserve: boolean;
   /** Rises by one each time the slot is released. */
   generation: number;
   ownerSeat: number;
@@ -391,6 +397,7 @@ function poolSlot(data: Uint8Array, index: number): PoolSlot {
   const reader = new Reader(data).seek(at);
   const tag = reader.u8();
   const kind = reader.u8();
+  const fromReserve = (reader.u8() & SLOT_FROM_RESERVE) !== 0;
   reader.seek(at + 4);
   const generation = reader.u32();
   reader.u32();
@@ -406,6 +413,7 @@ function poolSlot(data: Uint8Array, index: number): PoolSlot {
     index,
     tag,
     kind,
+    fromReserve,
     generation,
     ownerSeat,
     position: {

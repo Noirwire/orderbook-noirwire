@@ -324,7 +324,8 @@ pub struct DevPoolReserveV4<'info> {
 /// The test seam for a page's reserve, which the root record's `pool_reserve` sets once
 /// the migration writes it (docs/next-layout/01-seats-pool-and-conditional-orders.md, 4
 /// and 9.6). Admin only, on the next layout: sets the reserve of ready pool page `page`,
-/// the free slots that only a liquidation takeover's claim may take, and nothing else.
+/// the free slots that only a liquidation takeover's claim may take, and nothing else. A
+/// reserve above the page's capacity is `InvalidSettings`.
 #[cfg(feature = "test-oracle")]
 pub fn dev_pool_reserve_v4(ctx: Context<DevPoolReserveV4>, page: u32, reserve: u32) -> Result<()> {
     let accounts = &ctx.accounts;
@@ -334,7 +335,11 @@ pub fn dev_pool_reserve_v4(ctx: Context<DevPoolReserveV4>, page: u32, reserve: u
     let bytes = data
         .get_mut(HEADER_LEN..)
         .ok_or(OrderbookError::WrongSize)?;
-    Pool::from_bytes(bytes)
-        .map(|mut pool| pool.set_reserve(reserve))
-        .map_err(engine)
+    let mut pool = Pool::from_bytes(bytes).map_err(engine)?;
+    require!(
+        reserve <= pool.header().capacity,
+        OrderbookError::InvalidSettings
+    );
+    pool.set_reserve(reserve);
+    Ok(())
 }

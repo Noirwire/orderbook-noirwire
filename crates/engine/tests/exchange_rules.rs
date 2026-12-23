@@ -418,7 +418,7 @@ fn settings_the_engine_cannot_run_on_are_refused() {
         owner: &owner,
     };
     assert_eq!(
-        cancel_order(&mut ledger, &mut view, trader, 0),
+        cancel_order(&mut ledger, &mut view, None, trader, 0),
         Err(E::MarketMismatch)
     );
     let mut perp = perp_params(0);

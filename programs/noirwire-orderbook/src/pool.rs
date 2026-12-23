@@ -159,7 +159,8 @@ pub(crate) fn ready_page<'a, 'info>(
     Ok((page, data))
 }
 
-/// The ready sidecar, for writing: it holds one row for every seat of a ledger of `seats`.
+/// The ready sidecar, for writing: it holds one row for every seat of a ledger of `seats`,
+/// and its prefix states that many seats and that many rows set up.
 pub(crate) fn ready_sidecar<'a, 'info>(
     account: &'a AccountInfo<'info>,
     seats: usize,
@@ -167,6 +168,15 @@ pub(crate) fn ready_sidecar<'a, 'info>(
     let data = ready_sized_data_mut(account, Scope::Global, SidecarData::TAG, SidecarData::SEED)?;
     require!(
         Some(data.len()) == sidecar_len(seats),
+        OrderbookError::WrongSize
+    );
+    let prefix: &SidecarData = data
+        .get(HEADER_LEN..SidecarData::LEN)
+        .and_then(|bytes| bytemuck::try_from_bytes(bytes).ok())
+        .ok_or(OrderbookError::Unaligned)?;
+    let stated = u32::try_from(seats).map_err(|_| OrderbookError::WrongSize)?;
+    require!(
+        prefix.capacity == stated && prefix.rows_ready == stated,
         OrderbookError::WrongSize
     );
     Ok(data)

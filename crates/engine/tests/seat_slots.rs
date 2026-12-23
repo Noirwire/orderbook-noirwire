@@ -650,25 +650,26 @@ fn cross_margin_over_four_slots_equals_the_fixed_eight_market_model() {
 
         let (equity_fixed, initial_fixed, maintenance_fixed) =
             fixed_layout_margins(seat.collateral, &fixed, &risks);
+        let wide = Wide::inline(seat);
         assert_eq!(
-            equity(&seat, &risks),
+            wide.equity(&risks),
             Ok(equity_fixed),
             "equity, round {round}"
         );
         let round_up = |times_bps: i128| (times_bps + 9_999).div_euclid(10_000);
         assert_eq!(
-            initial_margin(&seat, &risks),
+            wide.initial_margin(&risks),
             Ok(round_up(initial_fixed)),
             "initial margin, round {round}"
         );
         assert_eq!(
-            maintenance_margin(&seat, &risks),
+            wide.maintenance_margin(&risks),
             Ok(round_up(maintenance_fixed)),
             "maintenance margin, round {round}"
         );
         let market = (rng.next() % MARKETS as u64) as usize;
         assert_eq!(
-            is_liquidatable(&seat, &risks, market, now),
+            wide.is_liquidatable(&risks, market, now),
             Ok(equity_fixed * 10_000 < maintenance_fixed),
             "liquidatable, round {round}"
         );

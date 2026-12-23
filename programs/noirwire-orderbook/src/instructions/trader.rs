@@ -2,8 +2,7 @@ use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     close_seat, deposit, release_empty_seats as engine_release_empty_seats, release_if_empty,
-    reset_seat_epoch, take_seat, withdraw, withdraw_with_pool, Asset, Env, LedgerMut,
-    OverflowStore, INSURANCE_SEAT,
+    reset_seat_epoch, take_seat, withdraw, Asset, Env, LedgerMut, OverflowStore, INSURANCE_SEAT,
 };
 
 use super::trading::now_before;
@@ -967,11 +966,7 @@ pub(crate) fn debit_view(
     overflow: Option<&mut OverflowStore<'_>>,
 ) -> Result<()> {
     let index = seated_index(view, ledger.seats)?;
-    match overflow {
-        Some(overflow) => withdraw_with_pool(ledger, overflow, env, trader(view), pool, amount),
-        None => withdraw(ledger, env, trader(view), pool, amount),
-    }
-    .map_err(engine)?;
+    withdraw(ledger, overflow, env, trader(view), pool, amount).map_err(engine)?;
     if release_if_empty(ledger, index) {
         unseat(view);
         return Ok(());

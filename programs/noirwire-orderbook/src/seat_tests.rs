@@ -255,6 +255,7 @@ fn a_seat_the_sweep_released_and_another_owner_took_is_not_the_old_owners() {
     let owner = first.owner;
     withdraw(
         &mut ledger.engine(),
+        None,
         &env,
         Trader {
             seat: first.seat,

@@ -330,6 +330,8 @@ pub enum OrderbookError {
     AccessListUnavailable = 200,
     #[msg("A cancel of every order cancels 1 to 32 orders a call")]
     CancelLimitInvalid = 201,
+    #[msg("No market this reconcile names records a shortfall, so the call would only move the shared sweep")]
+    NoShortfallRecorded = 202,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -425,6 +427,7 @@ engine_errors!(
     LeverageChangeUnsafe,
     ChainIncomplete,
     AccessListUnavailable,
+    NoShortfallRecorded,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -528,6 +531,7 @@ mod tests {
             (OrderbookError::PoolPageMismatch, 199),
             (OrderbookError::AccessListUnavailable, 200),
             (OrderbookError::CancelLimitInvalid, 201),
+            (OrderbookError::NoShortfallRecorded, 202),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

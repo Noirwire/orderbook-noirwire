@@ -5,9 +5,8 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range,
-    cover_shortfall_range_with_pool as engine_cover_range_with_pool,
-    cover_shortfall_with_pool as engine_cover_with_pool, has_market, market_bit, EngineError,
+    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range, has_market,
+    market_bit, reconcile_shortfall_named as engine_reconcile_named, EngineError,
     LiquidationRequest, RiskRow, Trader, MARKET_IDS,
 };
 
@@ -206,12 +205,13 @@ pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
-        match pool.as_mut().map(PoolAccounts::store).transpose()? {
-            Some(overflow) => {
-                engine_cover_with_pool(&mut ledger.engine(), &mut market.params, &overflow, seat)
-            }
-            None => engine_cover(&mut ledger.engine(), &mut market.params, seat),
-        }
+        let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+        engine_cover(
+            &mut ledger.engine(),
+            &mut market.params,
+            overflow.as_ref(),
+            seat,
+        )
         .map_err(engine)?;
         market.params.uncovered_shortfall
     };
@@ -238,16 +238,14 @@ pub fn cover_shortfall_range_v4(
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
-        match pool.as_mut().map(PoolAccounts::store).transpose()? {
-            Some(overflow) => engine_cover_range_with_pool(
-                &mut ledger.engine(),
-                &mut market.params,
-                &overflow,
-                start,
-                count,
-            ),
-            None => engine_cover_range(&mut ledger.engine(), &mut market.params, start, count),
-        }
+        let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+        engine_cover_range(
+            &mut ledger.engine(),
+            &mut market.params,
+            overflow.as_ref(),
+            start,
+            count,
+        )
         .map_err(engine)?;
         market.params.uncovered_shortfall
     };
@@ -314,7 +312,8 @@ fn finished_markets<'info>(
 /// on the call that reads the last seat lowers the records of every perp market the root
 /// record names to what flat seats still owe; each market's row takes its record in the
 /// same instruction. A perp market created but not yet finalized is named like the others
-/// and passed over.
+/// and passed over. A call in which no finished market records a shortfall is
+/// `NoShortfallRecorded` and leaves the sweep where it was.
 pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "reconcile_shortfall_v4")?;
     let (pages, recorded) =
@@ -348,7 +347,9 @@ pub(crate) fn ids_between(first: u8, last: u8) -> Result<u64> {
 /// and the call that reads the last seat lowers the records of its range's markets by
 /// what they record beyond all that flat seats owe, never more: the sum of every record
 /// stays at least what is owed, so a range never clears a debt that a market outside it
-/// still records, and a debt still owed keeps a record somewhere.
+/// still records, and a debt still owed keeps a record somewhere. A range in which no
+/// finished market records a shortfall is `NoShortfallRecorded` before it moves the shared
+/// sweep, so it cannot finish the sweep another range is reading toward.
 pub fn reconcile_shortfall_range_v4(
     ctx: Context<ReconcileShortfallV4>,
     first: u8,
@@ -394,7 +395,9 @@ fn reconciled_markets<'c, 'info>(
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
         let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
-        reconcile(&mut ledger, &mut loaded, overflow.as_ref(), count)?;
+        reconcile(&mut loaded, |params| {
+            engine_reconcile_named(&mut ledger.engine(), params, overflow.as_ref(), count)
+        })?;
         loaded
             .iter()
             .map(|market| (market.params.market_id, market.params.uncovered_shortfall))

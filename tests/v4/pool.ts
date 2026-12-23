@@ -13,7 +13,8 @@
  * withdrawing and liquidating go on. The seat closes once its last pool position does.
  * A seat measured at four, eight and twelve positions fits, and a thirteenth market is
  * refused. A page at its reserve refuses an ordinary new position while a liquidation
- * takeover still claims there, until no slot is free at all. Runs last: from here every order and liquidation names the sidecar and all
+ * takeover still claims there, one reserve slot per seat at a time, until no slot is free
+ * at all. Runs last: from here every order and liquidation names the sidecar and all
  * eight pool pages.
  *
  * Every market here is created for this story, priced by the oracle at 150,000, and
@@ -29,6 +30,7 @@ import {
   LIQUIDATION_STATUS,
   MARKET_IDS,
   MARKET_STATUS,
+  MAX_FILLS,
   MAX_POSITIONS,
   ORACLE_HEALTH,
   ORDER_TYPE,
@@ -56,11 +58,14 @@ import {
   type PoolPosition,
 } from "../../sdk/dist/index.js";
 import { riskPagesOf } from "../../ops/keeper-layout";
+import { isComputeFailure } from "../../ops/upkeep";
 import {
   addresses,
   admin,
   balanceOf,
+  computeUnits,
   fundingThroughThePort,
+  instructions,
   ledgerThroughThePort,
   rollup,
   rollupNow,
@@ -81,6 +86,7 @@ import {
   order,
   perpMarket,
   refuses,
+  settings,
   stranger,
   tokenAccount,
   type Trader,
@@ -267,6 +273,37 @@ const RESERVE_TARGET_COLLATERAL = 540_000n;
 const RESERVE_FALL = 100_000n;
 /** A market the second seat holds nothing of, for its ordinary fifth. */
 const RESERVE_OPEN_MARKET = MEASURED_ONLY[5];
+
+/** Seats that each hold twelve markets, the most a seat may; the last four fall below maintenance. */
+const CROWD_SEATS = 40;
+const UNDERWATER_SEATS = 4;
+/** The seats a keeper's `liquidate_range_v4` call looks at, and the takeovers it makes before it ends. */
+const KEEPER_RANGE_SEATS = 64;
+const KEEPER_TAKEOVERS = 4;
+/** The pool market whose mark falls under the underwater seats, and the one 32 of the crowd offer on. */
+const SWEPT = MEASURED_ONLY[5];
+const OFFERED = MEASURED_ONLY[4];
+/**
+ * The dealer offers each market at 151,000 and every crowd seat buys 7 lots of each:
+ * 84 lots, an initial margin of 10% of 84 * 150,000 = 1,260,000 at the mark, 84,000
+ * behind it and about 530 of fees a market. An underwater seat buys 21 lots of SWEPT
+ * instead: 98 lots, 1,470,000 of initial margin against about 1,600,000 - 98,000 -
+ * 7,400 = 1,494,600. SWEPT falling to 100,000 leaves it about 444,600 against a
+ * maintenance of 5% of 77 * 150,000 + 21 * 100,000 = 682,500, while a crowd seat keeps
+ * about 1,559,600 against 612,500.
+ */
+const CROWD_PRICE = PRICE + 1_000n;
+const CROWD_COLLATERAL = 2n * USD;
+const UNDERWATER_COLLATERAL = 1_600_000n;
+const UNDERWATER_LOTS = 3n * MEASURED_LOTS;
+const SWEPT_FALL = 100_000n;
+const DEALER_COLLATERAL = 60n * USD;
+/** The 32 makers offer 7 lots each between the dealer's leftover offers and the bids left on the book. */
+const MAKER_ASK = PRICE + 500n;
+/** Crowd orders sent at once. */
+const CROWD_BATCH = 8;
+/** A range call's units with `extend_compute`, as the keeper sends it. */
+const KEEPER_UNITS = 400_000;
 
 const story = {} as {
   trader: Trader;
@@ -509,6 +546,16 @@ async function seatOnPage(
     spares.push(trader);
   }
   throw new Error(`no seat ${wanted ? "on" : "off"} page ${page}`);
+}
+
+/** Runs `each` over the seats, `CROWD_BATCH` at a time. */
+async function inBatches(
+  seats: Trader[],
+  each: (seat: Trader) => Promise<void>,
+): Promise<void> {
+  for (let at = 0; at < seats.length; at += CROWD_BATCH) {
+    await Promise.all(seats.slice(at, at + CROWD_BATCH).map(each));
+  }
 }
 
 /** The bytes every account a call names holds, as the rollup serves them. */
@@ -1453,7 +1500,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     );
   });
 
-  it("lets a liquidation takeover use a page's reserve that refuses every ordinary claim, until the page has no free slot at all, and gives the slot back when the position closes", async () => {
+  it("lets a liquidation takeover use a page's reserve that refuses every ordinary claim, one reserve slot per seat at a time, marks that slot until it is given back, and refuses a takeover once no slot is free at all", async () => {
     const { second } = story;
     const home = homePageOf(story.trader.seat);
     expect((await homePage(second)).page).to.equal(home);
@@ -1481,6 +1528,13 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         signer,
       );
     await refuses(reserving(stranger, RESERVE), "NotAdmin");
+    const { capacity } = await homePage(second);
+    await refuses(
+      reserving(admin, capacity + 1),
+      "InvalidSettings",
+      "a reserve above the page's capacity",
+    );
+    expect((await homePage(second)).reserve).to.equal(0);
     await reserving(admin, RESERVE);
     let page = await homePage(second);
     expect([page.free, page.reserve], "at exactly its reserve").to.deep.equal([
@@ -1514,10 +1568,12 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     ]);
 
     const [first, then, full] = RESERVE_TARGET_MARKETS;
-    for (const [taken, free] of [
-      [first, RESERVE - 1],
-      [then, 0],
-    ] as const) {
+    /** The home page's slots marked as taken from the reserve: owner and market. */
+    const reserveSlots = async () =>
+      (await homePage(second)).slots
+        .filter(({ fromReserve }) => fromReserve)
+        .map(({ ownerSeat, position }) => [ownerSeat, position.marketId]);
+    const takenOver = async (taken: number, free: number) => {
       const takeover = await measured(
         second,
         liquidating(second, target, taken),
@@ -1531,32 +1587,80 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         free,
         RESERVE,
       ]);
-    }
-    expect(
-      (await chainOf(second)).map(({ marketId }) => marketId),
-      "both in reserve slots",
-    ).to.deep.equal([first, then]);
-
+      expect(await reserveSlots(), `${taken} from the reserve`).to.deep.equal([
+        [second.seat, taken],
+      ]);
+    };
     const unchanged = async () => [
       await seatOf(second),
       await seatOf(target),
       await poolPageBytes(home),
     ];
-    const before = await unchanged();
-    const refused = await measured(second, liquidating(second, target, full));
-    expect(refused.result.status, "no free slot at all").to.equal(
-      LIQUIDATION_STATUS.liquidatorSlotsFull,
-    );
-    expect(await unchanged()).to.deep.equal(before);
+    const refusedTakeover = async (taken: number, why: string) => {
+      const before = await unchanged();
+      const refused = await measured(
+        second,
+        liquidating(second, target, taken),
+      );
+      expect(refused.result.status, why).to.equal(
+        LIQUIDATION_STATUS.liquidatorSlotsFull,
+      );
+      expect(await unchanged(), why).to.deep.equal(before);
+    };
 
+    await takenOver(first, RESERVE - 1);
+    await refusedTakeover(then, "a second reserve slot for one seat");
     await soldBack(counterparty, second, first, MEASURED_LOTS, ONE);
-    expect((await homePage(second)).free, "one slot back").to.equal(1);
+    expect((await homePage(second)).free, "the slot back").to.equal(RESERVE);
+    expect(await reserveSlots(), "its mark gone with it").to.deep.equal([]);
+    await takenOver(then, RESERVE - 1);
+
+    await reserving(admin, 0);
+    const resting = await ordered(
+      second,
+      RESERVE_OPEN_MARKET,
+      restingBid(RESTING_BID, RESTING_LOTS),
+    );
+    expect(
+      resting.status,
+      "an ordinary claim above the reserve, beside a reserve slot",
+    ).to.equal(RESULT_STATUS.rested);
+    page = await homePage(second);
+    expect([page.free, page.reserve]).to.deep.equal([0, 0]);
+    expect(
+      (await chainOf(second)).map(({ marketId }) => marketId).sort(),
+      "a reserve slot and an ordinary one",
+    ).to.deep.equal([then, RESERVE_OPEN_MARKET].sort());
+    expect(await reserveSlots()).to.deep.equal([[second.seat, then]]);
+    await refusedTakeover(full, "no free slot at all");
+
+    const cancel = await resultOf(second, (use, clientOrderId, expiresAt) =>
+      next.cancelOrder(
+        {
+          ...keyedCall(
+            second,
+            use,
+            RESERVE_OPEN_MARKET,
+            clientOrderId,
+            expiresAt,
+          ),
+          poolPages: [home],
+        },
+        resting.orderSeq,
+      ),
+    );
+    expect([cancel.kind, cancel.cancelled]).to.deep.equal([
+      RESULT_KIND.cancel,
+      1n,
+    ]);
     await soldBack(counterparty, second, then, MEASURED_LOTS, ONE);
+    await reserving(admin, RESERVE);
     page = await homePage(second);
     expect([page.free, page.reserve], "the reserve whole again").to.deep.equal([
       RESERVE,
       RESERVE,
     ]);
+    expect(await reserveSlots()).to.deep.equal([]);
     expect(await rowOf(second)).to.deep.equal({
       overflowHead: null,
       overflowCount: 0,
@@ -1565,6 +1669,193 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
 
     await reserving(admin, 0);
     expect((await homePage(second)).reserve).to.equal(0);
+  });
+
+  it("measures a keeper's range liquidation over 64 seats, 40 of them at twelve positions, with and without takeovers, and an order that fills 32 such makers", async function () {
+    this.timeout(1_800_000);
+    const { liquidator } = story;
+    const avoided = homePageOf(story.trader.seat);
+    const markets = [A, B, C, D, E, F, ...MEASURED_ONLY];
+    expect(markets.length).to.equal(MAX_POSITIONS);
+    const dealer = await seatOnPage(DEALER_COLLATERAL, avoided, false);
+    const crowd: Trader[] = [];
+    while (crowd.length < CROWD_SEATS) {
+      const underwater = crowd.length >= CROWD_SEATS - UNDERWATER_SEATS;
+      crowd.push(
+        await seatOnPage(
+          underwater ? UNDERWATER_COLLATERAL : CROWD_COLLATERAL,
+          avoided,
+          false,
+        ),
+      );
+    }
+    const underwater = crowd.slice(CROWD_SEATS - UNDERWATER_SEATS);
+    const lotsOf = (seat: Trader, id: number) =>
+      id === SWEPT && underwater.includes(seat)
+        ? UNDERWATER_LOTS
+        : MEASURED_LOTS;
+
+    const pooledSlots = new Map<number, number>();
+    for (const seat of [dealer, ...crowd]) {
+      const page = homePageOf(seat.seat);
+      pooledSlots.set(
+        page,
+        (pooledSlots.get(page) ?? 0) + MAX_POSITIONS - INLINE.length,
+      );
+    }
+    for (const [page, slots] of pooledSlots) {
+      while ((await poolPage(page)).free < slots) {
+        await send(
+          rollup,
+          next.growPoolPage(admin.publicKey, page, POOL_GROW_SLOTS),
+          admin,
+        );
+      }
+    }
+
+    for (const id of markets) {
+      await walkedTo(id, PRICE);
+      expect((await riskRowOnChain(id)).mark, `market ${id}`).to.equal(PRICE);
+      const offered = crowd.reduce((sum, seat) => sum + lotsOf(seat, id), 0n);
+      expect(
+        (await ordered(dealer, id, offer(CROWD_PRICE, offered))).status,
+        `the dealer's offer on ${id}`,
+      ).to.equal(RESULT_STATUS.rested);
+      await inBatches(crowd, async (seat) => {
+        const lots = lotsOf(seat, id);
+        const bought = await ordered(seat, id, bid(CROWD_PRICE, lots));
+        expect(
+          [bought.status, bought.filled],
+          `seat ${seat.seat} on ${id}`,
+        ).to.deep.equal([RESULT_STATUS.filled, lots]);
+      });
+    }
+    for (const seat of crowd) {
+      expect(await countInLedger(seat), `seat ${seat.seat}`).to.equal(
+        MAX_POSITIONS - INLINE.length,
+      );
+    }
+
+    const end = Math.max(...underwater.map(({ seat }) => seat)) + 1;
+    expect(
+      underwater.every(({ seat }) => seat >= end - 8),
+      "the underwater seats at the end of every measured range",
+    ).to.equal(true);
+    const ranging =
+      (start: number, count: number): KeyedBuild =>
+      (use, clientOrderId, expiresAt) =>
+        next.liquidateRange(
+          {
+            ...keyedCall(liquidator, use, SWEPT, clientOrderId, expiresAt),
+            riskPages: PAGES,
+            poolPages: POOL_PAGE_NUMBERS,
+          },
+          {
+            start,
+            count,
+            size: UNDERWATER_LOTS,
+            worstPrice: ANY_PRICE,
+            maxTakeovers: KEEPER_TAKEOVERS,
+          },
+        );
+    /** The range of `count` seats that ends at the last underwater seat, measured; null when it ran out of compute. */
+    const rangeMeasured = async (count: number, what: string) => {
+      const start = end - count;
+      const twelve = crowd.filter(
+        ({ seat }) => seat >= start && seat < end,
+      ).length;
+      const label = `liquidate_range_v4, ${what}, ${count} seats from ${start}, ${twelve} of them at twelve positions`;
+      try {
+        const swept = await measured(liquidator, ranging(start, count));
+        const writable = swept.keys.filter((key) => key.isWritable).length + 1;
+        const loaded = await loadedBytes(swept.keys);
+        expect(writable).to.be.at.most(MAX_WRITABLE);
+        expect(loaded).to.be.below(MAX_LOADED_BYTES);
+        await reportedUnits(
+          `${label}, ${swept.result.code} takeovers, ${swept.accounts} accounts, ${writable} writable, ${loaded} bytes`,
+          swept.signature,
+        );
+        const units = await computeUnits(swept.signature);
+        console.log(
+          `      CU | ${label}: ${units <= KEEPER_UNITS ? "within" : "over"} the ${KEEPER_UNITS} units a keeper's call has`,
+        );
+        return swept;
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        expect(isComputeFailure(why), why).to.equal(true);
+        console.log(`      CU | ${label}: out of compute at 1,400,000`);
+        return null;
+      }
+    };
+
+    for (const count of [KEEPER_RANGE_SEATS, 32, 16, 8]) {
+      const looked = await rangeMeasured(count, "nothing to take");
+      if (looked !== null) {
+        expect(looked.result.code, "no takeover yet").to.equal(0);
+      }
+    }
+
+    await walkedTo(SWEPT, SWEPT_FALL);
+    let taken = null;
+    for (const count of [KEEPER_RANGE_SEATS, 32, 16, 8]) {
+      taken = await rangeMeasured(count, "four underwater at its end");
+      if (taken !== null) break;
+    }
+    expect(taken, "a range that fits").to.not.equal(null);
+    expect(
+      [taken?.result.kind, taken?.result.code],
+      "the four underwater seats taken over",
+    ).to.deep.equal([RESULT_KIND.liquidateRange, KEEPER_TAKEOVERS]);
+
+    await send(
+      rollup,
+      instructions.updateExchange(
+        admin.publicKey,
+        settings({ maxSteps: MAX_FILLS }),
+      ),
+      admin,
+    );
+    const makers = crowd.slice(0, MAX_FILLS);
+    await inBatches(makers, async (maker) => {
+      expect(
+        (await ordered(maker, OFFERED, offer(MAKER_ASK, MEASURED_LOTS))).status,
+        `seat ${maker.seat}'s offer`,
+      ).to.equal(RESULT_STATUS.rested);
+    });
+    let fills = MAX_FILLS;
+    let filled = null;
+    while (filled === null && fills >= 1) {
+      const lots = BigInt(fills) * MEASURED_LOTS;
+      const label = `place_order_v4 that fills ${fills} makers at twelve positions, each order the maker's last on the market`;
+      try {
+        const placed = await measured(
+          dealer,
+          ordering(dealer, OFFERED, bid(MAKER_ASK, lots)),
+        );
+        const writable = placed.keys.filter((key) => key.isWritable).length + 1;
+        const loaded = await loadedBytes(placed.keys);
+        expect([placed.result.status, placed.result.filled]).to.deep.equal([
+          RESULT_STATUS.filled,
+          lots,
+        ]);
+        await reportedUnits(
+          `${label}, ${placed.accounts} accounts, ${writable} writable, ${loaded} bytes`,
+          placed.signature,
+        );
+        filled = placed;
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        expect(isComputeFailure(why), why).to.equal(true);
+        console.log(`      CU | ${label}: out of compute at 1,400,000`);
+        fills = Math.floor(fills / 2);
+      }
+    }
+    expect(filled, "an order that fits").to.not.equal(null);
+    await send(
+      rollup,
+      instructions.updateExchange(admin.publicKey, settings()),
+      admin,
+    );
   });
 
   it("keeps custody equal to the ledger with every position in the pool counted", async () => {

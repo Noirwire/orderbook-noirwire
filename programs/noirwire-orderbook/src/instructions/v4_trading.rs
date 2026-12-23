@@ -61,9 +61,10 @@ pub struct PlaceOrderV4<'info> {
 /// lowers the seat's position (it never rests, is clipped to the position and is refused
 /// where it would grow or flip it, as on the current layout), and clearing a gate never
 /// blocks a reduce (docs/next-layout/02-money-margin-and-liquidation.md, M18). While
-/// either stop holds, it fills a resting order only when the fill takes that order's maker
-/// no further from flat either: matching stops in front of the first one it would, which
-/// stays on the book, and the remainder is cancelled (`Trading::Stopped`). A perp
+/// either stop holds, and on a reduce-only market, each fill may only shrink its maker: it
+/// is capped where the maker is flat, a resting order whose maker it would grow is skipped
+/// and stays on the book, and what is left once matching ends is cancelled
+/// (`Trading::Stopped`, docs/next-layout/07-orders-seats-and-trader-calls.md, R1). A perp
 /// market's order is valued against every perp market the root record names, each from
 /// its risk row in a page the transaction passes, and the traded market from its own
 /// accounts. The traded market's row is then rewritten from its accounts, in the same
@@ -131,6 +132,7 @@ pub fn place_order_v4(
         } else {
             env(&accounts.exchange, now, &risk.markets)
         };
+        let trading = loaded.trading(trading);
         let mut placement = Placement {
             env: &env,
             trader,
