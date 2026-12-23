@@ -1,7 +1,7 @@
 /**
  * What the keeper reads of the rollup's public accounts each sweep: the
  * exchange, every perp market and its price feed, and on the next layout the
- * root record. They come from an `AccountWatch` (`ops/watching.ts`), which
+ * root record and the risk pages. They come from an `AccountWatch` (`ops/watching.ts`), which
  * holds them current from websocket notifications, so a sweep reads nothing
  * over RPC for them.
  */
@@ -10,10 +10,12 @@ import {
   AddressesV4,
   EXCHANGE_LAYOUT_NEXT,
   MAX_MARKETS,
+  RISK_ROWS_PER_PAGE,
   decodeExchange,
   decodeHeader,
   decodeMarket,
   decodePriceFeed,
+  decodeRiskPage,
   decodeRoot4,
   liveSeatCapacity,
   perpMarketIdsOf,
@@ -22,6 +24,7 @@ import {
   type Root4,
 } from "../sdk/dist/index.js";
 import type { Target } from "./deployment";
+import type { RowAge } from "./keeper-layout";
 import { SetupError } from "./upkeep";
 import type { AccountWatch } from "./watching";
 
@@ -110,6 +113,36 @@ export const markOf = async (
   if (!feed) throw new Error(`market ${id}'s price feed is unreadable`);
   return decodePriceFeed(feed.data).price;
 };
+
+/**
+ * On the next layout, the risk row of each market in `ids` with the price
+ * account its feed is bound to. A market whose page, row or feed cannot be
+ * read is left out: the sweep says so where it reads the market.
+ */
+export async function rowAges(
+  addresses: Addresses,
+  held: Held,
+  ids: number[],
+): Promise<RowAge[]> {
+  const next = new AddressesV4(addresses.programId);
+  const ages: RowAge[] = [];
+  for (const marketId of ids) {
+    const [page, feed] = await Promise.all([
+      held.get(next.riskPageOf(marketId)),
+      held.get(addresses.priceFeed(marketId)),
+    ]);
+    const row =
+      page && decodeRiskPage(page.data).rows[marketId % RISK_ROWS_PER_PAGE];
+    if (!row || !feed) continue;
+    ages.push({
+      marketId,
+      publishTime: row.publishTime,
+      maxPriceAge: row.maxPriceAge,
+      boundTo: decodePriceFeed(feed.data).binding.account,
+    });
+  }
+  return ages;
+}
 
 /**
  * Every perp market with its public settings and mark, as the rollup serves

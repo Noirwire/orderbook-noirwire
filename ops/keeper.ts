@@ -97,7 +97,11 @@
  * On an exchange of the next layout the keeper sends the `_v4` forms of the
  * liquidation sweep, the unwind, the sync of its view, the covers and the
  * reconcile, and no trigger or release sweep, which have no form there
- * (`ops/keeper-layout.ts`). Each sweep reads the layout afresh.
+ * (`ops/keeper-layout.ts`). There, before the reconcile and the liquidation
+ * sweep, it also sends `sync_price_v4` for every perp market whose risk row
+ * has passed half its max price age: one stale row would shield every seat
+ * that holds a position on that market from liquidation on all of them. Each
+ * sweep reads the layout afresh.
  *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
@@ -116,6 +120,7 @@ import {
   SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TraderClient,
+  clockOf,
   decodeView,
   positionOn,
   type OrderResult,
@@ -150,6 +155,7 @@ import {
   perpMarketCount as heldPerpMarketCount,
   perpMarketIds as heldPerpMarketIds,
   perpMarkets as heldPerpMarkets,
+  rowAges,
   seatCapacity as heldSeatCapacity,
   type PerpMarket,
 } from "./keeper-reads";
@@ -193,7 +199,7 @@ import {
   type SeatRange,
   type SweepWindow,
 } from "./upkeep";
-import { AccountWatch } from "./watching";
+import { AccountWatch, RollupClock } from "./watching";
 
 type Settings = {
   status: KeeperStatusSettings | null;
@@ -285,6 +291,8 @@ function settings(): Settings {
  * feeds from it, and send nothing over RPC in steady state.
  */
 let rollupWatch: AccountWatch;
+/** The rollup's clock, read now and then, which a risk row's age is measured against. */
+let rollupClock: RollupClock;
 
 const seatCapacity = (on: Target) =>
   heldSeatCapacity(on.instructions.addresses, rollupWatch);
@@ -634,6 +642,44 @@ async function reconciled(
 }
 
 /**
+ * On the next layout, one `sync_price_v4` for each perp market in `markets`
+ * whose risk row has passed half its max price age (`ops/keeper-layout.ts`),
+ * sent before the liquidation sweep: a seat that holds a position on a market
+ * with a stale row cannot be liquidated on any market. A sync the program
+ * refuses (the bound account has published nothing newer) is said and the
+ * sweep goes on; that market's own sweep then ends at "stale price", which the
+ * keeper already counts.
+ */
+async function refreshed(
+  on: Target,
+  owner: Keypair,
+  calls: KeeperCalls,
+  markets: PerpMarket[],
+  signal: AbortSignal,
+): Promise<void> {
+  if (!calls.refreshes) return;
+  await rollupClock.ready();
+  const rows = await rowAges(
+    on.instructions.addresses,
+    rollupWatch,
+    markets.map(({ id }) => id),
+  );
+  const refreshes = calls.refreshes(rows, rollupClock.seconds());
+  if (refreshes.length === 0) return;
+  const sender = await sendingAs(on, owner);
+  for (const { marketId, sync } of refreshes) {
+    signal.throwIfAborted();
+    await send(sender, sync, owner)
+      .then(() => console.log(`${at()} market ${marketId}: risk row refreshed`))
+      .catch((error: Error) =>
+        console.log(
+          `${at()} market ${marketId}: risk row refresh failed, ${errorLine(error)}`,
+        ),
+      );
+  }
+}
+
+/**
  * RULES 8, step 6: covers every flat seat in debt on each market that records
  * a shortfall. Resolves to whether any of it failed.
  */
@@ -803,6 +849,7 @@ async function sweptAll(
         uncoveredShortfall: params.uncoveredShortfall,
       })),
     );
+    await refreshed(on, owner, calls, markets, signal);
     const reconcileRan = passSteps(owed)[0] === "reconcile";
     if (reconcileRan) {
       if (await reconciled(on, owner, markets, capacity, signal)) failed = true;
@@ -883,6 +930,10 @@ async function keeper(on: Target): Promise<void> {
       wsEndpoint: process.env.ROLLUP_WS_URL || undefined,
     }),
     on.rollup,
+    () => performance.now(),
+  );
+  rollupClock = new RollupClock(
+    () => clockOf(on.rollup),
     () => performance.now(),
   );
   let capacity = await seatCapacity(on);

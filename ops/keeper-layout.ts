@@ -7,8 +7,15 @@
  * trigger sweep and the release sweep have no next-layout form, so the keeper
  * sends neither there. On neither layout does the keeper send a funding call:
  * the crank does (`ops/crank.ts`).
+ *
+ * On the next layout every margin check reads a market's risk row, and a seat
+ * that holds a position on a market whose row is older than its max price age
+ * cannot be liquidated on any market. So before the liquidation sweep the
+ * keeper sends `sync_price_v4` for every perp market whose row has passed half
+ * its max price age, which anyone may send. The current layout has no row:
+ * there the crank keeps the prices fresh.
  */
-import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT_NEXT,
   Instructions,
@@ -18,6 +25,48 @@ import {
   type OrderInput,
   type OrderKeyCall,
 } from "../sdk/dist/index.js";
+
+/** A perp market's risk row as the keeper reads it, and the price account its feed is bound to (the default key when it is bound to none). */
+export type RowAge = {
+  marketId: number;
+  publishTime: bigint;
+  maxPriceAge: number;
+  boundTo: PublicKey;
+};
+
+/** One `sync_price_v4` the keeper sends, and the market it refreshes. */
+export type RowRefresh = { marketId: number; sync: TransactionInstruction };
+
+/**
+ * Seconds a risk row may age before the keeper syncs its market: half the row's
+ * max price age, so the row is fresh again well before an order or a
+ * liquidation could find it stale.
+ */
+export const refreshAfterSeconds = (maxPriceAge: number): number =>
+  Math.floor(maxPriceAge / 2);
+
+/**
+ * The syncs that refresh every row in `rows` older than `refreshAfterSeconds`
+ * of its max price age at `now`, the rollup's clock in seconds, each naming
+ * the account its market is bound to. A market bound to no account has nothing
+ * to sync.
+ */
+export function rowRefreshes(
+  next: InstructionsV4,
+  rows: RowAge[],
+  now: number,
+): RowRefresh[] {
+  return rows
+    .filter(
+      ({ publishTime, maxPriceAge, boundTo }) =>
+        !boundTo.equals(PublicKey.default) &&
+        BigInt(now) - publishTime > BigInt(refreshAfterSeconds(maxPriceAge)),
+    )
+    .map(({ marketId, boundTo }) => ({
+      marketId,
+      sync: next.syncPrice(marketId, boundTo),
+    }));
+}
 
 /** The pages that hold the risk rows of `marketIds`, rising, each once. */
 export const riskPagesOf = (marketIds: number[]): number[] =>
@@ -73,6 +122,11 @@ export type KeeperCalls = {
   ): TransactionInstruction;
   /** Whether the trigger sweep and the release sweep run on this layout. */
   upkeep: boolean;
+  /**
+   * The syncs sent before the liquidation sweep (`rowRefreshes`); null on the
+   * current layout, which has no risk rows.
+   */
+  refreshes: ((rows: RowAge[], now: number) => RowRefresh[]) | null;
 };
 
 /**
@@ -92,6 +146,7 @@ export function keeperCalls(
       coverShortfallRange: (marketId, start, count) =>
         current.coverShortfallRange(marketId, start, count),
       upkeep: true,
+      refreshes: null,
     };
   }
   const riskPages = riskPagesOf(perpIds);
@@ -103,5 +158,6 @@ export function keeperCalls(
     coverShortfallRange: (marketId, start, count) =>
       next.coverShortfallRange(marketId, start, count),
     upkeep: false,
+    refreshes: (rows, now) => rowRefreshes(next, rows, now),
   };
 }

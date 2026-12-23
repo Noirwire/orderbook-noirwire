@@ -310,7 +310,12 @@ import {
   perpMarkets,
   seatCapacity,
 } from "../ops/keeper-reads";
-import { keeperCalls, riskPagesOf } from "../ops/keeper-layout";
+import {
+  keeperCalls,
+  refreshAfterSeconds,
+  riskPagesOf,
+  rowRefreshes,
+} from "../ops/keeper-layout";
 import {
   AccountWatch,
   RollupClock,
@@ -2597,6 +2602,71 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.throw(/root record/);
       expect(riskPagesOf([1, 2, 5, 7])).to.deep.equal([0]);
       expect(riskPagesOf([17, 1, 9, 8])).to.deep.equal([0, 1, 2]);
+    });
+
+    it("syncs, on the next layout only, each bound market whose row has passed half its max price age", () => {
+      expect(
+        keeperCalls(instructions, EXCHANGE_LAYOUT, [1]).refreshes,
+        "the current layout has no risk rows",
+      ).to.equal(null);
+      const refreshes = keeperCalls(
+        instructions,
+        EXCHANGE_LAYOUT_NEXT,
+        [1],
+      ).refreshes!;
+      const bound = Keypair.generate().publicKey;
+      const later = Keypair.generate().publicKey;
+      // Half of 3,600 is 1,800 and half of 61 is 30, rounded down.
+      expect(refreshAfterSeconds(3_600)).to.equal(1_800);
+      expect(refreshAfterSeconds(61)).to.equal(30);
+      const rows = [
+        {
+          marketId: 1,
+          publishTime: 1_000n,
+          maxPriceAge: 3_600,
+          boundTo: bound,
+        },
+        {
+          marketId: 3,
+          publishTime: 0n,
+          maxPriceAge: 3_600,
+          boundTo: PublicKey.default,
+        },
+        { marketId: 5, publishTime: 2_770n, maxPriceAge: 61, boundTo: later },
+      ];
+      // At 2,800: market 1 is 1,800 s old, not past 1,800; market 5 is 30 s
+      // old, not past 30; market 3 is bound to nothing and has nothing to sync.
+      expect(refreshes(rows, 2_800)).to.deep.equal([]);
+      // One second on, both bound rows are past their half.
+      const sent = refreshes(rows, 2_801);
+      expect(sent.map(({ marketId }) => marketId)).to.deep.equal([1, 5]);
+      expect(flat(sent[0].sync)).to.deep.equal(flat(next.syncPrice(1, bound)));
+      expect(flat(sent[1].sync)).to.deep.equal(flat(next.syncPrice(5, later)));
+      named(sent[0].sync, "sync_price_v4");
+      expect(
+        flat(rowRefreshes(next, rows, 2_801)[1].sync),
+        "the keeper's calls are the pure builder's",
+      ).to.deep.equal(flat(sent[1].sync));
+    });
+
+    it("refreshes the rows before the reconcile and the liquidation sweep, and a refused sync never fails the sweep", () => {
+      const keeper = readFileSync("ops/keeper.ts", "utf8");
+      const refreshing = keeper.indexOf(
+        "await refreshed(on, owner, calls, markets, signal);",
+      );
+      expect(refreshing).to.be.greaterThan(0);
+      expect(refreshing).to.be.lessThan(
+        keeper.indexOf('passSteps(owed)[0] === "reconcile"'),
+      );
+      expect(refreshing).to.be.lessThan(
+        keeper.indexOf("const result = await swept("),
+      );
+      const body = keeper.slice(
+        keeper.indexOf("async function refreshed("),
+        keeper.indexOf("async function covered("),
+      );
+      expect(body).to.include("if (!calls.refreshes) return;");
+      expect(body).to.not.match(/failed = true|throw /);
     });
 
     it("hands its client the layout's builders and sends no trigger or release sweep where the layout has none", () => {
