@@ -756,11 +756,7 @@ fn accept_reduce_only(
         settle_slot(seat.slot_mut(ctx.market)?, ctx.funding_index)?;
     }
     let slot = *seat.slot(ctx.market)?;
-    let shrinks = match order.side {
-        Side::Ask => slot.base > 0,
-        Side::Bid => slot.base < 0,
-    };
-    if !shrinks {
+    if !shrinks(order.side, slot.base) {
         return Err(EngineError::ReduceOnlyWouldIncrease);
     }
     let size = order.size.min(slot.base.unsigned_abs());
@@ -890,11 +886,15 @@ fn closes_position(seat: &Seat, market: usize, order: &NewOrder) -> EngineResult
         return Ok(false);
     }
     let base = seat.slot(market)?.base;
-    let closing_side = match order.side {
-        Side::Bid => base < 0,
+    Ok(shrinks(order.side, base) && order.size >= base.unsigned_abs())
+}
+
+/// Whether an order on `side` is on the side that shrinks a position of `base` lots.
+fn shrinks(side: Side, base: i64) -> bool {
+    match side {
         Side::Ask => base > 0,
-    };
-    Ok(closing_side && order.size >= base.unsigned_abs())
+        Side::Bid => base < 0,
+    }
 }
 
 /// RULES 3.4: the price `order`'s notional is judged at under `minimum`, or `None` when

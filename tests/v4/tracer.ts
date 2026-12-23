@@ -16,6 +16,7 @@ import {
   MARKET_STATUS,
   ORDER_KEYS,
   ORDER_TYPE,
+  RESULT_KIND,
   RESULT_STATUS,
   SIDE,
   decodeExchange,
@@ -148,6 +149,38 @@ export const onPerp =
 /** The cancel of `trader`'s resting order `orderSeq` on `PERP`. */
 export const cancellingOrder = (trader: Trader, orderSeq: bigint) =>
   onPerp(trader, (keyed) => next.cancelOrder(keyed, orderSeq));
+
+/** One order that must rest, and its sequence number. */
+export async function rested(
+  trader: Trader,
+  marketId: number,
+  sample: OrderInput,
+): Promise<bigint> {
+  const result = await placed(trader, marketId, sample);
+  expect(result.status).to.equal(RESULT_STATUS.rested);
+  return result.orderSeq;
+}
+
+/** Cancels one resting order that has not filled in full, by the call `build`. */
+export async function cancelledBy(
+  trader: Trader,
+  build: KeyedBuild,
+): Promise<void> {
+  const result = await resultOf(trader, build);
+  expect([result.kind, result.cancelled]).to.deep.equal([
+    RESULT_KIND.cancel,
+    1n,
+  ]);
+}
+
+export const cancelled = (trader: Trader, orderSeq: bigint) =>
+  cancelledBy(trader, cancellingOrder(trader, orderSeq));
+
+export const restricting = (marketId: number, status: number) =>
+  send(rollup, next.restrictMarket(admin.publicKey, marketId, status), admin);
+
+export const resuming = (marketId: number) =>
+  send(rollup, next.resumeMarket(admin.publicKey, marketId, [0]), admin);
 
 export const seatOf = async (trader: Trader) =>
   (await ledgerThroughThePort()).seats[trader.seat];

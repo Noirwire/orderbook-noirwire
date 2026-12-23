@@ -158,7 +158,7 @@ const opening = (owner: Keypair, keys: PublicKey[]) =>
  * transaction or, with `signed`, on a message the gate relays. It holds the four order
  * keys of a fresh manager and no seat.
  */
-export async function openedOnNext(
+async function openedOnNext(
   signed = false,
 ): Promise<{ trader: Trader; signature: string }> {
   const owner = Keypair.generate();
@@ -207,12 +207,20 @@ const depositing = (trader: Trader, amount: bigint) =>
   );
 
 /** Funds the trader with `amount` of nUSD and deposits it all, which takes its seat. */
-export async function seated(trader: Trader, amount: bigint): Promise<string> {
+async function seated(trader: Trader, amount: bigint): Promise<string> {
   await fundedWith(trader, mints.nUSD, amount);
   const signature = await depositing(trader, amount);
   trader.seat = (await viewThroughThePort(trader.owner.publicKey)).seat;
   expect(trader.seat, "the first deposit takes a seat").to.not.equal(NO_SEAT);
   return signature;
+}
+
+/** A new wallet with a seat on the next layout, holding `collateral`. */
+export async function seatedWith(collateral: bigint): Promise<Trader> {
+  const { trader } = await openedOnNext();
+  await seated(trader, collateral);
+  expect((await seatOf(trader)).collateral).to.equal(collateral);
+  return trader;
 }
 
 /** `transfer_between_balances_v4` of `amount` nUSD between collateral and the nUSD balance, valued against `riskPages`. */
@@ -651,8 +659,7 @@ describe("new traders on the next layout", () => {
     ).to.equal(null);
     expect((await exchangeBalance()) - rent).to.equal(TRADER_RENT);
 
-    const arrival = (await openedOnNext()).trader;
-    await seated(arrival, USD);
+    const arrival = await seatedWith(USD);
     expect(arrival.seat, "the seat the maker gave back").to.equal(freed);
     const fresh = await seatOf(arrival);
     expect(fresh.owner.toBase58()).to.equal(arrival.owner.publicKey.toBase58());

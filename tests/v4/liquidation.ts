@@ -73,7 +73,7 @@ import {
 } from "./liquidation-seats";
 import {
   NEXT_MARKET,
-  cancellingOrder,
+  cancelled,
   exchangeOnChain,
   gatesOnChain,
   keyedCall,
@@ -83,7 +83,8 @@ import {
   nextAddresses,
   placed,
   placing,
-  resultOf,
+  rested,
+  resuming,
   riskRowOnChain,
   seatOf,
   walkedTo,
@@ -531,17 +532,14 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     const paid = await balanceOf(destination);
     await withdrawing(funding, 1n);
     expect((await balanceOf(destination)) - paid).to.equal(1n);
-    const rested = await placed(
+    await cancelled(
       funding,
-      PERP,
-      order(SIDE.bid, ORDER_TYPE.postOnly, 110_000n, 10n),
+      await rested(
+        funding,
+        PERP,
+        order(SIDE.bid, ORDER_TYPE.postOnly, 110_000n, 10n),
+      ),
     );
-    expect(rested.status).to.equal(RESULT_STATUS.rested);
-    const cancelled = await resultOf(
-      funding,
-      cancellingOrder(funding, rested.orderSeq),
-    );
-    expect(cancelled.cancelled).to.equal(1n);
 
     await movedTo(PERP, HELD_MARK);
     /*
@@ -852,10 +850,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     );
     await refuses(withdrawing(seats.maker, 1n), "ShortfallOutstanding");
     await refuses(collecting(1n), "ShortfallOutstanding");
-    await refuses(
-      send(rollup, next.resumeMarket(admin.publicKey, PERP, [0]), admin),
-      "ShortfallOutstanding",
-    );
+    await refuses(resuming(PERP), "ShortfallOutstanding");
 
     await send(
       rollup,
@@ -898,7 +893,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     expect((await seatOf(large)).collateral).to.equal(0n);
     expect(await reserves()).to.deep.equal({ insurance: 0n, fees: 0n });
 
-    await send(rollup, next.resumeMarket(admin.publicKey, PERP, [0]), admin);
+    await resuming(PERP);
     expect((await riskRowOnChain(PERP)).status).to.equal(MARKET_STATUS.active);
     const destination = tokenAccount(seats.maker, mints.nUSD);
     const paid = await balanceOf(destination);

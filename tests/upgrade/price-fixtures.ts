@@ -192,7 +192,7 @@ export const NEXT_PRICES = {
 };
 
 /** How long after the other accounts the later five-decimal price is stamped: when the files are written. */
-export const LATER_STAMP_SECONDS = 60;
+const LATER_STAMP_SECONDS = 60;
 
 /**
  * The next layout's price accounts, in the 144-byte layout the oracle stores them in

@@ -1,9 +1,9 @@
 /**
  * What the keeper reads of the rollup's public accounts each sweep: the
  * exchange, every perp market and its price feed, and on the next layout the
- * root record and the risk pages. They come from an `AccountWatch` (`ops/watching.ts`), which
- * holds them current from websocket notifications, so a sweep reads nothing
- * over RPC for them.
+ * root record and the risk pages. They come from an `AccountWatch`
+ * (`ops/watching.ts`), which holds them current from websocket notifications,
+ * so a sweep reads nothing over RPC for them.
  */
 import { PublicKey } from "@solana/web3.js";
 import {

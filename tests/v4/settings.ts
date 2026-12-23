@@ -63,10 +63,11 @@ import {
   sentWith,
   type NextFixtures,
 } from "../upgrade/served-prices";
-import { openedOnNext, seated } from "./seats";
+import { seatedWith } from "./seats";
 import {
   NEXT_MARKET,
-  cancellingOrder,
+  cancelled,
+  cancelledBy,
   exchangeOnChain,
   gatesOnChain,
   keyedCall,
@@ -74,7 +75,9 @@ import {
   next,
   placed,
   placing,
-  resultOf,
+  rested,
+  restricting,
+  resuming,
   riskRowOnChain,
   seatOf,
   walkedTo,
@@ -193,14 +196,6 @@ const story = {} as {
   liquidator: Trader;
 };
 
-/** A new wallet with a seat on the next layout, holding `collateral`. */
-async function seatedWith(collateral: bigint): Promise<Trader> {
-  const { trader } = await openedOnNext();
-  await seated(trader, collateral);
-  expect((await seatOf(trader)).collateral).to.equal(collateral);
-  return trader;
-}
-
 /** `update_market_v4` of `marketId` signed by `by`: the limits the market holds, with `change`. */
 async function updating(
   marketId: number,
@@ -211,41 +206,12 @@ async function updating(
   return send(rollup, next.updateMarket(by.publicKey, marketId, limits), by);
 }
 
-const restricting = (marketId: number, status: number) =>
-  send(rollup, next.restrictMarket(admin.publicKey, marketId, status), admin);
-
-const resuming = (marketId: number) =>
-  send(rollup, next.resumeMarket(admin.publicKey, marketId, [0]), admin);
-
 const accessOfPerp = (makersListed: boolean, takersListed: boolean) =>
   send(
     rollup,
     next.setMarketAccess(admin.publicKey, PERP, { makersListed, takersListed }),
     admin,
   );
-
-/** One order that must rest, and its sequence number. */
-async function rested(
-  trader: Trader,
-  marketId: number,
-  sample: OrderInput,
-): Promise<bigint> {
-  const result = await placed(trader, marketId, sample);
-  expect(result.status).to.equal(RESULT_STATUS.rested);
-  return result.orderSeq;
-}
-
-/** Cancels one resting order that has not filled in full, by the call `build`. */
-async function cancelledBy(trader: Trader, build: KeyedBuild): Promise<void> {
-  const result = await resultOf(trader, build);
-  expect([result.kind, result.cancelled]).to.deep.equal([
-    RESULT_KIND.cancel,
-    1n,
-  ]);
-}
-
-const cancelled = (trader: Trader, orderSeq: bigint) =>
-  cancelledBy(trader, cancellingOrder(trader, orderSeq));
 
 const cancelledOnNext = (trader: Trader, orderSeq: bigint) =>
   cancelledBy(trader, (use, clientOrderId, expiresAt) =>
@@ -616,8 +582,7 @@ describe("market settings on the next layout", () => {
 
   it("(d) lets a brand-new seat rest on a market whose maker list is off and a taker fill it, and with the lists on refuses its resting orders and treats its taking orders as today", async () => {
     const { dealer } = story;
-    const { trader: newcomer } = await openedOnNext();
-    await seated(newcomer, 2n * USD);
+    const newcomer = await seatedWith(2n * USD);
     story.newcomer = newcomer;
     expect((await marketOf(PERP)).access, "both lists off").to.equal(0);
 

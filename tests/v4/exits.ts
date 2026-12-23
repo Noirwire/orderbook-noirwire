@@ -54,6 +54,7 @@ import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 import {
   LEAVING_COLLATERAL,
   NEXT_MARKET,
+  cancelled,
   cancellingOrder,
   cast,
   exchangeOnChain,
@@ -64,6 +65,8 @@ import {
   onPerp,
   placed,
   resultOf,
+  rested,
+  resuming,
   riskRowOnChain,
   seatOf,
   withdrawing,
@@ -162,11 +165,7 @@ describe("exits on the next layout", () => {
       healed.mark,
       "15,000,000 * 1,000,000 / 10^(5 + 9 - 6) = 150,000",
     ).to.equal(150_000n);
-    await send(
-      rollup,
-      next.resumeMarket(admin.publicKey, NEXT_MARKET, [0]),
-      admin,
-    );
+    await resuming(NEXT_MARKET);
     expect((await riskRowOnChain(NEXT_MARKET)).status).to.equal(
       MARKET_STATUS.active,
     );
@@ -182,8 +181,7 @@ describe("exits on the next layout", () => {
     expect((await riskRowOnChain(PERP)).mark).to.equal(PERP_MARK);
     const before = await seatOf(rester);
     expect(before.collateral).to.equal(LEAVING_COLLATERAL.rester);
-    const rested = await placed(rester, PERP, restingBid(140_000n));
-    expect(rested.status).to.equal(RESULT_STATUS.rested);
+    const restingSeq = await rested(rester, PERP, restingBid(140_000n));
     const held = initialMargin(RESTING_LOTS, PERP_MARK);
     expect(held, "10% of 10 lots at the mark of 147,000").to.equal(147_000n);
     const free = LEAVING_COLLATERAL.rester - held;
@@ -193,10 +191,7 @@ describe("exits on the next layout", () => {
       "1,000,000 less the 147,000 the bid holds is 853,000, and 853,001 is an atom more",
     );
 
-    const result = await resultOf(
-      rester,
-      cancellingOrder(rester, rested.orderSeq),
-    );
+    const result = await resultOf(rester, cancellingOrder(rester, restingSeq));
     expect(result.kind).to.equal(RESULT_KIND.cancel);
     expect(result.status).to.equal(RESULT_STATUS.done);
     expect(result.cancelled).to.equal(1n);
@@ -378,8 +373,7 @@ describe("exits on the next layout", () => {
 
   it("stops orders while the exchange is paused, and still cancels and pays out, and takes orders again once it is not", async () => {
     const { sweeper } = cast.leaving;
-    const rested = await placed(sweeper, PERP, restingBid(140_000n));
-    expect(rested.status).to.equal(RESULT_STATUS.rested);
+    const restingSeq = await rested(sweeper, PERP, restingBid(140_000n));
     await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
     expect((await exchangeOnChain()).paused).to.equal(true);
     await refuses(
@@ -387,11 +381,7 @@ describe("exits on the next layout", () => {
       "ExchangePaused",
     );
 
-    const result = await resultOf(
-      sweeper,
-      cancellingOrder(sweeper, rested.orderSeq),
-    );
-    expect(result.cancelled).to.equal(1n);
+    await cancelled(sweeper, restingSeq);
     const destination = tokenAccount(sweeper, mints.nUSD);
     const paidBefore = await balanceOf(destination);
     const amount = 100_000n;

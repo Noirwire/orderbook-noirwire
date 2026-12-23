@@ -56,13 +56,14 @@ import {
   EXACT_MARGIN,
   NEXT_MARKET,
   afterLastAccepted,
-  cancellingOrder,
+  cancelled,
   cast,
   marketOf,
   next,
   nextAddresses,
   placed,
-  resultOf,
+  restricting,
+  resuming,
   riskRowOnChain,
   withdrawing,
 } from "./tracer";
@@ -160,11 +161,7 @@ async function stopsNothingUnfinished(marketId: number): Promise<void> {
   expect((await balanceOf(destination)) - paid).to.equal(1n);
   const rested = await restingBid(PERP, taker);
   expect(rested.status).to.equal(RESULT_STATUS.rested);
-  const cancelled = await resultOf(
-    taker,
-    cancellingOrder(taker, rested.orderSeq),
-  );
-  expect(cancelled.cancelled).to.equal(1n);
+  await cancelled(taker, rested.orderSeq);
 }
 
 describe("prices on the next layout", () => {
@@ -288,10 +285,8 @@ describe("prices on the next layout", () => {
       row: (await riskRowOnChain(NEW_MARKET)).status,
       market: (await marketOf(NEW_MARKET)).status,
     });
-    const resume = () =>
-      send(rollup, next.resumeMarket(admin.publicKey, NEW_MARKET, [0]), admin);
-    const restrict = (to: number) =>
-      send(rollup, next.restrictMarket(admin.publicKey, NEW_MARKET, to), admin);
+    const resume = () => resuming(NEW_MARKET);
+    const restrict = (to: number) => restricting(NEW_MARKET, to);
     await resume();
     expect(await status()).to.deep.equal({
       row: MARKET_STATUS.active,
@@ -433,7 +428,7 @@ describe("prices on the next layout", () => {
     expect(row.status, "a reset leaves the market reduce-only").to.equal(
       MARKET_STATUS.reduceOnly,
     );
-    await send(rollup, next.resumeMarket(admin.publicKey, PERP, [0]), admin);
+    await resuming(PERP);
     expect((await riskRowOnChain(PERP)).status).to.equal(MARKET_STATUS.active);
   });
 
@@ -444,11 +439,7 @@ describe("prices on the next layout", () => {
 
   it("rebinds that market, which holds positions, to the far account: it keeps its mark and reads as settling, in its row too", async () => {
     const before = await riskRowOnChain(NEXT_MARKET);
-    await send(
-      rollup,
-      next.restrictMarket(admin.publicKey, NEXT_MARKET, MARKET_STATUS.paused),
-      admin,
-    );
+    await restricting(NEXT_MARKET, MARKET_STATUS.paused);
     expect((await riskRowOnChain(NEXT_MARKET)).status).to.equal(
       MARKET_STATUS.paused,
     );
