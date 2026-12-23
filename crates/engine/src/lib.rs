@@ -19,6 +19,7 @@
 mod book;
 mod bytes;
 mod error;
+mod exits;
 mod funding;
 mod funding_rate;
 mod inbox;
@@ -41,6 +42,12 @@ mod triggers;
 mod vault;
 
 pub use error::{EngineError, EngineResult};
+pub use exits::{
+    audit_exits, cancel_exit, fire_exits, handle_from_stored, reap_exits, set_exit, stop_region,
+    stored_handle, ExitIdle, ExitPass, ExitRecord, ExitSpec, EXITS_PER_POSITION, EXIT_SPEC_LEN,
+    EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, MAX_LIST, RECORD_BELOW, RECORD_WHOLE, SPEC_WHOLE,
+    STALE_POPS_PER_PASS, SUBTYPE_EXIT,
+};
 pub use funding::update_funding;
 pub use funding_rate::{
     funding_rate_micro_bp, hourly_index_step, hourly_rate_micro_bp, FundingRateParams,
@@ -65,8 +72,8 @@ pub use orders::{
     ROLE_TAKER,
 };
 pub use overflow::{
-    home_page, BodyUndo, Overflow, OverflowStore, Wide, HOME_PAGES, MAX_POSITIONS, NO_OVERFLOW,
-    OVERFLOW_SLOTS, OVERFLOW_UNDO_ENTRIES, SIDECAR_ROW_LEN,
+    exit_slots_of, home_page, BodyUndo, Overflow, OverflowStore, Wide, HOME_PAGES, MAX_POSITIONS,
+    NO_OVERFLOW, OVERFLOW_SLOTS, OVERFLOW_UNDO_ENTRIES, SIDECAR_ROW_LEN,
 };
 pub use pool::{
     ExitHandle, ExitKind, Handle, Pool, PoolHeader, PoolKind, PoolSlot, PositionHandle,
@@ -84,11 +91,11 @@ pub use risk_page::{
     RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
 pub use seats::{
-    close_seat, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
+    close_seat, close_seat_listing, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
     move_fees_to_insurance, open_reserved_seat, push_new_seats, reconcile_shortfall,
-    reconcile_shortfall_named, release_empty_seats, release_if_empty, reset_seat_epoch,
-    resume_market, set_market_access, set_next_market_access, set_seat_access, take_seat, withdraw,
-    Asset, Env, SeatAccess, Sha256,
+    reconcile_shortfall_named, release_empty_seats, release_if_empty, release_if_empty_listing,
+    reset_seat_epoch, resume_market, set_market_access, set_next_market_access, set_seat_access,
+    take_seat, withdraw, Asset, Env, SeatAccess, Sha256,
 };
 pub use session::{
     answer, effective_session, funding_stale, guarded_initial_margin, initial_margin_bps, mark_age,

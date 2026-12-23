@@ -144,6 +144,19 @@ pub(crate) fn ready_sized_data_mut<'a, 'info>(
     Ok(data)
 }
 
+/// `ready_sized_data_mut`, borrowed for reading, so the account may be named read only.
+pub(crate) fn ready_sized_data<'a>(
+    account: &'a AccountInfo<'_>,
+    scope: Scope<'_>,
+    tag: [u8; 8],
+    seed: &[u8],
+) -> Result<Ref<'a, &'a mut [u8]>> {
+    let data = account.try_borrow_data()?;
+    let header = checked_header(account, scope, &data, tag, seed)?;
+    require!(header.ready == READY, OrderbookError::NotReady);
+    Ok(data)
+}
+
 /// The body of a ready account, for reading.
 pub fn load<'a, T: RollupAccount>(
     account: &'a AccountInfo<'_>,
@@ -244,6 +257,16 @@ fn ready_ledger_data_mut<'a, 'info>(
 /// or writes a seat by forgetting a check.
 pub fn load_ledger<'a>(exchange: &Exchange, account: &'a AccountInfo<'_>) -> Result<LedgerRef<'a>> {
     exchange.require_layout(Gate::ActiveOnly, false)?;
+    read_ledger(account)
+}
+
+/// The next layout's ledger, for reading. Refuses with the layout error until the exchange
+/// has moved to the next layout.
+pub fn load_next_ledger<'a>(
+    exchange: &Exchange,
+    account: &'a AccountInfo<'_>,
+) -> Result<LedgerRef<'a>> {
+    exchange.require_layout(Gate::NextOnly, false)?;
     read_ledger(account)
 }
 

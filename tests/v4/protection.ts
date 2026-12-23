@@ -1,0 +1,1036 @@
+/**
+ * Take profits and stop losses on the next layout
+ * (docs/next-layout/01-seats-pool-and-conditional-orders.md, sections 6, 7, 10 and 12).
+ * The admin creates a perp market's trigger heap, sealed and paid by the exchange, and
+ * grows it a step. No exit is set until the admin opens new claims and then attached
+ * exits, each only beside the bits it needs. A seat sets a stop loss on its position with
+ * the accounts of an order and the heap: the record takes a slot of the exit kind on the
+ * seat's home page and one heap entry, and no byte of the seat changes. A refusal that
+ * depends on the seat is a result only the owner reads, and changes nothing; a malformed
+ * call fails. Anyone may fire, and chooses only how many: nothing happens above the
+ * trigger or while the mark is stale, and once the mark crosses, with those two bits
+ * closed again, the owner's own reduce-only sell closes the whole position against a
+ * resting bid and the exit is released. A stop on a position that
+ * closed since never fires for the one opened after. An exit is set while the exchange
+ * is paused and nothing fires until it is not; then the deepest crossing fires first, and
+ * four stops fire in one pass, measured. The owner cancels an exit by its handle, with
+ * the gates closed; another seat's cancel or a second one is a result only the canceller
+ * reads. Anyone reaps an exit that outlived its position, and nothing else; an exit past
+ * its expiry is released with no order. An exit that outlived its position keeps its
+ * slot from another market and keeps its seat from being given back or closed, until a
+ * reap. Runs after the pool story, which turns the pool on.
+ *
+ * The story's market, G, is a perp created here with the order book's default limits,
+ * priced by the oracle at 150,000: 1,000 bps of initial margin, 500 of maintenance, a
+ * 400 bps band, a tick of 100 and a 5 bps taker fee.
+ */
+import { expect } from "chai";
+import { TransactionInstruction } from "@solana/web3.js";
+import {
+  ATTACHED_EXITS,
+  CORE4,
+  EXIT_KIND,
+  EXIT_RECORD_BELOW,
+  EXIT_RECORD_WHOLE,
+  EXIT_WHOLE,
+  HEAP_CREATE_ENTRIES,
+  HEAP_GROW_ENTRIES,
+  HEAP_REGION,
+  HOME_PAGES_ON,
+  LEDGER_PREFIX,
+  MARKET_STATUS,
+  MAX_FIRES_PER_PASS,
+  NEW_CLAIMS,
+  ORDER_TYPE,
+  POOL_GROW_SLOTS,
+  POOL_PAGE_NUMBERS,
+  REAP_MAX,
+  RESULT_STATUS,
+  SEAT_LEN,
+  SIDE,
+  TRIGGER_RESULT_KIND,
+  decodeHeap,
+  decodePoolPage,
+  decodePriceFeed,
+  decodeRoot4,
+  exitBucketOf,
+  exitHandleOf,
+  exitRecordOf,
+  heapLen,
+  homePageOf,
+  positionOn,
+  rollupRent,
+  type ExitSpec,
+  type OrderInput,
+} from "../../sdk/dist/index.js";
+import { riskPagesOf } from "../../ops/keeper-layout";
+import {
+  addresses,
+  admin,
+  instructions,
+  ledgerThroughThePort,
+  rollup,
+  rollupNow,
+  send,
+  throughThePort,
+  until,
+} from "../support";
+import {
+  COLLATERAL,
+  SEAT_CLOSED,
+  SEAT_OPEN,
+  SPOT,
+  USD,
+  attempted,
+  custodyOf,
+  exchangeBalance,
+  mints,
+  order,
+  perpMarket,
+  refuses,
+  stranger,
+  tokenAccount,
+  type Trader,
+} from "../orderbook/world";
+import { bid, measured, offer, reportedUnits, updating } from "./markets";
+import { creating, grownAndFinalised } from "./risk-pages";
+import { seatedWith } from "./seats";
+import {
+  gatesOnChain,
+  keyedCall,
+  next,
+  nextAddresses,
+  resultOf,
+  riskRowOnChain,
+  seatOf,
+  walkedTo,
+  type KeyedBuild,
+} from "./tracer";
+
+/** The story's market and one no story creates. */
+const G = 40;
+const NOT_CREATED = 50;
+const FIVE_DECIMALS = 5;
+const PRICE = 150_000n;
+const LOTS = 10n;
+/** 2% under the mark; its default worst price is 10% under it, 132,300, on the tick. */
+const STOP = 147_000n;
+const DEFAULT_WORST = 132_300n;
+/** Below the stop, within two publishes of 2.5%. */
+const CROSSED = 146_000n;
+/** The second position's stop, and where the mark falls past it. */
+const SECOND_STOP = 143_000n;
+const SECOND_FALL = 142_000n;
+/** The crowd's stops, each 500 apart under 142,000, and where the mark falls past all of them. */
+const CROWD_STOPS = [139_000n, 139_500n, 140_000n, 140_500n, 141_000n];
+const CROWD_FALL = 138_000n;
+/** 2.2% under the mark the crowd left, 138,000, and where the mark falls past it. */
+const LATER_STOP = 135_000n;
+const LATER_FALL = 134_000n;
+/** 2.2% under 134,000, for the stops that outlive their position there. */
+const LAST_STOP = 131_000n;
+const EXPIRES_IN = 5n;
+/** Three markets that fill a seat's other slots, and the seat's fifth. */
+const OTHERS = [41, 42, 43];
+const FIFTH = 44;
+/** A resting bid under the new markets' mark, inside the band. */
+const RESTING = 149_000n;
+/** What the program answers a refused exit with. */
+const EXIT_INVALID = 203;
+const EXIT_LIMIT = 204;
+const EXIT_NOT_FOUND = 205;
+/** The permission each sealed account carries, as the permission program stores one with no member (measured). */
+const SEALED_PERMISSION_LEN = 68;
+const SLOT_FREE = 1;
+const SLOT_LIVE = 2;
+const KIND_EXIT = 2;
+/** Where the spec count of a set's data sits: the discriminator, then expiry, replacement, client id and market. */
+const SPEC_COUNT_AT = 8 + 8 + 32 + 8 + 1;
+/** The most writable accounts a transaction may have. */
+const MAX_WRITABLE = 37;
+
+const story = {} as {
+  /** Every perp market's risk page, G's included. */
+  pages: number[];
+  trader: Trader;
+  /** Offers and bids on G. */
+  maker: Trader;
+  /** Holds nothing on G. */
+  bystander: Trader;
+  crowd: Trader[];
+};
+
+const secret = () => order(SIDE.bid, ORDER_TYPE.limit, 1n, 1n).secret;
+
+const stopLoss = (trigger: bigint, over: Partial<ExitSpec> = {}): ExitSpec => ({
+  kind: EXIT_KIND.stopLoss,
+  flags: EXIT_WHOLE,
+  trigger,
+  secret: secret(),
+  ...over,
+});
+
+const restingBid = (price: bigint, lots: bigint): OrderInput =>
+  order(SIDE.bid, ORDER_TYPE.postOnly, price, lots);
+const reduceOnlySell = (price: bigint, lots: bigint): OrderInput => ({
+  ...order(SIDE.ask, ORDER_TYPE.immediateOrCancel, price, lots),
+  reduceOnly: true,
+});
+
+/** An order on `marketId`, valued against every perp market's page, naming the pool. */
+const orderedOn = (trader: Trader, marketId: number, sample: OrderInput) =>
+  resultOf(trader, (use, clientOrderId, expiresAt) =>
+    next.placeOrder(
+      {
+        ...keyedCall(trader, use, marketId, clientOrderId, expiresAt),
+        riskPages: story.pages,
+        poolPages: POOL_PAGE_NUMBERS,
+      },
+      sample,
+    ),
+  );
+const ordered = (trader: Trader, sample: OrderInput) =>
+  orderedOn(trader, G, sample);
+
+/** `set_trigger_v4` of `spec` on G by `trader`, naming the pool unless told otherwise. */
+const setting =
+  (
+    trader: Trader,
+    spec: ExitSpec,
+    poolPages: number[] | null = POOL_PAGE_NUMBERS,
+  ): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.setTrigger(
+      {
+        ...keyedCall(trader, use, G, clientOrderId, expiresAt),
+        riskPages: story.pages,
+        poolPages: poolPages ?? undefined,
+      },
+      spec,
+    );
+
+const set = (trader: Trader, spec: ExitSpec) =>
+  resultOf(trader, setting(trader, spec));
+
+/** `cancel_trigger_v4` of the exit on G that `handle` names, with the accounts of a set. */
+const cancelling =
+  (trader: Trader, handle: bigint): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.cancelTrigger(
+      {
+        ...keyedCall(trader, use, G, clientOrderId, expiresAt),
+        riskPages: story.pages,
+        poolPages: POOL_PAGE_NUMBERS,
+      },
+      handle,
+    );
+
+const cancel = (trader: Trader, handle: bigint) =>
+  resultOf(trader, cancelling(trader, handle));
+
+/** `reap_exits_v4` of `trader`'s exits on G, naming its home page. */
+const reaping = (trader: Trader, max: number = REAP_MAX) =>
+  next.reapExits(trader.seat, G, max, [homePageOf(trader.seat)]);
+const reaped = (trader: Trader) => send(rollup, reaping(trader), stranger);
+
+/** A pass over G's exits that anyone may send, here a wallet with no seat. */
+const firing = (max: number) =>
+  next.fireTriggers(G, max, story.pages, POOL_PAGE_NUMBERS);
+const fired = (max: number) => send(rollup, firing(max), stranger);
+
+const heap = async () =>
+  decodeHeap(await throughThePort(nextAddresses.heap(G)));
+const homePage = async (trader: Trader) =>
+  decodePoolPage(
+    await throughThePort(nextAddresses.poolPage(homePageOf(trader.seat))),
+  );
+const held = async (trader: Trader) => positionOn(await seatOf(trader), G);
+/** The list of exits the slot of G's position heads, read from the sidecar. */
+async function bucket(trader: Trader) {
+  const { slot } = await held(trader);
+  if (slot === null) throw new Error(`seat ${trader.seat} has no slot on G`);
+  return exitBucketOf(
+    await throughThePort(nextAddresses.sidecar),
+    trader.seat,
+    slot,
+  );
+}
+const seatBytes = async (trader: Trader) => {
+  const at = LEDGER_PREFIX + trader.seat * SEAT_LEN;
+  return Buffer.from(await throughThePort(addresses.ledger)).subarray(
+    at,
+    at + SEAT_LEN,
+  );
+};
+/** What an exit call may change: the heap's counts, the seat's list and position, and the home page's live exits. */
+async function exitsOf(trader: Trader) {
+  const [{ records, lengths }, list, position, page] = await Promise.all([
+    heap(),
+    bucket(trader),
+    held(trader),
+    homePage(trader),
+  ]);
+  return {
+    records,
+    lengths,
+    list,
+    base: position.base,
+    liveExits: page.liveExits,
+  };
+}
+
+/** Grows the seat's home page until an ordinary claim there has room for `wanted` slots. */
+async function roomOnHomePage(trader: Trader, wanted = 2) {
+  const page = homePageOf(trader.seat);
+  for (;;) {
+    const { free, reserve } = await homePage(trader);
+    if (free - reserve >= wanted) return;
+    await send(
+      rollup,
+      next.growPoolPage(admin.publicKey, page, POOL_GROW_SLOTS),
+      admin,
+    );
+  }
+}
+
+/** `maker` offers `lots` on G at `price` and `taker` buys all of them. */
+async function bought(
+  maker: Trader,
+  taker: Trader,
+  lots: bigint,
+  price: bigint,
+) {
+  expect(
+    (await ordered(maker, offer(price, lots))).status,
+    "the offer",
+  ).to.equal(RESULT_STATUS.rested);
+  const result = await ordered(taker, bid(price, lots));
+  expect([result.status, result.filled], "the buy").to.deep.equal([
+    RESULT_STATUS.filled,
+    lots,
+  ]);
+}
+
+/** `maker` bids `lots` on G at `price` and `trader` sells its position into it, reduce-only. */
+async function closed(maker: Trader, trader: Trader, price: bigint) {
+  expect((await ordered(maker, restingBid(price, LOTS))).status).to.equal(
+    RESULT_STATUS.rested,
+  );
+  expect(
+    (await ordered(trader, reduceOnlySell(price, LOTS))).filled,
+    "the close",
+  ).to.equal(LOTS);
+}
+
+/** Every perp market the root record names. */
+async function perpsOnChain() {
+  const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
+  return Array.from({ length: 64 }, (_, id) => id).filter(
+    (id) => (perpMask >> BigInt(id)) & 1n,
+  );
+}
+
+/** Opens new claims, then attached exits, one bit a call, from the core switch alone. */
+async function opened() {
+  await send(
+    rollup,
+    next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS),
+    admin,
+  );
+  await send(
+    rollup,
+    next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS | ATTACHED_EXITS),
+    admin,
+  );
+  expect(await gatesOnChain()).to.equal(CORE4 | NEW_CLAIMS | ATTACHED_EXITS);
+}
+
+/** Waits until G's mark is older than `seconds`. */
+async function olderThan(seconds: bigint) {
+  const { publishTime } = decodePriceFeed(
+    await throughThePort(addresses.priceFeed(G)),
+  );
+  await until(
+    async () => BigInt(await rollupNow()) - publishTime > seconds,
+    "G's mark to age",
+  );
+}
+
+/** `ix` with its one spec sent twice, a list of two. */
+function twoSpecs(ix: TransactionInstruction): TransactionInstruction {
+  const data = Buffer.from(ix.data);
+  data.writeUInt32LE(2, SPEC_COUNT_AT);
+  return new TransactionInstruction({
+    ...ix,
+    data: Buffer.concat([data, data.subarray(SPEC_COUNT_AT + 4)]),
+  });
+}
+
+describe("take profits and stop losses on the next layout", () => {
+  before(async () => {
+    const root = decodeRoot4(await throughThePort(nextAddresses.root4));
+    expect(root.homePages, "the pool is on").to.equal(HOME_PAGES_ON);
+    for (const id of [G, ...OTHERS, FIFTH, NOT_CREATED]) {
+      expect((root.createdMask >> BigInt(id)) & 1n, `market ${id}`).to.equal(
+        0n,
+      );
+    }
+    await creating(G, perpMarket(), FIVE_DECIMALS);
+    await grownAndFinalised(G);
+    const perps = await perpsOnChain();
+    expect(perps).to.include(G);
+    story.pages = riskPagesOf(perps);
+    await send(
+      rollup,
+      [
+        next.resetPrice(admin.publicKey, G, PRICE, BigInt(await rollupNow())),
+        next.resumeMarket(admin.publicKey, G, story.pages),
+      ],
+      admin,
+    );
+    const row = await riskRowOnChain(G);
+    expect([row.mark, row.status]).to.deep.equal([PRICE, MARKET_STATUS.active]);
+
+    story.trader = await seatedWith(2n * USD);
+    story.maker = await seatedWith(20n * USD);
+    story.bystander = await seatedWith(USD);
+    for (const trader of [story.trader, story.bystander]) {
+      await roomOnHomePage(trader);
+    }
+  });
+
+  it("creates G's trigger heap at one growth step, sealed and paid by the exchange, by the admin alone, refuses a spot market, a market that does not exist and a second heap, and grows it a step", async () => {
+    await refuses(
+      send(rollup, next.addHeap(stranger.publicKey, G), stranger),
+      "NotAdmin",
+    );
+    await refuses(
+      send(rollup, next.addHeap(admin.publicKey, SPOT), admin),
+      "NotPerpMarket",
+    );
+    await refuses(
+      send(rollup, next.addHeap(admin.publicKey, NOT_CREATED), admin),
+      "RiskRowMissing",
+    );
+
+    expect(heapLen(HEAP_CREATE_ENTRIES), "64 + 195 * 52 + 36").to.equal(10_240);
+    const before = await exchangeBalance();
+    await send(rollup, next.addHeap(admin.publicKey, G), admin);
+    expect(before - (await exchangeBalance()), "the heap's rent").to.equal(
+      rollupRent(heapLen(HEAP_CREATE_ENTRIES)) +
+        rollupRent(SEALED_PERMISSION_LEN),
+    );
+    const created = await heap();
+    expect([
+      created.ready,
+      created.marketId,
+      created.capacity,
+      created.lengths,
+      created.records,
+    ]).to.deep.equal([true, G, HEAP_CREATE_ENTRIES, [0, 0, 0, 0, 0], 0]);
+    await refuses(
+      send(rollup, next.addHeap(admin.publicKey, G), admin),
+      "AccountExists",
+    );
+
+    await refuses(
+      send(rollup, next.growHeap(stranger.publicKey, G), stranger),
+      "NotAdmin",
+    );
+    const grownCapacity = HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES;
+    const beforeGrowth = await exchangeBalance();
+    await send(rollup, next.growHeap(admin.publicKey, G), admin);
+    expect(
+      beforeGrowth - (await exchangeBalance()),
+      "the growth's rent",
+    ).to.equal(
+      rollupRent(heapLen(grownCapacity)) -
+        rollupRent(heapLen(HEAP_CREATE_ENTRIES)),
+    );
+    const grown = await heap();
+    expect([grown.capacity, grown.records]).to.deep.equal([grownCapacity, 0]);
+    expect((await throughThePort(nextAddresses.heap(G))).length).to.equal(
+      heapLen(grownCapacity),
+    );
+  });
+
+  it("refuses an exit while attached exits is closed, and opens new claims and then attached exits one bit a call, each only beside the bits it needs", async () => {
+    const { trader } = story;
+    expect(
+      await gatesOnChain(),
+      "the stories before open the core switch only",
+    ).to.equal(CORE4);
+    const closed = () =>
+      refuses(
+        attempted(trader, setting(trader, stopLoss(STOP))),
+        "FeatureGateClosed",
+      );
+    await closed();
+    for (const [gates, what] of [
+      [CORE4 | ATTACHED_EXITS, "attached exits without new claims"],
+      [CORE4 | NEW_CLAIMS | ATTACHED_EXITS, "two bits in one call"],
+      [NEW_CLAIMS, "new claims without the core switch"],
+    ] as const) {
+      await refuses(
+        send(rollup, next.setFeatures(admin.publicKey, gates), admin),
+        "InvalidSettings",
+        what,
+      );
+      expect(await gatesOnChain(), what).to.equal(CORE4);
+    }
+    await send(
+      rollup,
+      next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS),
+      admin,
+    );
+    await closed();
+    await opened();
+    expect((await heap()).records, "nothing was stored").to.equal(0);
+  });
+
+  it("sets a stop loss on the seat's position with an order's accounts and the heap: one exit slot on its home page, one heap entry, and no byte of the seat changed", async () => {
+    const { trader, maker } = story;
+    await bought(maker, trader, LOTS, PRICE);
+    const position = await held(trader);
+    const seat = await seatOf(trader);
+    const seatBefore = await seatBytes(trader);
+    const pageBefore = await homePage(trader);
+    const spec = stopLoss(STOP);
+
+    const { result, accounts, signature } = await measured(
+      trader,
+      setting(trader, spec),
+    );
+    await reportedUnits("set_trigger_v4, a stop loss", signature);
+    expect(
+      accounts,
+      "11 accounts, the risk pages, the sidecar and 8 pages",
+    ).to.equal(11 + story.pages.length + 9);
+    expect(
+      [result.kind, result.status, result.code],
+      "the set's result",
+    ).to.deep.equal([TRIGGER_RESULT_KIND.setTrigger, RESULT_STATUS.done, 0]);
+    const handle = exitHandleOf(result.orderSeq);
+    expect(handle).to.not.equal(null);
+    expect(await seatBytes(trader), "no byte of the seat").to.deep.equal(
+      seatBefore,
+    );
+
+    const page = await homePage(trader);
+    expect(page.liveExits).to.equal(pageBefore.liveExits + 1);
+    const slot = page.slots[handle!.slot];
+    expect(
+      [slot.tag, slot.kind, slot.generation, slot.ownerSeat],
+      "a live exit slot of the seat",
+    ).to.deep.equal([SLOT_LIVE, KIND_EXIT, handle!.generation, trader.seat]);
+    const record = exitRecordOf(slot)!;
+    expect([
+      record.trigger,
+      record.worst,
+      record.expiry,
+      record.kind,
+      record.flags,
+      record.region,
+      record.marketId,
+      record.economicGeneration,
+      record.keyEpoch,
+      record.next,
+    ]).to.deep.equal([
+      STOP,
+      DEFAULT_WORST,
+      0n,
+      EXIT_KIND.stopLoss,
+      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW,
+      HEAP_REGION.exitBelow,
+      G,
+      position.generation,
+      seat.seatEpoch,
+      null,
+    ]);
+    expect(Buffer.from(record.secret)).to.deep.equal(Buffer.from(spec.secret));
+    expect(record.entryId).to.be.greaterThan(0);
+    expect(await bucket(trader)).to.deep.equal({ head: handle, count: 1 });
+    const { records, lengths } = await heap();
+    expect([records, lengths]).to.deep.equal([1, [0, 1, 0, 0, 0]]);
+  });
+
+  it("refuses, as a result only the owner reads and changing nothing, an exit the position or the mark does not allow, and fails a malformed one or one that names no pool", async () => {
+    const { trader, bystander } = story;
+    const before = await exitsOf(trader);
+    const refusals: [Trader, ExitSpec, number, string][] = [
+      [trader, stopLoss(STOP), EXIT_LIMIT, "a second exit on the position"],
+      [
+        trader,
+        stopLoss(PRICE + 1_000n, { kind: EXIT_KIND.takeProfit }),
+        EXIT_INVALID,
+        "a take profit",
+      ],
+      [
+        trader,
+        stopLoss(PRICE + 1_000n),
+        EXIT_INVALID,
+        "a stop that fires at once",
+      ],
+      [trader, stopLoss(STOP + 50n), EXIT_INVALID, "a stop off the tick"],
+      [
+        trader,
+        stopLoss(STOP, { worst: STOP + 100n }),
+        EXIT_INVALID,
+        "a worst price above a long's stop",
+      ],
+      [bystander, stopLoss(STOP), EXIT_INVALID, "no position on G"],
+    ];
+    for (const [who, spec, code, what] of refusals) {
+      const result = await set(who, spec);
+      expect([result.status, result.code], what).to.deep.equal([
+        RESULT_STATUS.refused,
+        code,
+      ]);
+    }
+    expect(await exitsOf(trader), "nothing changed").to.deep.equal(before);
+
+    await refuses(
+      attempted(trader, setting(trader, stopLoss(STOP, { kind: 3 }))),
+      "ExitInvalid",
+    );
+    await refuses(
+      attempted(trader, setting(trader, stopLoss(STOP, { size: 5 }))),
+      "ExitInvalid",
+    );
+    await refuses(
+      attempted(trader, (use, clientOrderId, expiresAt) =>
+        twoSpecs(
+          setting(trader, stopLoss(STOP))(use, clientOrderId, expiresAt),
+        ),
+      ),
+      "ExitInvalid",
+    );
+    await refuses(
+      attempted(trader, setting(trader, stopLoss(STOP), null)),
+      "ChainIncomplete",
+    );
+    expect(await exitsOf(trader), "nothing changed").to.deep.equal(before);
+  });
+
+  it("fires nothing above the trigger, for a budget out of range or with a stale mark, then once the mark crosses, with new claims and attached exits closed, closes the whole position with the owner's reduce-only sell against a resting bid and releases the exit", async () => {
+    const { trader, maker } = story;
+    const armed = await exitsOf(trader);
+    await fired(MAX_FIRES_PER_PASS);
+    expect(await exitsOf(trader), "above the trigger").to.deep.equal(armed);
+    for (const max of [0, MAX_FIRES_PER_PASS + 1]) {
+      await refuses(fired(max), "InvalidSettings", `a budget of ${max}`);
+    }
+
+    await walkedTo(G, CROSSED);
+    expect((await ordered(maker, restingBid(CROSSED, LOTS))).status).to.equal(
+      RESULT_STATUS.rested,
+    );
+    await updating(G, { maxPriceAge: 1n });
+    await olderThan(1n);
+    await fired(MAX_FIRES_PER_PASS);
+    expect(await exitsOf(trader), "a stale mark").to.deep.equal(armed);
+    const stale = await set(story.bystander, stopLoss(STOP));
+    expect([stale.status, stale.code], "a set on a stale mark").to.deep.equal([
+      RESULT_STATUS.refused,
+      EXIT_INVALID,
+    ]);
+    await updating(G, { maxPriceAge: perpMarket().limits.maxPriceAge });
+
+    const page = await homePage(trader);
+    const { head } = await bucket(trader);
+    const makerBefore = (await held(maker)).base;
+    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    const signature = await fired(MAX_FIRES_PER_PASS);
+    await reportedUnits("fire_triggers_v4, one stop that fills", signature);
+    await opened();
+    expect((await held(trader)).base, "the whole position is sold").to.equal(
+      0n,
+    );
+    expect((await held(maker)).base - makerBefore, "against the bid").to.equal(
+      LOTS,
+    );
+    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    const after = await homePage(trader);
+    expect(after.liveExits).to.equal(page.liveExits - 1);
+    expect(after.slots[head!.slot].tag, "the slot is free").to.equal(SLOT_FREE);
+    const { records, lengths } = await heap();
+    expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
+
+    const spent = await exitsOf(trader);
+    await fired(MAX_FIRES_PER_PASS);
+    expect(
+      await exitsOf(trader),
+      "a spent stop never fires again",
+    ).to.deep.equal(spent);
+  });
+
+  it("releases with no order a stop whose position closed since, and never fires it for the position opened after", async () => {
+    const { trader, maker } = story;
+    await bought(maker, trader, LOTS, CROSSED);
+    const first = await held(trader);
+    expect((await set(trader, stopLoss(SECOND_STOP))).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    expect((await ordered(maker, restingBid(CROSSED, LOTS))).status).to.equal(
+      RESULT_STATUS.rested,
+    );
+    expect(
+      (await ordered(trader, reduceOnlySell(CROSSED, LOTS))).filled,
+    ).to.equal(LOTS);
+    await bought(maker, trader, LOTS, CROSSED);
+    const second = await held(trader);
+    expect([second.base, second.slot, second.generation]).to.deep.equal([
+      LOTS,
+      first.slot,
+      first.generation + 1,
+    ]);
+
+    await walkedTo(G, SECOND_FALL);
+    expect(
+      (await ordered(maker, restingBid(SECOND_FALL, LOTS))).status,
+    ).to.equal(RESULT_STATUS.rested);
+    await fired(MAX_FIRES_PER_PASS);
+    expect((await held(trader)).base, "the new position stands").to.equal(LOTS);
+    expect((await held(maker)).openBidLots, "the bid stands").to.equal(LOTS);
+    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    expect((await heap()).records).to.equal(0);
+
+    expect(
+      (await ordered(trader, reduceOnlySell(SECOND_FALL, LOTS))).filled,
+    ).to.equal(LOTS);
+  });
+
+  it("sets a stop while the exchange is paused and fires nothing until it is not, then fires the deepest crossing first and four stops in one pass, within the transaction's limits", async () => {
+    const { maker } = story;
+    story.crowd = [];
+    for (let at = 0; at < CROWD_STOPS.length; at += 1) {
+      const seat = await seatedWith(2n * USD);
+      await roomOnHomePage(seat);
+      story.crowd.push(seat);
+    }
+    for (const seat of story.crowd) {
+      await bought(maker, seat, LOTS, SECOND_FALL);
+    }
+    const paused = story.crowd[CROWD_STOPS.length - 1];
+    for (const [at, seat] of story.crowd.entries()) {
+      if (seat === paused) continue;
+      expect((await set(seat, stopLoss(CROWD_STOPS[at]))).status).to.equal(
+        RESULT_STATUS.done,
+      );
+    }
+
+    await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
+    try {
+      const whilePaused = await set(paused, stopLoss(CROWD_STOPS.at(-1)!));
+      expect(whilePaused.status, "a set while paused").to.equal(
+        RESULT_STATUS.done,
+      );
+      await walkedTo(G, CROWD_FALL);
+      const before = await heap();
+      await fired(MAX_FIRES_PER_PASS);
+      expect(await heap(), "nothing fires while paused").to.deep.equal(before);
+    } finally {
+      await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+    }
+
+    const total = BigInt(story.crowd.length) * LOTS;
+    expect(
+      (await ordered(maker, restingBid(CROWD_FALL, total))).status,
+    ).to.equal(RESULT_STATUS.rested);
+    await fired(1);
+    const bases = await Promise.all(
+      story.crowd.map(async (seat) => (await held(seat)).base),
+    );
+    expect(bases, "the stop 3,000 past its trigger goes first").to.deep.equal([
+      LOTS,
+      LOTS,
+      LOTS,
+      LOTS,
+      0n,
+    ]);
+
+    const ix = firing(MAX_FIRES_PER_PASS);
+    const { keys } = ix;
+    const signature = await send(rollup, ix, stranger);
+    await reportedUnits("fire_triggers_v4, four stops that fill", signature);
+    expect(
+      await Promise.all(
+        story.crowd.map(async (seat) => (await held(seat)).base),
+      ),
+      "four in one pass",
+    ).to.deep.equal([0n, 0n, 0n, 0n, 0n]);
+    expect(
+      keys.length,
+      "9 accounts, the risk pages, the sidecar and 8 pages",
+    ).to.equal(9 + story.pages.length + 9);
+    expect(keys.filter((key) => key.isWritable).length).to.be.at.most(
+      MAX_WRITABLE,
+    );
+    const { records, lengths } = await heap();
+    expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
+  });
+
+  it("cancels the owner's stop by the handle its set returned, with the gates closed and a set's accounts, and gives back the slot, the place on the list and the heap entry; another seat's cancel and a second cancel are a result only the canceller reads and change nothing", async () => {
+    const { trader, maker, bystander } = story;
+    await bought(maker, trader, LOTS, CROWD_FALL);
+    const unprotected = await exitsOf(trader);
+    const placed = await set(trader, stopLoss(LATER_STOP));
+    expect(placed.status).to.equal(RESULT_STATUS.done);
+    const handle = placed.orderSeq;
+    const { slot } = exitHandleOf(handle)!;
+    const armed = await exitsOf(trader);
+    expect([armed.list.count, armed.records]).to.deep.equal([1, 1]);
+
+    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    const foreign = await cancel(bystander, handle);
+    expect(
+      [foreign.status, foreign.code],
+      "another seat's cancel",
+    ).to.deep.equal([RESULT_STATUS.refused, EXIT_NOT_FOUND]);
+    expect(await exitsOf(trader), "the owner's stop stands").to.deep.equal(
+      armed,
+    );
+
+    const { result, accounts, signature } = await measured(
+      trader,
+      cancelling(trader, handle),
+    );
+    await reportedUnits("cancel_trigger_v4, a stop loss", signature);
+    expect(accounts, "the accounts of a set").to.equal(
+      11 + story.pages.length + 9,
+    );
+    expect([
+      result.kind,
+      result.status,
+      result.code,
+      result.cancelled,
+    ]).to.deep.equal([
+      TRIGGER_RESULT_KIND.cancelTrigger,
+      RESULT_STATUS.done,
+      0,
+      1n,
+    ]);
+    expect(await exitsOf(trader), "as before the set").to.deep.equal(
+      unprotected,
+    );
+    expect((await homePage(trader)).slots[slot].tag).to.equal(SLOT_FREE);
+
+    const again = await cancel(trader, handle);
+    expect([again.status, again.code], "a second cancel").to.deep.equal([
+      RESULT_STATUS.refused,
+      EXIT_NOT_FOUND,
+    ]);
+    expect(await exitsOf(trader)).to.deep.equal(unprotected);
+    await opened();
+  });
+
+  it("leaves a stop that protects its position to any reap, refuses a reap budget out of range or a reap without the pool, and once the position closes releases the stop to a stranger's reap while the exchange is paused, measured", async () => {
+    const { trader, maker } = story;
+    expect((await set(trader, stopLoss(LATER_STOP))).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    const armed = await exitsOf(trader);
+    await reaped(trader);
+    expect(
+      await exitsOf(trader),
+      "a stop that protects its position",
+    ).to.deep.equal(armed);
+    for (const max of [0, REAP_MAX + 1]) {
+      await refuses(
+        send(rollup, reaping(trader, max), stranger),
+        "InvalidSettings",
+        `a budget of ${max}`,
+      );
+    }
+    await refuses(
+      send(rollup, next.reapExits(trader.seat, G, REAP_MAX), stranger),
+      "ChainIncomplete",
+    );
+
+    await closed(maker, trader, CROWD_FALL);
+    const outlived = await exitsOf(trader);
+    expect(
+      [outlived.base, outlived.list.count, outlived.records],
+      "the stop outlives its position",
+    ).to.deep.equal([0n, 1, 1]);
+
+    const ix = reaping(trader);
+    expect(
+      ix.keys.length,
+      "four accounts, the sidecar and the home page",
+    ).to.equal(6);
+    await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
+    try {
+      const signature = await send(rollup, ix, stranger);
+      await reportedUnits("reap_exits_v4, one stop", signature);
+    } finally {
+      await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+    }
+    const after = await exitsOf(trader);
+    expect([
+      after.list,
+      after.records,
+      after.lengths,
+      after.liveExits,
+    ]).to.deep.equal([
+      { head: null, count: 0 },
+      0,
+      [0, 0, 0, 0, 0],
+      outlived.liveExits - 1,
+    ]);
+  });
+
+  it("releases with no order, on the first pass after the mark crosses, a stop whose expiry has passed, and leaves the position and the bid standing", async () => {
+    const { trader, maker } = story;
+    await bought(maker, trader, LOTS, CROWD_FALL);
+    const expiry = BigInt(await rollupNow()) + EXPIRES_IN;
+    expect(
+      (await set(trader, stopLoss(LATER_STOP, { expiry }))).status,
+    ).to.equal(RESULT_STATUS.done);
+    expect((await bucket(trader)).count).to.equal(1);
+    await until(
+      async () => BigInt(await rollupNow()) > expiry,
+      "the stop's expiry to pass",
+    );
+
+    await walkedTo(G, LATER_FALL);
+    expect(
+      (await ordered(maker, restingBid(LATER_FALL, LOTS))).status,
+    ).to.equal(RESULT_STATUS.rested);
+    await fired(MAX_FIRES_PER_PASS);
+    expect((await held(trader)).base, "the position stands").to.equal(LOTS);
+    expect((await held(maker)).openBidLots, "the bid stands").to.equal(LOTS);
+    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    expect((await heap()).records).to.equal(0);
+
+    expect(
+      (await ordered(trader, reduceOnlySell(LATER_FALL, LOTS))).filled,
+    ).to.equal(LOTS);
+  });
+
+  it("keeps a slot whose stop outlived its position from another market: with its other three slots in use the seat's fifth market lands in the pool, and after a reap takes the slot", async () => {
+    const { trader, maker } = story;
+    for (const id of [...OTHERS, FIFTH]) {
+      await creating(id, perpMarket(), FIVE_DECIMALS);
+      await grownAndFinalised(id);
+    }
+    story.pages = riskPagesOf(await perpsOnChain());
+    for (const id of [...OTHERS, FIFTH]) {
+      await send(
+        rollup,
+        [
+          next.resetPrice(
+            admin.publicKey,
+            id,
+            PRICE,
+            BigInt(await rollupNow()),
+          ),
+          next.resumeMarket(admin.publicKey, id, story.pages),
+        ],
+        admin,
+      );
+    }
+    await roomOnHomePage(trader, 3);
+
+    await bought(maker, trader, LOTS, LATER_FALL);
+    expect((await set(trader, stopLoss(LAST_STOP))).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    await closed(maker, trader, LATER_FALL);
+    const outlived = await held(trader);
+    expect([outlived.base, (await bucket(trader)).count]).to.deep.equal([
+      0n,
+      1,
+    ]);
+
+    const rest = (id: number) =>
+      orderedOn(trader, id, restingBid(RESTING, LOTS));
+    for (const id of OTHERS) {
+      expect((await rest(id)).status).to.equal(RESULT_STATUS.rested);
+    }
+    const full = await seatOf(trader);
+    expect(
+      [G, ...OTHERS].map((id) => positionOn(full, id).slot).sort(),
+      "every inline slot is tagged",
+    ).to.deep.equal([0, 1, 2, 3]);
+
+    const page = await homePage(trader);
+    const fifth = await rest(FIFTH);
+    expect(fifth.status).to.equal(RESULT_STATUS.rested);
+    expect(
+      positionOn(await seatOf(trader), FIFTH).slot,
+      "the fifth market is in the pool",
+    ).to.equal(null);
+    expect((await homePage(trader)).livePositions).to.equal(
+      page.livePositions + 1,
+    );
+    expect((await held(trader)).slot, "G keeps its slot").to.equal(
+      outlived.slot,
+    );
+    expect((await bucket(trader)).count).to.equal(1);
+
+    await reaped(trader);
+    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    const cancelled = await resultOf(trader, (use, clientOrderId, expiresAt) =>
+      next.cancelOrder(
+        {
+          ...keyedCall(trader, use, FIFTH, clientOrderId, expiresAt),
+          poolPages: POOL_PAGE_NUMBERS,
+        },
+        fifth.orderSeq,
+      ),
+    );
+    expect(cancelled.cancelled).to.equal(1n);
+    expect((await homePage(trader)).livePositions).to.equal(page.livePositions);
+    expect((await rest(FIFTH)).status).to.equal(RESULT_STATUS.rested);
+    expect(
+      positionOn(await seatOf(trader), FIFTH).slot,
+      "the reaped slot",
+    ).to.equal(outlived.slot);
+  });
+
+  it("keeps the seat of a trader who withdraws everything while a stop outlives its position, refuses its close, and closes it after a reap", async () => {
+    const { maker } = story;
+    const leaver = await seatedWith(USD);
+    await roomOnHomePage(leaver);
+    await bought(maker, leaver, LOTS, LATER_FALL);
+    expect((await set(leaver, stopLoss(LAST_STOP))).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    await closed(maker, leaver, LATER_FALL);
+    const { collateral } = await seatOf(leaver);
+    const owner = leaver.owner.publicKey;
+    await send(
+      rollup,
+      next.withdraw(
+        owner,
+        tokenAccount(leaver, mints.nUSD),
+        custodyOf(mints.nUSD),
+        COLLATERAL,
+        collateral,
+        story.pages,
+        [homePageOf(leaver.seat)],
+      ),
+      leaver.owner,
+    );
+    const kept = await seatOf(leaver);
+    expect(
+      [kept.collateral, kept.status, (await bucket(leaver)).count],
+      "the seat stays taken",
+    ).to.deep.equal([0n, SEAT_OPEN, 1]);
+
+    const closing = () => send(rollup, next.closeTrader(owner), leaver.owner);
+    await refuses(closing(), "SeatNotEmpty", "a stop and nothing else");
+    expect(await rollup.getAccountInfo(addresses.view(owner))).to.not.equal(
+      null,
+    );
+
+    await reaped(leaver);
+    const signature = await closing();
+    await reportedUnits("close_trader_v4, with the pool on", signature);
+    expect(await rollup.getAccountInfo(addresses.view(owner))).to.equal(null);
+    expect((await ledgerThroughThePort()).seats[leaver.seat].status).to.equal(
+      SEAT_CLOSED,
+    );
+  });
+});

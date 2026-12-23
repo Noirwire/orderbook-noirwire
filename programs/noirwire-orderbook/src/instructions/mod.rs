@@ -21,6 +21,7 @@ pub mod v4_seats;
 pub mod v4_settings;
 pub mod v4_trading;
 pub mod v4_treasury;
+pub mod v4_triggers;
 
 pub use access::*;
 pub use exchange::*;
@@ -45,3 +46,4 @@ pub use v4_seats::*;
 pub use v4_settings::*;
 pub use v4_trading::*;
 pub use v4_treasury::*;
+pub use v4_triggers::*;

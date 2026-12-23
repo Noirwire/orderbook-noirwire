@@ -5,6 +5,8 @@
  */
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
+  EXIT_KIND,
+  EXIT_WHOLE,
   Instructions,
   InstructionsV4,
   MARKET_KIND,
@@ -12,6 +14,7 @@ import {
   MAX_FIRES_PER_PASS,
   MAX_MARKETS,
   ORDER_TYPE,
+  REAP_MAX,
   SIDE,
   TRIGGER_KIND,
   type MarketLimits,
@@ -215,6 +218,22 @@ export function builtInstructions(
     grow_pool_page_v4: next.growPoolPage(admin, 1, 80),
     dev_sidecar_v4: next.devSidecar(admin),
     dev_pool_reserve_v4: next.devPoolReserve(admin, 1, 2),
+    add_heap_v4: next.addHeap(admin, 7),
+    grow_heap_v4: next.growHeap(admin, 7),
+    set_trigger_v4: next.setTrigger(
+      { ...use, riskPages: [] },
+      {
+        kind: EXIT_KIND.stopLoss,
+        flags: EXIT_WHOLE,
+        trigger: 1n,
+        worst: 1n,
+        expiry: 1n,
+        secret: new Uint8Array(16).fill(3),
+      },
+    ),
+    fire_triggers_v4: next.fireTriggers(7, MAX_FIRES_PER_PASS, []),
+    cancel_trigger_v4: next.cancelTrigger({ ...use, riskPages: [] }, 1n),
+    reap_exits_v4: next.reapExits(2, 7, REAP_MAX),
     reset_price: instructions.resetPrice(admin, 1, 1n, 1n),
     sync_price: instructions.syncPrice(1, other),
     sync_quote: instructions.syncQuote(other),

@@ -786,7 +786,7 @@ pub mod noirwire_orderbook {
         )
     }
 
-    pub fn close_trader_v4(ctx: Context<CloseTrader>) -> Result<()> {
+    pub fn close_trader_v4(ctx: Context<CloseTraderV4>) -> Result<()> {
         instructions::close_trader_v4(ctx)
     }
 
@@ -836,5 +836,62 @@ pub mod noirwire_orderbook {
         reserve: u32,
     ) -> Result<()> {
         instructions::dev_pool_reserve_v4(ctx, page, reserve)
+    }
+
+    pub fn add_heap_v4(ctx: Context<AddHeapV4>, market_id: u8) -> Result<()> {
+        instructions::add_heap_v4(ctx, market_id)
+    }
+
+    pub fn grow_heap_v4(ctx: Context<GrowHeapV4>, market_id: u8) -> Result<()> {
+        instructions::grow_heap_v4(ctx, market_id)
+    }
+
+    pub fn set_trigger_v4(
+        ctx: Context<ExitCallV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        specs: Vec<ExitSpecInput>,
+    ) -> Result<()> {
+        instructions::set_trigger_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            specs,
+        )
+    }
+
+    pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) -> Result<()> {
+        instructions::fire_triggers_v4(ctx, market_id, max)
+    }
+
+    pub fn cancel_trigger_v4(
+        ctx: Context<ExitCallV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        handle: u64,
+    ) -> Result<()> {
+        instructions::cancel_trigger_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            handle,
+        )
+    }
+
+    pub fn reap_exits_v4(
+        ctx: Context<ReapExitsV4>,
+        seat: u32,
+        market_id: u8,
+        max: u8,
+    ) -> Result<()> {
+        instructions::reap_exits_v4(ctx, seat, market_id, max)
     }
 }

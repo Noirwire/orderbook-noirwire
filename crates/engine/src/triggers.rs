@@ -48,7 +48,7 @@
 //! the heaps of `4 * n`, `4 * n` and `8 * n` bytes. The account must be zeroed when it
 //! is created and aligned to 8 bytes.
 
-mod fire;
+pub(crate) mod fire;
 mod heap;
 mod rules;
 

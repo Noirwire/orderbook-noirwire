@@ -9,11 +9,13 @@
 use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 
-use crate::errors::OrderbookError;
+use noirwire_orderbook_engine::{close_seat_listing, exit_slots_of, SEAT_SLOTS};
+
+use crate::ephemeral::PermissionAccounts;
+use crate::errors::{engine, OrderbookError};
 use crate::instructions::trader::{
     check_open_proof, close_own_trader, deposit_core, open_trader_core, replace_own_keys,
-    replace_signed_keys, AssetKind, CloseTrader, DepositAccounts, OwnView, OwnViewSigned,
-    SignedKeys,
+    replace_signed_keys, AssetKind, Closing, DepositAccounts, OwnView, OwnViewSigned, SignedKeys,
 };
 use crate::instructions::trading::{
     key_call_of, move_between_balances, result, snapshot_view, TransferInput,
@@ -21,9 +23,10 @@ use crate::instructions::trading::{
 use crate::instructions::v4_exits::{own_seat_accounts, perp_rows, CancelV4};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
-use crate::pool::{named_pool, PoolAccounts};
+use crate::pool::{named_pool, read_sidecar, PoolAccounts, SidecarData, SIDECAR_SEED};
 use crate::state::{
-    Exchange, EXCHANGE_SEED, LEDGER_SEED, ORDER_KEYS, PERMISSION_SEED, RESULT_SYNC, VIEW_SEED,
+    Exchange, RollupAccount, EXCHANGE_SEED, LEDGER_SEED, ORDER_KEYS, PERMISSION_SEED, RESULT_SYNC,
+    VIEW_SEED,
 };
 use crate::v4::{record_signed_open, require_signed_open_spent, Root4Data, ROOT4_SEED};
 use crate::view::push_result;
@@ -330,15 +333,85 @@ pub fn transfer_between_balances_v4(
     )
 }
 
-/// `close_trader` on the next layout, with its accounts: closes the owner's seat if the
-/// view holds one, then the view and its permission, with the rent back to the exchange.
-/// A seat that holds a balance, a position or a resting order on any market is refused
-/// with `SeatNotEmpty`; that is read from the seat's own bytes, so no market account is
-/// named. A view opened on its owner's signed message is refused with
-/// `SignedOpenStillValid` until that message has expired.
-pub fn close_trader_v4(ctx: Context<CloseTrader>) -> Result<()> {
+/// The accounts of `close_trader_v4`: those of `close_trader`, then the root record and
+/// the sidecar, whose row says whether the seat still lists an exit. The sidecar is read
+/// only once the root record has turned the pool on, so before that it need not exist; it
+/// is named read only, since the rollup refuses a writable account that does not exist.
+#[derive(Accounts)]
+pub struct CloseTraderV4<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut, seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [VIEW_SEED, owner.key().as_ref()], bump)]
+    pub view: UncheckedAccount<'info>,
+    /// CHECK: The view's permission, at the one address the permission program derives for it.
+    #[account(
+        mut,
+        seeds = [PERMISSION_SEED, view.key().as_ref()],
+        bump,
+        seeds::program = PERMISSION_PROGRAM_ID
+    )]
+    pub permission: UncheckedAccount<'info>,
+    /// CHECK: The permission program, by its fixed address.
+    #[account(address = PERMISSION_PROGRAM_ID)]
+    pub permission_program: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Read only once the pool is on, and then checked by the loader against its
+    /// seeds, tag, size and readiness.
+    #[account(seeds = [SIDECAR_SEED], bump)]
+    pub sidecar: UncheckedAccount<'info>,
+}
+
+/// `close_trader` on the next layout: closes the owner's seat if the view holds one, then
+/// the view and its permission, with the rent back to the exchange. A seat that holds a
+/// balance, a position or a resting order on any market is refused with `SeatNotEmpty`;
+/// that is read from the seat's own bytes, so no market account is named. Once the pool
+/// is on, a seat whose inline slots still list an exit is `SeatNotEmpty` too, read from
+/// its sidecar row, until the exit is cancelled or reaped. A view opened on its owner's
+/// signed message is refused with `SignedOpenStillValid` until that message has expired.
+pub fn close_trader_v4(ctx: Context<CloseTraderV4>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "close_trader_v4")?;
     require_signed_open_spent(&accounts.view, &accounts.owner.key())?;
-    close_own_trader(accounts, load_next_ledger_mut, ctx.bumps.view)
+    let pool_on = load::<Root4Data>(&accounts.root4, Scope::Global)?.home_pages != 0;
+    close_own_trader(
+        &Closing {
+            owner: accounts.owner.key(),
+            exchange: &accounts.exchange,
+            ledger: &accounts.ledger,
+            view: &accounts.view,
+            permission: PermissionAccounts {
+                permission: &accounts.permission,
+                permission_program: &accounts.permission_program,
+                vault: &accounts.vault,
+                magic_program: &accounts.magic_program,
+            },
+        },
+        load_next_ledger_mut,
+        ctx.bumps.view,
+        |ledger, trader| {
+            let listing = if pool_on {
+                let sidecar = read_sidecar(&accounts.sidecar, ledger.seats.len())?;
+                let rows = sidecar
+                    .get(SidecarData::LEN..)
+                    .ok_or(OrderbookError::WrongSize)?;
+                exit_slots_of(rows, trader.seat).map_err(engine)?
+            } else {
+                [false; SEAT_SLOTS]
+            };
+            close_seat_listing(ledger, trader, &listing).map_err(engine)
+        },
+    )
 }

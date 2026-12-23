@@ -6,7 +6,7 @@ use crate::errors::OrderbookError;
 use crate::layout::require_gate;
 use crate::loader::{load_mut, Scope};
 use crate::state::{Exchange, EXCHANGE_SEED};
-use crate::v4::{Root4Data, FEATURES, ROOT4_SEED};
+use crate::v4::{gates_allowed, Root4Data, ROOT4_SEED};
 
 #[derive(Accounts)]
 pub struct SetFeaturesV4<'info> {
@@ -23,12 +23,18 @@ pub struct SetFeaturesV4<'info> {
 }
 
 /// Admin only: sets the root record's feature gates to `gates`, which sets or clears each
-/// bit. A bit this build does not define is refused with `InvalidSettings`, so a gate no
-/// instruction reads can never be stored as open.
+/// bit. Refused with `InvalidSettings`, changing nothing: a bit this build does not
+/// define, so a gate no instruction reads can never be stored as open; more than one
+/// newly set bit; and a newly set bit whose prerequisites `gates` leaves clear. Clearing
+/// any bits is always allowed.
 pub fn set_features_v4(ctx: Context<SetFeaturesV4>, gates: u32) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "set_features_v4")?;
-    require!(gates & !FEATURES == 0, OrderbookError::InvalidSettings);
-    load_mut::<Root4Data>(&accounts.root4, Scope::Global)?.gates = gates;
+    let mut root = load_mut::<Root4Data>(&accounts.root4, Scope::Global)?;
+    require!(
+        gates_allowed(root.gates, gates),
+        OrderbookError::InvalidSettings
+    );
+    root.gates = gates;
     Ok(())
 }

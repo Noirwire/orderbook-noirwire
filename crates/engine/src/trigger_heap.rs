@@ -378,6 +378,19 @@ impl<'a> TriggerHeap<'a> {
         self.free_entry(id)
     }
 
+    /// The live entry `id` of `region`, which must name `owner` and sit where its `link`
+    /// says, else `HeapCorrupt`. Writes nothing.
+    pub fn entry_of(
+        &self,
+        region: HeapRegion,
+        id: u32,
+        owner: HeapOwner,
+    ) -> EngineResult<HeapEntry> {
+        let slot = region.slot();
+        self.locate(slot, id, owner)?;
+        self.entry(slot, id)
+    }
+
     /// The entry that fires first in `region`, if any.
     pub fn peek(&self, region: HeapRegion) -> EngineResult<Option<HeapEntry>> {
         let slot = region.slot();

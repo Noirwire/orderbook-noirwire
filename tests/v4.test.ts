@@ -11,8 +11,9 @@
  * liquidation lands; then risk pages 1 to 6 are created and a seat trades markets on four
  * of them, naming exactly the pages its markets need; then the pool pages and the
  * sidecar are created, and a seat holds positions on more than four markets, its fifth
- * and later kept in pool slots that are claimed and given back. It is one story, and no
- * part runs alone.
+ * and later kept in pool slots that are claimed and given back; then a perp market's
+ * trigger heap is created and seats set stop losses that anyone fires once the mark
+ * crosses. It is one story, and no part runs alone.
  */
 import "./orderbook/exchange-on-solana";
 import "./orderbook/set-up";
@@ -24,3 +25,4 @@ import "./v4/seats";
 import "./v4/settings";
 import "./v4/many-markets";
 import "./v4/pool";
+import "./v4/protection";

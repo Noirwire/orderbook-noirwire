@@ -66,15 +66,46 @@ const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, home_pages) 
 /// Bit 0 of `Root4Data::gates`, the core switch: while it is clear the next layout admits
 /// nothing that opens risk, and every exit still runs.
 pub const CORE4: u32 = 1;
+/// Bit 1, `new_claims`: a call may claim a pool slot for a record. It needs `CORE4`.
+pub const NEW_CLAIMS: u32 = 1 << 1;
+/// Bit 2, `attached_exits`: a take profit or stop loss may be set. It needs `NEW_CLAIMS`.
+pub const ATTACHED_EXITS: u32 = 1 << 2;
 /// Every bit of `Root4Data::gates` this build defines.
-pub const FEATURES: u32 = CORE4;
+pub const FEATURES: u32 = CORE4 | NEW_CLAIMS | ATTACHED_EXITS;
+
+/// `bit` with every bit it depends on, directly or through another.
+pub const fn with_prerequisites(bit: u32) -> u32 {
+    match bit {
+        NEW_CLAIMS => NEW_CLAIMS | CORE4,
+        ATTACHED_EXITS => ATTACHED_EXITS | NEW_CLAIMS | CORE4,
+        other => other,
+    }
+}
 
 impl Root4Data {
     /// Refuses with `FeatureGateClosed` unless the core switch is on.
     pub fn require_core(&self) -> Result<()> {
-        require!(self.gates & CORE4 != 0, OrderbookError::FeatureGateClosed);
+        self.require_open(CORE4)
+    }
+
+    /// Refuses with `FeatureGateClosed` unless `bit` is set and every bit it depends on is
+    /// set now, so clearing a prerequisite closes its dependents without touching them.
+    pub fn require_open(&self, bit: u32) -> Result<()> {
+        let needed = with_prerequisites(bit);
+        require!(
+            self.gates & needed == needed,
+            OrderbookError::FeatureGateClosed
+        );
         Ok(())
     }
+}
+
+/// Whether the admin may change the gates from `stored` to `gates`: only defined bits, at
+/// most one newly set bit, and that bit with every prerequisite set in `gates`. Clearing
+/// is always allowed.
+pub fn gates_allowed(stored: u32, gates: u32) -> bool {
+    let added = gates & !stored;
+    gates & !FEATURES == 0 && added.count_ones() <= 1 && with_prerequisites(added) & !gates == 0
 }
 
 /// One risk page: the engine's page bytes after the account header. Page `p` is derived

@@ -142,6 +142,12 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("grow_pool_page_v4", Gate::NextOnly),
     ("dev_sidecar_v4", Gate::NextOnly),
     ("dev_pool_reserve_v4", Gate::NextOnly),
+    ("add_heap_v4", Gate::NextOnly),
+    ("grow_heap_v4", Gate::NextOnly),
+    ("set_trigger_v4", Gate::NextOnly),
+    ("fire_triggers_v4", Gate::NextOnly),
+    ("cancel_trigger_v4", Gate::NextOnly),
+    ("reap_exits_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -262,6 +268,7 @@ mod tests {
         include_str!("instructions/v4_settings.rs"),
         include_str!("instructions/v4_trading.rs"),
         include_str!("instructions/v4_treasury.rs"),
+        include_str!("instructions/v4_triggers.rs"),
     ];
 
     /// `text` after the first `{ ... }` block it opens, nested braces included. An item
@@ -724,7 +731,7 @@ mod tests {
 
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
-    const REWRITES_THE_ROW: [&str; 16] = [
+    const REWRITES_THE_ROW: [&str; 17] = [
         "create_market_v4",
         "publish_price_v4",
         "place_order_v4",
@@ -741,12 +748,13 @@ mod tests {
         "reconcile_shortfall_range_v4",
         "update_funding_v4",
         "update_market_v4",
+        "fire_triggers_v4",
     ];
 
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 35] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 40] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -909,6 +917,29 @@ mod tests {
             "dev_pool_reserve_v4",
             "it writes one pool page's reserve; no market account is read or written",
         ),
+        (
+            "add_heap_v4",
+            "it creates an empty trigger heap; no market account is read or written",
+        ),
+        (
+            "grow_heap_v4",
+            "it adds free entries to a trigger heap; no market account is read or written",
+        ),
+        (
+            "set_trigger_v4",
+            "it writes an exit record, the seat's sidecar row and the market's heap; it reads \
+             the market's accounts for the mark and writes none of them",
+        ),
+        (
+            "cancel_trigger_v4",
+            "it releases an exit record, its place on the seat's sidecar row and its heap \
+             entry; it reads the market's accounts to check the call and writes none of them",
+        ),
+        (
+            "reap_exits_v4",
+            "it releases exit records, their places on the seat's sidecar row and their heap \
+             entries; no market account is read or written",
+        ),
     ];
 
     const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
@@ -1002,6 +1033,12 @@ mod tests {
                 "grow_pool_page_v4",
                 "dev_sidecar_v4",
                 "dev_pool_reserve_v4",
+                "add_heap_v4",
+                "grow_heap_v4",
+                "set_trigger_v4",
+                "fire_triggers_v4",
+                "cancel_trigger_v4",
+                "reap_exits_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

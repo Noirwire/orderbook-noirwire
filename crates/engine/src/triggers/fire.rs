@@ -123,7 +123,7 @@ pub enum Settled {
 }
 
 /// An error the engine will give again for this record however long it waits.
-fn is_permanent(error: EngineError) -> bool {
+pub(crate) fn is_permanent(error: EngineError) -> bool {
     matches!(
         error,
         EngineError::ReduceOnlyWouldIncrease
@@ -142,7 +142,7 @@ fn is_permanent(error: EngineError) -> bool {
 /// buys, so the ceiling falls toward it. A price already inside is unchanged. `None`
 /// when no on-tick price lies inside the band (a bid ceiling that rounds down to zero
 /// when the mark has fallen below one tick), so no order could carry the record.
-fn clip_worst(
+pub(crate) fn clip_worst(
     side: Side,
     worst: u64,
     mark: u64,
@@ -176,7 +176,7 @@ fn clip_worst(
 
 /// The fewest lots an order at `price` may carry: the market's minimum size, raised to
 /// the minimum notional at that price.
-pub(super) fn smallest_order(params: &MarketParams, price: u64) -> TriggerResult<u64> {
+pub(crate) fn smallest_order(params: &MarketParams, price: u64) -> TriggerResult<u64> {
     let price = u128::from(price);
     let for_notional = u128::from(params.min_notional)
         .checked_add(price.saturating_sub(1))

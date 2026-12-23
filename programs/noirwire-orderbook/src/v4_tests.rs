@@ -18,7 +18,7 @@ use crate::state::{
     Exchange, BOOK_SEED, LAYOUT_V4, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
 };
 use crate::trigger_tests::global;
-use crate::v4::{Root4Data, CORE4, RISK_SEED};
+use crate::v4::{Root4Data, ATTACHED_EXITS, CORE4, NEW_CLAIMS, RISK_SEED};
 
 fn address(seeds: &[&[u8]]) -> Pubkey {
     Pubkey::find_program_address(seeds, &crate::ID).0
@@ -498,6 +498,108 @@ fn the_core_switch_is_bit_zero_of_the_gates() {
         closed.require_core(),
         Err(error!(OrderbookError::FeatureGateClosed))
     );
+}
+
+/// Whether the admin may go from `stored` to `gates`, stated case by case: bits 0 to 2
+/// only, and at most one newly set bit, which is bit 0, or bit 1 beside bit 0, or bit 2
+/// beside bits 0 and 1.
+fn may_set(stored: u32, gates: u32) -> bool {
+    let has = |bit: u32| gates & (1 << bit) != 0;
+    let added = gates & !stored;
+    gates < 8
+        && match added {
+            0 | 1 => true,
+            2 => has(0),
+            4 => has(0) && has(1),
+            _ => false,
+        }
+}
+
+#[test]
+fn the_admin_opens_one_bit_at_a_time_and_each_only_beside_the_bits_it_needs() {
+    let admin = Pubkey::new_unique();
+    for stored in 0..8 {
+        for gates in 0..16 {
+            let root = root4(stored);
+            let expected = if may_set(stored, gates) {
+                Ok(())
+            } else {
+                refused_with(OrderbookError::InvalidSettings)
+            };
+            assert_eq!(
+                set_features(admin, admin, root.clone(), gates),
+                expected,
+                "from {stored:#05b} to {gates:#06b}"
+            );
+            let now = load::<Root4Data>(&root, Scope::Global).unwrap().gates;
+            let written = if expected.is_ok() { gates } else { stored };
+            assert_eq!(now, written, "from {stored:#05b} to {gates:#06b}");
+        }
+    }
+    for (stored, gates, what) in [
+        (CORE4, CORE4 | ATTACHED_EXITS, "exits without new claims"),
+        (0, NEW_CLAIMS, "new claims without the core switch"),
+        (
+            CORE4,
+            CORE4 | NEW_CLAIMS | ATTACHED_EXITS,
+            "two bits at once",
+        ),
+    ] {
+        assert_eq!(
+            set_features(admin, admin, root4(stored), gates),
+            refused_with(OrderbookError::InvalidSettings),
+            "{what}"
+        );
+    }
+    let all = CORE4 | NEW_CLAIMS | ATTACHED_EXITS;
+    assert_eq!(
+        set_features(admin, admin, root4(all), NEW_CLAIMS | ATTACHED_EXITS),
+        Ok(()),
+        "clearing the core switch leaves the bits that need it stored"
+    );
+}
+
+#[test]
+fn an_exit_is_open_only_while_its_bit_and_every_bit_it_needs_are_set() {
+    let with = |gates: u32| Root4Data {
+        gates,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let all = CORE4 | NEW_CLAIMS | ATTACHED_EXITS;
+    assert_eq!([NEW_CLAIMS, ATTACHED_EXITS], [2, 4]);
+    for gates in 0..8 {
+        let expected = if gates == all {
+            Ok(())
+        } else {
+            Err(error!(OrderbookError::FeatureGateClosed))
+        };
+        assert_eq!(
+            with(gates).require_open(ATTACHED_EXITS),
+            expected,
+            "{gates:#05b}"
+        );
+    }
+    assert_eq!(with(all | 1 << 9).require_open(ATTACHED_EXITS), Ok(()));
+    assert_eq!(
+        with(CORE4).require_open(NEW_CLAIMS),
+        Err(error!(OrderbookError::FeatureGateClosed))
+    );
+    assert_eq!(with(CORE4 | NEW_CLAIMS).require_open(NEW_CLAIMS), Ok(()));
+}
+
+/// The body of the function `name` in `source`, up to the next item.
+fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source.find(name).unwrap();
+    let rest = &source[start..];
+    &rest[..rest.find("\n}\n").unwrap()]
+}
+
+#[test]
+fn setting_an_exit_reads_its_gate_and_firing_reads_none() {
+    let source = include_str!("instructions/v4_triggers.rs");
+    assert!(body_of(source, "pub fn set_trigger_v4(").contains("require_open(ATTACHED_EXITS)?;"));
+    let fire = body_of(source, "pub fn fire_triggers_v4(");
+    assert!(!fire.contains("require_open") && !fire.contains("require_core"));
 }
 
 mod sidecar {

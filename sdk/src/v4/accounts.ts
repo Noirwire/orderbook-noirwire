@@ -15,6 +15,10 @@ export const ROOT4_LEN = 256;
 export const ROOT4_TAG = "nwroot4_";
 /** Bit 0 of the root record's `gates`, the core switch: while it is clear nothing that opens risk runs. */
 export const CORE4 = 1;
+/** Bit 1, `new_claims`: a call may claim a pool slot for a record. Set only beside `CORE4`. */
+export const NEW_CLAIMS = 2;
+/** Bit 2, `attached_exits`: a take profit or stop loss may be set. Set only beside `NEW_CLAIMS`. */
+export const ATTACHED_EXITS = 4;
 
 /** The next layout's market ids run from 0 to `MARKET_IDS - 1`: one row of a risk page each. */
 export const MARKET_IDS = 56;
@@ -69,6 +73,51 @@ const BODY_NEXT_AT = 48;
 const BODY_GENERATION_AT = 64;
 const BODY_ORDERS_AT = 73;
 const BODY_MARKET_AT = 74;
+
+/**
+ * A perp market's trigger heap, where every armed take profit and stop loss of the market
+ * has one entry: its address seed (followed by the market id), its tag and its geometry.
+ * The admin creates it with `HEAP_CREATE_ENTRIES` entries and grows it by
+ * `HEAP_GROW_ENTRIES` a call, up to `HEAP_MAX_ENTRIES`.
+ */
+export const HEAP_SEED = "heap";
+export const HEAP_TAG = "nwheap__";
+export const HEAP_HEADER_LEN = 64;
+/** An entry's 32 bytes and its place in each of the five region arrays. */
+export const HEAP_BYTES_PER_ENTRY = 52;
+export const HEAP_TAIL_LEN = 36;
+export const HEAP_CREATE_ENTRIES = 195;
+export const HEAP_GROW_ENTRIES = 196;
+export const HEAP_MAX_ENTRIES = 8_192;
+/** The most exit records one `reap_exits_v4` call releases. */
+export const REAP_MAX = 32;
+/** The heap's five regions, in the order its header counts them. */
+export const HEAP_REGION = {
+  exitAbove: 1,
+  exitBelow: 2,
+  stopAbove: 3,
+  stopBelow: 4,
+  retry: 5,
+} as const;
+/** An exit's kind, in a spec and in its record. */
+export const EXIT_KIND = { takeProfit: 1, stopLoss: 2 } as const;
+/** `ExitSpec.flags` bit 0: the exit closes the whole position. */
+export const EXIT_WHOLE = 1;
+/** A record's flag bits: it closes the whole position; it fires when the mark falls to its trigger. */
+export const EXIT_RECORD_WHOLE = 1;
+export const EXIT_RECORD_BELOW = 2;
+const SLOT_KIND_EXIT = 2;
+const BUCKET_LEN = 24;
+const BUCKET_EXIT_HEAD_AT = 8;
+const BUCKET_EXIT_COUNT_AT = 16;
+const HEAP_LENS_AT = 20;
+const HEAP_RECORDS_AT = 40;
+const HEAP_NEXT_TIE_AT = 56;
+const POOL_LIVE_EXITS_AT = 36;
+
+/** A heap's length with `entries` entries. */
+export const heapLen = (entries: number) =>
+  HEAP_HEADER_LEN + entries * HEAP_BYTES_PER_ENTRY + HEAP_TAIL_LEN;
 
 /** A pool page's length with `slots` slots. */
 export const poolPageLen = (slots: number) =>
@@ -129,6 +178,14 @@ export class AddressesV4 {
     number.writeUInt32LE(page);
     return PublicKey.findProgramAddressSync(
       [Buffer.from(encoder.encode(POOL_SEED)), number],
+      this.programId,
+    )[0];
+  }
+
+  /** Perp market `marketId`'s trigger heap. */
+  heap(marketId: number): PublicKey {
+    return PublicKey.findProgramAddressSync(
+      [Buffer.from(encoder.encode(HEAP_SEED)), Buffer.from([marketId])],
       this.programId,
     )[0];
   }
@@ -384,6 +441,7 @@ export type PoolPage = {
   bump: number;
   freeLen: number;
   livePositions: number;
+  liveExits: number;
   /** Free slots that only a liquidation takeover's claim may take. */
   reserve: number;
   /** Slots a claim may still take: the free list and the slots never handed out. */
@@ -504,8 +562,132 @@ export function decodePoolPage(data: Uint8Array): PoolPage {
     bump,
     freeLen,
     livePositions,
+    liveExits: new Reader(data).seek(POOL_LIVE_EXITS_AT).u32(),
     reserve,
     free: capacity - bump + freeLen,
     slots: Array.from({ length: bump }, (_, index) => poolSlot(data, index)),
   };
+}
+
+export type Heap = {
+  ready: boolean;
+  marketId: number;
+  capacity: number;
+  /** Armed entries in each region, by `HEAP_REGION` number less one. */
+  lengths: number[];
+  /** Places taken: one for every record the heap names, armed or not. */
+  records: number;
+  /** The tie the next new entry takes. */
+  nextTie: bigint;
+};
+
+export function decodeHeap(data: Uint8Array): Heap {
+  const reader = taggedVariable(data, HEAP_TAG, HEAP_HEADER_LEN, "heap");
+  const ready = reader.bool();
+  const marketId = reader.u8();
+  reader.seek(HEADER_LEN);
+  const capacity = reader.u32();
+  const lengths = Array.from({ length: 5 }, () => reader.u32());
+  return {
+    ready,
+    marketId,
+    capacity,
+    lengths,
+    records: new Reader(data).seek(HEAP_RECORDS_AT).u32(),
+    nextTie: new Reader(data).seek(HEAP_NEXT_TIE_AT).u64(),
+  };
+}
+
+/** The list of exits an inline slot of a seat heads in the sidecar: its first record and how many it holds. */
+export type ExitBucket = { head: PoolHandle | null; count: number };
+
+/** Seat `seat`'s bucket for its inline slot `slot`, 0 to 3, in the sidecar bytes `data`. */
+export function exitBucketOf(
+  data: Uint8Array,
+  seat: number,
+  slot: number,
+): ExitBucket {
+  const at = SIDECAR_PREFIX_LEN + seat * SIDECAR_ROW_LEN + slot * BUCKET_LEN;
+  if (data.length < at + BUCKET_LEN) {
+    throw new Error(`the sidecar holds no row for seat ${seat}`);
+  }
+  return {
+    head: handleAt(data, at + BUCKET_EXIT_HEAD_AT),
+    count: data[at + BUCKET_EXIT_COUNT_AT],
+  };
+}
+
+/** A take profit or stop loss as its pool slot stores it. */
+export type ExitRecord = {
+  trigger: bigint;
+  worst: bigint;
+  expiry: bigint;
+  tie: bigint;
+  secret: Uint8Array;
+  next: PoolHandle | null;
+  size: number;
+  executed: number;
+  /** The generation of the position it protects. */
+  economicGeneration: number;
+  /** The seat's epoch when it was set. */
+  keyEpoch: number;
+  /** Its heap entry's id plus one; zero while it has none. */
+  entryId: number;
+  shareBps: number;
+  kind: number;
+  flags: number;
+  /** The heap region its entry is in; zero while it has none. */
+  region: number;
+  marketId: number;
+};
+
+/** The exit a live slot of the exit kind holds, or null for any other slot. */
+export function exitRecordOf(slot: PoolSlot): ExitRecord | null {
+  if (slot.tag !== 2 || slot.kind !== SLOT_KIND_EXIT) return null;
+  const reader = new Reader(slot.bytes).seek(SLOT_BODY_AT);
+  const trigger = reader.u64();
+  const worst = reader.u64();
+  const expiry = reader.i64();
+  reader.skip(16);
+  const tie = reader.u64();
+  const secret = reader.bytes(16);
+  const next = handleAt(slot.bytes, SLOT_BODY_AT + 64);
+  reader.seek(SLOT_BODY_AT + 72);
+  const size = reader.u32();
+  reader.u32();
+  const executed = reader.u32();
+  const economicGeneration = reader.u32();
+  const keyEpoch = reader.u32();
+  const entryId = reader.u32();
+  const shareBps = reader.u16();
+  const kind = reader.u8();
+  reader.seek(SLOT_BODY_AT + 108);
+  const flags = reader.u8();
+  const region = reader.u8();
+  const marketId = reader.u8();
+  return {
+    trigger,
+    worst,
+    expiry,
+    tie,
+    secret,
+    next,
+    size,
+    executed,
+    economicGeneration,
+    keyEpoch,
+    entryId,
+    shareBps,
+    kind,
+    flags,
+    region,
+    marketId,
+  };
+}
+
+/** A stored exit handle, as a set's result carries it in `orderSeq`: the slot plus one, then the generation. */
+export function exitHandleOf(stored: bigint): PoolHandle | null {
+  const slot = Number(stored & 0xffff_ffffn);
+  const generation = Number(stored >> 32n);
+  return slot === 0 ? null : { slot: slot - 1, generation };
 }

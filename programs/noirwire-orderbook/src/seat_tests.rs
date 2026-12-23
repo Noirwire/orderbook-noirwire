@@ -15,19 +15,24 @@ use noirwire_orderbook_engine::{
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
-    account, bytes_of, exchange_account, free_list, header_of, ledger_of, live_exchange,
+    account, at, bytes_of, exchange_account, free_list, header_of, ledger_of, live_exchange,
     refused_with, run, signer, write,
 };
 use crate::instructions::trader::{credit_view, debit_view};
 use crate::instructions::trading::{cancel_one, cancel_seat_orders};
 use crate::loader::active::{load_ledger, load_ledger_mut};
 use crate::loader::LedgerAccount;
+use crate::loader::{load_mut, Scope};
 use crate::market::MarketAccounts;
+use crate::pool::{sidecar_len, SidecarData, SIDECAR_SEED};
 use crate::state::{
     BookData, Exchange, Header, MarketData, RollupAccount, ViewData, LAYOUT_V4, MIN_SEATS, NO_SEAT,
     PERMISSION_SEED, READY, RELEASE_SEATS_PER_CALL, VIEW_SEED,
 };
+use crate::trigger_tests::{global, stamped};
+use crate::v4::Root4Data;
 use crate::view::{is_seated, seated_index, unseat};
+use noirwire_orderbook_engine::SIDECAR_ROW_LEN;
 
 fn hash(data: &[u8]) -> [u8; 32] {
     solana_sha256_hasher::hash(data).to_bytes()
@@ -64,6 +69,15 @@ fn credit(
 }
 
 fn debit(view: &mut ViewData, ledger: &mut LedgerAccount<'_>, amount: u64) -> Result<()> {
+    debit_with_pool(view, ledger, amount, false)
+}
+
+fn debit_with_pool(
+    view: &mut ViewData,
+    ledger: &mut LedgerAccount<'_>,
+    amount: u64,
+    pool_on: bool,
+) -> Result<()> {
     let risks = vec![MarketRisk::NONE; MARKETS];
     let env = Env {
         now: 1_000,
@@ -80,7 +94,21 @@ fn debit(view: &mut ViewData, ledger: &mut LedgerAccount<'_>, amount: u64) -> Re
         Asset::Collateral,
         amount,
         None,
+        pool_on,
     )
+}
+
+#[test]
+fn an_emptying_withdrawal_keeps_the_seat_while_the_pool_is_on_and_its_exit_lists_are_not_named() {
+    let info = ledger_of(MIN_SEATS);
+    let mut ledger = load_ledger_mut(&info).unwrap();
+    let mut view = view_of(1);
+    credit(0, &mut view, &mut ledger, Asset::Collateral, 10).unwrap();
+
+    debit_with_pool(&mut view, &mut ledger, 10, true).unwrap();
+    assert!(is_seated(&view, &ledger.seats));
+    assert_eq!(ledger.seats[view.seat as usize].collateral, 0);
+    assert_eq!(ledger.header.open_seats, 3);
 }
 
 fn view_bytes(view: &ViewData) -> Vec<u8> {
@@ -589,6 +617,7 @@ fn closing_on_the_next_layout_refuses_a_seat_with_a_position_or_an_order_on_a_ma
     let close = |name: &str, data: Vec<u8>| {
         let mut accounts = vec![signer(owner), exchange.clone(), ledger.clone()];
         accounts.extend(closing_accounts(&view_info));
+        accounts.extend(root_and_sidecar(0, None));
         (name.to_owned(), run(accounts, data))
     };
     let closing = || {
@@ -643,6 +672,84 @@ fn closing_on_the_next_layout_refuses_a_seat_with_a_position_or_an_order_on_a_ma
         unchanged(),
         refusals(OrderbookError::SeatNotEmpty),
         "a resting order on market 3"
+    );
+}
+
+/// The root record with `home_pages` set, and the sidecar: when `listed` names a seat, a
+/// ready sidecar whose row for that seat lists one exit on its first inline slot,
+/// otherwise an address with nothing created at it.
+fn root_and_sidecar(home_pages: u8, listed: Option<usize>) -> [AccountInfo<'static>; 2] {
+    let root = global::<Root4Data>();
+    load_mut::<Root4Data>(&root, Scope::Global)
+        .unwrap()
+        .home_pages = home_pages;
+    let sidecar = match listed {
+        None => at(Pubkey::find_program_address(&[SIDECAR_SEED], &crate::ID).0),
+        Some(seat) => {
+            let info = stamped(
+                SidecarData::TAG,
+                SIDECAR_SEED,
+                &[],
+                0,
+                sidecar_len(MIN_SEATS).unwrap(),
+            );
+            let seats = u32::try_from(MIN_SEATS).unwrap();
+            write(&info, 16, &seats.to_le_bytes());
+            write(&info, 20, &seats.to_le_bytes());
+            write(&info, exit_count_at(seat), &[1]);
+            info
+        }
+    };
+    [root, sidecar]
+}
+
+/// Where the sidecar keeps how many exits the seat's first inline slot lists.
+fn exit_count_at(seat: usize) -> usize {
+    SidecarData::LEN + seat * SIDECAR_ROW_LEN + 16
+}
+
+#[test]
+fn closing_on_the_next_layout_refuses_a_seat_whose_slots_still_list_an_exit() {
+    let admin = Pubkey::new_unique();
+    let owner = Pubkey::new_unique();
+    let ledger = ledger_of(MIN_SEATS);
+    let exchange = exchange_account(Exchange {
+        layout: LAYOUT_V4,
+        ..live_exchange(admin)
+    });
+    let mut view = view_with_owner(owner.to_bytes());
+    credit(
+        0,
+        &mut view,
+        &mut load_ledger_mut(&ledger).unwrap(),
+        Asset::Collateral,
+        5,
+    )
+    .unwrap();
+    let seat = view.seat as usize;
+    load_ledger_mut(&ledger).unwrap().seats[seat].collateral = 0;
+    let view_info = view_account(&view);
+    let [root, sidecar] = root_and_sidecar(1, Some(seat));
+    let close = || {
+        let mut accounts = vec![signer(owner), exchange.clone(), ledger.clone()];
+        accounts.extend(closing_accounts(&view_info));
+        accounts.extend([root.clone(), sidecar.clone()]);
+        run(accounts, crate::instruction::CloseTraderV4 {}.data())
+    };
+
+    let before = (bytes_of(&ledger), bytes_of(&view_info));
+    assert_eq!(
+        close(),
+        refused_with(OrderbookError::SeatNotEmpty),
+        "an empty seat that still lists an exit"
+    );
+    assert_eq!(before, (bytes_of(&ledger), bytes_of(&view_info)));
+
+    write(&sidecar, exit_count_at(seat), &[0]);
+    assert_ne!(close(), refused_with(OrderbookError::SeatNotEmpty));
+    assert!(
+        !is_seated(&view, &load_ledger(&ledger).unwrap().seats),
+        "the seat is given back once it lists no exit"
     );
 }
 

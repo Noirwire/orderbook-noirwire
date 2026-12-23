@@ -332,6 +332,12 @@ pub enum OrderbookError {
     CancelLimitInvalid = 201,
     #[msg("No market this reconcile names records a shortfall, so the call would only move the shared sweep")]
     NoShortfallRecorded = 202,
+    #[msg("The take profit or stop loss is refused: its spec contradicts itself, or the position, the mark or the market does not allow it")]
+    ExitInvalid = 203,
+    #[msg("The position already carries as many exits as it may")]
+    ExitLimit = 204,
+    #[msg("No exit of the seat on the market answers to the handle")]
+    ExitNotFound = 205,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -428,6 +434,9 @@ engine_errors!(
     ChainIncomplete,
     AccessListUnavailable,
     NoShortfallRecorded,
+    ExitInvalid,
+    ExitLimit,
+    ExitNotFound,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -532,6 +541,9 @@ mod tests {
             (OrderbookError::AccessListUnavailable, 200),
             (OrderbookError::CancelLimitInvalid, 201),
             (OrderbookError::NoShortfallRecorded, 202),
+            (OrderbookError::ExitInvalid, 203),
+            (OrderbookError::ExitLimit, 204),
+            (OrderbookError::ExitNotFound, 205),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

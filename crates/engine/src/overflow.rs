@@ -14,7 +14,9 @@ use crate::bytes::{get_array, put};
 use crate::error::{EngineError, EngineResult};
 use crate::journal::PLACE_JOURNAL_EXTRA_ENTRIES;
 use crate::math::index;
-use crate::pool::{Handle, Pool, PositionHandle, PositionKind, POOL_BODY_SIZE};
+use crate::pool::{
+    ExitHandle, Handle, Pool, PoolKind, PositionHandle, PositionKind, POOL_BODY_SIZE,
+};
 use crate::state::{slot_tag, PerpSlot, Seat, EMPTY_SLOT, MAX_FILLS, SEAT_SLOTS};
 
 /// Pool pages; the seat `s` keeps its slots on page `1 + s % HOME_PAGES`.
@@ -32,6 +34,11 @@ pub const OVERFLOW_UNDO_ENTRIES: usize = MAX_FILLS + PLACE_JOURNAL_EXTRA_ENTRIES
 /// New overflow positions one call can open: the sender's, and a liquidator's.
 const PENDING_CLAIMS: usize = 2;
 
+/// Bytes of the bucket each inline slot keeps at `slot * 24` of the seat's row, and where
+/// in it the slot's list of exits starts and how many exits it holds.
+const BUCKET_LEN: usize = 24;
+const BUCKET_EXIT_HEAD: usize = 8;
+const BUCKET_EXIT_COUNT: usize = 16;
 const ROW_HEAD: usize = 96;
 const ROW_INCARNATION: usize = 112;
 const ROW_COUNT: usize = 120;
@@ -244,14 +251,19 @@ impl Wide {
         self.positions().all(|(_, slot)| slot.base == 0)
     }
 
-    /// RULES 6: claims an inline slot for `market` as `Seat::claim_slot` does, or reports
-    /// `false` when all `SEAT_SLOTS` hold something. A market the seat already holds,
-    /// inline or overflow, needs no claim.
-    pub(crate) fn claim_inline(&mut self, market: usize) -> EngineResult<bool> {
+    /// RULES 6: claims an inline slot for `market` as `Seat::claim_slot` does, passing over
+    /// the slots `kept` marks as still listing an exit, or reports `false` when all
+    /// `SEAT_SLOTS` hold something. A market the seat already holds, inline or overflow,
+    /// needs no claim.
+    pub(crate) fn claim_inline(
+        &mut self,
+        market: usize,
+        kept: &[bool; SEAT_SLOTS],
+    ) -> EngineResult<bool> {
         if self.holds_slot(market)? {
             return Ok(true);
         }
-        match self.seat.claim_slot(market) {
+        match self.seat.claim_slot(market, kept) {
             Ok(_) => Ok(true),
             Err(EngineError::SlotsFull) => Ok(false),
             Err(error) => Err(error),
@@ -365,6 +377,36 @@ pub fn home_page(seat: u32) -> EngineResult<u32> {
     u32::try_from(at).map_err(|_| EngineError::MathOverflow)
 }
 
+fn plus(a: usize, b: usize) -> EngineResult<usize> {
+    a.checked_add(b).ok_or(EngineError::MathOverflow)
+}
+
+/// For each inline slot of `seat`, whether its list still holds an exit, read from the
+/// sidecar's rows alone. Such a slot stays in use however empty its position is: it is
+/// not given to another market, and its seat is not released.
+pub fn exit_slots_of(rows: &[u8], seat: u32) -> EngineResult<[bool; SEAT_SLOTS]> {
+    let start = index(seat)?
+        .checked_mul(SIDECAR_ROW_LEN)
+        .ok_or(EngineError::MathOverflow)?;
+    let row = rows
+        .get(start..)
+        .and_then(|rest| rest.get(..SIDECAR_ROW_LEN))
+        .ok_or(EngineError::ChainIncomplete)?;
+    let mut held = [false; SEAT_SLOTS];
+    for (slot, holds) in held.iter_mut().enumerate() {
+        *holds = read_byte(row, plus(bucket_at(slot)?, BUCKET_EXIT_COUNT)?)? != 0;
+    }
+    Ok(held)
+}
+
+fn bucket_at(slot: usize) -> EngineResult<usize> {
+    if slot >= SEAT_SLOTS {
+        return Err(EngineError::InvariantBroken);
+    }
+    slot.checked_mul(BUCKET_LEN)
+        .ok_or(EngineError::MathOverflow)
+}
+
 fn read_u32(bytes: &[u8], at: usize) -> EngineResult<u32> {
     get_array(bytes, at)
         .map(u32::from_le_bytes)
@@ -386,7 +428,7 @@ fn write_byte(bytes: &mut [u8], at: usize, value: u8) -> EngineResult<()> {
 
 /// A stored handle is the slot index plus one, then the generation: all zero is none,
 /// and a zero slot with any other generation is a broken chain.
-fn read_handle(bytes: &[u8], at: usize) -> EngineResult<Option<PositionHandle>> {
+pub(crate) fn read_handle<K: PoolKind>(bytes: &[u8], at: usize) -> EngineResult<Option<Handle<K>>> {
     let slot = read_u32(bytes, at)?;
     let generation = read_u32(bytes, at.checked_add(4).ok_or(EngineError::MathOverflow)?)?;
     match slot.checked_sub(1) {
@@ -396,7 +438,11 @@ fn read_handle(bytes: &[u8], at: usize) -> EngineResult<Option<PositionHandle>> 
     }
 }
 
-fn write_handle(bytes: &mut [u8], at: usize, handle: Option<PositionHandle>) -> EngineResult<()> {
+pub(crate) fn write_handle<K: PoolKind>(
+    bytes: &mut [u8],
+    at: usize,
+    handle: Option<Handle<K>>,
+) -> EngineResult<()> {
     let (slot, generation) = match handle {
         Some(handle) => (
             handle
@@ -504,6 +550,47 @@ impl<'a> OverflowStore<'a> {
     /// The number of overflow positions the seat's row records. Needs no page.
     pub fn count(&self, seat: u32) -> EngineResult<u8> {
         read_byte(self.row(seat)?, ROW_COUNT)
+    }
+
+    /// The first exit on inline slot `slot`'s list and how many exits the list holds, as
+    /// the slot's bucket in the seat's row records them. Needs no page.
+    pub(crate) fn exit_bucket(
+        &self,
+        seat: u32,
+        slot: usize,
+    ) -> EngineResult<(Option<ExitHandle>, u8)> {
+        let at = bucket_at(slot)?;
+        let row = self.row(seat)?;
+        let head = read_handle(row, plus(at, BUCKET_EXIT_HEAD)?)?;
+        let count = read_byte(row, plus(at, BUCKET_EXIT_COUNT)?)?;
+        Ok((head, count))
+    }
+
+    /// `exit_slots_of` on this store's rows.
+    pub fn exit_slots(&self, seat: u32) -> EngineResult<[bool; SEAT_SLOTS]> {
+        exit_slots_of(self.rows, seat)
+    }
+
+    pub(crate) fn set_exit_bucket(
+        &mut self,
+        seat: u32,
+        slot: usize,
+        head: Option<ExitHandle>,
+        count: u8,
+    ) -> EngineResult<()> {
+        let at = bucket_at(slot)?;
+        let row = self.row_mut(seat)?;
+        write_handle(row, plus(at, BUCKET_EXIT_HEAD)?, head)?;
+        write_byte(row, plus(at, BUCKET_EXIT_COUNT)?, count)
+    }
+
+    /// The seat's home page, which holds every pool slot the seat owns.
+    pub(crate) fn home(&self, seat: u32) -> EngineResult<&Pool<'a>> {
+        self.page(seat)
+    }
+
+    pub(crate) fn home_mut(&mut self, seat: u32) -> EngineResult<&mut Pool<'a>> {
+        self.page_mut(seat)
     }
 
     /// The handles of the seat's chain, in chain order, each checked to name a live

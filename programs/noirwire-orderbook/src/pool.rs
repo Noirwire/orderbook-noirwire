@@ -11,14 +11,14 @@
 
 use anchor_lang::prelude::*;
 use bytemuck::{Pod, Zeroable};
-use core::cell::RefMut;
+use core::cell::{Ref, RefMut};
 use noirwire_orderbook_engine::{
     BodyUndo, EngineError, OverflowStore, PoolHeader, HOME_PAGES, OVERFLOW_UNDO_ENTRIES,
     POOL_SLOT_SIZE, SIDECAR_ROW_LEN,
 };
 
 use crate::errors::{engine, OrderbookError};
-use crate::loader::{ready_sized_data_mut, Scope};
+use crate::loader::{ready_sized_data, ready_sized_data_mut, Scope};
 use crate::state::{ledger_seats, RollupAccount, GROWTH_STEP, HEADER_LEN};
 use crate::v4::RiskPageData;
 
@@ -166,6 +166,23 @@ pub(crate) fn ready_sidecar<'a, 'info>(
     seats: usize,
 ) -> Result<RefMut<'a, &'info mut [u8]>> {
     let data = ready_sized_data_mut(account, Scope::Global, SidecarData::TAG, SidecarData::SEED)?;
+    require_sidecar_rows(&data, seats)?;
+    Ok(data)
+}
+
+/// `ready_sidecar`, for reading: the sidecar may be named read only.
+pub(crate) fn read_sidecar<'a>(
+    account: &'a AccountInfo<'_>,
+    seats: usize,
+) -> Result<Ref<'a, &'a mut [u8]>> {
+    let data = ready_sized_data(account, Scope::Global, SidecarData::TAG, SidecarData::SEED)?;
+    require_sidecar_rows(&data, seats)?;
+    Ok(data)
+}
+
+/// Refuses sidecar bytes that do not hold one row for every seat of a ledger of `seats`,
+/// or whose prefix does not state that many seats and that many rows set up.
+fn require_sidecar_rows(data: &[u8], seats: usize) -> Result<()> {
     require!(
         Some(data.len()) == sidecar_len(seats),
         OrderbookError::WrongSize
@@ -179,7 +196,7 @@ pub(crate) fn ready_sidecar<'a, 'info>(
         prefix.capacity == stated && prefix.rows_ready == stated,
         OrderbookError::WrongSize
     );
-    Ok(data)
+    Ok(())
 }
 
 /// The seats a ledger account holds, from its length.

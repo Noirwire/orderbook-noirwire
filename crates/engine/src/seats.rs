@@ -11,7 +11,7 @@ use crate::overflow::{wide_of, OverflowStore, Wide};
 use crate::state::{
     listed_on, LedgerMut, MarketParams, Order, PerpBook, Seat, Side, Trader, ACCESS_MAKERS_LISTED,
     ACCESS_TAKERS_LISTED, FEE_SEAT, INSURANCE_SEAT, KIND_PERP, MARKETS, MAX_FREE_LINK,
-    ORACLE_HEALTHY, RESERVED_SEATS, SEAT_OPEN, STATUS_ACTIVE,
+    ORACLE_HEALTHY, RESERVED_SEATS, SEAT_OPEN, SEAT_SLOTS, STATUS_ACTIVE,
 };
 
 /// Which pool of a seat a deposit or withdrawal moves.
@@ -194,6 +194,33 @@ pub fn release_if_empty(ledger: &mut LedgerMut<'_>, seat: u32) -> bool {
             stored.is_open() && stored.holds_nothing() && !stored.is_pinned()
         });
     releasable && release_seat(ledger, at).is_ok()
+}
+
+/// `release_if_empty` on the next layout, where an inline slot may still list an exit:
+/// `listing` is, for each inline slot of the seat, whether its list holds one
+/// (`exit_slots_of`), or `None` when the call cannot see the lists. A seat that lists an
+/// exit, or whose lists are not seen, is kept, so no record outlives its seat's owner.
+pub fn release_if_empty_listing(
+    ledger: &mut LedgerMut<'_>,
+    seat: u32,
+    listing: Option<&[bool; SEAT_SLOTS]>,
+) -> bool {
+    listing.is_some_and(|listed| !listed.contains(&true)) && release_if_empty(ledger, seat)
+}
+
+/// `close_seat` on the next layout: a seat whose inline slots still list an exit
+/// (`listing`, as `exit_slots_of` reads it) is `SeatNotEmpty` until the exit is cancelled
+/// or reaped.
+pub fn close_seat_listing(
+    ledger: &mut LedgerMut<'_>,
+    trader: Trader<'_>,
+    listing: &[bool; SEAT_SLOTS],
+) -> EngineResult<()> {
+    owned_seat(ledger.seats, trader)?;
+    if listing.contains(&true) {
+        return Err(EngineError::SeatNotEmpty);
+    }
+    close_seat(ledger, trader)
 }
 
 /// RULES 12: `release_if_empty` for each seat of `start..start + count` that exists.

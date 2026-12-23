@@ -128,6 +128,15 @@ pub enum EngineError {
     /// A reconcile call on the next layout names no market that records a shortfall, so it
     /// could only move the sweep every caller shares.
     NoShortfallRecorded = 202,
+
+    /// A take profit or stop loss the rules refuse: a spec that contradicts itself, or one
+    /// the position, the mark or the market's settings do not allow.
+    ExitInvalid = 203,
+    /// The position already carries as many exits as it may.
+    ExitLimit = 204,
+    /// No exit of the seat on the market answers to the handle: it never existed, was
+    /// released, or belongs to another seat or market.
+    ExitNotFound = 205,
 }
 
 impl EngineError {

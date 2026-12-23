@@ -89,6 +89,46 @@ const sealed = (account: PublicKey): Meta[] => [
   writable(permissionPdaFromAccount(account)),
 ];
 
+/**
+ * One take profit or stop loss as a trader asks for it
+ * (docs/next-layout/01-seats-pool-and-conditional-orders.md, 12.2).
+ */
+export type ExitSpec = {
+  /** `EXIT_KIND.takeProfit` or `EXIT_KIND.stopLoss`. */
+  kind: number;
+  /** `EXIT_WHOLE` to close the whole position. */
+  flags: number;
+  shareBps?: number;
+  size?: number;
+  trigger: bigint;
+  /** The worst price the close may fill at; zero or left out for the default. */
+  worst?: bigint;
+  /** Unix seconds after which the exit is dead; zero or left out for never. */
+  expiry?: bigint;
+  /** The receipt secret of the order the exit places when it fires. */
+  secret: Uint8Array;
+};
+
+/** `specs` after `data` as the program reads a list of them: a u32 count, then 48 bytes each. */
+const exitSpecs = (
+  data: ReturnType<typeof instructionData>,
+  specs: ExitSpec[],
+) => {
+  data.u32(specs.length);
+  for (const spec of specs) {
+    data
+      .u8(spec.kind)
+      .u8(spec.flags)
+      .u16(spec.shareBps ?? 0)
+      .u32(spec.size ?? 0)
+      .u64(spec.trigger)
+      .u64(spec.worst ?? 0n)
+      .i64(spec.expiry ?? 0n)
+      .fixed(spec.secret, SECRET_LEN);
+  }
+  return data;
+};
+
 /** The data of an instruction that opens with the four order keys. */
 const withOrderKeys = (name: string, orderKeys: PublicKey[]) => {
   const data = instructionData(name);
@@ -250,7 +290,7 @@ export class InstructionsV4 {
     );
   }
 
-  /** The admin sets the root record's feature gates to `gates`; `CORE4` is the only bit there is. */
+  /** The admin sets the root record's feature gates to `gates`: `CORE4`, `NEW_CLAIMS` and `ATTACHED_EXITS`, one newly set bit a call. */
   setFeatures(admin: PublicKey, gates: number) {
     return this.instruction(
       [
@@ -498,7 +538,12 @@ export class InstructionsV4 {
 
   /** The data `place_order_v4` and the liquidations start with: the order key's call. */
   private keyedData(
-    name: "place_order_v4" | "liquidate_v4" | "liquidate_range_v4",
+    name:
+      | "place_order_v4"
+      | "liquidate_v4"
+      | "liquidate_range_v4"
+      | "set_trigger_v4"
+      | "cancel_trigger_v4",
     call: PlaceOrderV4Call,
   ) {
     return instructionData(name)
@@ -508,8 +553,8 @@ export class InstructionsV4 {
       .u8(call.marketId);
   }
 
-  /** The accounts of `place_order_v4`, which the liquidations name too. */
-  private orderMetas(call: PlaceOrderV4Call): Meta[] {
+  /** The fixed accounts of `place_order_v4`, before its risk pages. */
+  private orderAccounts(call: PlaceOrderV4Call): Meta[] {
     return [
       signer(call.orderKey),
       writable(this.addresses.view(call.owner)),
@@ -521,9 +566,127 @@ export class InstructionsV4 {
       readonly(this.addresses.priceFeed(call.marketId)),
       writable(this.addresses.tape(call.marketId)),
       writable(this.next.stats4),
+    ];
+  }
+
+  /** The accounts of `place_order_v4`, which the liquidations name too. */
+  private orderMetas(call: PlaceOrderV4Call): Meta[] {
+    return [
+      ...this.orderAccounts(call),
       ...this.riskPageMetas(call.riskPages, call.marketId),
       ...this.poolMetas(call.poolPages),
     ];
+  }
+
+  /** The accounts of an exit call: those of `place_order_v4` with the market's heap after its fixed accounts. */
+  private exitMetas(call: PlaceOrderV4Call): Meta[] {
+    return [
+      ...this.orderAccounts(call),
+      writable(this.next.heap(call.marketId)),
+      ...this.riskPageMetas(call.riskPages, call.marketId),
+      ...this.poolMetas(call.poolPages),
+    ];
+  }
+
+  /**
+   * Sets one take profit or stop loss on the caller's position on `call.marketId`, with
+   * the accounts of `placeOrder` and the market's heap; once the pool is on it names all
+   * eight pool pages. A refusal that depends on the seat is a result in the view; the
+   * result of a set carries the record's handle in `orderSeq` (`exitHandleOf`).
+   */
+  setTrigger(call: PlaceOrderV4Call, spec: ExitSpec) {
+    return this.instruction(
+      this.exitMetas(call),
+      exitSpecs(this.keyedData("set_trigger_v4", call), [spec]).build(),
+    );
+  }
+
+  /**
+   * Cancels the caller's exit on `call.marketId` that `handle` names (`exitHandleOf`), with
+   * the accounts of `setTrigger`. A handle that names no exit of the seat on the market is
+   * a result in the view with `ExitNotFound`.
+   */
+  cancelTrigger(call: PlaceOrderV4Call, handle: bigint) {
+    return this.instruction(
+      this.exitMetas(call),
+      this.keyedData("cancel_trigger_v4", call).u64(handle).build(),
+    );
+  }
+
+  /**
+   * Anyone: releases up to `max`, 1 to `REAP_MAX`, of seat `seat`'s exits on `marketId`
+   * that no longer protect a position. Names the sidecar and `poolPages`, the seat's home
+   * page; without them the call fails with `ChainIncomplete`.
+   */
+  reapExits(seat: number, marketId: number, max: number, poolPages?: number[]) {
+    return this.instruction(
+      [
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        readonly(this.addresses.ledger),
+        writable(this.next.heap(marketId)),
+        ...this.poolMetas(poolPages),
+      ],
+      instructionData("reap_exits_v4").u32(seat).u8(marketId).u8(max).build(),
+    );
+  }
+
+  /** Admin only: creates perp market `marketId`'s trigger heap, sealed and paid by the exchange. */
+  addHeap(admin: PublicKey, marketId: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        readonly(this.next.root4),
+        ...sealed(this.next.heap(marketId)),
+        ...this.rollupPrograms(),
+      ],
+      instructionData("add_heap_v4").u8(marketId).build(),
+    );
+  }
+
+  /** Admin only: adds `HEAP_GROW_ENTRIES` entries to market `marketId`'s heap, paid by the exchange. */
+  growHeap(admin: PublicKey, marketId: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        writable(this.next.heap(marketId)),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
+      ],
+      instructionData("grow_heap_v4").u8(marketId).build(),
+    );
+  }
+
+  /**
+   * Anyone: fires up to `max`, 1 to `MAX_FIRES_PER_PASS`, of `marketId`'s exits the mark
+   * has crossed, each as its owner's reduce-only order. Names the risk pages of every perp
+   * market by rising page number, the market's own writable, then the pool, all eight
+   * pages once it is on.
+   */
+  fireTriggers(
+    marketId: number,
+    max: number,
+    riskPages: number[],
+    poolPages?: number[],
+  ) {
+    return this.instruction(
+      [
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.addresses.market(marketId)),
+        writable(this.addresses.book(marketId)),
+        readonly(this.addresses.priceFeed(marketId)),
+        writable(this.addresses.tape(marketId)),
+        writable(this.next.stats4),
+        writable(this.next.heap(marketId)),
+        ...this.riskPageMetas(riskPages, marketId),
+        ...this.poolMetas(poolPages),
+      ],
+      instructionData("fire_triggers_v4").u8(marketId).u8(max).build(),
+    );
   }
 
   /** `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`. */
@@ -992,10 +1155,14 @@ export class InstructionsV4 {
     );
   }
 
-  /** `closeTrader` on the next layout, with its accounts. */
+  /** `closeTrader` on the next layout: its accounts, then the root record and the sidecar. */
   closeTrader(owner: PublicKey) {
     return this.instruction(
-      this.current.closeTrader(owner).keys,
+      [
+        ...this.current.closeTrader(owner).keys,
+        readonly(this.next.root4),
+        readonly(this.next.sidecar),
+      ],
       instructionData("close_trader_v4").build(),
     );
   }

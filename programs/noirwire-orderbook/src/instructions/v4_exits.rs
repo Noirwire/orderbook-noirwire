@@ -190,6 +190,7 @@ pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> R
     let (pages, mut pool) =
         own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    let pool_on = pool_is_on(&accounts.root4)?;
     withdraw_core(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
@@ -207,6 +208,7 @@ pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> R
         asset,
         amount,
         overflow.as_mut(),
+        pool_on,
     )
 }
 
@@ -257,6 +259,7 @@ pub fn withdraw_by_key_v4(
     let (pages, mut pool) =
         own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    let pool_on = pool_is_on(&accounts.root4)?;
     withdraw_core(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
@@ -274,5 +277,11 @@ pub fn withdraw_by_key_v4(
         asset,
         amount,
         overflow.as_mut(),
+        pool_on,
     )
+}
+
+/// Whether the root record has turned the pool on, so a seat may list an exit.
+fn pool_is_on(root4: &AccountInfo) -> Result<bool> {
+    Ok(load::<Root4Data>(root4, Scope::Global)?.home_pages != 0)
 }

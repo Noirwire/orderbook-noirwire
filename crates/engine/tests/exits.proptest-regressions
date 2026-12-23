@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 918ffdec8bc3506855c788a90ea52f4e1b398483477a58c1a34830a07892aff2 # shrinks to steps = [Mark(104), Stop { seat: 2, below: 1 }, Bids(10), Trade { seat: 2, buy: false, lots: 10 }, Mark(92), Bids(1), Fire(1)]

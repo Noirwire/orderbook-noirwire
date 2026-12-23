@@ -5,7 +5,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::math::{increment, index};
 use crate::overflow::{wide_of, OverflowStore, Wide, NO_OVERFLOW};
 use crate::seats::{seat_if_open, seat_if_open_mut};
-use crate::state::Seat;
+use crate::state::{Seat, SEAT_SLOTS};
 
 /// The bytes of one seat as they were before the current call first touched it.
 #[repr(C)]
@@ -184,7 +184,8 @@ impl Tx<'_, '_, '_, '_> {
     }
 
     /// RULES 6: makes sure the seat holds a slot of `market`: an inline one while one is
-    /// free, else an overflow position, which the seat's home page must be able to grant
+    /// free, never one whose list still holds an exit (`OverflowStore::exit_slots`), else
+    /// an overflow position, which the seat's home page must be able to grant
     /// (`PoolFull`, `PoolReserveOnly`, `PoolKindLimit`). A liquidation `takeover` alone
     /// may go on into the page's reserve when it finds no free slot above it, and only
     /// while the seat holds no other reserve slot; a second one meets `PoolReserveOnly`.
@@ -195,8 +196,12 @@ impl Tx<'_, '_, '_, '_> {
         market: usize,
         takeover: bool,
     ) -> EngineResult<()> {
+        let kept = match self.overflow.as_deref() {
+            Some(store) => store.exit_slots(seat_index)?,
+            None => [false; SEAT_SLOTS],
+        };
         let mut wide = self.wide(seat_index)?;
-        let pooled = !wide.claim_inline(market)?;
+        let pooled = !wide.claim_inline(market, &kept)?;
         let mut from_reserve = false;
         if pooled {
             let store = self.overflow.as_deref().ok_or(EngineError::SlotsFull)?;

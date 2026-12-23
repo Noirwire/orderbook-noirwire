@@ -423,11 +423,16 @@ impl Seat {
     }
 
     /// RULES 6: the slot of `market`, claiming one when it has none: the first free
-    /// slot, else the first tagged slot that is empty, which is zeroed in full so a
-    /// stale funding checkpoint never reaches the new market. `SlotsFull` when all
-    /// `SEAT_SLOTS` hold something. Every operation acts on one market per seat, so the
-    /// slot it relies on is the one `slot_index` finds first.
-    pub(crate) fn claim_slot(&mut self, market: usize) -> EngineResult<usize> {
+    /// slot, else the first tagged slot that is empty and that `kept` does not mark,
+    /// which is zeroed in full so a stale funding checkpoint never reaches the new market.
+    /// A slot `kept` marks still lists an exit and stays its market's until the exit is
+    /// gone. `SlotsFull` when all `SEAT_SLOTS` hold something. Every operation acts on one
+    /// market per seat, so the slot it relies on is the one `slot_index` finds first.
+    pub(crate) fn claim_slot(
+        &mut self,
+        market: usize,
+        kept: &[bool; SEAT_SLOTS],
+    ) -> EngineResult<usize> {
         let tag = slot_tag(market)?;
         if let Some(at) = self.slot_index(market) {
             return Ok(at);
@@ -436,7 +441,7 @@ impl Seat {
         let at = match free {
             Some(at) => at,
             None => (0..SEAT_SLOTS)
-                .find(|at| self.slot_is_empty(*at))
+                .find(|at| self.slot_is_empty(*at) && kept.get(*at) == Some(&false))
                 .ok_or(EngineError::SlotsFull)?,
         };
         *self.perp.get_mut(at).ok_or(EngineError::InvariantBroken)? = PerpSlot::zeroed();
