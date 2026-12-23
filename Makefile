@@ -236,6 +236,9 @@ TOOLS_VERSION := v1.57
 LOCALNET := .localnet
 PROGRAM_ID := $(shell sed -n 's/^noirwire_orderbook = "\(.*\)"/\1/p' Anchor.toml)
 PROGRAM_SO := target/deploy/noirwire_orderbook.so
+IDL := target/idl/noirwire_orderbook.json
+IDL_SOURCES := $(shell find programs/noirwire-orderbook/src crates/engine/src -name '*.rs') \
+	Cargo.toml Cargo.lock programs/noirwire-orderbook/Cargo.toml crates/engine/Cargo.toml
 ADMIN_KEY := $(LOCALNET)/admin.json
 STACK_LOG := $(LOCALNET)/stack.log
 STACK_PID := $(LOCALNET)/stack.pid
@@ -332,6 +335,11 @@ IN_DECLARED_SRC = cd $(DECLARED_SRC) && CARGO_TARGET_DIR=$(CURDIR)/target/declar
 build: pinned-anchor
 	$(ANCHOR) build --ignore-keys --arch $(SBPF_ARCH) --tools-version $(TOOLS_VERSION) \
 		-- --features $(TEST_NETWORK_FEATURES)
+
+# The test networks' interface file alone, which `build` also writes, rebuilt
+# only when the program's sources are newer. It needs no network.
+$(IDL): $(IDL_SOURCES) | pinned-anchor
+	$(ANCHOR) idl build -p noirwire_orderbook -o $(IDL) -- --features $(TEST_NETWORK_FEATURES)
 
 build-mainnet: pinned-anchor
 	@[[ "$(DECLARED_ID)" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$$ ]] || { echo "DECLARED_ID '$(DECLARED_ID)' is not a program id." >&2; exit 1; }
@@ -456,8 +464,8 @@ test-upgrade: fresh unit
 # a recorded snapshot of their accounts and bytes; the client against a fake
 # connection: result matching, order keys under concurrent calls, failures and
 # timing; what the ops scripts decide and report; and the MCP server's units,
-# account mapping and outcome wording. No network is started or needed, but
-# the interface file comes from `make build`.
+# account mapping and outcome wording. No network is started or needed, and
+# the interface file is rebuilt first when the program's sources are newer.
 unit: $(IDL) sdk-build mcp
 	$(MOCHA) -t 60000 $(UNIT_TESTS)
 
