@@ -34,6 +34,7 @@ import {
 } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
+  EXCHANGE_LAYOUT,
   MARKET_KIND,
   MARKET_STATUS,
   OrderKeyManager,
@@ -44,13 +45,13 @@ import {
   decodeLayoutScan,
   decodeMarket,
   decodePriceFeed,
-  decodeStats,
   decodeTriggerBookHeader,
   magicblockPriceAccount,
   perpMarketIdsOf,
   randomCustodyNonce,
   setupLedger,
   setupMarket,
+  statsAccountOf,
   type CustodyToken,
   type Exchange,
   type MarketSettings,
@@ -1075,17 +1076,19 @@ function seatsPerDayWanted(): number {
 /**
  * Whether the launch's market has been opened once: this copy of the keys
  * recorded a resume, the market is active, or the public stats show it traded
- * or holds open interest, which a market never resumed cannot. A market
- * resumed and restricted again before any trade, by a run whose record is not
- * with these keys, reads as never opened.
+ * or holds open interest, which a market never resumed cannot. The stats are
+ * those of the exchange's layout (`statsAccountOf`): on the next layout its
+ * own, which hold a column for every id. A market resumed and restricted again
+ * before any trade, by a run whose record is not with these keys, reads as
+ * never opened.
  */
 async function openedOnce(on: Target): Promise<boolean> {
   if (landed(sentBook(on).resumed)) return true;
   const { addresses } = on.instructions;
   const { id } = MAINNET_MARKET;
-  const [market, stats] = await Promise.all([
+  const [market, exchange] = await Promise.all([
     on.rollup.getAccountInfo(addresses.market(id)),
-    on.rollup.getAccountInfo(addresses.stats),
+    on.rollup.getAccountInfo(addresses.exchange),
   ]);
   if (
     market !== null &&
@@ -1094,8 +1097,12 @@ async function openedOnce(on: Target): Promise<boolean> {
   ) {
     return true;
   }
+  const layout =
+    exchange === null ? EXCHANGE_LAYOUT : decodeExchange(exchange.data).layout;
+  const { address, decode } = statsAccountOf(layout, addresses.programId);
+  const stats = await on.rollup.getAccountInfo(address);
   if (stats === null || !decodeHeader(stats.data).ready) return false;
-  const { volume, openInterest } = decodeStats(stats.data);
+  const { volume, openInterest } = decode(stats.data);
   return volume[id] > 0n || openInterest[id] > 0n;
 }
 

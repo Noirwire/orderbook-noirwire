@@ -4,6 +4,7 @@
  */
 import { createHash } from "crypto";
 import {
+  EXCHANGE_LAYOUT_NEXT,
   INSURANCE_SEAT,
   LIQUIDATION_STATUS,
   ORACLE_HEALTH,
@@ -347,6 +348,30 @@ const FUTURE_CODES = [6074];
 export function errorCode(message: string): number | null {
   const found = /"Custom":(\d+)/.exec(message);
   return found ? Number(found[1]) : null;
+}
+
+/** `RiskPageMismatch`: the risk pages a call named are not those of every perp market the root record holds. */
+export const RISK_PAGE_MISMATCH = 6192;
+
+/**
+ * A keeper call built from the root record as the sweep read it: `call`, and
+ * where the program refuses it `RiskPageMismatch`, since a perp market was
+ * created meanwhile on a page the call does not name, `reread` reads the root
+ * record again and the call is sent once more. Any other failure, and a second
+ * refusal, are the caller's.
+ */
+export async function retriedOnPageMismatch<T>(
+  call: () => Promise<T>,
+  reread: () => Promise<void>,
+): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (errorCode(message) !== RISK_PAGE_MISMATCH) throw error;
+    await reread();
+    return call();
+  }
 }
 
 /** What a refused sync came to, by the program's error. */
@@ -941,6 +966,25 @@ export function marketsToFire(
     }
   }
   return [...due];
+}
+
+/**
+ * The trigger passes a crank round starts on an exchange whose layout word is
+ * `layout`: each market `marketsToFire` gives that has no pass in flight. The
+ * next layout has no trigger book yet and refuses `fire_triggers`, so there it
+ * starts none, and no refused pass holds the crank's ping back.
+ */
+export function firesToStart(
+  layout: number,
+  sources: SyncedSource[],
+  firedAtMs: ReadonlyMap<number, number>,
+  nowMs: number,
+  inFlight: ReadonlySet<number>,
+): number[] {
+  if (layout === EXCHANGE_LAYOUT_NEXT) return [];
+  return marketsToFire(sources, firedAtMs, nowMs).filter(
+    (marketId) => !inFlight.has(marketId),
+  );
 }
 
 /**

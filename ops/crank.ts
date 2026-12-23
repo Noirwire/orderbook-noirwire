@@ -67,7 +67,9 @@
  * a failure, so a stuck mark reaches whoever the supervisor tells before it
  * goes stale.
  *
- * After a round has synced its sources, each perp market whose sync landed,
+ * After a round has synced its sources on the current layout (the next one has
+ * no trigger book yet, so there no pass is started and none holds the ping
+ * back), each perp market whose sync landed,
  * or whose last pass was at least `FIRE_EVERY_MS` (1 s) ago, gets one
  * `fire_triggers` pass (take-profit and stop-loss orders the mark has
  * reached), at most `MAX_FIRES_PER_PASS` of them. The book is sealed, but each
@@ -117,10 +119,9 @@ import {
   clockOf,
   decodeExchange,
   decodeMarket,
-  decodePriceFeed,
   decodeStats,
 } from "../sdk/dist/index.js";
-import { observationIn } from "../sdk/dist/operator/index.js";
+import { BOUND_EXPO, observationIn } from "../sdk/dist/operator/index.js";
 import {
   errorLine,
   keyPath,
@@ -131,7 +132,7 @@ import {
 } from "./deployment";
 import { HEARTBEAT_LABEL, at, heartbeatTo, heartbeatUrl } from "./heartbeat";
 import { priceSync } from "./keeper-layout";
-import { perpMarketIds } from "./keeper-reads";
+import { finishedPerps } from "./keeper-reads";
 import { keyAt } from "./keys";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
@@ -152,8 +153,8 @@ import {
   givenUp,
   guardIncident,
   MAX_DEADLINE_SECONDS,
+  firesToStart,
   marketIncident,
-  marketsToFire,
   mayPing,
   nameIn,
   positiveInteger,
@@ -245,6 +246,8 @@ type Source = {
   marketId: number | null;
   oracle: string;
   account: PublicKey;
+  /** The exponent the source is bound at: the guard's eight decimals, or a market binding's three, five or eight. */
+  expo: number;
   /** The publish time of the newest observation the program took from it. */
   recorded: number;
   maxAge: number;
@@ -278,14 +281,19 @@ async function guardState(rig: Rig): Promise<SourceState> {
  * Every bound source as the exchange, its markets and their price feeds now
  * say, and the name of each perp market whose market or price feed account
  * could not be read, so its failure is counted rather than skipped. A market
- * bound to no source has nothing to sync and is neither. `perp` is every perp
- * market of the exchange's layout (the root record's on the next layout), which
- * a trigger pass names as its risk markets. Each sync is the layout's own
+ * bound to no source has nothing to sync and is neither, and so is a perp
+ * market of the next layout that the admin has not finished, whose sync the
+ * program refuses (`finishedPerps`, the keeper's reader too). `perp` is every
+ * perp market of the exchange's layout (the root record's on the next layout),
+ * which a trigger pass names as its risk markets. Each sync is the layout's own
  * (`priceSync`).
  */
-async function sources(
-  rig: Rig,
-): Promise<{ found: Source[]; unreadable: string[]; perp: number[] }> {
+async function sources(rig: Rig): Promise<{
+  found: Source[];
+  unreadable: string[];
+  perp: number[];
+  layout: number;
+}> {
   const { on, watch } = rig;
   const { addresses } = on.instructions;
   const exchangeAccount = await watch.get(addresses.exchange);
@@ -294,27 +302,23 @@ async function sources(
   }
   const exchange = decodeExchange(exchangeAccount.data);
   const found: Source[] = [];
-  const unreadable: string[] = [];
-  const { layout, ids: perp } = await perpMarketIds(addresses, watch);
+  const {
+    layout,
+    ids: perp,
+    finished,
+    unreadable: missing,
+  } = await finishedPerps(addresses, watch);
+  const unreadable = missing.map((id) => `market ${id}`);
   const syncPrice = priceSync(on.instructions, layout);
-  for (const id of perp) {
-    const [market, feed] = await Promise.all([
-      watch.get(addresses.market(id)),
-      watch.get(addresses.priceFeed(id)),
-    ]);
-    if (!market || !feed) {
-      unreadable.push(`market ${id}`);
-      continue;
-    }
-    const { binding, source } = decodePriceFeed(feed.data);
+  for (const { id, params, feed } of finished) {
+    const { binding, source } = feed;
     if (binding.account.equals(PublicKey.default)) continue;
-    const { params } = decodeMarket(market.data);
-    watch.markBusy(binding.account);
     found.push({
       name: `market ${id}`,
       marketId: id,
       oracle: "MagicBlock's oracle",
       account: binding.account,
+      expo: binding.expo,
       recorded: Number(source.publishTime),
       maxAge: Number(params.maxPriceAge),
       sync: syncPrice(id, binding.account),
@@ -330,6 +334,7 @@ async function sources(
       marketId: null,
       oracle: "MagicBlock's oracle",
       account: quote.account,
+      expo: BOUND_EXPO,
       recorded: Number(quote.publishTime),
       maxAge: Number(quote.maxAge),
       sync: on.instructions.syncQuote(quote.account),
@@ -337,7 +342,7 @@ async function sources(
       state: () => guardState(rig),
     });
   }
-  return { found, unreadable, perp };
+  return { found, unreadable, perp, layout };
 }
 
 /**
@@ -372,7 +377,7 @@ const memoryOf = (name: string): Memory => {
 async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
   const { on, key: crank } = rig;
   const account = await rig.watch.get(source.account);
-  const observation = account ? observationIn(account.data) : null;
+  const observation = account ? observationIn(account.data, source.expo) : null;
   const decision = syncDecision(
     observation?.publishTime ?? null,
     source.recorded,
@@ -573,6 +578,7 @@ async function round(
   let errored = false;
   let found: Source[] = [];
   let perp: number[] = [];
+  let layout: number | null = null;
   let clock = 0;
   try {
     const socket = await rig.watch.maintain();
@@ -589,6 +595,7 @@ async function round(
     clock = rig.clock.seconds();
     found = read.found;
     perp = read.perp;
+    layout = read.layout;
     for (const name of read.unreadable) {
       console.log(
         `${at()} ${name.padEnd(11)} market or price feed account unreadable`,
@@ -616,9 +623,10 @@ async function round(
     errored ||= result.errored;
   }
   const now = Date.now();
-  const toFire = marketsToFire(results, firedAtMs, now).filter(
-    (marketId) => !fires.inFlight.has(marketId),
-  );
+  const toFire =
+    layout === null
+      ? []
+      : firesToStart(layout, results, firedAtMs, now, fires.inFlight);
   for (const marketId of toFire) {
     firedAtMs.set(marketId, now);
     startFire(rig, fires, marketId, perp, deadlineSeconds);

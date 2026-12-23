@@ -22,6 +22,7 @@ import {
   perpMarketIdsOf,
   type Exchange,
   type MarketParams,
+  type PriceFeed,
   type Root4,
 } from "../sdk/dist/index.js";
 import type { Target } from "./deployment";
@@ -154,33 +155,49 @@ export async function rowAges(
   return ages;
 }
 
+/** A finished perp market: its id, its public settings and its price feed. */
+export type FinishedPerp = {
+  id: number;
+  params: MarketParams;
+  feed: PriceFeed;
+};
+
 /**
- * Every perp market with its public settings and mark, as the rollup serves
- * them, and the id of each perp market whose market or price feed account
- * could not be read, which a sweep cannot cover. On the next layout a perp
- * market the admin has not finished holds no position yet and is in neither
- * list. Where `fresh` is set the market and feed accounts are read by hand
- * first, ahead of their notifications: after sends that changed them.
+ * The perp markets of the exchange's layout that the keeper sweeps and the
+ * crank syncs, from what is held: the layout word, every perp id of that layout
+ * (`perpMarketIds`), each finished perp market with its settings and price
+ * feed, and the id of each perp market whose market or price feed account
+ * could not be read. On the next layout a market is a perp in the root record
+ * from its creation, but until the admin finishes it the program refuses its
+ * price sync (`NotReady`) and it holds no position, so it is in neither list.
+ * The account each finished market's feed is bound to is marked busy, so the
+ * watch keeps it current. Where `fresh` is set the market and feed accounts
+ * are read by hand first, ahead of their notifications.
  */
-export async function perpMarkets(
+export async function finishedPerps(
   addresses: Addresses,
   held: Held,
   fresh = false,
-): Promise<{ markets: PerpMarket[]; unreadable: number[] }> {
+): Promise<{
+  layout: number;
+  ids: number[];
+  finished: FinishedPerp[];
+  unreadable: number[];
+}> {
   const { layout, ids } = await perpMarketIds(addresses, held);
   if (fresh) {
     await held.fresh(
       ids.flatMap((id) => [addresses.market(id), addresses.priceFeed(id)]),
     );
   }
-  const markets: PerpMarket[] = [];
+  const finished: FinishedPerp[] = [];
   const unreadable: number[] = [];
   for (const id of ids) {
-    const [market, feed] = await Promise.all([
+    const [market, feedAccount] = await Promise.all([
       held.get(addresses.market(id)),
       held.get(addresses.priceFeed(id)),
     ]);
-    if (!market || !feed) {
+    if (!market || !feedAccount) {
       unreadable.push(id);
       continue;
     }
@@ -188,11 +205,34 @@ export async function perpMarkets(
       continue;
     }
     const { params } = decodeMarket(market.data);
-    const { price, binding } = decodePriceFeed(feed.data);
-    if (!binding.account.equals(PublicKey.default)) {
-      held.markBusy(binding.account);
+    const feed = decodePriceFeed(feedAccount.data);
+    if (!feed.binding.account.equals(PublicKey.default)) {
+      held.markBusy(feed.binding.account);
     }
-    markets.push({ id, params, mark: price });
+    finished.push({ id, params, feed });
   }
-  return { markets, unreadable };
+  return { layout, ids, finished, unreadable };
+}
+
+/**
+ * Every perp market with its public settings and mark, as the rollup serves
+ * them, and the id of each perp market whose market or price feed account
+ * could not be read, which a sweep cannot cover (`finishedPerps`). Where
+ * `fresh` is set the market and feed accounts are read by hand first, ahead of
+ * their notifications: after sends that changed them.
+ */
+export async function perpMarkets(
+  addresses: Addresses,
+  held: Held,
+  fresh = false,
+): Promise<{ markets: PerpMarket[]; unreadable: number[] }> {
+  const { finished, unreadable } = await finishedPerps(addresses, held, fresh);
+  return {
+    markets: finished.map(({ id, params, feed }) => ({
+      id,
+      params,
+      mark: feed.price,
+    })),
+    unreadable,
+  };
 }

@@ -111,16 +111,29 @@ export function checkedObservation(
   };
 }
 
-/** A price account's observation, or null for anything the program would refuse to read. */
-export function observationIn(data: Uint8Array): Observation | null {
+/** `magicblock_oracle.rs` `ALLOWED_DECIMALS`: the exponent fields the program reads. */
+const ALLOWED_STORED_DECIMALS = [MAGICBLOCK_STORED_DECIMALS, 5, 3];
+
+/**
+ * A price account's observation read at the binding's exponent `expo`, eight decimals
+ * unless given, or null for anything the program would refuse to read against it: the
+ * account stores its decimals as one of three, five or eight, the negation of `expo`.
+ */
+export function observationIn(
+  data: Uint8Array,
+  expo: number = BOUND_EXPO,
+): Observation | null {
   if (!hasPriceUpdateLength(data)) return null;
   if (!bytesEqual(data.subarray(0, 8), MAGICBLOCK_DISCRIMINATOR)) return null;
   if (data[VERIFICATION_AT] !== FULLY_VERIFIED) return null;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  if (view.getInt32(EXPO_AT, true) !== MAGICBLOCK_STORED_DECIMALS) return null;
+  const stored = view.getInt32(EXPO_AT, true);
+  if (!ALLOWED_STORED_DECIMALS.includes(stored) || stored !== -expo) {
+    return null;
+  }
   return {
     price: view.getBigInt64(PRICE_AT, true),
-    expo: BOUND_EXPO,
+    expo,
     publishTime: Number(view.getBigInt64(PUBLISH_TIME_AT, true)),
   };
 }

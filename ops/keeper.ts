@@ -110,6 +110,7 @@
  */
 import { Connection, type Keypair } from "@solana/web3.js";
 import {
+  AddressesV4,
   MARKET_STATUS,
   ORDER_KEYS,
   ORDER_TYPE,
@@ -178,6 +179,7 @@ import {
   positiveInteger,
   releaseDue,
   restOfRange,
+  retriedOnPageMismatch,
   roundErrorKind,
   seatRanges,
   slotsFullAlert,
@@ -310,6 +312,17 @@ async function callsNow(on: Target): Promise<KeeperCalls> {
     rollupWatch,
   );
   return keeperCalls(on.instructions, layout, ids, poolOn);
+}
+
+/**
+ * Reads the root record by hand and has `calls` name the pages of the perp
+ * markets it holds now (`retriedOnPageMismatch`).
+ */
+async function repaged(on: Target, calls: KeeperCalls): Promise<void> {
+  const { addresses } = on.instructions;
+  await rollupWatch.fresh([new AddressesV4(addresses.programId).root4]);
+  const { ids, poolOn } = await heldPerpMarketIds(addresses, rollupWatch);
+  calls.repage(ids, poolOn);
 }
 
 /** The capacity after this sweep's read of the exchange, said when it grew. */
@@ -482,11 +495,14 @@ async function unwound(
  * came to, counted, and whether an alert stands: a seat the keeper's margin
  * could not take, or a position it could not close. The order keys' places are
  * saved after each batch, so a restart is never more than a batch behind them.
- * A sweep given up on stops before its next batch.
+ * A sweep given up on stops before its next batch. A call the program refuses
+ * `RiskPageMismatch` (a perp market created on a new page since the sweep read
+ * the root record) is sent once more after `calls` names the pages anew.
  */
 async function swept(
   on: Target,
   client: TraderClient,
+  calls: KeeperCalls,
   market: PerpMarket,
   capacity: number,
   rangeSeats: number,
@@ -506,13 +522,16 @@ async function swept(
     const batch = pending.splice(0, ORDER_KEYS);
     const results = await Promise.all(
       batch.map((range) =>
-        client
-          .liquidateRange(market.id, {
-            ...range,
-            size: market.params.openInterestCap,
-            worstPrice: worstPriceFor(mark),
-            maxTakeovers: TAKEOVERS_PER_CALL,
-          })
+        retriedOnPageMismatch(
+          () =>
+            client.liquidateRange(market.id, {
+              ...range,
+              size: market.params.openInterestCap,
+              worstPrice: worstPriceFor(mark),
+              maxTakeovers: TAKEOVERS_PER_CALL,
+            }),
+          () => repaged(on, calls),
+        )
           .then((result) => {
             const attempt = attemptOf(result.status);
             if (result.code > 0) counted("liquidated", result.code);
@@ -604,15 +623,18 @@ async function released(
 
 /**
  * RULES 8.6: while a market records a shortfall, sends the calls that read the
- * whole table, one per transaction. The sweep's cursor is kept on chain, so
- * each pass advances a sweep and one from idle completes within the pass. A
- * call that fails is said and the rest of the pass goes on. Resolves to
- * whether any of it failed.
+ * whole table, one per transaction, for each range of markets the layout
+ * reconciles in (`reconcileRanges`: the one call on the current layout, one per
+ * risk page of an owed market on the next). The sweep's cursor is kept on
+ * chain, so each pass advances a sweep and one from idle completes within the
+ * pass for each range. A call that fails is said and the rest of the pass goes
+ * on. Resolves to whether any of it failed.
  */
 async function reconciled(
   on: Target,
   owner: Keypair,
   markets: PerpMarket[],
+  owed: number[],
   capacity: number,
   signal: AbortSignal,
 ): Promise<boolean> {
@@ -620,23 +642,23 @@ async function reconciled(
   const built = await callsNow(on);
   const sender = await sendingAs(on, owner);
   const calls = reconcileCalls(capacity);
-  for (let call = 1; call <= calls; call += 1) {
-    signal.throwIfAborted();
-    await send(
-      sender,
-      withFullBudget(
-        built.reconcileShortfall(
-          markets.map(({ id }) => id),
-          RECONCILE_SEATS_PER_CALL,
-        ),
-      ),
-      owner,
-    ).catch((error: Error) => {
-      failed = true;
-      console.log(
-        `${at()} reconcile call ${call} of ${calls} failed: ${errorLine(error)}`,
+  const ranges = built.reconcileRanges(
+    markets.map(({ id }) => id),
+    owed,
+    RECONCILE_SEATS_PER_CALL,
+  );
+  for (const [index, instruction] of ranges.entries()) {
+    for (let call = 1; call <= calls; call += 1) {
+      signal.throwIfAborted();
+      await send(sender, withFullBudget(instruction), owner).catch(
+        (error: Error) => {
+          failed = true;
+          console.log(
+            `${at()} reconcile call ${call} of ${calls}, range ${index + 1} of ${ranges.length}, failed: ${errorLine(error)}`,
+          );
+        },
       );
-    });
+    }
   }
   return failed;
 }
@@ -852,7 +874,9 @@ async function sweptAll(
     await refreshed(on, owner, calls, markets, signal);
     const reconcileRan = passSteps(owed)[0] === "reconcile";
     if (reconcileRan) {
-      if (await reconciled(on, owner, markets, capacity, signal)) failed = true;
+      if (await reconciled(on, owner, markets, owed, capacity, signal)) {
+        failed = true;
+      }
     }
     const stale: number[] = [];
     let alert = false;
@@ -873,6 +897,7 @@ async function sweptAll(
       const result = await swept(
         on,
         client,
+        calls,
         market,
         capacity,
         rangeSeats,

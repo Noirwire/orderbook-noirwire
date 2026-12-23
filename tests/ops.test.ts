@@ -17,6 +17,7 @@ import {
   ComputeBudgetProgram,
   Connection,
   Keypair,
+  PACKET_DATA_SIZE,
   PublicKey,
   SystemProgram,
   Transaction,
@@ -50,6 +51,8 @@ import {
   QUOTE_STATE,
   RECONCILE_SEATS_PER_CALL,
   RESULT_STATUS,
+  ROOT4_LEN,
+  ROOT4_TAG,
   SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TraderClient,
@@ -240,6 +243,7 @@ import {
   marketIncident,
   marketsOwed,
   FIRE_EVERY_MS,
+  firesToStart,
   marketsToFire,
   mayPing,
   nameIn,
@@ -253,6 +257,8 @@ import {
   refusalOutcome,
   releaseDue,
   restOfRange,
+  retriedOnPageMismatch,
+  RISK_PAGE_MISMATCH,
   roundErrorKind,
   roundWasGood,
   seatRanges,
@@ -268,6 +274,7 @@ import {
   withDeadline,
   withIncident,
   worstPriceFor,
+  type SyncedSource,
 } from "../ops/upkeep";
 import {
   DRILLS,
@@ -306,6 +313,7 @@ import { ORDER_KEY_SEARCH_BOUND, checkpointAlert } from "../ops/keys";
 import { dustAlert, sweepHealthy } from "../ops/upkeep";
 import { ORDER_KEYS } from "../sdk/dist/index.js";
 import {
+  finishedPerps,
   markOf,
   perpIdsOfLayout,
   perpMarketCount,
@@ -389,6 +397,16 @@ const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const FUNDING_PERIOD = 28_800n;
 const MAX_OPEN_INTEREST_CAP = 1n << 24n;
 const DAY = 86_400n;
+
+/** The byte of an account's header that says it is ready. */
+const READY_AT = 8;
+/** The exchange account's length, and where it keeps its layout word. */
+const EXCHANGE_BYTES = 596;
+const EXCHANGE_LAYOUT_AT = 536;
+/** Where the root record keeps its perp mask, after the header and the created mask. */
+const ROOT4_PERP_MASK_AT = 24;
+/** Where a price feed keeps the account its source is bound to. */
+const FEED_BOUND_TO_AT = 80;
 
 /** RULES 12: every rule `create_market` holds a perp market's limits to, as broken-rule names. */
 function rules12Breaches(limits: MarketLimits): string[] {
@@ -2638,6 +2656,192 @@ describe("what the ops scripts decide and report, without a network", () => {
       );
     });
 
+    it("reconciles 56 perps in one call per page of an owed market, each naming that page and the perps of its ids alone and fitting a transaction, and in the one call of the current layout", () => {
+      const perps = Array.from({ length: 56 }, (_, id) => id);
+      const count = RECONCILE_SEATS_PER_CALL;
+      const calls = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps);
+      const ranges = calls.reconcileRanges([], [55, 9, 17, 12], count);
+      const idsOf = (page: number) =>
+        perps.filter((id) => Math.floor(id / 8) === page);
+      expect(ranges.map(flat)).to.deep.equal(
+        [1, 2, 6].map((page) =>
+          flat(
+            next.reconcileShortfallRange(
+              page * 8,
+              page * 8 + 7,
+              idsOf(page),
+              [page],
+              count,
+            ),
+          ),
+        ),
+      );
+      for (const instruction of ranges) {
+        named(instruction, "reconcile_shortfall_range_v4");
+      }
+      const messageOf = (instruction: TransactionInstruction) => {
+        const transaction = new Transaction().add(
+          instructions.extendCompute(),
+          instruction,
+        );
+        transaction.feePayer = Keypair.generate().publicKey;
+        transaction.recentBlockhash = PublicKey.default.toBase58();
+        return transaction.compileMessage();
+      };
+      const ONE_SIGNATURE = 1 + 64;
+      for (const instruction of ranges) {
+        expect(
+          messageOf(instruction).serialize().length + ONE_SIGNATURE,
+        ).to.be.at.most(PACKET_DATA_SIZE);
+      }
+      expect(
+        messageOf(calls.reconcileShortfall([], count)).accountKeys.length * 32,
+        "every perp and every page in one call: their keys alone",
+      ).to.be.above(PACKET_DATA_SIZE);
+      const onPage0 = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, [1, 3]);
+      expect(onPage0.reconcileRanges([], [3], count).map(flat)).to.deep.equal([
+        flat(next.reconcileShortfallRange(0, 7, [1, 3], [0], count)),
+      ]);
+      expect(onPage0.reconcileRanges([], [], count)).to.deep.equal([]);
+
+      const current = keeperCalls(instructions, EXCHANGE_LAYOUT, [1, 2]);
+      expect(
+        current.reconcileRanges([1, 2], [2], count).map(flat),
+      ).to.deep.equal([flat(instructions.reconcileShortfall([1, 2], count))]);
+      expect(readFileSync("ops/keeper.ts", "utf8")).to.match(
+        /built\.reconcileRanges\(/,
+      );
+    });
+
+    it("re-reads the root record once and sends the call again when a perp created mid-sweep on a new page makes a call RiskPageMismatch, and passes every other failure on", async () => {
+      const calls = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, [1, 7]);
+      const client = clientWith(calls.client);
+      const mismatch = new Error(
+        `transaction 5x failed: ${JSON.stringify({ InstructionError: [0, { Custom: RISK_PAGE_MISMATCH }] })}`,
+      );
+      const sent: string[] = [];
+      let rereads = 0;
+      const sweepCall = async () => {
+        const pages = flat(client.liquidateRange(call, range));
+        sent.push(pages.keys.join());
+        if (sent.length === 1) throw mismatch;
+        return pages;
+      };
+      const reread = async () => {
+        rereads += 1;
+        calls.repage([1, 7, 9], false);
+      };
+      const landed = await retriedOnPageMismatch(sweepCall, reread);
+      expect([rereads, sent.length]).to.deep.equal([1, 2]);
+      expect(landed, "the second call names pages 0 and 1").to.deep.equal(
+        flat(next.liquidateRange({ ...call, riskPages: [0, 1] }, range)),
+      );
+      expect(sent[0]).to.equal(
+        flat(
+          next.liquidateRange({ ...call, riskPages: [0] }, range),
+        ).keys.join(),
+      );
+
+      let tries = 0;
+      const alwaysMismatched = async () => {
+        tries += 1;
+        throw mismatch;
+      };
+      let error: unknown = null;
+      await retriedOnPageMismatch(alwaysMismatched, async () => {}).catch(
+        (thrown: unknown) => {
+          error = thrown;
+        },
+      );
+      expect([tries, error], "once more, no more").to.deep.equal([2, mismatch]);
+
+      const other = new Error(
+        `transaction 6x failed: ${JSON.stringify({ InstructionError: [0, { Custom: 6079 }] })}`,
+      );
+      tries = 0;
+      rereads = 0;
+      error = null;
+      await retriedOnPageMismatch(
+        async () => {
+          tries += 1;
+          throw other;
+        },
+        async () => {
+          rereads += 1;
+        },
+      ).catch((thrown: unknown) => {
+        error = thrown;
+      });
+      expect([tries, rereads, error]).to.deep.equal([1, 0, other]);
+      expect(readFileSync("ops/keeper.ts", "utf8")).to.match(
+        /retriedOnPageMismatch\(\s*\(\) =>\s*client\.liquidateRange\([\s\S]*?\(\) => repaged\(on, calls\)/,
+      );
+    });
+
+    it("reads the finished perp markets of the next layout for both the keeper and the crank, and leaves out a perp created and not yet finished, whose price sync the program refuses", async () => {
+      const { addresses } = instructions;
+      const tagged = (tag: string, length: number, ready: boolean) => {
+        const data = Buffer.alloc(length);
+        data.write(tag, "latin1");
+        data[READY_AT] = ready ? 1 : 0;
+        return data;
+      };
+      const exchange = Buffer.alloc(EXCHANGE_BYTES);
+      exchange.writeUInt32LE(EXCHANGE_LAYOUT_NEXT, EXCHANGE_LAYOUT_AT);
+      const root4 = tagged(ROOT4_TAG, ROOT4_LEN, true);
+      root4.writeBigUInt64LE((1n << 7n) | (1n << 9n), ROOT4_PERP_MASK_AT);
+      const bound = Keypair.generate().publicKey;
+      const feed = tagged(ACCOUNT_TAG.priceFeed, ACCOUNT_LEN.priceFeed, true);
+      feed.set(bound.toBytes(), FEED_BOUND_TO_AT);
+      const accounts = new Map(
+        [
+          [addresses.exchange, exchange],
+          [new AddressesV4(PROGRAM_ID).root4, root4],
+          [
+            addresses.market(7),
+            tagged(ACCOUNT_TAG.market, ACCOUNT_LEN.market, true),
+          ],
+          [
+            addresses.market(9),
+            tagged(ACCOUNT_TAG.market, ACCOUNT_LEN.market, false),
+          ],
+          [addresses.priceFeed(7), feed],
+          [addresses.priceFeed(9), feed],
+        ].map(([address, data]) => [
+          (address as PublicKey).toBase58(),
+          data as Buffer,
+        ]),
+      );
+      const busy: string[] = [];
+      const held = {
+        get: async (address: PublicKey) => {
+          const data = accounts.get(address.toBase58());
+          return data ? { data } : null;
+        },
+        fresh: async () => {},
+        markBusy: (address: PublicKey) => busy.push(address.toBase58()),
+      };
+
+      const read = await finishedPerps(addresses, held);
+      expect([read.layout, read.ids]).to.deep.equal([
+        EXCHANGE_LAYOUT_NEXT,
+        [7, 9],
+      ]);
+      expect(
+        read.finished.map(({ id }) => id),
+        "market 9 is created and not finished",
+      ).to.deep.equal([7]);
+      expect(read.unreadable).to.deep.equal([]);
+      expect(busy, "only the finished market's price account").to.deep.equal([
+        bound.toBase58(),
+      ]);
+      expect(
+        (await perpMarkets(addresses, held)).markets.map(({ id }) => id),
+      ).to.deep.equal([7]);
+      const crank = readFileSync("ops/crank.ts", "utf8");
+      expect(crank).to.include("await finishedPerps(addresses, watch)");
+    });
+
     it("names the sidecar and all eight pool pages, after the risk pages, in every sweep, reconcile, cover, unwind and view sync once the pool is on, and none while it is off", () => {
       const perps = [1, 7, 8, 17];
       const pages = [0, 1, 2];
@@ -3205,6 +3409,47 @@ describe("what the ops scripts decide and report, without a network", () => {
         0,
       ),
     ).to.deep.equal([4, 5]);
+  });
+
+  it("starts no trigger pass on the next layout, which has no trigger book yet, so a healthy round there pings", () => {
+    const synced: SyncedSource[] = [
+      { marketId: 1, moved: true },
+      { marketId: 7, moved: false },
+      { marketId: null, moved: true },
+    ];
+    const inFlight = new Set([1]);
+    expect(
+      firesToStart(EXCHANGE_LAYOUT, synced, new Map(), 0, inFlight),
+      "the current layout: market 7, and not market 1 with a pass in flight",
+    ).to.deep.equal([7]);
+    const goodRound = roundWasGood(
+      new Map([
+        ["market 1", 0],
+        ["market 7", 0],
+      ]),
+      false,
+    );
+    let failing: ReadonlySet<number> = new Set();
+    for (let round = 0; round < 3; round += 1) {
+      const started = firesToStart(
+        EXCHANGE_LAYOUT_NEXT,
+        synced,
+        new Map(),
+        round * FIRE_EVERY_MS,
+        new Set(),
+      );
+      for (const marketId of started) {
+        failing = afterFire(failing, marketId, true);
+      }
+      expect(
+        [started, mayPing(goodRound, failing)],
+        `round ${round}: no pass, so none refused, and the round pings`,
+      ).to.deep.equal([[], true]);
+    }
+    const crank = readFileSync("ops/crank.ts", "utf8");
+    expect(crank).to.include(
+      "firesToStart(layout, results, firedAtMs, now, fires.inFlight)",
+    );
   });
 
   it("holds a failed trigger pass against the ping in every later round until that market's next pass succeeds", () => {
@@ -4928,6 +5173,35 @@ describe("MagicBlock's price, without a network", () => {
     expect(observationIn(data().subarray(0, 133)), "the wrong size").to.equal(
       null,
     );
+  });
+
+  it("reads an account of five or three decimals at a binding of its own exponent, as the next layout binds them, and nothing the program refuses", () => {
+    const storedAs = (decimals: number) => {
+      const bytes = data();
+      new DataView(bytes.buffer).setInt32(89, decimals, true);
+      return bytes;
+    };
+    const { price, publishTime } = observationIn(MAGICBLOCK_SOL)!;
+    for (const decimals of [8, 5, 3]) {
+      expect(
+        observationIn(storedAs(decimals), -decimals),
+        `${decimals} decimals`,
+      ).to.deep.equal({ price, expo: -decimals, publishTime });
+      for (const binding of [-8, -5, -3, decimals]) {
+        if (binding === -decimals) continue;
+        expect(
+          observationIn(storedAs(decimals), binding),
+          `${decimals} decimals at ${binding}`,
+        ).to.equal(null);
+      }
+    }
+    expect(observationIn(storedAs(5)), "eight unless told").to.equal(null);
+    for (const decimals of [0, 4, 6, 9]) {
+      expect(
+        observationIn(storedAs(decimals), -decimals),
+        `${decimals} decimals`,
+      ).to.equal(null);
+    }
   });
 
   describe("the account's size", () => {

@@ -109,11 +109,17 @@ class NextLayoutKeyCalls extends Instructions {
 
   constructor(
     programId: PublicKey,
-    private readonly riskPages: number[],
-    private readonly poolPages: number[] | undefined,
+    private riskPages: number[],
+    private poolPages: number[] | undefined,
   ) {
     super(programId);
     this.v4 = new InstructionsV4(programId);
+  }
+
+  /** From here on, the pages of the perp markets `perpIds`, with the pool's when `poolOn`. */
+  repage(perpIds: number[], poolOn: boolean): void {
+    this.riskPages = riskPagesOf(perpIds);
+    this.poolPages = poolOn ? POOL_PAGE_NUMBERS : undefined;
   }
 
   override placeOrder(call: OrderKeyCall, order: OrderInput) {
@@ -144,6 +150,19 @@ export type KeeperCalls = {
    * market of the root record, finished or not, which the program requires.
    */
   reconcileShortfall(swept: number[], count: number): TransactionInstruction;
+  /**
+   * The reconcile calls over `count` seats that together lower the records of
+   * the markets `owed`, each sent as often as the whole table needs. On the
+   * current layout the one call above. On the next layout one call per risk
+   * page that holds an owed market, over the ids of that page, naming the perp
+   * markets of the root record in it and the page alone, so the calls fit a
+   * transaction however many perps there are.
+   */
+  reconcileRanges(
+    swept: number[],
+    owed: number[],
+    count: number,
+  ): TransactionInstruction[];
   coverShortfallRange(
     marketId: number,
     start: number,
@@ -156,6 +175,14 @@ export type KeeperCalls = {
    * current layout, which has no risk rows.
    */
   refreshes: ((rows: RowAge[], now: number) => RowRefresh[]) | null;
+  /**
+   * Has the client name, from its next call on, the pages of the perp markets
+   * `perpIds` (and the pool's when `poolOn`), after the root record is read
+   * again: a perp created during a sweep on a page none had held makes every
+   * call that names the old pages `RiskPageMismatch`. Nothing on the current
+   * layout, which names no page.
+   */
+  repage(perpIds: number[], poolOn: boolean): void;
 };
 
 /**
@@ -174,22 +201,46 @@ export function keeperCalls(
       client: undefined,
       reconcileShortfall: (swept, count) =>
         current.reconcileShortfall(swept, count),
+      reconcileRanges: (swept, _owed, count) => [
+        current.reconcileShortfall(swept, count),
+      ],
       coverShortfallRange: (marketId, start, count) =>
         current.coverShortfallRange(marketId, start, count),
       upkeep: true,
       refreshes: null,
+      repage: () => {},
     };
   }
   const riskPages = riskPagesOf(perpIds);
   const poolPages = poolOn ? POOL_PAGE_NUMBERS : undefined;
   const next = new InstructionsV4(current.programId);
+  const client = new NextLayoutKeyCalls(
+    current.programId,
+    riskPages,
+    poolPages,
+  );
   return {
-    client: new NextLayoutKeyCalls(current.programId, riskPages, poolPages),
+    client,
     reconcileShortfall: (_swept, count) =>
       next.reconcileShortfall(perpIds, riskPages, count, poolPages),
+    reconcileRanges: (_swept, owed, count) =>
+      riskPagesOf(owed).map((page) => {
+        const first = page * RISK_ROWS_PER_PAGE;
+        const last = first + RISK_ROWS_PER_PAGE - 1;
+        const inRange = perpIds.filter((id) => id >= first && id <= last);
+        return next.reconcileShortfallRange(
+          first,
+          last,
+          inRange,
+          [page],
+          count,
+          poolPages,
+        );
+      }),
     coverShortfallRange: (marketId, start, count) =>
       next.coverShortfallRange(marketId, start, count, poolPages),
     upkeep: false,
     refreshes: (rows, now) => rowRefreshes(next, rows, now),
+    repage: (ids, on) => client.repage(ids, on),
   };
 }
