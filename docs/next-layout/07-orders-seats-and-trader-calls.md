@@ -324,7 +324,7 @@ Result: `RESULT_CANCEL_ALL` 3, `cancelled` = count released, status 0.
 
 Compute: about 165,000 units (estimate: scan 51,200, 32 releases at about 2,000, one list walk 28,800, fixed 20,000).
 
-As built (`instructions/v4_exits.rs`), before the sidecar, the heap and the seat pages exist: both cancels list order_key (s), view (w), exchange, ledger (w), market (w), book (w), price_feed, and no root4. `cancel_all_v4` takes `max_cancels u32` as the live `cancel_all` does (61 bytes of arguments), with no `CancelLimitInvalid`. Both run the live cancel paths (`cancel_one`, `cancel_seat_orders` in `instructions/trading.rs`) on the next layout's ledger.
+As built (`instructions/v4_exits.rs`), before the sidecar, the heap and the seat pages exist: both cancels list order_key (s), view (w), exchange, ledger (w), market (w), book (w), price_feed, and no root4. `cancel_all_v4` takes `max_cancels u32` as the live `cancel_all` does (61 bytes of arguments); 0 or above 32 is `CancelLimitInvalid`, numbered 201 as built (file 06 12), checked right after the layout and before the key. Both run the live cancel paths (`cancel_one`, `cancel_seat_orders` in `instructions/trading.rs`) on the next layout's ledger.
 
 ---
 
@@ -458,7 +458,7 @@ As built (`instructions/access.rs`), before the sidecar exists: admin (s), excha
 
 Admin. Accounts: admin (s, w), exchange, root4, market (w). `W` 2, accounts 4, **keys 5**. Arguments `market_id u8`, `takers_listed u8`: data **10**, discriminator `f04f11aa05d854aa`. Sets `MarketParams.access` bit 1. Bit 0 is not an argument: the maker list is gone (3.10). Loaded bytes under 0.1 MB (market 160, exchange 596, root4 256).
 
-As built (`instructions/v4_settings.rs`): the live call's accounts and arguments, admin (s), exchange, market (w), with no root4, so W 2 and keys 4; arguments `market_id u8`, `makers_listed bool`, `takers_listed bool`, data **11**. It writes both bits through the live path (`switch_access`, `instructions/access.rs`), so the maker switch of 3.10's as-built note stays settable.
+As built (`instructions/v4_settings.rs`): the live call's accounts and arguments, admin (s), exchange, market (w), with no root4, so W 2 and keys 4; arguments `market_id u8`, `makers_listed bool`, `takers_listed bool`, data **11**. It writes both bits through the live path (`switch_next_access`, `instructions/access.rs`, the engine's `set_next_market_access`), so the maker switch of 3.10's as-built note stays settable. Switching either list on for a market id of 8 or more is refused `AccessListUnavailable` 200 and changes nothing, since a seat's lists name ids 0 to 7 alone (file 01 3) and no seat could pass a list there; switching both off is always allowed. A list never blocks a reduce-only order (`check_access` passes it whatever the lists say) or a liquidation (which reads only whether the liquidator is blocked), on any market.
 
 ---
 
