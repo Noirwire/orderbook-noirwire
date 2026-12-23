@@ -26,8 +26,6 @@ import {
   RESULT_KIND,
   RESULT_STATUS,
   SIDE,
-  decodeExchange,
-  decodeMarket,
   decodePriceFeed,
   decodeRoot4,
   positionOn,
@@ -71,12 +69,18 @@ import {
 import { LIQUIDATION_COLLATERAL, seats } from "./liquidation-seats";
 import {
   NEXT_MARKET,
+  exchangeOnChain,
+  gatesOnChain,
+  keyedCall,
+  marketOf,
   movedTo,
   next,
   nextAddresses,
   placed,
   placing,
   riskRowOnChain,
+  seatOf,
+  withdrawing,
   type KeyedBuild,
 } from "./tracer";
 
@@ -119,12 +123,6 @@ const ADMIN_FUNDS = 500_000n;
 
 /** The admin's nUSD token account, from the gap on. */
 let adminUsd: PublicKey;
-
-const seatOf = async (trader: Trader) =>
-  (await ledgerThroughThePort()).seats[trader.seat];
-
-const marketOf = async (marketId: number) =>
-  decodeMarket(await throughThePort(addresses.market(marketId))).params;
 
 /** The collateral of the insurance seat and of the fee seat. */
 async function reserves() {
@@ -179,16 +177,16 @@ async function rowMatchesMarket(marketId: number): Promise<void> {
 /** `liquidate_v4` on `PERP` against `target`, by the story's liquidator, naming `riskPages`. */
 const liquidating =
   (target: Trader, riskPages: number[] = [0]): KeyedBuild =>
-  (use, clientOrderId, expiresAt) => {
-    const { riskMarkets: _, ...keyed } = call(
-      seats.liquidator,
-      use,
-      PERP,
-      clientOrderId,
-      expiresAt,
+  (use, clientOrderId, expiresAt) =>
+    next.liquidate(
+      {
+        ...keyedCall(seats.liquidator, use, PERP, clientOrderId, expiresAt),
+        riskPages,
+      },
+      target.seat,
+      ALL,
+      ANY_PRICE,
     );
-    return next.liquidate({ ...keyed, riskPages }, target.seat, ALL, ANY_PRICE);
-  };
 
 /** One `liquidate_v4` against `target`, its result and its signature. */
 async function liquidation(target: Trader) {
@@ -261,20 +259,6 @@ async function tookOver(target: Trader, takeover: Takeover): Promise<string> {
   return signature;
 }
 
-const withdrawing = (trader: Trader, amount: bigint) =>
-  send(
-    rollup,
-    next.withdraw(
-      trader.owner.publicKey,
-      tokenAccount(trader, mints.nUSD),
-      custodyOf(mints.nUSD),
-      COLLATERAL,
-      amount,
-      [0],
-    ),
-    trader.owner,
-  );
-
 const collecting = (amount: bigint) =>
   send(
     rollup,
@@ -304,7 +288,26 @@ const fundingInsurance = (amount: bigint) =>
 const bid = (price: bigint, lots: bigint): OrderInput =>
   order(SIDE.bid, ORDER_TYPE.immediateOrCancel, price, lots);
 
-const openSeats = async () => (await ledgerThroughThePort()).openSeats;
+/** An order whose result the story only checks the status of. */
+const placedAs = async (
+  status: number,
+  trader: Trader,
+  marketId: number,
+  sample: OrderInput,
+  message?: string,
+) =>
+  expect((await placed(trader, marketId, sample)).status, message).to.equal(
+    status,
+  );
+
+/** The compute units the signed call used, reported against the seat table's size. */
+async function reportedUnits(name: string, signature: string) {
+  reportUnits(
+    name,
+    (await ledgerThroughThePort()).openSeats,
+    await computeUnits(signature),
+  );
+}
 
 /** `reconcile_shortfall_v4` over the whole seat table, which leaves its cursor at the start again. */
 async function reconciledWhole(): Promise<void> {
@@ -327,16 +330,13 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
   it("opens the story's positions: three longs and two gapped longs on PERP, and one seat also short UNFINISHED once it has a first price", async () => {
     const { maker, longA, paused, crossed, gapped } = seats;
     expect((await riskRowOnChain(PERP)).mark).to.equal(ENTRY);
-    expect(
-      (
-        await placed(
-          maker,
-          PERP,
-          order(SIDE.ask, ORDER_TYPE.postOnly, ENTRY, 360n),
-        )
-      ).status,
+    await placedAs(
+      RESULT_STATUS.rested,
+      maker,
+      PERP,
+      order(SIDE.ask, ORDER_TYPE.postOnly, ENTRY, 360n),
       "300 lots for the three longs and 60 for the gapped ones",
-    ).to.equal(RESULT_STATUS.rested);
+    );
     const reserved = await reserves();
 
     const longs: [Trader, bigint, bigint][] = [
@@ -357,11 +357,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
         RESULT_STATUS.filled,
       );
       if (trader === longA) {
-        reportUnits(
-          "place_order_v4",
-          await openSeats(),
-          await computeUnits(signature),
-        );
+        await reportedUnits("place_order_v4", signature);
       }
       const fee = (lots * ENTRY * BigInt(limits.takerFeeBps)) / BPS;
       const share = (fee * 2_000n) / BPS;
@@ -394,29 +390,18 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       ],
       admin,
     );
-    expect(
-      (
-        await placed(
-          maker,
-          UNFINISHED,
-          order(SIDE.bid, ORDER_TYPE.postOnly, CROSS_ENTRY, CROSS_LOTS),
-        )
-      ).status,
-    ).to.equal(RESULT_STATUS.rested);
-    expect(
-      (
-        await placed(
-          crossed,
-          UNFINISHED,
-          order(
-            SIDE.ask,
-            ORDER_TYPE.immediateOrCancel,
-            CROSS_ENTRY,
-            CROSS_LOTS,
-          ),
-        )
-      ).status,
-    ).to.equal(RESULT_STATUS.filled);
+    await placedAs(
+      RESULT_STATUS.rested,
+      maker,
+      UNFINISHED,
+      order(SIDE.bid, ORDER_TYPE.postOnly, CROSS_ENTRY, CROSS_LOTS),
+    );
+    await placedAs(
+      RESULT_STATUS.filled,
+      crossed,
+      UNFINISHED,
+      order(SIDE.ask, ORDER_TYPE.immediateOrCancel, CROSS_ENTRY, CROSS_LOTS),
+    );
     const seat = await seatOf(crossed);
     expect(
       seat.collateral,
@@ -448,11 +433,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       price: 120_049n,
       toInsurance: 12_736n,
     });
-    reportUnits(
-      "liquidate_v4",
-      await openSeats(),
-      await computeUnits(signature),
-    );
+    await reportedUnits("liquidate_v4", signature);
     const seat = await seatOf(longA);
     expect(seat.collateral).to.equal(2_880_015n);
     expect(positionOn(seat, PERP).base).to.equal(79n);
@@ -517,12 +498,8 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       ],
       admin,
     );
-    expect(
-      decodeExchange(await throughThePort(addresses.exchange)).paused,
-    ).to.equal(true);
-    expect(
-      decodeRoot4(await throughThePort(nextAddresses.root4)).gates,
-    ).to.equal(0);
+    expect((await exchangeOnChain()).paused).to.equal(true);
+    expect(await gatesOnChain()).to.equal(0);
     await refuses(
       placed(seats.funding, PERP, bid(EDGE_PAUSED, 10n)),
       "FeatureGateClosed",
@@ -642,16 +619,12 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     expect(uncovered > 0n).to.equal(true);
     const { clientOrderId, signature } = await attempted(
       seats.liquidator,
-      (use, id, expiresAt) => {
-        const { riskMarkets: _, ...keyed } = call(
-          seats.liquidator,
-          use,
-          PERP,
-          id,
-          expiresAt,
-        );
-        return next.liquidateRange(
-          { ...keyed, riskPages: [0] },
+      (use, id, expiresAt) =>
+        next.liquidateRange(
+          {
+            ...keyedCall(seats.liquidator, use, PERP, id, expiresAt),
+            riskPages: [0],
+          },
           {
             start: large.seat,
             count: 1,
@@ -659,14 +632,9 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
             worstPrice: ANY_PRICE,
             maxTakeovers: 1,
           },
-        );
-      },
+        ),
     );
-    reportUnits(
-      "liquidate_range_v4",
-      await openSeats(),
-      await computeUnits(signature),
-    );
+    await reportedUnits("liquidate_range_v4", signature);
     const swept = await resultFor(seats.liquidator, clientOrderId);
     expect(swept.kind).to.equal(RESULT_KIND.liquidateRange);
     expect(swept.status).to.equal(RESULT_STATUS.done);
@@ -749,18 +717,18 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     ).to.deep.equal([0n, 0n, 0n]);
     expect((await riskRowOnChain(UNFINISHED)).fundingIndex).to.equal(0n);
 
-    expect(
-      (
-        await placed(
-          maker,
-          UNFINISHED,
-          order(SIDE.ask, ORDER_TYPE.postOnly, FUNDED_PRICE, FUNDED_LOTS),
-        )
-      ).status,
-    ).to.equal(RESULT_STATUS.rested);
-    expect(
-      (await placed(long, UNFINISHED, bid(FUNDED_PRICE, FUNDED_LOTS))).status,
-    ).to.equal(RESULT_STATUS.filled);
+    await placedAs(
+      RESULT_STATUS.rested,
+      maker,
+      UNFINISHED,
+      order(SIDE.ask, ORDER_TYPE.postOnly, FUNDED_PRICE, FUNDED_LOTS),
+    );
+    await placedAs(
+      RESULT_STATUS.filled,
+      long,
+      UNFINISHED,
+      bid(FUNDED_PRICE, FUNDED_LOTS),
+    );
     const before = await fundingThroughThePort(UNFINISHED);
     expect(
       before.tradedPremium,
@@ -801,15 +769,12 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       -FUNDED_LOTS * FUNDED_PRICE,
       0n,
     ]);
-    expect(
-      (
-        await placed(
-          long,
-          PERP,
-          order(SIDE.bid, ORDER_TYPE.postOnly, 99_000n, 20n),
-        )
-      ).status,
-    ).to.equal(RESULT_STATUS.rested);
+    await placedAs(
+      RESULT_STATUS.rested,
+      long,
+      PERP,
+      order(SIDE.bid, ORDER_TYPE.postOnly, 99_000n, 20n),
+    );
     const touched = positionOn(await seatOf(long), UNFINISHED);
     expect(touched.fundingCheckpoint).to.equal(1n);
     expect(touched.quote, "50 lots pay 50 * (1 - 0) out of the quote").to.equal(

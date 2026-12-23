@@ -16,7 +16,6 @@ import {
   ORDER_TYPE,
   RESULT_STATUS,
   SIDE,
-  decodeMarket,
   decodePriceFeed,
   decodeRoot4,
   growToFullSize,
@@ -33,7 +32,6 @@ import {
   send,
   solana,
   throughThePort,
-  until,
 } from "../support";
 import {
   MARK,
@@ -53,7 +51,9 @@ import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 import {
   EXACT_MARGIN,
   NEXT_MARKET,
+  afterLastAccepted,
   cast,
+  marketOf,
   next,
   nextAddresses,
   placed,
@@ -94,22 +94,8 @@ async function stored(fixture: PriceFixture) {
 const markOf = (price: bigint, decimals: number, baseLot: bigint) =>
   (price * baseLot) / 10n ** BigInt(decimals + SOL_DECIMALS - USD_DECIMALS);
 
-const marketOf = async (marketId: number) =>
-  decodeMarket(await throughThePort(addresses.market(marketId))).params;
-
 const feedOf = async (marketId: number) =>
   decodePriceFeed(await throughThePort(addresses.priceFeed(marketId)));
-
-/** Waits for the rollup's clock to pass the time the market's last price was accepted, which the next price must follow. */
-async function afterLastAccepted(marketId: number): Promise<void> {
-  const { acceptedAt } = await feedOf(marketId);
-  await until(
-    async () => (await rollupNow()) > Number(acceptedAt),
-    "the rollup clock to pass the last accepted price",
-    30_000,
-    50,
-  );
-}
 
 const sync = (name: string, marketId: number, fixture: PriceFixture) =>
   sentWith(

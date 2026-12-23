@@ -17,22 +17,11 @@ import {
   RESULT_KIND,
   RESULT_STATUS,
   SIDE,
-  decodeExchange,
-  decodeRoot4,
   positionOn,
   type CancelV4Call,
   type OrderInput,
 } from "../../sdk/dist/index.js";
-import {
-  addresses,
-  admin,
-  balanceOf,
-  instructions,
-  ledgerThroughThePort,
-  rollup,
-  send,
-  throughThePort,
-} from "../support";
+import { admin, balanceOf, instructions, rollup, send } from "../support";
 import {
   COLLATERAL,
   PERP,
@@ -43,7 +32,6 @@ import {
   order,
   perpMarket,
   refuses,
-  resultFor,
   stranger,
   tokenAccount,
   withdrawCollateral,
@@ -59,11 +47,16 @@ import {
   LEAVING_COLLATERAL,
   NEXT_MARKET,
   cast,
+  exchangeOnChain,
+  gatesOnChain,
+  keyedCall,
   movedTo,
   next,
-  nextAddresses,
   placed,
+  resultOf,
   riskRowOnChain,
+  seatOf,
+  withdrawing,
   type KeyedBuild,
 } from "./tracer";
 
@@ -82,9 +75,6 @@ const QUOTE_MAX_AGE = 3_600n;
 const restingBid = (price: bigint): OrderInput =>
   order(SIDE.bid, ORDER_TYPE.postOnly, price, RESTING_LOTS);
 
-const seatOf = async (trader: Trader) =>
-  (await ledgerThroughThePort()).seats[trader.seat];
-
 const initialMargin = (lots: bigint, mark: bigint) =>
   (lots * mark * BigInt(limits.imBps)) / BPS;
 
@@ -94,40 +84,8 @@ const cancelling =
     trader: Trader,
     build: (keyed: CancelV4Call) => ReturnType<KeyedBuild>,
   ): KeyedBuild =>
-  (use, clientOrderId, expiresAt) => {
-    const { riskMarkets: _, ...keyed } = call(
-      trader,
-      use,
-      PERP,
-      clientOrderId,
-      expiresAt,
-    );
-    return build(keyed);
-  };
-
-async function resultOf(trader: Trader, build: KeyedBuild) {
-  const { clientOrderId } = await attempted(trader, build);
-  return resultFor(trader, clientOrderId);
-}
-
-/** `withdraw_v4` of `amount` collateral to `trader`'s own token account, naming `riskPages`. */
-const withdrawing = (
-  trader: Trader,
-  amount: bigint,
-  riskPages: number[] = [0],
-) =>
-  send(
-    rollup,
-    next.withdraw(
-      trader.owner.publicKey,
-      tokenAccount(trader, mints.nUSD),
-      custodyOf(mints.nUSD),
-      COLLATERAL,
-      amount,
-      riskPages,
-    ),
-    trader.owner,
-  );
+  (use, clientOrderId, expiresAt) =>
+    build(keyedCall(trader, use, PERP, clientOrderId, expiresAt));
 
 /** `withdraw_by_key_v4` of `amount` collateral, signed by one of `trader`'s order keys. */
 const withdrawingByKey = (trader: Trader, amount: bigint) =>
@@ -144,12 +102,6 @@ const withdrawingByKey = (trader: Trader, amount: bigint) =>
       [0],
     ),
   );
-
-const gatesOnChain = async () =>
-  decodeRoot4(await throughThePort(nextAddresses.root4)).gates;
-
-const exchangeOnChain = async () =>
-  decodeExchange(await throughThePort(addresses.exchange));
 
 describe("exits on the next layout", () => {
   const served = {} as Awaited<ReturnType<typeof nextFixturesOnSolana>>;

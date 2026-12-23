@@ -47,6 +47,7 @@ import {
 } from "../support";
 import {
   BOUND,
+  COLLATERAL,
   MARK,
   PERP,
   SPOT,
@@ -56,14 +57,17 @@ import {
   VIA_FILTER,
   attempted,
   call,
+  custodyOf,
   fundedTrader,
   gate,
   landed,
+  mints,
   oracle,
   order,
   perpMarket,
   refuses,
   resultFor,
+  tokenAccount,
   type Trader,
 } from "../orderbook/world";
 import { NEXT_FEEDS } from "../upgrade/price-fixtures";
@@ -95,6 +99,12 @@ export type KeyedBuild = Parameters<typeof attempted>[1];
 export const next = new InstructionsV4(PROGRAM_ID);
 export const nextAddresses = new AddressesV4(PROGRAM_ID);
 
+/** An order key's call as the next layout takes it, which names no risk market. */
+export const keyedCall = (...args: Parameters<typeof call>) => {
+  const { riskMarkets: _, ...keyed } = call(...args);
+  return keyed;
+};
+
 /** An order on `marketId` by `trader` on the next layout, naming the risk pages in `riskPages`. */
 export const placing =
   (
@@ -103,33 +113,62 @@ export const placing =
     sample: OrderInput,
     riskPages: number[] = [0],
   ): KeyedBuild =>
-  (use, clientOrderId, expiresAt) => {
-    const { riskMarkets: _, ...shared } = call(
-      trader,
-      use,
-      marketId,
-      clientOrderId,
-      expiresAt,
+  (use, clientOrderId, expiresAt) =>
+    next.placeOrder(
+      {
+        ...keyedCall(trader, use, marketId, clientOrderId, expiresAt),
+        riskPages,
+      },
+      sample,
     );
-    return next.placeOrder({ ...shared, riskPages }, sample);
-  };
+
+/** Sends one call by `trader` and returns the program's result for it. */
+export async function resultOf(trader: Trader, build: KeyedBuild) {
+  const { clientOrderId } = await attempted(trader, build);
+  return resultFor(trader, clientOrderId);
+}
 
 /** Places one order on the next layout and returns the program's result for it. */
-export async function placed(
+export const placed = (
   trader: Trader,
   marketId: number,
   sample: OrderInput,
   riskPages: number[] = [0],
-) {
-  const { clientOrderId } = await attempted(
-    trader,
-    placing(trader, marketId, sample, riskPages),
-  );
-  return resultFor(trader, clientOrderId);
-}
+) => resultOf(trader, placing(trader, marketId, sample, riskPages));
 
-/** The oracle moves a market's mark, once the rollup's clock has passed the last accepted price. */
-export async function movedTo(marketId: number, price: bigint): Promise<void> {
+export const seatOf = async (trader: Trader) =>
+  (await ledgerThroughThePort()).seats[trader.seat];
+
+export const marketOf = async (marketId: number) =>
+  decodeMarket(await throughThePort(addresses.market(marketId))).params;
+
+export const exchangeOnChain = async () =>
+  decodeExchange(await throughThePort(addresses.exchange));
+
+export const gatesOnChain = async () =>
+  decodeRoot4(await throughThePort(nextAddresses.root4)).gates;
+
+/** `withdraw_v4` of `amount` collateral to `trader`'s own token account, naming `riskPages`. */
+export const withdrawing = (
+  trader: Trader,
+  amount: bigint,
+  riskPages: number[] = [0],
+) =>
+  send(
+    rollup,
+    next.withdraw(
+      trader.owner.publicKey,
+      tokenAccount(trader, mints.nUSD),
+      custodyOf(mints.nUSD),
+      COLLATERAL,
+      amount,
+      riskPages,
+    ),
+    trader.owner,
+  );
+
+/** Waits for the rollup's clock to pass the time the market's last price was accepted, which the next price must follow. */
+export async function afterLastAccepted(marketId: number): Promise<void> {
   const { acceptedAt } = decodePriceFeed(
     await throughThePort(addresses.priceFeed(marketId)),
   );
@@ -139,6 +178,11 @@ export async function movedTo(marketId: number, price: bigint): Promise<void> {
     30_000,
     50,
   );
+}
+
+/** The oracle moves a market's mark, once the rollup's clock has passed the last accepted price. */
+export async function movedTo(marketId: number, price: bigint): Promise<void> {
+  await afterLastAccepted(marketId);
   await send(
     rollup,
     next.publishPrice(

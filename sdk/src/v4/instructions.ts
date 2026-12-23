@@ -75,6 +75,19 @@ export class InstructionsV4 {
     });
   }
 
+  /** The risk pages named, all read-only but the page `marketId`'s own row is in, when given. */
+  private riskPageMetas(pages: number[], marketId?: number): Meta[] {
+    const own =
+      marketId === undefined
+        ? undefined
+        : Math.floor(marketId / RISK_ROWS_PER_PAGE);
+    return pages.map((page) =>
+      page === own
+        ? writable(this.next.riskPage(page))
+        : readonly(this.next.riskPage(page)),
+    );
+  }
+
   /**
    * A test network's build only: the admin moves an exchange of the current layout to the
    * next one, creating the root record and risk page 0 with a row for each of
@@ -236,7 +249,6 @@ export class InstructionsV4 {
    * from them. The market's own page is writable.
    */
   resumeMarket(admin: PublicKey, marketId: number, riskPages: number[]) {
-    const own = Math.floor(marketId / RISK_ROWS_PER_PAGE);
     return this.instruction(
       [
         signer(admin),
@@ -245,11 +257,7 @@ export class InstructionsV4 {
         writable(this.addresses.market(marketId)),
         readonly(this.addresses.book(marketId)),
         readonly(this.addresses.priceFeed(marketId)),
-        ...riskPages.map((page) =>
-          page === own
-            ? writable(this.next.riskPage(page))
-            : readonly(this.next.riskPage(page)),
-        ),
+        ...this.riskPageMetas(riskPages, marketId),
       ],
       instructionData("resume_market_v4").u8(marketId).build(),
     );
@@ -284,7 +292,6 @@ export class InstructionsV4 {
 
   /** The accounts of `place_order_v4`, which the liquidations name too. */
   private orderMetas(call: PlaceOrderV4Call): Meta[] {
-    const own = Math.floor(call.marketId / RISK_ROWS_PER_PAGE);
     return [
       signer(call.orderKey),
       writable(this.addresses.view(call.owner)),
@@ -296,11 +303,7 @@ export class InstructionsV4 {
       readonly(this.addresses.priceFeed(call.marketId)),
       writable(this.addresses.tape(call.marketId)),
       writable(this.addresses.stats),
-      ...call.riskPages.map((page) =>
-        page === own
-          ? writable(this.next.riskPage(page))
-          : readonly(this.next.riskPage(page)),
-      ),
+      ...this.riskPageMetas(call.riskPages, call.marketId),
     ];
   }
 
@@ -461,7 +464,7 @@ export class InstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         ...this.current.custodyLeg(token, to),
-        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
+        ...this.riskPageMetas(riskPages),
       ],
       assetKind(instructionData("collect_fees_v4"), asset).u64(amount).build(),
     );
@@ -554,17 +557,28 @@ export class InstructionsV4 {
     riskPages: number[],
   ) {
     return this.instruction(
-      [
-        signer(owner),
-        readonly(this.addresses.exchange),
-        readonly(this.next.root4),
-        writable(this.addresses.ledger),
-        writable(this.addresses.view(owner)),
-        ...this.current.custodyLeg(token, to),
-        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
-      ],
+      this.withdrawMetas(owner, owner, to, token, riskPages),
       assetKind(instructionData("withdraw_v4"), asset).u64(amount).build(),
     );
+  }
+
+  /** The accounts of both withdrawals, whoever signs: the owner, or an order key of the owner's. */
+  private withdrawMetas(
+    signedBy: PublicKey,
+    owner: PublicKey,
+    to: PublicKey,
+    token: CustodyToken,
+    riskPages: number[],
+  ): Meta[] {
+    return [
+      signer(signedBy),
+      readonly(this.addresses.exchange),
+      readonly(this.next.root4),
+      writable(this.addresses.ledger),
+      writable(this.addresses.view(owner)),
+      ...this.current.custodyLeg(token, to),
+      ...this.riskPageMetas(riskPages),
+    ];
   }
 
   /** `withdrawByKey` on the next layout, with the risk pages `withdraw` takes. */
@@ -580,15 +594,7 @@ export class InstructionsV4 {
     riskPages: number[],
   ) {
     return this.instruction(
-      [
-        signer(orderKey),
-        readonly(this.addresses.exchange),
-        readonly(this.next.root4),
-        writable(this.addresses.ledger),
-        writable(this.addresses.view(owner)),
-        ...this.current.custodyLeg(token, to),
-        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
-      ],
+      this.withdrawMetas(orderKey, owner, to, token, riskPages),
       assetKind(
         instructionData("withdraw_by_key_v4")
           .i64(expiresAt)
