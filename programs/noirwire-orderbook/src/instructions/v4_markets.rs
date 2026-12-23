@@ -72,8 +72,7 @@ pub struct DevActivateV4<'info> {
 pub(crate) fn rows_of_existing_markets(remaining: &[AccountInfo]) -> Result<Vec<(u8, RiskRow)>> {
     let mut rows: Vec<(u8, RiskRow)> = Vec::new();
     let mut rest = remaining;
-    for market_id in 0..MAX_MARKETS {
-        let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
+    for market_id in 0..MAX_MARKETS as u8 {
         let (first, after_first) = rest
             .split_first()
             .ok_or(OrderbookError::MarketDataMissing)?;
@@ -296,8 +295,7 @@ pub(crate) fn perp_markets_of(
     let root = load::<Root4Data>(root, Scope::Global)?;
     let rows = read_rows(pages, root.created_mask, root.perp_mask, written)?;
     let mut markets = Vec::new();
-    for market_id in 0..MARKET_IDS {
-        let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
+    for market_id in 0..MARKET_IDS as u8 {
         if has_market(root.perp_mask, market_id) {
             let row = rows.get(market_id).map_err(engine)?;
             markets.push(MarketParams {

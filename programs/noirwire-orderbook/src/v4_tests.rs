@@ -5,7 +5,7 @@
 use anchor_lang::prelude::*;
 use anchor_lang::InstructionData;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
-use noirwire_orderbook_engine::KIND_PERP;
+use noirwire_orderbook_engine::{KIND_PERP, RISK_PAGES, RISK_ROWS_PER_PAGE};
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{at, exchange_account, live_exchange, refused_with, run, signer};
@@ -53,7 +53,10 @@ fn create_market_accounts(
         at(book),
         at(address(&[TAPE_SEED, &id])),
         at(address(&[PRICE_SEED, &id])),
-        at(address(&[RISK_SEED, &[market_id / 8]])),
+        at(address(&[
+            RISK_SEED,
+            &[market_id / RISK_ROWS_PER_PAGE as u8],
+        ])),
         at(permission),
         at(PERMISSION_PROGRAM_ID),
         at(EPHEMERAL_VAULT_ID),
@@ -180,7 +183,7 @@ mod pages {
     }
 
     fn every_page() -> Vec<AccountInfo<'static>> {
-        (0..7).map(page).collect()
+        (0..RISK_PAGES as u8).map(page).collect()
     }
 
     fn taken(pages: &[AccountInfo<'static>], markets: u64) -> Result<Vec<u8>> {

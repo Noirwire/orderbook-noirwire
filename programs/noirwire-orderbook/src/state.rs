@@ -48,6 +48,7 @@ pub const TAPE_FILLS: usize = 512;
 pub const RESULTS: usize = 16;
 pub const ORDER_KEYS: usize = 4;
 pub const TOKENS: usize = SPOT_TOKENS;
+/// The current layout's market ids, 0 to 7; the next layout's bound is `MARKET_IDS`.
 pub const MAX_MARKETS: usize = MARKETS;
 pub const MAX_STEPS_LIMIT: u8 = MAX_FILLS as u8;
 

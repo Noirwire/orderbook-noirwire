@@ -17,10 +17,8 @@
  */
 import { expect } from "chai";
 import {
-  ACCOUNT_LEN,
   CORE4,
   FEE_SEAT,
-  GROW_KIND,
   INSURANCE_SEAT,
   LIQUIDATION_STATUS,
   MARKET_IDS,
@@ -30,24 +28,22 @@ import {
   RESULT_KIND,
   RESULT_STATUS,
   RISK_PAGE_LEN,
+  RISK_ROWS_PER_PAGE,
   SIDE,
   decodeRiskPage,
   decodeRoot4,
-  growToFullSize,
   positionOn,
   rollupRent,
   type MarketLimits,
-  type MarketSettings,
   type OrderInput,
 } from "../../sdk/dist/index.js";
+import { riskPagesOf } from "../../ops/keeper-layout";
 import { limitsOf } from "../../ops/limits";
 import {
-  addresses,
   admin,
   balanceOf,
   computeUnits,
   fundingThroughThePort,
-  instructions,
   ledgerThroughThePort,
   reportUnits,
   rollup,
@@ -66,7 +62,6 @@ import {
   limits,
   mints,
   order,
-  perpMarket,
   refuses,
   resultFor,
   stranger,
@@ -79,6 +74,13 @@ import {
   sentWith,
   type NextFixtures,
 } from "../upgrade/served-prices";
+import {
+  creating,
+  grownAndFinalised,
+  newMarket,
+  pageBytes,
+  pageOf,
+} from "./risk-pages";
 import { seatedWith } from "./seats";
 import {
   NEXT_MARKET,
@@ -105,15 +107,12 @@ const ID_8 = 8;
 const ID_9 = 9;
 const ID_17 = 17;
 const ID_55 = 55;
-/** One past the last id of the last page. */
-const ID_56 = 56;
 /** The perp markets the earlier parts leave, all on page 0. */
 const EARLIER_PERPS = [1, 3, 5, NEXT_MARKET];
 /** The pages that hold every perp market's row once ids 8, 9, 17 and 55 exist. */
-const PAGES = [0, 1, 2, 6];
+const PAGES = riskPagesOf([...EARLIER_PERPS, ID_8, ID_9, ID_17, ID_55]);
 const FIVE_DECIMALS = 5;
 const THREE_DECIMALS = 3;
-const PRICE_SOURCE = { baseDecimals: 9, quoteDecimals: 6 };
 
 /**
  * What every market here is marked at when the seat trades it: 15,000,000 stored with five
@@ -229,8 +228,6 @@ const story = {} as {
   blocked: Trader;
 };
 
-const pageOf = (marketId: number) => Math.floor(marketId / 8);
-
 const bid = (price: bigint, lots: bigint): OrderInput =>
   order(SIDE.bid, ORDER_TYPE.immediateOrCancel, price, lots);
 const offer = (price: bigint, lots: bigint): OrderInput =>
@@ -264,9 +261,6 @@ async function reserves() {
     fees: all[FEE_SEAT].collateral,
   };
 }
-
-const pageBytes = (page: number) =>
-  throughThePort(nextAddresses.riskPage(page));
 
 /** Sends `build` by `trader`; its result, its signature and the accounts it named. */
 async function measured(trader: Trader, build: KeyedBuild) {
@@ -327,50 +321,6 @@ const liquidating =
       ALL,
       ANY_PRICE,
     );
-
-const newMarket = (
-  feed: number,
-  marketLimits: MarketLimits = perpMarket().limits,
-): MarketSettings => ({
-  ...perpMarket(),
-  limits: marketLimits,
-  priceSource: { feed, ...PRICE_SOURCE },
-});
-
-const creating = (
-  marketId: number,
-  settings: MarketSettings,
-  decimals: number,
-) =>
-  send(
-    rollup,
-    next.createMarket(admin.publicKey, marketId, settings, decimals),
-    admin,
-  );
-
-async function grownAndFinalised(marketId: number): Promise<void> {
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.book,
-    marketId,
-    addresses.book(marketId),
-    ACCOUNT_LEN.book,
-  );
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.tape,
-    marketId,
-    addresses.tape(marketId),
-    ACCOUNT_LEN.tape,
-  );
-  await send(
-    rollup,
-    instructions.finalizeMarket(admin.publicKey, marketId),
-    admin,
-  );
-}
 
 describe("room for 56 markets on the next layout", () => {
   before(async () => {
@@ -436,7 +386,7 @@ describe("room for 56 markets on the next layout", () => {
     );
     await creating(ID_55, newMarket(threeDecimals), THREE_DECIMALS);
     await refuses(
-      creating(ID_56, newMarket(fiveDecimals), FIVE_DECIMALS),
+      creating(MARKET_IDS, newMarket(fiveDecimals), FIVE_DECIMALS),
       "InvalidSettings",
       "id 56, past the last row of page 6",
     );
@@ -448,11 +398,16 @@ describe("room for 56 markets on the next layout", () => {
     expect(root.perpMask).to.equal(
       EARLIER_PERPS.reduce((mask, id) => mask | (1n << BigInt(id)), bits),
     );
-    expect(root.createdMask >> BigInt(ID_56), "no id past 55").to.equal(0n);
+    expect(root.createdMask >> BigInt(MARKET_IDS), "no id past 55").to.equal(
+      0n,
+    );
     for (const id of created) {
       const page = decodeRiskPage(await pageBytes(pageOf(id)));
       expect(page.page).to.equal(pageOf(id));
-      expect((page.present >> (id % 8)) & 1, `the row of ${id}`).to.equal(1);
+      expect(
+        (page.present >> (id % RISK_ROWS_PER_PAGE)) & 1,
+        `the row of ${id}`,
+      ).to.equal(1);
       expect((await riskRowOnChain(id)).mark, "no mark yet").to.equal(0n);
       await grownAndFinalised(id);
     }

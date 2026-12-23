@@ -76,8 +76,7 @@ impl RiskTable {
     ) -> Result<()> {
         let written = traded.and_then(market_bit).unwrap_or(0);
         let rows = v4::read_rows(pages, created_mask, needed, written)?;
-        for market_id in 0..MARKET_IDS {
-            let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
+        for market_id in 0..MARKET_IDS as u8 {
             if traded != Some(market_id) && has_market(needed, market_id) {
                 let row = rows.get(market_id).map_err(engine)?;
                 self.set(market_id, row.market_risk())?;
