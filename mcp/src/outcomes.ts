@@ -92,6 +92,8 @@ function remainderReason(status: number): string {
       return "The remainder was cancelled: that side of the book is full and your price is no better than its worst resting order.";
     case RESULT_STATUS.remainderCancelledFillCheck:
       return "The remainder was cancelled: it failed the margin check at that price, or the market is at its open interest cap.";
+    case RESULT_STATUS.remainderCancelledWalkLimit:
+      return "The remainder was cancelled: while the exchange only takes orders that reduce risk, the order walked past the most resting orders it may pass without filling.";
     default:
       return "The remainder did not match and was cancelled instead of resting.";
   }
@@ -143,6 +145,7 @@ export function describePlaced(
     case RESULT_STATUS.remainderCancelledStepLimit:
     case RESULT_STATUS.remainderCancelledBookFull:
     case RESULT_STATUS.remainderCancelledFillCheck:
+    case RESULT_STATUS.remainderCancelledWalkLimit:
       return {
         ...base,
         status: filledAny

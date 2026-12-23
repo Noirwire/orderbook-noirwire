@@ -21,8 +21,8 @@ use crate::price::{breaches_crossing_band, breaches_outer_band};
 use crate::seats::{owned_seat, owned_seat_mut, refuse_reserved_seat, Env, Sha256};
 use crate::state::{
     LedgerMut, MarketKind, MarketMut, MarketParams, Order, Seat, Side, TokenBalance, Trader,
-    FEE_SEAT, INSURANCE_SEAT, MAX_FILLS, ORACLE_DISLOCATED, ORACLE_HEALTHY, ORDER_FLAG_ASK,
-    STATUS_PAUSED, STATUS_REDUCE_ONLY,
+    FEE_SEAT, INSURANCE_SEAT, MAX_FILLS, MAX_SKIPS, ORACLE_DISLOCATED, ORACLE_HEALTHY,
+    ORDER_FLAG_ASK, STATUS_PAUSED, STATUS_REDUCE_ONLY,
 };
 
 /// RULES 6: the maker's requirement for a growing fill is `(initial + maintenance) / 2`,
@@ -193,6 +193,9 @@ pub enum PlaceStatus {
     /// RULES 4 and 6: the next fill would have left the taker with negative equity or,
     /// growing its position, below initial margin. Matching stopped there.
     RemainderCancelledFillCheck = 7,
+    /// Under a stop, the order had walked past `MAX_SKIPS` resting orders it could not
+    /// fill without growing their makers, and the next crossing order was one more.
+    RemainderCancelledWalkLimit = 9,
 }
 
 impl PlaceStatus {
@@ -214,7 +217,8 @@ pub struct PlaceOutcome {
     pub fee_paid: u64,
     /// The sequence number to cancel the resting remainder by. `None` if nothing rests.
     pub resting_order_seq: Option<u64>,
-    /// RULES 4: the step limit was reached while the order could still match.
+    /// RULES 4: the step limit, or under a stop the walk budget, was reached while the
+    /// order could still match.
     pub truncated: bool,
 }
 
@@ -254,68 +258,76 @@ struct PartialFill {
 }
 
 /// The resting orders a stopped match walked past and leaves on the book. Matching meets
-/// the maker side's orders best first, one a step, so step `k` met the order at
-/// `len - 1 - k`. Bit `k` of `kept` says that order stays on the book, and bit `k` of
-/// `filled` that step `k` made a fill, which for a kept order filled it to its maker's
-/// flat. A call takes at most `MAX_FILLS` steps, so 32 bits hold every step.
+/// the maker side's orders best first, so the order met at depth `k` (the `k`-th from 0,
+/// a step or a skip) sat at `len - 1 - k`. Bit `k` of `kept` says that order stays on the
+/// book, and bit `k` of `filled` that it was filled, which for a kept order filled it to
+/// its maker's flat. A call meets at most `MAX_FILLS` orders in steps and `MAX_SKIPS` in
+/// skips, so 128 bits hold every depth.
 #[derive(Clone, Copy, Default)]
 struct Passed {
-    kept: u32,
-    filled: u32,
+    kept: u128,
+    filled: u128,
 }
 
-const _: () = assert!(MAX_FILLS <= u32::BITS as usize);
+const _: () = assert!(MAX_FILLS + MAX_SKIPS <= u128::BITS as usize);
 
-fn step_bit(step: u32) -> EngineResult<u32> {
-    1u32.checked_shl(step).ok_or(EngineError::InvariantBroken)
+fn depth_bit(depth: u32) -> EngineResult<u128> {
+    1u128.checked_shl(depth).ok_or(EngineError::InvariantBroken)
 }
 
 impl Passed {
-    fn keep(&mut self, step: u32) -> EngineResult<()> {
-        self.kept |= step_bit(step)?;
+    fn keep(&mut self, depth: u32) -> EngineResult<()> {
+        self.kept |= depth_bit(depth)?;
         Ok(())
     }
 
-    fn fill(&mut self, step: u32) -> EngineResult<()> {
-        self.filled |= step_bit(step)?;
+    fn fill(&mut self, depth: u32) -> EngineResult<()> {
+        self.filled |= depth_bit(depth)?;
         Ok(())
     }
 
-    fn count(&self) -> usize {
-        usize::try_from(self.kept.count_ones()).unwrap_or(usize::MAX)
+    fn count(&self) -> EngineResult<usize> {
+        index(self.kept.count_ones())
     }
 
     /// Moves the kept orders down to sit just above the `unreached` orders the match never
     /// met, in their order on the side, each less the fill its step made. A kept order's
     /// position is at or above `unreached` and above the one written before it, so none
     /// is overwritten before it is moved. Only a perp order is ever filled and kept, and a
-    /// perp order locks nothing, so its lock stays as it is.
-    fn restore(&self, orders: &mut [Order], len: usize, unreached: usize, fills: &[Fill]) {
+    /// perp order locks nothing, so its lock stays as it is. It runs after the seats are
+    /// committed, so an order or a fill it cannot find is a broken invariant that fails
+    /// the call, never one it passes over.
+    fn restore(
+        &self,
+        orders: &mut [Order],
+        len: usize,
+        unreached: usize,
+        fills: &[Fill],
+    ) -> EngineResult<()> {
         let mut to = unreached;
         let mut left = self.kept;
-        while let Some(step) = (u32::BITS - 1).checked_sub(left.leading_zeros()) {
-            let bit = step_bit(step).unwrap_or(0);
+        while let Some(depth) = (u128::BITS - 1).checked_sub(left.leading_zeros()) {
+            let bit = depth_bit(depth)?;
             left &= !bit;
-            let position = index(step)
-                .ok()
-                .and_then(|step| len.checked_sub(1)?.checked_sub(step));
-            let Some(mut order) = position.and_then(|at| orders.get(at).copied()) else {
-                continue;
-            };
+            let at = len
+                .checked_sub(1)
+                .and_then(|last| last.checked_sub(index(depth).ok()?))
+                .ok_or(EngineError::InvariantBroken)?;
+            let mut order = *orders.get(at).ok_or(EngineError::InvariantBroken)?;
             if self.filled & bit != 0 {
                 let earlier_fills = self.filled & bit.wrapping_sub(1);
-                let made = index(earlier_fills.count_ones())
-                    .ok()
-                    .and_then(|at| fills.get(at));
-                if let Some(fill) = made {
-                    order.remaining = order.remaining.saturating_sub(fill.size);
-                }
+                let fill = fills
+                    .get(index(earlier_fills.count_ones())?)
+                    .ok_or(EngineError::InvariantBroken)?;
+                order.remaining = order
+                    .remaining
+                    .checked_sub(fill.size)
+                    .ok_or(EngineError::InvariantBroken)?;
             }
-            if let Some(slot) = orders.get_mut(to) {
-                *slot = order;
-            }
-            to = to.saturating_add(1);
+            *orders.get_mut(to).ok_or(EngineError::InvariantBroken)? = order;
+            to = to.checked_add(1).ok_or(EngineError::InvariantBroken)?;
         }
+        Ok(())
     }
 }
 
@@ -348,24 +360,33 @@ struct PlacePlan {
     open_interest: u64,
 }
 
+/// What planning decided: a refusal that changes nothing, or the plan to apply. It lives
+/// on the stack for one call, and the engine has no allocator to box the plan in.
+#[allow(clippy::large_enum_variant)]
 enum Planned {
     Refused(PlaceOutcome),
     Accepted(PlacePlan),
 }
 
 impl PlacePlan {
-    fn apply(&self, market: &mut MarketMut<'_>, fills: &[Fill]) {
+    /// Writes the plan into the book once the seats are committed. Every count and
+    /// position it reads was made by the plan, so one it cannot use is a broken invariant
+    /// that fails the call.
+    fn apply(&self, market: &mut MarketMut<'_>, fills: &[Fill]) -> EngineResult<()> {
         let (makers, maker_count) = market.side_mut(self.maker_side);
-        let kept = index(self.maker_count).unwrap_or(self.maker_len);
-        let unreached = kept.saturating_sub(self.passed.count());
+        let kept = index(self.maker_count)?;
+        let unreached = kept
+            .checked_sub(self.passed.count()?)
+            .ok_or(EngineError::InvariantBroken)?;
         self.passed
-            .restore(makers, self.maker_len, unreached, fills);
+            .restore(makers, self.maker_len, unreached, fills)?;
         truncate(makers, self.maker_len, kept);
         if let Some(partial) = self.partial {
-            if let Some(order) = makers.get_mut(partial.position) {
-                order.remaining = partial.remaining;
-                order.locked = partial.locked;
-            }
+            let order = makers
+                .get_mut(partial.position)
+                .ok_or(EngineError::InvariantBroken)?;
+            order.remaining = partial.remaining;
+            order.locked = partial.locked;
         }
         *maker_count = self.maker_count;
         let (own, own_count) = market.side_mut(self.maker_side.opposite());
@@ -381,6 +402,7 @@ impl PlacePlan {
         market.book.traded_premium = self.traded_premium;
         market.book.traded_size = self.traded_size;
         market.book.open_interest = self.open_interest;
+        Ok(())
     }
 }
 
@@ -1225,10 +1247,12 @@ fn plan_place(
 
     let mut cursor = makers.len();
     let mut steps = 0u32;
+    let mut skips = 0usize;
     let mut filled = 0u64;
     let mut filled_notional = 0u64;
     let mut fee_paid = 0u128;
     let mut truncated = false;
+    let mut walk_spent = false;
     let mut taker_failed = false;
     let mut partial = None;
     let mut passed = Passed::default();
@@ -1241,8 +1265,9 @@ fn plan_place(
         && is_fresh(market.price.publish_time, params.max_price_age, env.now);
     let mut premium = Some(0i128);
     let mut counted = Some(0u64);
+    let mut taker_moved = order.reduce_only;
     while remaining > 0 {
-        if order.reduce_only {
+        if taker_moved {
             let position = tx
                 .wide(trader.seat)?
                 .slot(market_index)?
@@ -1252,6 +1277,7 @@ fn plan_place(
             if remaining == 0 {
                 break;
             }
+            taker_moved = false;
         }
         let Some((position, maker)) = best_crosses(cursor) else {
             break;
@@ -1260,11 +1286,34 @@ fn plan_place(
             truncated = true;
             break;
         }
-        let step = steps;
-        steps = steps.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        let depth = steps
+            .checked_add(u32::try_from(skips).map_err(|_| EngineError::MathOverflow)?)
+            .ok_or(EngineError::MathOverflow)?;
         let breaches_band = breaches_crossing_band(maker_side, maker.price, mark, params.band_bps)?;
         let barred = !tx.seat(maker.seat)?.may_make(params);
-        if maker.seat == trader.seat || breaches_band || barred || maker.is_expired(env.now) {
+        let removed =
+            maker.seat == trader.seat || breaches_band || barred || maker.is_expired(env.now);
+        let room = if shrink_only && !removed {
+            Some(toward_flat(
+                maker_side,
+                tx.wide(maker.seat)?.slot(market_index)?.base,
+            ))
+        } else {
+            None
+        };
+        if room == Some(0) {
+            if skips >= MAX_SKIPS {
+                truncated = true;
+                walk_spent = true;
+                break;
+            }
+            skips = skips.checked_add(1).ok_or(EngineError::MathOverflow)?;
+            passed.keep(depth)?;
+            cursor = position;
+            continue;
+        }
+        steps = steps.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        if removed {
             tx.update(maker.seat, |seat| {
                 release_order(seat, params, maker_side, &maker)
             })?;
@@ -1272,13 +1321,7 @@ fn plan_place(
             continue;
         }
         let mut size = remaining.min(maker.remaining);
-        if shrink_only {
-            let room = toward_flat(maker_side, tx.wide(maker.seat)?.slot(market_index)?.base);
-            if room == 0 {
-                passed.keep(step)?;
-                cursor = position;
-                continue;
-            }
+        if let Some(room) = room {
             size = size.min(room);
         }
         let verdict = try_fill(tx, &ctx, &risk, &maker, size, open_interest)?;
@@ -1313,7 +1356,7 @@ fn plan_place(
             maker_seat: maker.seat,
             taker_seat: trader.seat,
         })?;
-        passed.fill(step)?;
+        passed.fill(depth)?;
         next_fill_seq = increment(next_fill_seq)?;
         fee_paid = fee_paid.checked_add(fee).ok_or(EngineError::MathOverflow)?;
         filled = filled.checked_add(size).ok_or(EngineError::MathOverflow)?;
@@ -1328,10 +1371,11 @@ fn plan_place(
         remaining = remaining
             .checked_sub(size)
             .ok_or(EngineError::InvariantBroken)?;
+        taker_moved = order.reduce_only;
         if size == maker.remaining {
             cursor = position;
         } else if remaining > 0 {
-            passed.keep(step)?;
+            passed.keep(depth)?;
             cursor = position;
         } else {
             partial = Some(PartialFill {
@@ -1403,7 +1447,9 @@ fn plan_place(
         .checked_sub(filled)
         .and_then(|unfilled| unfilled.checked_sub(rested))
         .ok_or(EngineError::InvariantBroken)?;
-    let status = if truncated {
+    let status = if walk_spent {
+        PlaceStatus::RemainderCancelledWalkLimit
+    } else if truncated {
         PlaceStatus::RemainderCancelledStepLimit
     } else if taker_failed {
         PlaceStatus::RemainderCancelledFillCheck
@@ -1440,7 +1486,7 @@ fn plan_place(
         maker_len: makers.len(),
         maker_count: count(
             cursor
-                .checked_add(passed.count())
+                .checked_add(passed.count()?)
                 .ok_or(EngineError::MathOverflow)?,
         )?,
         partial,
@@ -1495,7 +1541,9 @@ pub fn place_order(
 /// exchange takes new risk or, under `Trading::Stopped`, only fills that shrink their
 /// maker: each perp fill is capped where its maker is flat, and a resting order whose
 /// maker it would grow is skipped and stays on the book as it was, while matching goes on
-/// within the price and step limits. A skipped order counts as a step.
+/// within the price and step limits. A skip writes nothing and is not a step: it spends
+/// the walk budget, `MAX_SKIPS` skips, and the order that would skip once more ends with
+/// `RemainderCancelledWalkLimit`.
 ///
 /// With the pool, `overflow`, the sender and every maker it meets are valued with their
 /// overflow positions, and a market beyond the sender's inline slots opens an overflow
@@ -1534,16 +1582,13 @@ pub fn place_order_under(
         Ok(Planned::Accepted(plan)) => Ok(plan),
         Err(error) => Err(error),
     };
-    match journal.conclude(ledger.seats, overflow, accepted) {
-        Ok(plan) => {
-            plan.apply(market, fills.as_slice());
-            Ok(plan.outcome)
-        }
-        Err(error) => {
-            fills.clear();
-            Err(error)
-        }
+    let applied = journal
+        .conclude(ledger.seats, overflow, accepted)
+        .and_then(|plan| plan.apply(market, fills.as_slice()).map(|()| plan.outcome));
+    if applied.is_err() {
+        fills.clear();
     }
+    applied
 }
 
 /// RULES 5: cancels one resting order by its sequence number and returns what it had

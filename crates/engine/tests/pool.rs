@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::pool::{claim_as, release_as, resolve_as};
+use common::pool::{claim_as, release_as, reserve_mark, resolve_as};
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -247,9 +247,26 @@ fn the_reserve_refuses_an_ordinary_claim_and_serves_a_privileged_one() {
     assert_eq!(pool.claim::<ExitKind>(1, true), Err(E::PoolFull));
 }
 
-/// Byte 2 of a slot's header: bit 0 marks a slot taken from the reserve.
-fn reserve_mark(pool: &Pool, index: usize) -> u8 {
-    bytemuck::bytes_of(&pool.slots()[index].header)[2]
+/// A page's supply is what an ordinary claim may still take: the free list and the
+/// unused tail less the reserve, and zero once the reserve covers them, a privileged
+/// claim into the reserve included.
+#[test]
+fn a_pages_open_supply_is_its_free_and_unused_slots_above_the_reserve() {
+    let mut storage = Storage::with_capacity(6, 6, (6, 6), 2);
+    assert_eq!(storage.header().open(), Ok(4));
+    let mut pool = storage.pool();
+    let first = position(&mut pool, 1);
+    position(&mut pool, 1);
+    position(&mut pool, 1);
+    assert_eq!(pool.header().open(), Ok(1));
+    pool.release(first).unwrap();
+    assert_eq!(pool.header().open(), Ok(2));
+    position(&mut pool, 1);
+    position(&mut pool, 1);
+    assert_eq!(pool.header().open(), Ok(0));
+    assert!(pool.claim::<PositionKind>(1, true).is_ok());
+    assert_eq!(pool.header().open(), Ok(0));
+    storage.check().unwrap();
 }
 
 /// Four slots and a reserve of two. A privileged claim that finds a slot above the
@@ -263,12 +280,15 @@ fn a_slot_taken_from_the_reserve_is_marked_until_it_is_released() {
     pool.claim::<PositionKind>(1, false).unwrap();
     pool.claim::<PositionKind>(2, true).unwrap();
     let reserved = pool.claim::<PositionKind>(3, true).unwrap();
-    assert_eq!([0, 1, 2].map(|index| reserve_mark(&pool, index)), [0, 0, 1]);
+    assert_eq!(
+        [0, 1, 2].map(|index| reserve_mark(&pool.slots()[index])),
+        [0, 0, 1]
+    );
     pool.release(reserved).unwrap();
-    assert_eq!(reserve_mark(&pool, 2), 0);
+    assert_eq!(reserve_mark(&pool.slots()[2]), 0);
     pool.set_reserve(0);
     let again = pool.claim::<PositionKind>(4, false).unwrap();
-    assert_eq!((again.index, reserve_mark(&pool, 2)), (2, 0));
+    assert_eq!((again.index, reserve_mark(&pool.slots()[2])), (2, 0));
     storage.check().unwrap();
 }
 

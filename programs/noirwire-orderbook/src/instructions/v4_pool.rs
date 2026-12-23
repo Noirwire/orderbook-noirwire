@@ -1,32 +1,30 @@
 //! The next layout's pool pages (docs/next-layout/01-seats-pool-and-conditional-orders.md,
-//! sections 4 and 12.8): the admin creates each of the eight pages and grows it a step at
-//! a time. The exchange pays the rent, as for every account of the layout, and no trader
-//! ever pays for a slot.
+//! sections 4, 12.8 and 12.9): the admin creates each of the eight pages and grows it a
+//! step at a time, and anyone copies the pages' supply where it can be read. The exchange
+//! pays the rent, as for every account of the layout, and no trader ever pays for a slot.
 
 use anchor_lang::prelude::*;
+use bytemuck::Zeroable;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
-use noirwire_orderbook_engine::Pool;
-#[cfg(feature = "test-oracle")]
-use noirwire_orderbook_engine::HOME_PAGES;
+use noirwire_orderbook_engine::{Pool, HOME_PAGES};
 
 use crate::ephemeral::{self, PermissionAccounts};
 use crate::errors::{engine, OrderbookError};
 use crate::layout::require_gate;
-use crate::loader::finalize_sized;
 #[cfg(feature = "test-oracle")]
-use crate::loader::{load_mut, unready_header, Scope};
+use crate::loader::unready_header;
+use crate::loader::{finalize_sized, load_mut, Scope};
 use crate::pool::{
-    page_capacity, page_scope, pool_page_len, ready_page, require_page_number, write_page_number,
-    PoolPageData, CREATE_SLOTS, GROW_SLOTS, MAX_PAGE_SLOTS, POOL_SEED, POOL_TAIL,
+    page_capacity, page_scope, pool_page_len, read_page, ready_page, require_page_number,
+    write_page_number, PoolPageData, CREATE_SLOTS, GROW_SLOTS, MAX_PAGE_SLOTS, POOL_SEED,
+    POOL_TAIL,
 };
 #[cfg(feature = "test-oracle")]
 use crate::pool::{seats_of, sidecar_len, SidecarData, HOME_PAGES_ON, SIDECAR_SEED};
 use crate::state::{Exchange, EXCHANGE_SEED, HEADER_LEN, PERMISSION_SEED};
 #[cfg(feature = "test-oracle")]
 use crate::state::{RollupAccount, GROWTH_STEP, LEDGER_SEED};
-use crate::v4::create_sized_account;
-#[cfg(feature = "test-oracle")]
-use crate::v4::{Root4Data, ROOT4_SEED};
+use crate::v4::{create_sized_account, PageSupply, Root4Data, ROOT4_SEED};
 
 /// The accounts of `add_pool_page_v4`.
 #[derive(Accounts)]
@@ -178,6 +176,50 @@ pub fn grow_pool_page_v4(ctx: Context<GrowPoolPageV4>, page: u32, slots: u16) ->
     Pool::from_bytes(bytes)
         .and_then(|mut pool| pool.grow(grown))
         .map_err(engine)
+}
+
+/// The accounts of `publish_pool_supply_v4`. The remaining accounts are the eight pool
+/// pages, each once, in any order, read only.
+#[derive(Accounts)]
+pub struct PublishPoolSupplyV4<'info> {
+    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: its
+    /// pool supply.
+    #[account(mut, seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+}
+
+/// Anyone, on the next layout, and while the exchange is paused: copies each pool page's
+/// capacity and its free slots above its reserve into the root record's `pool_supply`,
+/// which anyone reads, so the supply of a sealed page can be watched where only the
+/// program reads the page. The remaining accounts must be the eight pages, each once
+/// (`PoolPageMismatch` otherwise). Nothing else is written, and nothing about any seat.
+pub fn publish_pool_supply_v4(ctx: Context<PublishPoolSupplyV4>) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "publish_pool_supply_v4")?;
+    require!(
+        ctx.remaining_accounts.len() == HOME_PAGES,
+        OrderbookError::PoolPageMismatch
+    );
+    let mut supply = [PageSupply::zeroed(); HOME_PAGES];
+    let mut named = 0u16;
+    for account in ctx.remaining_accounts {
+        let (page, header) = read_page(account)?;
+        let bit = 1u16 << page;
+        require!(named & bit == 0, OrderbookError::PoolPageMismatch);
+        named |= bit;
+        let at = page
+            .checked_sub(1)
+            .and_then(|at| usize::try_from(at).ok())
+            .ok_or(OrderbookError::PoolPageMismatch)?;
+        *supply.get_mut(at).ok_or(OrderbookError::PoolPageMismatch)? = PageSupply {
+            capacity: header.capacity,
+            open: header.open().map_err(engine)?,
+        };
+    }
+    load_mut::<Root4Data>(&accounts.root4, Scope::Global)?.pool_supply = supply;
+    Ok(())
 }
 
 #[cfg(feature = "test-oracle")]

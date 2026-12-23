@@ -32,6 +32,7 @@ import {
   MARKET_STATUS,
   MAX_FILLS,
   MAX_POSITIONS,
+  MAX_SKIPS,
   ORACLE_HEALTH,
   ORDER_TYPE,
   POOL_CREATE_SLOTS,
@@ -92,12 +93,14 @@ import {
   type Trader,
 } from "../orderbook/world";
 import {
+  SEALED_PERMISSION_LEN,
   bid,
   fundingApplied,
   measured,
   offer,
   reportedUnits,
   reserves,
+  updating,
 } from "./markets";
 import { creating, grownAndFinalised } from "./risk-pages";
 import { seatedWith } from "./seats";
@@ -137,8 +140,6 @@ const PAGES = riskPagesOf([...EARLIER_PERPS, ...CREATED]);
 /** F's risk page. */
 const F_PAGE = 4;
 
-/** The permission each sealed pool page and the sidecar carry, as the permission program stores one with no member: 68 bytes (measured). */
-const SEALED_PERMISSION_LEN = 68;
 /** The trader's home page has room for three positions; every other page for 79. */
 const SMALL_PAGE_SLOTS = 3;
 /** The sidecar is created with 10,240 bytes and grows by as many a call. */
@@ -304,6 +305,23 @@ const MAKER_ASK = PRICE + 500n;
 const CROWD_BATCH = 8;
 /** A range call's units with `extend_compute`, as the keeper sends it. */
 const KEEPER_UNITS = 400_000;
+/**
+ * The pool market a reduce-only sale walks under a pause, past bids of one lot at
+ * `WALL_BID` from crowd seats that are long there, to the dealer's bid at `DEALER_BID`.
+ * Both sit above the bids earlier steps leave at `PRICE`, so the sale reaches nothing
+ * else. Its minimum notional is lowered for the walk so a bid of one lot rests.
+ */
+const WALKED = MEASURED_ONLY[0];
+const WALL_BID = PRICE + 1_000n;
+const DEALER_BID = PRICE + 500n;
+const WALL_MIN_NOTIONAL = 100_000n;
+/** Bids walked past before the whole budget, so one skip is priced twice. */
+const CALIBRATION_SKIPS = 16;
+/** The root record's published pool supply: eight pages of a capacity and a free count, from byte 128. */
+const ROOT4_POOL_SUPPLY_AT = 128;
+const ROOT4_POOL_SUPPLY_END = ROOT4_POOL_SUPPLY_AT + 8 * 8;
+/** A reserve set on one page while the supply is published, so the figure is seen to leave it out. */
+const PUBLISHED_RESERVE = 3;
 
 const story = {} as {
   trader: Trader;
@@ -318,6 +336,10 @@ const story = {} as {
   liquidator: Trader;
   /** The pool's free slots across the eight pages once it is on. */
   poolFree: number;
+  /** Short every measured market against the crowd. */
+  dealer: Trader;
+  /** Long 7 lots of every measured market, at twelve positions unless filled since. */
+  crowd: Trader[];
 };
 
 const feeOn = (lots: bigint, price: bigint) =>
@@ -1671,6 +1693,72 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     expect((await homePage(second)).reserve).to.equal(0);
   });
 
+  it("publishes each pool page's capacity and free slots above its reserve in the root record, for anyone and while paused, writes nothing else there, and refuses a call that does not name the eight pages once each", async () => {
+    const rootBytes = () => throughThePort(nextAddresses.root4);
+    const before = await rootBytes();
+    expect(
+      decodeRoot4(before).poolSupply,
+      "nothing published yet",
+    ).to.deep.equal(POOL_PAGE_NUMBERS.map(() => ({ capacity: 0, open: 0 })));
+    const publishing = (pages: number[]) =>
+      send(rollup, next.publishPoolSupply(pages), stranger);
+    await refuses(
+      publishing(POOL_PAGE_NUMBERS.slice(1)),
+      "PoolPageMismatch",
+      "seven pages",
+    );
+    await refuses(
+      publishing([...POOL_PAGE_NUMBERS.slice(0, 7), 1]),
+      "PoolPageMismatch",
+      "a page named twice",
+    );
+
+    const reserved = POOL_PAGES;
+    await send(
+      rollup,
+      next.devPoolReserve(admin.publicKey, reserved, PUBLISHED_RESERVE),
+      admin,
+    );
+    const pausing = (paused: boolean) =>
+      send(rollup, instructions.setPaused(admin.publicKey, paused), admin);
+    await pausing(true);
+    let signature: string;
+    try {
+      signature = await publishing([...POOL_PAGE_NUMBERS].reverse());
+    } finally {
+      await pausing(false);
+    }
+    await reportedUnits("publish_pool_supply_v4, eight pages", signature);
+
+    const after = await rootBytes();
+    const published = decodeRoot4(after).poolSupply;
+    for (const page of POOL_PAGE_NUMBERS) {
+      const { capacity, free, reserve } = await poolPage(page);
+      expect(reserve, `page ${page}'s reserve`).to.equal(
+        page === reserved ? PUBLISHED_RESERVE : 0,
+      );
+      expect(published[page - 1], `page ${page}`).to.deep.equal({
+        capacity,
+        open: Math.max(0, free - reserve),
+      });
+    }
+    expect(
+      [
+        Buffer.from(after.subarray(0, ROOT4_POOL_SUPPLY_AT)),
+        Buffer.from(after.subarray(ROOT4_POOL_SUPPLY_END)),
+      ],
+      "every other byte of the root record",
+    ).to.deep.equal([
+      Buffer.from(before.subarray(0, ROOT4_POOL_SUPPLY_AT)),
+      Buffer.from(before.subarray(ROOT4_POOL_SUPPLY_END)),
+    ]);
+    await send(
+      rollup,
+      next.devPoolReserve(admin.publicKey, reserved, 0),
+      admin,
+    );
+  });
+
   it("measures a keeper's range liquidation over 64 seats, 40 of them at twelve positions, with and without takeovers, and an order that fills 32 such makers", async function () {
     this.timeout(1_800_000);
     const { liquidator } = story;
@@ -1735,6 +1823,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         MAX_POSITIONS - INLINE.length,
       );
     }
+    story.dealer = dealer;
+    story.crowd = crowd;
 
     const end = Math.max(...underwater.map(({ seat }) => seat)) + 1;
     expect(
@@ -1856,6 +1946,98 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       instructions.updateExchange(admin.publicKey, settings()),
       admin,
     );
+  });
+
+  it("measures a reduce-only sale under a pause that walks past the whole walk budget of bids from makers at twelve positions and fills behind them, and stops one bid further with the walk limit", async function () {
+    this.timeout(1_800_000);
+    const { dealer, crowd } = story;
+    const atTwelve: Trader[] = [];
+    for (const seat of crowd.slice(0, CROWD_SEATS - UNDERWATER_SEATS)) {
+      if ((await countInLedger(seat)) === MAX_POSITIONS - INLINE.length) {
+        atTwelve.push(seat);
+      }
+    }
+    const [bare, calibrated, whole, beyond, ...makers] = atTwelve;
+    const perMaker = Math.ceil((MAX_SKIPS + 1) / makers.length);
+    expect(perMaker, "the bids each maker rests").to.be.at.most(8);
+
+    const pausing = (paused: boolean) =>
+      send(rollup, instructions.setPaused(admin.publicKey, paused), admin);
+    let walled = 0;
+    /** `count` more bids of one lot at `WALL_BID`, spread over the makers. */
+    const walledBy = async (count: number) => {
+      const owed = new Map<Trader, number>();
+      for (let bid = walled; bid < walled + count; bid += 1) {
+        const maker = makers[bid % makers.length];
+        owed.set(maker, (owed.get(maker) ?? 0) + 1);
+      }
+      walled += count;
+      await inBatches([...owed.keys()], async (maker) => {
+        for (let bid = 0; bid < (owed.get(maker) ?? 0); bid += 1) {
+          expect(
+            (await ordered(maker, WALKED, restingBid(WALL_BID, ONE))).status,
+            `seat ${maker.seat}'s bid`,
+          ).to.equal(RESULT_STATUS.rested);
+        }
+      });
+    };
+    /** The dealer bids for 7 lots at `DEALER_BID`; then, paused, `taker` sells 7 down to it, reduce-only. */
+    const soldUnderPause = async (taker: Trader) => {
+      expect(
+        (await ordered(dealer, WALKED, restingBid(DEALER_BID, MEASURED_LOTS)))
+          .status,
+        "the dealer's bid",
+      ).to.equal(RESULT_STATUS.rested);
+      await pausing(true);
+      try {
+        const sold = await measured(
+          taker,
+          ordering(taker, WALKED, sell(DEALER_BID, MEASURED_LOTS)),
+        );
+        const label = `place_order_v4, reduce-only under a pause, ${walled} bids of makers at twelve positions walked past, a taker at twelve`;
+        await reportedUnits(label, sold.signature);
+        return { ...sold.result, units: await computeUnits(sold.signature) };
+      } finally {
+        await pausing(false);
+      }
+    };
+    const filledAtTheDealer = [
+      RESULT_STATUS.filled,
+      MEASURED_LOTS,
+      MEASURED_LOTS * DEALER_BID,
+    ];
+
+    await updating(WALKED, { minNotional: WALL_MIN_NOTIONAL });
+    const none = await soldUnderPause(bare);
+    expect([none.status, none.filled, none.filledNotional]).to.deep.equal(
+      filledAtTheDealer,
+    );
+    await walledBy(CALIBRATION_SKIPS);
+    const some = await soldUnderPause(calibrated);
+    expect([some.status, some.filled, some.filledNotional]).to.deep.equal(
+      filledAtTheDealer,
+    );
+    await walledBy(MAX_SKIPS - CALIBRATION_SKIPS);
+    const all = await soldUnderPause(whole);
+    expect(
+      [all.status, all.filled, all.filledNotional],
+      "the whole budget walked and the dealer filled behind it",
+    ).to.deep.equal(filledAtTheDealer);
+    console.log(
+      `      CU | one skip of a maker at twelve positions: ${(some.units - none.units) / CALIBRATION_SKIPS} over ${CALIBRATION_SKIPS}, ${(all.units - none.units) / MAX_SKIPS} over ${MAX_SKIPS}`,
+    );
+
+    await walledBy(1);
+    const stopped = await soldUnderPause(beyond);
+    expect(
+      [stopped.status, stopped.filled, stopped.cancelled],
+      "one bid past the budget",
+    ).to.deep.equal([
+      RESULT_STATUS.remainderCancelledWalkLimit,
+      0n,
+      MEASURED_LOTS,
+    ]);
+    await updating(WALKED, { minNotional: limits().minNotional });
   });
 
   it("keeps custody equal to the ledger with every position in the pool counted", async () => {

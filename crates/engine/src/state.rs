@@ -16,6 +16,14 @@ pub const SPOT_TOKENS: usize = 4;
 pub const MAX_OPEN_ORDERS: usize = 32;
 /// Upper bound for the `max_steps` argument of one `place_order` (RULES 4).
 pub const MAX_FILLS: usize = 32;
+/// The walk budget of one order under a stop: the most resting orders it walks past
+/// without filling, because the fill would grow their maker. A skip writes nothing, so it
+/// spends this budget and not the step limit; reaching it ends matching with its own
+/// status (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R1). A skip of a maker at
+/// twelve positions costs about 4,700 compute units, so the whole budget about 450,000:
+/// the most the order's record of passed orders holds beside `MAX_FILLS`, at a third of a
+/// transaction's compute.
+pub const MAX_SKIPS: usize = 96;
 
 /// RULES 5: taker fees are credited to this seat.
 pub const FEE_SEAT: u32 = 0;

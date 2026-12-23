@@ -824,6 +824,10 @@ pub mod noirwire_orderbook {
         instructions::grow_pool_page_v4(ctx, page, slots)
     }
 
+    pub fn publish_pool_supply_v4(ctx: Context<PublishPoolSupplyV4>) -> Result<()> {
+        instructions::publish_pool_supply_v4(ctx)
+    }
+
     #[cfg(feature = "test-oracle")]
     pub fn dev_sidecar_v4(ctx: Context<DevSidecarV4>) -> Result<()> {
         instructions::dev_sidecar_v4(ctx)

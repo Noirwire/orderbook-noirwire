@@ -65,6 +65,7 @@ export const MAX_POSITIONS = 12;
 /** `Root4.homePages` once the pool is on. */
 export const HOME_PAGES_ON = POOL_PAGES;
 const ROOT4_HOME_PAGES_AT = 36;
+const ROOT4_POOL_SUPPLY_AT = 128;
 const ROW_HEAD_AT = 96;
 const ROW_COUNT_AT = 120;
 const SLOT_BODY_AT = 16;
@@ -201,7 +202,15 @@ export type Root4 = {
    * may touch another seat names the sidecar and all eight pool pages.
    */
   homePages: number;
+  /**
+   * Each pool page's supply as of the last `publishPoolSupply`, page `p` at index
+   * `p - 1`: its capacity and its free slots above its reserve. All zero until the first.
+   */
+  poolSupply: PoolPageSupply[];
 };
+
+/** One pool page's supply, public in the root record. */
+export type PoolPageSupply = { capacity: number; open: number };
 
 function checked(
   data: Uint8Array,
@@ -242,13 +251,13 @@ export function decodeRoot4(data: Uint8Array): Root4 {
   const createdMask = reader.u64();
   const perpMask = reader.u64();
   const gates = reader.u32();
-  return {
-    ready,
-    createdMask,
-    perpMask,
-    gates,
-    homePages: reader.seek(ROOT4_HOME_PAGES_AT).u8(),
-  };
+  const homePages = reader.seek(ROOT4_HOME_PAGES_AT).u8();
+  reader.seek(ROOT4_POOL_SUPPLY_AT);
+  const poolSupply = POOL_PAGE_NUMBERS.map(() => ({
+    capacity: reader.u32(),
+    open: reader.u32(),
+  }));
+  return { ready, createdMask, perpMask, gates, homePages, poolSupply };
 }
 
 /** One market's risk fields, as a page row holds them. */

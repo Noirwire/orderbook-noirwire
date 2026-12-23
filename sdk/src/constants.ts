@@ -46,6 +46,11 @@ export const MAX_MARKETS = 8;
 export const TOKENS = 4;
 export const MAX_OPEN_ORDERS = 32;
 export const MAX_FILLS = 32;
+/**
+ * Under a stop, the most resting orders one order walks past without filling,
+ * because a fill would grow their maker. These skips are not steps.
+ */
+export const MAX_SKIPS = 96;
 export const TAPE_FILLS = 512;
 export const RESULTS = 16;
 export const ORDER_KEYS = 4;
@@ -341,6 +346,8 @@ export const RESULT_STATUS = {
   remainderCancelledBookFull: 5,
   refusedPostOnlyWouldMatch: 6,
   remainderCancelledFillCheck: 7,
+  /** Under a stop: the order walked past `MAX_SKIPS` orders it could not fill and met one more. */
+  remainderCancelledWalkLimit: 9,
   refused: 100,
 } as const;
 

@@ -13,7 +13,7 @@ use bytemuck::{Pod, Zeroable};
 use core::cell::Ref;
 use noirwire_orderbook_engine::{
     read_risk_rows, risk_location, risk_pages_of, risk_row, write_risk_row, EngineError, RiskRow,
-    RiskTable as PageRows, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
+    RiskTable as PageRows, HOME_PAGES, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
 };
 
 use crate::ephemeral;
@@ -52,7 +52,22 @@ pub struct Root4Data {
     /// is not, every call that reads seats other than the caller's names the sidecar and
     /// every page.
     pub home_pages: u8,
-    pub reserved: [u8; 219],
+    pub reserved: [u8; 91],
+    /// Byte 128: each pool page's supply as of the last `publish_pool_supply_v4`, page `p`
+    /// at index `p - 1`, all zero until the first. The one field anyone but the admin
+    /// writes.
+    pub pool_supply: [PageSupply; HOME_PAGES],
+    pub reserved_tail: [u8; 64],
+}
+
+/// One pool page's supply, public in the root record: its capacity and the free slots
+/// above its reserve, which every claim but a liquidation takeover's may take. It says
+/// nothing about any seat.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct PageSupply {
+    pub capacity: u32,
+    pub open: u32,
 }
 
 impl RollupAccount for Root4Data {
@@ -62,6 +77,7 @@ impl RollupAccount for Root4Data {
 
 const _: () = assert!(Root4Data::LEN == 256);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, home_pages) == 36);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, pool_supply) == 128);
 
 /// Bit 0 of `Root4Data::gates`, the core switch: while it is clear the next layout admits
 /// nothing that opens risk, and every exit still runs.

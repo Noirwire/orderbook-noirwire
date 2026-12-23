@@ -1,5 +1,5 @@
 use crate::error::{EngineError, EngineResult};
-use crate::math::{add, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
+use crate::math::{add, credit_signed, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
 use crate::overflow::Wide;
 use crate::state::{
     BookHeader, MarketKind, MarketParams, PerpSlot, Price, Side, EMPTY_SLOT, ORACLE_DISLOCATED,
@@ -171,7 +171,8 @@ pub(crate) fn settle_positions(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult
 }
 
 /// RULES 6: buyer `base += s`, `quote -= p*s`; seller the reverse. When `base` returns
-/// to zero, `quote` is added to collateral and reset. No division.
+/// to zero, `quote` is added to collateral and reset, within the collateral cap of RULES
+/// 12 (`BalanceCapExceeded` past it). No division.
 pub(crate) fn apply_trade(
     seat: &mut Wide,
     market: usize,
@@ -185,7 +186,7 @@ pub(crate) fn apply_trade(
     slot.base = base;
     if base == 0 {
         slot.quote = 0;
-        seat.seat.collateral = i64_from(add(i128::from(seat.seat.collateral), quote)?)?;
+        credit_signed(&mut seat.seat.collateral, quote)?;
     } else {
         slot.quote = i64_from(quote)?;
     }

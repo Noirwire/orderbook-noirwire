@@ -311,6 +311,33 @@ fn checked_stop(
     Ok(worst)
 }
 
+/// The refusal a new record of `seat` meets for want of room, with `count` records
+/// already on its position's list: the list's limit, its home page, or the heap.
+fn no_room(
+    store: &OverflowStore<'_>,
+    heap: &TriggerHeap<'_>,
+    seat: u32,
+    count: u8,
+) -> EngineResult<Option<EngineError>> {
+    if count >= EXITS_PER_POSITION {
+        return Ok(Some(EngineError::ExitLimit));
+    }
+    match store.home(seat)?.admits::<ExitKind>(1, 0) {
+        Ok(()) => {}
+        Err(
+            refusal @ (EngineError::PoolFull
+            | EngineError::PoolReserveOnly
+            | EngineError::PoolKindLimit),
+        ) => return Ok(Some(refusal)),
+        Err(error) => return Err(error),
+    }
+    let after = heap
+        .records()?
+        .checked_add(1)
+        .ok_or(EngineError::MathOverflow)?;
+    Ok((after > heap.capacity()).then_some(EngineError::HeapFull))
+}
+
 /// Sets one exit on the trader's position on `params`' market: the record takes one slot
 /// of kind exit on the seat's home page, goes to the head of the position's list, binds
 /// the position's generation and the seat's epoch, and is armed in the market's heap. No
@@ -335,15 +362,7 @@ pub fn set_exit(
     if params.kind()? != MarketKind::Perp {
         return Err(EngineError::NotPerpMarket);
     }
-    let seat = *seats
-        .get(usize::try_from(trader.seat).map_err(|_| EngineError::SeatOutOfRange)?)
-        .ok_or(EngineError::SeatOutOfRange)?;
-    if !seat.is_open() {
-        return Err(EngineError::SeatNotOpen);
-    }
-    if seat.owner != *trader.owner {
-        return Err(EngineError::NotSeatOwner);
-    }
+    let seat = *owned_seat(seats, trader)?;
     let market = usize::from(params.market_id);
     let position = seat
         .slot_index(market)
@@ -362,24 +381,8 @@ pub fn set_exit(
         Err(error) => return Err(error),
     };
     let (head, count) = store.exit_bucket(trader.seat, slot)?;
-    if count >= EXITS_PER_POSITION {
-        return Ok(Err(EngineError::ExitLimit));
-    }
-    match store.home(trader.seat)?.admits::<ExitKind>(1, 0) {
-        Ok(()) => {}
-        Err(
-            refusal @ (EngineError::PoolFull
-            | EngineError::PoolReserveOnly
-            | EngineError::PoolKindLimit),
-        ) => return Ok(Err(refusal)),
-        Err(error) => return Err(error),
-    }
-    let after = heap
-        .records()?
-        .checked_add(1)
-        .ok_or(EngineError::MathOverflow)?;
-    if after > heap.capacity() {
-        return Ok(Err(EngineError::HeapFull));
+    if let Some(refusal) = no_room(store, heap, trader.seat, count)? {
+        return Ok(Err(refusal));
     }
 
     let handle = store
@@ -740,27 +743,12 @@ where
     A: FnMut(&Fills, &PlaceOutcome),
 {
     let mut pass = ExitPass::default();
-    let idle = |why: ExitIdle| {
-        Ok(ExitPass {
-            idle: Some(why),
-            ..ExitPass::default()
-        })
-    };
-    if !(1..=MAX_FIRES_PER_PASS).contains(&max) {
-        return idle(ExitIdle::BadBudget);
-    }
-    if env.exchange_paused {
-        return idle(ExitIdle::ExchangePaused);
-    }
-    if market.params.kind() != Ok(MarketKind::Perp) {
-        return idle(ExitIdle::NotPerp);
-    }
-    if market.params.status == STATUS_PAUSED {
-        return idle(ExitIdle::MarketPaused);
-    }
-    let risk = MarketRisk::new(market.params, market.price, market.book);
-    let Some(mark) = risk.usable_mark(env.now).filter(|mark| *mark != 0) else {
-        return idle(ExitIdle::MarkNotUsable);
+    let mark = match firing_mark(market, env, max) {
+        Ok(mark) => mark,
+        Err(why) => {
+            pass.idle = Some(why);
+            return Ok(pass);
+        }
     };
     let market_id = market.params.market_id;
     let mut stale = 0usize;
@@ -773,9 +761,8 @@ where
             if stale >= STALE_POPS_PER_PASS {
                 break;
             }
-            release(store, heap, due.seat, due.handle, &due.record, due.listed)?;
+            retire(store, heap, &due, &mut pass)?;
             stale = stale.checked_add(1).ok_or(EngineError::MathOverflow)?;
-            pass.released = pass.released.saturating_add(1);
             continue;
         };
         pass.fired = pass.fired.saturating_add(1);
@@ -784,8 +771,7 @@ where
         let clipped = clip_worst(side, due.record.worst, mark, params.band_bps, params.tick)
             .map_err(|_| EngineError::MathOverflow)?;
         let Some(worst) = clipped else {
-            release(store, heap, due.seat, due.handle, &due.record, due.listed)?;
-            pass.released = pass.released.saturating_add(1);
+            retire(store, heap, &due, &mut pass)?;
             continue;
         };
         let live = base.unsigned_abs();
@@ -828,17 +814,49 @@ where
                 if still_live(ledger.seats, &due) {
                     break;
                 }
-                release(store, heap, due.seat, due.handle, &due.record, due.listed)?;
-                pass.released = pass.released.saturating_add(1);
+                retire(store, heap, &due, &mut pass)?;
             }
             Err(error) if is_permanent(error) || error == EngineError::PriceOutsideBand => {
-                release(store, heap, due.seat, due.handle, &due.record, due.listed)?;
-                pass.released = pass.released.saturating_add(1);
+                retire(store, heap, &due, &mut pass)?;
             }
             Err(_) => break,
         }
     }
     Ok(pass)
+}
+
+/// The mark a pass fires at, or why it does nothing: a budget outside
+/// `1..=MAX_FIRES_PER_PASS`, a pause of the exchange or the market, a market that is not
+/// a perp, or no usable mark.
+fn firing_mark(market: &MarketMut<'_>, env: &Env<'_>, max: usize) -> Result<u64, ExitIdle> {
+    if !(1..=MAX_FIRES_PER_PASS).contains(&max) {
+        return Err(ExitIdle::BadBudget);
+    }
+    if env.exchange_paused {
+        return Err(ExitIdle::ExchangePaused);
+    }
+    if market.params.kind() != Ok(MarketKind::Perp) {
+        return Err(ExitIdle::NotPerp);
+    }
+    if market.params.status == STATUS_PAUSED {
+        return Err(ExitIdle::MarketPaused);
+    }
+    let risk = MarketRisk::new(market.params, market.price, market.book);
+    risk.usable_mark(env.now)
+        .filter(|mark| *mark != 0)
+        .ok_or(ExitIdle::MarkNotUsable)
+}
+
+/// Releases the due record with no further order and counts it in the pass.
+fn retire(
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    due: &Due,
+    pass: &mut ExitPass,
+) -> EngineResult<()> {
+    release(store, heap, due.seat, due.handle, &due.record, due.listed)?;
+    pass.released = pass.released.saturating_add(1);
+    Ok(())
 }
 
 /// Checks that the heap and the records of the seats `seats` agree, writing nothing: the

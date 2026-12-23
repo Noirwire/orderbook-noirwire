@@ -331,6 +331,7 @@ pub const STATUS_REMAINDER_CANCELLED_STEP_LIMIT: u8 = 4;
 pub const STATUS_REMAINDER_CANCELLED_BOOK_FULL: u8 = 5;
 pub const STATUS_REFUSED_POST_ONLY_WOULD_MATCH: u8 = 6;
 pub const STATUS_REMAINDER_CANCELLED_FILL_CHECK: u8 = 7;
+pub const STATUS_REMAINDER_CANCELLED_WALK_LIMIT: u8 = 9;
 /// A liquidation that happened, a stale feed and a liquidator short of margin
 /// keep the engine's `LiquidationStatus` code.
 pub const STATUS_LIQUIDATED: u8 = 1;
@@ -357,6 +358,9 @@ const _: () =
     assert!(STATUS_REFUSED_POST_ONLY_WOULD_MATCH == PlaceStatus::RefusedPostOnlyWouldMatch.code());
 const _: () = assert!(
     STATUS_REMAINDER_CANCELLED_FILL_CHECK == PlaceStatus::RemainderCancelledFillCheck.code()
+);
+const _: () = assert!(
+    STATUS_REMAINDER_CANCELLED_WALK_LIMIT == PlaceStatus::RemainderCancelledWalkLimit.code()
 );
 const _: () = assert!(STATUS_LIQUIDATED == LiquidationStatus::Liquidated.code());
 const _: () = assert!(STATUS_LIQUIDATOR_SLOTS_FULL != STATUS_NOTHING_TO_LIQUIDATE);

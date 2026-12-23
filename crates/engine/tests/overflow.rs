@@ -7,6 +7,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::pool::reserve_mark;
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -310,8 +311,9 @@ impl Pooled {
     }
 
     /// Custody against every seat's collateral and positions, inline and overflow, each
-    /// market's longs against its shorts and its open interest, and each page's live
-    /// positions against the counts the rows of the seats homed on it record.
+    /// market's longs against its shorts and its open interest, each page's live
+    /// positions against the counts the rows of the seats homed on it record, and no seat
+    /// holding more than one slot taken from a reserve.
     fn check(&self) {
         let mut collateral = 0i128;
         let mut net = vec![0i128; self.w.markets.len()];
@@ -352,6 +354,20 @@ impl Pooled {
             let header = self.header(page as u32 + 1);
             assert_eq!(header.live_position, *held, "live positions of page {page}");
         }
+        let mut from_reserve = vec![0u32; self.w.seats.len()];
+        for page in &self.pages {
+            let mut bytes = page.clone();
+            let pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut bytes)).unwrap();
+            for slot in pool.slots() {
+                if slot.header.flags & SLOT_FROM_RESERVE != 0 {
+                    from_reserve[slot.header.owner_seat as usize] += 1;
+                }
+            }
+        }
+        assert!(
+            from_reserve.iter().all(|&held| held <= 1),
+            "a seat holds at most one slot taken from the reserve: {from_reserve:?}"
+        );
     }
 }
 
@@ -701,11 +717,6 @@ fn reserved_page(slots: u32) -> Vec<u64> {
         .unwrap()
         .set_reserve(slots);
     storage
-}
-
-/// Byte 2 of a slot's header: bit 0 marks a slot taken from the page's reserve.
-fn reserve_mark(slot: &PoolSlot) -> u8 {
-    bytemuck::bytes_of(&slot.header)[2]
 }
 
 /// The liquidator, seat 4, holds four markets inline and its home page 5 has two slots,

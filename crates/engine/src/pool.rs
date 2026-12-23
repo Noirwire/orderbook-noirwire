@@ -94,6 +94,23 @@ impl PoolHeader {
             self.limit_position
         }
     }
+
+    /// Slots that can still be claimed: the free list plus the never-used tail.
+    fn available(&self) -> EngineResult<u32> {
+        let unused = self
+            .capacity
+            .checked_sub(self.bump)
+            .ok_or(EngineError::PoolCorrupt)?;
+        self.free_len
+            .checked_add(unused)
+            .ok_or(EngineError::MathOverflow)
+    }
+
+    /// The page's supply: the slots every claim but a privileged one may take, those that
+    /// can still be claimed less the reserve, and 0 when the reserve covers them all.
+    pub fn open(&self) -> EngineResult<u32> {
+        Ok(self.available()?.saturating_sub(self.reserve))
+    }
 }
 
 /// What a slot holds. The type decides the kind byte, so a position handle cannot
@@ -220,18 +237,10 @@ impl<'a> Pool<'a> {
 
     /// Slots that can still be claimed: the free list plus the never-used tail.
     fn available(&self) -> EngineResult<u32> {
-        let unused = self
-            .header
-            .capacity
-            .checked_sub(self.header.bump)
-            .ok_or(EngineError::PoolCorrupt)?;
         if index(self.header.capacity)? > self.slots.len() {
             return Err(EngineError::PoolCorrupt);
         }
-        self.header
-            .free_len
-            .checked_add(unused)
-            .ok_or(EngineError::MathOverflow)
+        self.header.available()
     }
 
     /// Takes the free list head, or else the next never-used slot, and makes it live.

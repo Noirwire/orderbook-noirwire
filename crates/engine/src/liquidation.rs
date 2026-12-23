@@ -376,8 +376,9 @@ fn insurance_share_of_penalty(
 /// that share, or the status that stops it: `LiquidatorSlotsFull` when it has no slot
 /// for this market, `LiquidatorMarginInsufficient` when the margin is not met. Only those
 /// two are statuses: any other error, a broken invariant or an arithmetic limit such as
-/// the liquidator's funding overflowing its quote, fails the call, so that no fault of
-/// the engine reads as a keeper that only needs more collateral.
+/// the liquidator's funding overflowing its quote, fails a single call and is passed
+/// over by a range, so that no fault of the engine reads as a keeper that only needs
+/// more collateral.
 fn take_as_liquidator(
     tx: &mut Tx<'_, '_, '_, '_>,
     market: &MarketMut<'_>,
@@ -561,9 +562,12 @@ fn plan_liquidation(
 /// target holds a position on: one that is dislocated, settling or stale reads as not
 /// liquidatable, so the status does not show whether the target holds it.
 ///
-/// An `Err` comes only from: a liquidator that is not the seat's owner, whose seat is
-/// not open or is reserved, a paused exchange or market, or invalid arguments. A
-/// liquidator that would not meet initial margin afterwards is a status too.
+/// An `Err` comes from: a liquidator that is not the seat's owner, whose seat is not
+/// open or is reserved, a paused exchange or market, invalid arguments, or a takeover
+/// that fails inside the engine on the liquidator's side (a broken invariant, or
+/// arithmetic that does not fit, such as the profit of a closed position on collateral
+/// at its cap), which changes nothing. A liquidator that would not meet initial margin
+/// afterwards is a status, and so is anything that does not fit on the target's side.
 ///
 /// With the pool, `overflow`, the target and the liquidator are valued with their
 /// overflow positions, a target's overflow position left empty gives its slot back, and
@@ -576,11 +580,27 @@ pub fn liquidate(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     journal: &mut Journal<'_>,
-    mut overflow: Option<&mut OverflowStore<'_>>,
+    overflow: Option<&mut OverflowStore<'_>>,
     env: &Env<'_>,
     liquidator: Trader<'_>,
     request: &LiquidationRequest,
 ) -> EngineResult<LiquidationOutcome> {
+    attempt_liquidation(ledger, market, journal, overflow, env, liquidator, request)?
+}
+
+/// `liquidate`, with its two kinds of failure apart. The inner `Err` is a call that
+/// failed before anything was committed, every seat and pool position put back as it
+/// was; the outer one is a commit that failed, which may have left the pool part way
+/// and must fail the transaction.
+fn attempt_liquidation(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &LiquidationRequest,
+) -> EngineResult<EngineResult<LiquidationOutcome>> {
     journal.begin();
     let planned = {
         let mut tx = Tx {
@@ -593,17 +613,20 @@ pub fn liquidate(
     let takeover = match planned {
         Ok(Planned::NothingDone(status)) => {
             journal.undo(ledger.seats, overflow);
-            return Ok(LiquidationOutcome::nothing_done(status));
+            return Ok(Ok(LiquidationOutcome::nothing_done(status)));
         }
-        Ok(Planned::Takeover(plan)) => Ok(plan),
-        Err(error) => Err(error),
+        Ok(Planned::Takeover(plan)) => plan,
+        Err(error) => {
+            journal.undo(ledger.seats, overflow);
+            return Ok(Err(error));
+        }
     };
-    let plan = journal.conclude(ledger.seats, overflow, takeover)?;
+    let plan = journal.conclude(ledger.seats, overflow, Ok(takeover))?;
     plan.apply(market);
     if plan.outcome.uncovered > 0 {
         ledger.header.debt_epoch = ledger.header.debt_epoch.wrapping_add(1);
     }
-    Ok(plan.outcome)
+    Ok(Ok(plan.outcome))
 }
 
 /// What a liquidator asks of a sweep over a range of seats.
@@ -652,9 +675,12 @@ pub struct RangeOutcome {
 /// liquidator's own, a seat that is not open and one with no position on this market.
 /// The sweep ends after `max_takeovers` takeovers, or at the first stale price or the
 /// first takeover the liquidator's margin or slots cannot carry, which `stopped` records. Every
-/// other refusal of a single call is passed over, as a blind attempt's is. An `Err`
-/// is the single call's: a liquidator that is not the seat's owner, a paused exchange
-/// or market, or invalid arguments.
+/// other refusal of a single call is passed over, as a blind attempt's is, and so is a
+/// seat whose takeover fails inside the engine: it is put back as it was, nothing is
+/// recorded for it and the sweep goes on, so one such seat never stalls a keeper. An
+/// `Err` is what fails every single call alike, checked before the first seat: a
+/// liquidator that is not the seat's owner, a paused exchange or market, or invalid
+/// arguments; or a takeover whose commit fails, which may have changed the pool.
 ///
 /// Security: everything that does not depend on a target is checked once, before
 /// any target seat is read, with the errors `liquidate` gives, and a stale price
@@ -697,12 +723,11 @@ pub fn liquidate_range(
         }
         let at = index(target)?;
         let open = ledger.seats.get(at).filter(|seat| seat.is_open());
-        let holds_position = match open {
-            Some(seat) => wide_of(target, seat, overflow.as_deref())?
-                .slot(market_index)
-                .is_ok_and(|slot| slot.base != 0),
-            None => false,
-        };
+        let holds_position = open.is_some_and(|seat| {
+            wide_of(target, seat, overflow.as_deref())
+                .and_then(|seat| seat.slot(market_index).map(|slot| slot.base != 0))
+                .unwrap_or(false)
+        });
         if at < RESERVED_SEATS || target == liquidator.seat || !holds_position {
             continue;
         }
@@ -711,7 +736,7 @@ pub fn liquidate_range(
             size: request.size,
             worst_price: request.worst_price,
         };
-        let result = liquidate(
+        let attempted = attempt_liquidation(
             ledger,
             market,
             journal,
@@ -720,6 +745,9 @@ pub fn liquidate_range(
             liquidator,
             &single,
         )?;
+        let Ok(result) = attempted else {
+            continue;
+        };
         match result.status {
             LiquidationStatus::Liquidated => add_takeover(&mut outcome, &result)?,
             LiquidationStatus::StalePrice

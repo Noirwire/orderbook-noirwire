@@ -32,6 +32,9 @@ import {
 } from "../orderbook/world";
 import { marketOf, next, type KeyedBuild } from "./tracer";
 
+/** The permission each sealed account carries, as the permission program stores one with no member: 68 bytes (measured). */
+export const SEALED_PERMISSION_LEN = 68;
+
 /** A bid that takes what it can at `price` and cancels the rest. */
 export const bid = (price: bigint, lots: bigint): OrderInput =>
   order(SIDE.bid, ORDER_TYPE.immediateOrCancel, price, lots);

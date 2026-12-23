@@ -100,6 +100,52 @@ fn s6_a_position_can_flip_in_one_order_without_folding_quote() {
     assert_eq!(w.collateral(b), RICH);
 }
 
+/// `seat` holds `collateral`, as if deposited: custody moves by the same amount.
+fn holding(w: &mut World, seat: u32, collateral: i64) {
+    let before = w.collateral(seat);
+    w.seats[seat as usize].collateral = collateral;
+    w.custody_collateral += i128::from(collateral) - i128::from(before);
+}
+
+/// A seat long 10 at 1,000 on a fee-free perp marked at 1,100, holding collateral 100
+/// under the cap, so closing the position at 1,100 would book 1,000 of profit past it.
+fn winner_near_the_cap() -> (Perp, i64) {
+    let mut perp = perp_with(free_perp());
+    let Perp { w, m, a, b, .. } = &mut perp;
+    go_long(w, *m, *a, *b, 1_000, 10);
+    w.set_price(*m, 1_100);
+    let near_cap = BALANCE_CAP as i64 - 100;
+    holding(w, *a, near_cap);
+    (perp, near_cap)
+}
+
+#[test]
+fn s12_a_close_whose_profit_would_carry_the_taker_past_the_collateral_cap_fails_the_fill_check() {
+    let (Perp { mut w, m, a, c, .. }, near_cap) = winner_near_the_cap();
+    w.place(m, c, limit(Side::Bid, 1_100, 10)).unwrap();
+
+    let outcome = w.place(m, a, ioc(Side::Ask, 1_100, 10)).unwrap();
+
+    assert_eq!(outcome.status, PlaceStatus::RemainderCancelledFillCheck);
+    assert_eq!(outcome.filled, 0);
+    assert_eq!(position(&w, a, m), (10, -10_000));
+    assert_eq!(w.collateral(a), near_cap);
+    assert_eq!(w.slot(c, m).open_bid_lots, 10);
+}
+
+#[test]
+fn s12_a_close_whose_profit_would_carry_a_maker_past_the_collateral_cap_fails_that_maker() {
+    let (Perp { mut w, m, a, c, .. }, near_cap) = winner_near_the_cap();
+    w.place(m, a, limit(Side::Ask, 1_100, 10)).unwrap();
+
+    let outcome = w.place(m, c, ioc(Side::Bid, 1_100, 10)).unwrap();
+
+    assert_eq!(outcome.filled, 0);
+    assert_eq!(position(&w, a, m), (10, -10_000));
+    assert_eq!(w.collateral(a), near_cap);
+    assert_eq!(w.slot(a, m).open_ask_lots, 0);
+}
+
 #[test]
 fn s6_equity_is_collateral_plus_base_times_mark_plus_quote() {
     let Perp { mut w, m, a, b, .. } = perp();

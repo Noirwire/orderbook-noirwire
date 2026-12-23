@@ -27,7 +27,11 @@ import {
 } from "../instructions.js";
 import { Addresses, type CustodyToken } from "../addresses.js";
 import { SECRET_LEN } from "../internal/sizes.js";
-import { AddressesV4, RISK_ROWS_PER_PAGE } from "./accounts.js";
+import {
+  AddressesV4,
+  POOL_PAGE_NUMBERS,
+  RISK_ROWS_PER_PAGE,
+} from "./accounts.js";
 
 type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
 
@@ -205,6 +209,22 @@ export class InstructionsV4 {
         readonly(MAGIC_PROGRAM_ID),
       ],
       instructionData("grow_pool_page_v4").u32(page).u16(slots).build(),
+    );
+  }
+
+  /**
+   * Anyone, the fee payer alone signing: copies each pool page's capacity and free slots
+   * above its reserve into the root record, where `decodeRoot4` reads them as
+   * `poolSupply`. `pages` must be all eight, each once, in any order.
+   */
+  publishPoolSupply(pages: number[] = POOL_PAGE_NUMBERS) {
+    return this.instruction(
+      [
+        readonly(this.addresses.exchange),
+        writable(this.next.root4),
+        ...pages.map((page) => readonly(this.next.poolPage(page))),
+      ],
+      instructionData("publish_pool_supply_v4").build(),
     );
   }
 

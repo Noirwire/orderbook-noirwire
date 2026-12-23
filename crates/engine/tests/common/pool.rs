@@ -30,6 +30,11 @@ pub fn release_as(
     }
 }
 
+/// Byte 2 of a slot's header: bit 0 marks a slot taken from the page's reserve.
+pub fn reserve_mark(slot: &PoolSlot) -> u8 {
+    bytemuck::bytes_of(&slot.header)[2]
+}
+
 /// The first body byte of the live slot the handle names, or `None` when none is live.
 pub fn resolve_as(pool: &Pool, exit: bool, index: u32, generation: u32) -> Option<u8> {
     if exit {

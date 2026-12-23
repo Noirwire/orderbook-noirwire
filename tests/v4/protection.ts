@@ -92,7 +92,14 @@ import {
   tokenAccount,
   type Trader,
 } from "../orderbook/world";
-import { bid, measured, offer, reportedUnits, updating } from "./markets";
+import {
+  SEALED_PERMISSION_LEN,
+  bid,
+  measured,
+  offer,
+  reportedUnits,
+  updating,
+} from "./markets";
 import { creating, grownAndFinalised } from "./risk-pages";
 import { seatedWith } from "./seats";
 import {
@@ -139,8 +146,6 @@ const RESTING = 149_000n;
 const EXIT_INVALID = 203;
 const EXIT_LIMIT = 204;
 const EXIT_NOT_FOUND = 205;
-/** The permission each sealed account carries, as the permission program stores one with no member (measured). */
-const SEALED_PERMISSION_LEN = 68;
 const SLOT_FREE = 1;
 const SLOT_LIVE = 2;
 const KIND_EXIT = 2;

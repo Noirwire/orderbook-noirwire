@@ -14,6 +14,7 @@ import {
   MAX_FIRES_PER_PASS,
   MAX_MARKETS,
   ORDER_TYPE,
+  POOL_PAGE_NUMBERS,
   REAP_MAX,
   SIDE,
   TRIGGER_KIND,
@@ -216,6 +217,10 @@ export function builtInstructions(
     set_seat_access_v4: next.setSeatAccess(admin, other, 2n, true),
     add_pool_page_v4: next.addPoolPage(admin, 1, 79),
     grow_pool_page_v4: next.growPoolPage(admin, 1, 80),
+    publish_pool_supply_v4: declaredOnly(
+      next.publishPoolSupply(),
+      POOL_PAGE_NUMBERS.length,
+    ),
     dev_sidecar_v4: next.devSidecar(admin),
     dev_pool_reserve_v4: next.devPoolReserve(admin, 1, 2),
     add_heap_v4: next.addHeap(admin, 7),

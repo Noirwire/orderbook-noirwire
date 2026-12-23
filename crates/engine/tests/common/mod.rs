@@ -882,7 +882,11 @@ impl World {
             state.book.next_fill_seq,
             first_fill_seq + fills.len() as u64
         );
-        let expected_status = if outcome.truncated {
+        let expected_status = if outcome.status == PlaceStatus::RemainderCancelledWalkLimit {
+            assert!(outcome.truncated && self.trading == Trading::Stopped);
+            assert!(outcome.cancelled > 0 && outcome.rested == 0);
+            PlaceStatus::RemainderCancelledWalkLimit
+        } else if outcome.truncated {
             PlaceStatus::RemainderCancelledStepLimit
         } else if outcome.status == PlaceStatus::RemainderCancelledFillCheck {
             assert!(outcome.cancelled > 0 && outcome.rested == 0);

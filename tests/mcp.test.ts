@@ -443,6 +443,18 @@ describe("mcp outcome wording", () => {
     ).to.equal("remainder_cancelled");
   });
 
+  it("reports an order stopped by the walk limit as a cancelled remainder, with what stopped it", () => {
+    const walked = describePlaced(
+      result({
+        status: RESULT_STATUS.remainderCancelledWalkLimit,
+        cancelled: 500n,
+      }),
+      sol,
+    );
+    expect(walked.status).to.equal("remainder_cancelled");
+    expect(walked.message).to.contain("walked past the most resting orders");
+  });
+
   it("reports a refused post-only order and a stale price", () => {
     expect(
       describePlaced(

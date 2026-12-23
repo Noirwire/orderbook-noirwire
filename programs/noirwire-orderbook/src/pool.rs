@@ -149,14 +149,39 @@ pub(crate) fn ready_page<'a, 'info>(
         PoolPageData::TAG,
         PoolPageData::SEED,
     )?;
-    let least = pool_page_len(page_capacity(&data)?)
+    require_every_slot(&data)?;
+    Ok((page, data))
+}
+
+/// `ready_page`, for reading: the page's number and its engine header.
+pub(crate) fn read_page(account: &AccountInfo) -> Result<(u32, PoolHeader)> {
+    let page = stated_page(account)?;
+    require_page_number(page)?;
+    let data = ready_sized_data(
+        account,
+        page_scope(page),
+        PoolPageData::TAG,
+        PoolPageData::SEED,
+    )?;
+    require_every_slot(&data)?;
+    let header: &PoolPageData = data
+        .get(HEADER_LEN..PoolPageData::LEN)
+        .and_then(|bytes| bytemuck::try_from_bytes(bytes).ok())
+        .ok_or(OrderbookError::Unaligned)?;
+    Ok((page, header.pool))
+}
+
+/// Refuses page bytes that do not hold every slot their header counts, or that hold a
+/// slot's worth of tail or more beyond them.
+fn require_every_slot(data: &[u8]) -> Result<()> {
+    let least = pool_page_len(page_capacity(data)?)
         .and_then(|len| len.checked_sub(POOL_TAIL))
         .ok_or(OrderbookError::WrongSize)?;
     require!(
         data.len() >= least && data.len() - least < POOL_SLOT_SIZE,
         OrderbookError::WrongSize
     );
-    Ok((page, data))
+    Ok(())
 }
 
 /// The ready sidecar, for writing: it holds one row for every seat of a ledger of `seats`,

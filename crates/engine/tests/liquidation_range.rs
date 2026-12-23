@@ -470,3 +470,138 @@ fn covering_in_pieces_covers_what_the_whole_covers_and_stops_at_the_table() {
     assert_eq!(beyond, 0);
     assert_eq!(whole.world.bytes(), pieces.world.bytes());
 }
+
+/// A liquidator short 10 at 1,000, and two longs a fall of the mark to 850 takes below
+/// maintenance: `closing`, long 10, whose takeover brings the liquidator back to flat and
+/// adds its profit to collateral, and `reducing`, long 5, whose takeover does not.
+fn longs_under_a_short_liquidator() -> (World, usize, u32, u32, u32) {
+    let mut world = World::new(16, 8);
+    let market = world.add_market(free_perp());
+    let maker = funded(&mut world, 1_000_000);
+    let liquidator = funded(&mut world, 10_000_000);
+    let closing = funded(&mut world, 1_100);
+    let reducing = funded(&mut world, 600);
+    buy_from(&mut world, market, closing, maker, 1_000, 10);
+    buy_from(&mut world, market, reducing, maker, 1_000, 5);
+    buy_from(&mut world, market, maker, liquidator, 1_000, 10);
+    world.set_price(market, 850);
+    assert!(world.is_liquidatable(closing, market));
+    assert!(world.is_liquidatable(reducing, market));
+    (world, market, liquidator, closing, reducing)
+}
+
+/// `longs_under_a_short_liquidator` with the liquidator's collateral set in place where
+/// the profit of closing no longer fits in a signed 64-bit balance, so the first takeover
+/// fails inside the engine and the second does not. No deposit reaches that collateral,
+/// so the calls below go to the engine without the harness's checks.
+fn one_takeover_fails_inside() -> (World, usize, u32, u32, u32) {
+    let (mut world, market, liquidator, closing, reducing) = longs_under_a_short_liquidator();
+    world.seats[liquidator as usize].collateral = i64::MAX - 1_000;
+    (world, market, liquidator, closing, reducing)
+}
+
+/// `call` on the engine with the world's accounts, as the program makes it.
+fn on_the_engine<T>(
+    world: &mut World,
+    market: usize,
+    liquidator: u32,
+    call: impl FnOnce(
+        &mut LedgerMut<'_>,
+        &mut MarketMut<'_>,
+        &mut Journal<'_>,
+        &Env<'_>,
+        Trader<'_>,
+    ) -> T,
+) -> T {
+    let key = world.key(liquidator);
+    let risks = world.risks();
+    let env = Env {
+        now: world.now,
+        exchange_paused: world.paused,
+        quote_ok: world.quote_ok,
+        max_steps: world.max_steps,
+        markets: &risks,
+        hash: sha,
+    };
+    let mut view = world.markets[market].as_mut();
+    let mut ledger = ledger(&mut world.header, &mut world.seats);
+    let mut journal = Journal::new(&mut world.journal);
+    let trader = Trader {
+        seat: liquidator,
+        owner: &key,
+    };
+    call(&mut ledger, &mut view, &mut journal, &env, trader)
+}
+
+#[test]
+fn a_takeover_that_fails_inside_the_engine_fails_a_single_call() {
+    let (mut world, market, liquidator, closing, _) = one_takeover_fails_inside();
+    let before = world.bytes();
+
+    let single = on_the_engine(
+        &mut world,
+        market,
+        liquidator,
+        |ledger, view, journal, env, trader| {
+            let request = LiquidationRequest {
+                target: closing,
+                size: 10,
+                worst_price: u64::MAX,
+            };
+            liquidate(ledger, view, journal, None, env, trader, &request)
+        },
+    );
+
+    assert!(single.is_err(), "{single:?}");
+    assert_eq!(world.bytes(), before);
+}
+
+#[test]
+fn a_range_passes_over_a_seat_whose_takeover_fails_inside_the_engine_and_takes_the_next() {
+    let (mut world, market, liquidator, closing, reducing) = one_takeover_fails_inside();
+    let passed_over = world.seats[closing as usize];
+
+    let swept = on_the_engine(
+        &mut world,
+        market,
+        liquidator,
+        |ledger, view, journal, env, trader| {
+            liquidate_range(
+                ledger,
+                view,
+                journal,
+                None,
+                env,
+                trader,
+                &sweep(closing, 2, 255),
+            )
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        (swept.taken, swept.lots, swept.stopped, swept.next_start),
+        (1, 5, None, reducing + 1)
+    );
+    assert_eq!(
+        world.seats[closing as usize], passed_over,
+        "the seat passed over is as it was"
+    );
+    assert_eq!(world.slot(reducing, market).base, 0);
+    assert_eq!(world.slot(liquidator, market).base, -5);
+}
+
+#[test]
+fn a_takeover_whose_profit_would_carry_the_liquidator_past_the_collateral_cap_fails_the_call() {
+    let (mut world, market, liquidator, closing, _) = longs_under_a_short_liquidator();
+    let near_cap = BALANCE_CAP as i64 - 100;
+    world.custody_collateral += i128::from(near_cap) - i128::from(world.collateral(liquidator));
+    world.seats[liquidator as usize].collateral = near_cap;
+
+    let single = world.liquidate(market, liquidator, closing, 10);
+
+    assert!(single.is_err(), "{single:?}");
+    assert_eq!(world.collateral(liquidator), near_cap);
+    assert_eq!(world.slot(closing, market).base, 10);
+    assert_eq!(world.slot(liquidator, market).base, -10);
+}

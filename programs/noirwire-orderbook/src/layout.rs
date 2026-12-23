@@ -140,6 +140,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_seat_access_v4", Gate::NextOnly),
     ("add_pool_page_v4", Gate::NextOnly),
     ("grow_pool_page_v4", Gate::NextOnly),
+    ("publish_pool_supply_v4", Gate::NextOnly),
     ("dev_sidecar_v4", Gate::NextOnly),
     ("dev_pool_reserve_v4", Gate::NextOnly),
     ("add_heap_v4", Gate::NextOnly),
@@ -754,7 +755,7 @@ mod tests {
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 40] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 41] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -909,6 +910,11 @@ mod tests {
             "it adds free slots to a pool page; no market account is read or written",
         ),
         (
+            "publish_pool_supply_v4",
+            "it copies the pool pages' supply into the root record, which no row holds; no \
+             market account is read or written",
+        ),
+        (
             "dev_sidecar_v4",
             "it creates or grows the sidecar and turns the pool on in the root record; no \
              market account is read or written",
@@ -1031,6 +1037,7 @@ mod tests {
                 "set_seat_access_v4",
                 "add_pool_page_v4",
                 "grow_pool_page_v4",
+                "publish_pool_supply_v4",
                 "dev_sidecar_v4",
                 "dev_pool_reserve_v4",
                 "add_heap_v4",
