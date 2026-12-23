@@ -94,6 +94,11 @@
  * by hand once a second; a missed change fails the sweep like any other
  * fault. `ROLLUP_WS_URL` names the websocket.
  *
+ * On an exchange of the next layout the keeper sends the `_v4` forms of the
+ * liquidation sweep, the unwind, the sync of its view, the covers and the
+ * reconcile, and no trigger or release sweep, which have no form there
+ * (`ops/keeper-layout.ts`). Each sweep reads the layout afresh.
+ *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
  *
@@ -139,9 +144,11 @@ import {
   type KeeperStatusSettings,
   type SweepRecord,
 } from "./keeper-status";
+import { keeperCalls, type KeeperCalls } from "./keeper-layout";
 import {
   markOf as heldMarkOf,
   perpMarketCount as heldPerpMarketCount,
+  perpMarketIds as heldPerpMarketIds,
   perpMarkets as heldPerpMarkets,
   seatCapacity as heldSeatCapacity,
   type PerpMarket,
@@ -288,6 +295,15 @@ const markOf = (on: Target, id: number) =>
 const perpMarkets = (on: Target, fresh = false) =>
   heldPerpMarkets(on.instructions.addresses, rollupWatch, fresh);
 
+/** The instructions this sweep sends, for the layout the exchange reads now. */
+async function callsNow(on: Target): Promise<KeeperCalls> {
+  const { layout, ids } = await heldPerpMarketIds(
+    on.instructions.addresses,
+    rollupWatch,
+  );
+  return keeperCalls(on.instructions, layout, ids);
+}
+
 /** The capacity after this sweep's read of the exchange, said when it grew. */
 async function capacityNow(on: Target, before: number | null) {
   const capacity = await seatCapacity(on);
@@ -320,13 +336,15 @@ type HeldKeys = { manager: OrderKeyManager | null };
  * before, brought in line with its view; only the first sweep after a start
  * picks them up from the checkpoint kept beside the keeper's key. A
  * sweep given up on after its deadline stops at the first check of `signal`,
- * before it touches the keys held for the next.
+ * before it touches the keys held for the next. Its calls are built by
+ * `calls.client`, the `_v4` forms on the next layout.
  */
 async function signedIn(
   on: Target,
   owner: Keypair,
   held: HeldKeys,
   signal: AbortSignal,
+  calls: KeeperCalls,
 ) {
   const reader = await readingAs(on.privateUrl, owner);
   const view = await reader.getAccountInfo(
@@ -357,7 +375,7 @@ async function signedIn(
     owner.publicKey,
     keys,
     on.instructions.programId,
-    { push: false },
+    { push: false, instructions: calls.client },
   );
   await client.ready();
   return client;
@@ -543,7 +561,8 @@ async function swept(
  * Gives back the empty seats of the table, `rangeSeats` at a time, with
  * `release_empty_seats`. It runs beside the liquidation sweep and is not part
  * of it: a call that fails is said and the next range goes on, since the
- * seats it missed are looked at again by the next release sweep.
+ * seats it missed are looked at again by the next release sweep. The next
+ * layout has no release, so there it sends nothing.
  */
 async function released(
   on: Target,
@@ -551,6 +570,7 @@ async function released(
   capacity: number,
   rangeSeats: number,
 ): Promise<void> {
+  if (!(await callsNow(on)).upkeep) return;
   const began = Date.now();
   const sender = await sendingAs(on, owner);
   let failed = 0;
@@ -589,6 +609,7 @@ async function reconciled(
   signal: AbortSignal,
 ): Promise<boolean> {
   let failed = false;
+  const built = await callsNow(on);
   const sender = await sendingAs(on, owner);
   const calls = reconcileCalls(capacity);
   for (let call = 1; call <= calls; call += 1) {
@@ -596,7 +617,7 @@ async function reconciled(
     await send(
       sender,
       withFullBudget(
-        on.instructions.reconcileShortfall(
+        built.reconcileShortfall(
           markets.map(({ id }) => id),
           RECONCILE_SEATS_PER_CALL,
         ),
@@ -637,6 +658,7 @@ async function covered(
   };
   const shortfall = (of: PerpMarket[], id: number) =>
     of.find((market) => market.id === id)?.params.uncoveredShortfall;
+  const calls = await callsNow(on);
   const sender = await sendingAs(on, owner);
   for (const id of owed) {
     console.log(
@@ -646,7 +668,7 @@ async function covered(
       signal.throwIfAborted();
       await send(
         sender,
-        withFullBudget(on.instructions.coverShortfallRange(id, start, count)),
+        withFullBudget(calls.coverShortfallRange(id, start, count)),
         owner,
       ).catch(
         failure(`market ${id} cover of seats ${start} to ${start + count - 1}`),
@@ -676,7 +698,8 @@ async function covered(
  * and not as a failed sweep. The keeper starts it after the liquidation sweep
  * without waiting for it (one at a time, under its own deadline), so slow
  * sends here never delay the next sweep; only an overrun of that deadline
- * throws.
+ * throws. The next layout has no trigger book to sweep, so there it sends
+ * nothing.
  */
 async function triggersSwept(
   on: Target,
@@ -686,6 +709,7 @@ async function triggersSwept(
   capacity: number,
   signal: AbortSignal,
 ): Promise<boolean> {
+  if (!(await callsNow(on)).upkeep) return false;
   let sender: Connection;
   try {
     sender = await sendingAs(on, owner);
@@ -747,7 +771,8 @@ async function sweptAll(
   signal: AbortSignal,
 ): Promise<SweepOutcome> {
   checkpointFailed = false;
-  const client = await signedIn(on, owner, held, signal);
+  const calls = await callsNow(on);
+  const client = await signedIn(on, owner, held, signal, calls);
   let outcome: SweepOutcome;
   try {
     signal.throwIfAborted();

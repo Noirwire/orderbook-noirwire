@@ -15,17 +15,22 @@ import { join } from "path";
 import { expect } from "chai";
 import {
   ComputeBudgetProgram,
+  Connection,
   Keypair,
   PublicKey,
   SystemProgram,
   Transaction,
+  type TransactionInstruction,
 } from "@solana/web3.js";
 import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
+  EXCHANGE_LAYOUT,
+  EXCHANGE_LAYOUT_NEXT,
   FEE_SEAT,
   INSURANCE_SEAT,
   Instructions,
+  InstructionsV4,
   LIQUIDATION_STATUS,
   MARKET_ACCESS,
   MARKET_KIND,
@@ -36,6 +41,7 @@ import {
   MAX_FIRES_PER_PASS,
   MAX_OWNER_EXPIRY_AHEAD,
   ORACLE_HEALTH,
+  ORDER_TYPE,
   OrderKeyManager,
   PERP_TRIGGER_BOOK_LEN,
   PROGRAM_ID,
@@ -44,7 +50,9 @@ import {
   RESULT_STATUS,
   SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
+  TraderClient,
   deriveOrderKey,
+  discriminator as discriminatorOf,
   ownerProofInstruction,
   magicblockPriceAccount,
   marketHoldsEarlierBytes,
@@ -297,10 +305,12 @@ import { dustAlert, sweepHealthy } from "../ops/upkeep";
 import { ORDER_KEYS } from "../sdk/dist/index.js";
 import {
   markOf,
+  perpIdsOfLayout,
   perpMarketCount,
   perpMarkets,
   seatCapacity,
 } from "../ops/keeper-reads";
+import { keeperCalls, riskPagesOf } from "../ops/keeper-layout";
 import {
   AccountWatch,
   RollupClock,
@@ -2454,6 +2464,149 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(unwindAlert(1, -7n, "x")).to.match(
         /market 1: ALERT, the keeper holds 7 lots short/,
       );
+    });
+  });
+
+  describe("the keeper's instructions by layout", () => {
+    const instructions = new Instructions(PROGRAM_ID);
+    const next = new InstructionsV4(PROGRAM_ID);
+    const call = {
+      orderKey: Keypair.generate().publicKey,
+      owner: Keypair.generate().publicKey,
+      expiresAt: 1_000n,
+      replacement: Keypair.generate().publicKey,
+      clientOrderId: 7n,
+      marketId: 1,
+      riskMarkets: [1, 5],
+    };
+    const range = {
+      start: 64,
+      count: 64,
+      size: 10n,
+      worstPrice: 1n,
+      maxTakeovers: 4,
+    };
+    const unwind = {
+      side: SIDE.ask,
+      orderType: ORDER_TYPE.market,
+      price: 147_000n,
+      size: 40n,
+      secret: new Uint8Array(16).fill(3),
+      reduceOnly: true,
+      expiry: 0n,
+    };
+    const flat = (built: TransactionInstruction) => ({
+      program: built.programId.toBase58(),
+      keys: built.keys.map(
+        (meta) =>
+          `${meta.pubkey.toBase58()} ${meta.isSigner} ${meta.isWritable}`,
+      ),
+      data: Buffer.from(built.data).toString("hex"),
+    });
+    const named = (built: TransactionInstruction, name: string) =>
+      expect(
+        Buffer.from(built.data.subarray(0, 8)).toString("hex"),
+        name,
+      ).to.equal(Buffer.from(discriminatorOf(name)).toString("hex"));
+    const clientWith = (built: Instructions | undefined) =>
+      new TraderClient(
+        new Connection("http://127.0.0.1:1"),
+        new Connection("http://127.0.0.1:1"),
+        call.owner,
+        OrderKeyManager.fresh(new Uint8Array(32).fill(9)),
+        PROGRAM_ID,
+        { push: false, instructions: built },
+      ).instructions;
+
+    it("builds on the current layout exactly what it sent before, and runs the trigger and release sweeps", () => {
+      const calls = keeperCalls(instructions, EXCHANGE_LAYOUT, [1, 2]);
+      expect(calls.client, "the client builds its own").to.equal(undefined);
+      expect(calls.upkeep).to.equal(true);
+      const client = clientWith(calls.client);
+      expect(flat(client.liquidateRange(call, range))).to.deep.equal(
+        flat(instructions.liquidateRange(call, range)),
+      );
+      expect(flat(client.syncView(call))).to.deep.equal(
+        flat(instructions.syncView(call)),
+      );
+      expect(flat(client.placeOrder(call, unwind))).to.deep.equal(
+        flat(instructions.placeOrder(call, unwind)),
+      );
+      named(client.liquidateRange(call, range), "liquidate_range");
+      expect(
+        flat(calls.reconcileShortfall([1, 2], RECONCILE_SEATS_PER_CALL)),
+      ).to.deep.equal(
+        flat(instructions.reconcileShortfall([1, 2], RECONCILE_SEATS_PER_CALL)),
+      );
+      expect(flat(calls.coverShortfallRange(1, 256, 256))).to.deep.equal(
+        flat(instructions.coverShortfallRange(1, 256, 256)),
+      );
+    });
+
+    it("builds the next layout's forms, valued against the page of every perp market, and no trigger or release sweep", () => {
+      const perps = [1, 3, 5];
+      const calls = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps);
+      expect(calls.upkeep).to.equal(false);
+      const client = clientWith(calls.client);
+      const valued = { ...call, riskPages: [0] };
+      expect(flat(client.liquidateRange(call, range))).to.deep.equal(
+        flat(next.liquidateRange(valued, range)),
+      );
+      named(client.liquidateRange(call, range), "liquidate_range_v4");
+      expect(flat(client.syncView(call))).to.deep.equal(
+        flat(next.syncView(call)),
+      );
+      named(client.syncView(call), "sync_view_v4");
+      expect(flat(client.placeOrder(call, unwind))).to.deep.equal(
+        flat(next.placeOrder(valued, unwind)),
+      );
+      named(client.placeOrder(call, unwind), "place_order_v4");
+      expect(
+        flat(client.extendCompute()),
+        "the same on both layouts",
+      ).to.deep.equal(flat(instructions.extendCompute()));
+      expect(
+        flat(calls.reconcileShortfall([1], RECONCILE_SEATS_PER_CALL)),
+        "every perp market of the root record, swept or not",
+      ).to.deep.equal(
+        flat(next.reconcileShortfall(perps, [0], RECONCILE_SEATS_PER_CALL)),
+      );
+      named(
+        calls.reconcileShortfall([1], RECONCILE_SEATS_PER_CALL),
+        "reconcile_shortfall_v4",
+      );
+      expect(flat(calls.coverShortfallRange(3, 0, 256))).to.deep.equal(
+        flat(next.coverShortfallRange(3, 0, 256)),
+      );
+      named(calls.coverShortfallRange(3, 0, 256), "cover_shortfall_range_v4");
+    });
+
+    it("reads the perp markets of the next layout from the root record, and the pages that hold their rows", () => {
+      expect(
+        perpIdsOfLayout({ layout: EXCHANGE_LAYOUT, perpMarkets: 0b110 }, null),
+      ).to.deep.equal([1, 2]);
+      expect(
+        perpIdsOfLayout(
+          { layout: EXCHANGE_LAYOUT_NEXT, perpMarkets: 0b110 },
+          { perpMask: 0b1010_0110n },
+        ),
+        "a market is a perp from its creation on the next layout",
+      ).to.deep.equal([1, 2, 5, 7]);
+      expect(() =>
+        perpIdsOfLayout({ layout: EXCHANGE_LAYOUT_NEXT, perpMarkets: 0 }, null),
+      ).to.throw(/root record/);
+      expect(riskPagesOf([1, 2, 5, 7])).to.deep.equal([0]);
+      expect(riskPagesOf([17, 1, 9, 8])).to.deep.equal([0, 1, 2]);
+    });
+
+    it("hands its client the layout's builders and sends no trigger or release sweep where the layout has none", () => {
+      const keeper = readFileSync("ops/keeper.ts", "utf8");
+      expect(keeper).to.include("{ push: false, instructions: calls.client }");
+      expect(
+        keeper.match(/if \(!\(await callsNow\(on\)\)\.upkeep\) return/g),
+        "the release sweep and the trigger sweep",
+      ).to.have.length(2);
+      expect(keeper).to.not.match(/on\.instructions\.(reconcile|cover)/);
     });
   });
 
