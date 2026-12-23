@@ -494,6 +494,7 @@ gate: check-engine check unit
 
 format:
 	cargo fmt -p noirwire-orderbook
+	cargo fmt -p noirwire-orderbook-engine
 	npx prettier --write .
 
 # Needs cargo-audit (cargo install cargo-audit --locked).
