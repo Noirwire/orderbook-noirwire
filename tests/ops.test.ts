@@ -256,6 +256,8 @@ import {
   U32_MAX,
   refusalOutcome,
   releaseDue,
+  rangesAfterFailure,
+  rangeIsClear,
   restOfRange,
   retriedOnPageMismatch,
   RISK_PAGE_MISMATCH,
@@ -273,6 +275,7 @@ import {
   unwindPrice,
   withDeadline,
   withIncident,
+  type SeatRange,
   worstPriceFor,
   type SyncedSource,
 } from "../ops/upkeep";
@@ -298,6 +301,13 @@ import {
   type Attempt,
 } from "../ops/drilling";
 import { mainnetBuildFaults } from "../ops/mainnet-build";
+import {
+  growRequest,
+  pageAlert,
+  pageLine,
+  pageRunsLow,
+  pageSupply,
+} from "../ops/poolpages";
 import { markchecked } from "../ops/markchecking";
 import { upgradeAuthorityCheckLine } from "../ops/handover";
 import { ROUND_TRIP_LAMPORTS, seatWithdrawalUnconfirmed } from "../ops/exiting";
@@ -3287,6 +3297,61 @@ describe("what the ops scripts decide and report, without a network", () => {
     ).to.deep.equal({ start: 259, count: 255 });
   });
 
+  it("sends a ranged call that ran out of compute again as its two halves, down to one seat, and nothing else again", () => {
+    const outOfCompute =
+      "Program failed: Computational budget exceeded (exceeded CUs meter at BPF instruction)";
+    expect(
+      rangesAfterFailure({ start: 2, count: 64 }, outOfCompute),
+    ).to.deep.equal([
+      { start: 2, count: 32 },
+      { start: 34, count: 32 },
+    ]);
+    expect(
+      rangesAfterFailure({ start: 10, count: 5 }, outOfCompute),
+    ).to.deep.equal([
+      { start: 10, count: 2 },
+      { start: 12, count: 3 },
+    ]);
+    expect(
+      rangesAfterFailure({ start: 7, count: 1 }, outOfCompute),
+      "one seat is as small as a call gets",
+    ).to.deep.equal([]);
+    expect(
+      rangesAfterFailure({ start: 2, count: 64 }, "custom program error: 0x1"),
+      "a failure that is not compute",
+    ).to.deep.equal([]);
+
+    const sent: SeatRange[] = [];
+    const pending: SeatRange[] = [{ start: 2, count: 64 }];
+    while (pending.length > 0) {
+      const range = pending.shift()!;
+      sent.push(range);
+      if (range.count > 8) {
+        pending.unshift(...rangesAfterFailure(range, outOfCompute));
+      }
+    }
+    const fitted = sent.filter(({ count }) => count <= 8);
+    expect(fitted.map(({ start }) => start)).to.deep.equal([
+      2, 10, 18, 26, 34, 42, 50, 58,
+    ]);
+    expect(fitted.reduce((sum, { count }) => sum + count, 0)).to.equal(64);
+    expect(
+      sent.length,
+      "64 halved to calls of 8: 7 out of compute, 8 fit",
+    ).to.equal(15);
+  });
+
+  it("stops a reconcile range whose markets record nothing any more, and counts every other refusal as a failure", () => {
+    const refused = (code: number) =>
+      `{"InstructionError":[0,{"Custom":${code}}]}\nProgram log: ...`;
+    expect(rangeIsClear(refused(6202)), "NoShortfallRecorded").to.equal(true);
+    expect(rangeIsClear(refused(6192)), "RiskPageMismatch").to.equal(false);
+    expect(rangeIsClear(refused(6064)), "ShortfallOutstanding").to.equal(false);
+    expect(
+      rangeIsClear("Program failed: Computational budget exceeded"),
+    ).to.equal(false);
+  });
+
   it("ends a market's sweep at a stale price or a keeper seat with no slot for it, and says why", () => {
     expect(attemptOf(LIQUIDATION_STATUS.liquidatorSlotsFull)).to.equal(
       "slots full",
@@ -5102,6 +5167,7 @@ describe("the Makefile's launch operator targets", () => {
     "keeper-deposit",
     "pause",
     "market-status",
+    "pool-pages",
   ];
 
   it("sends each through the mainnet rule that confirms the program, and through the rehearsal rule", () => {
@@ -5635,12 +5701,129 @@ describe("what the mainnet build check refuses", () => {
     ).to.deep.equal(["has dev_activate_v4"]);
   });
 
+  it("refuses the test networks' risk page, sidecar and pool reserve instructions by name and by discriminator", () => {
+    const seams = [
+      "dev_create_risk_page_v4",
+      "dev_sidecar_v4",
+      "dev_pool_reserve_v4",
+    ];
+    expect(faults(["sync_price", "sync_quote", ...seams])).to.deep.equal(
+      seams.map((name) => `has ${name}`),
+    );
+    for (const name of seams) {
+      const binary = Buffer.concat([
+        built(["sync_price", "sync_quote"]).binary,
+        discriminator(name),
+      ]);
+      expect(
+        mainnetBuildFaults(built(["sync_price", "sync_quote"]).idl, binary, ID),
+        name,
+      ).to.deep.equal([`has ${name}`]);
+    }
+  });
+
   it("refuses a build missing a sync or declaring another id", () => {
     expect(faults(["sync_price"])).to.deep.equal(["lacks sync_quote"]);
     const other = Keypair.generate().publicKey.toBase58();
     expect(faults(["sync_price", "sync_quote"], other)).to.deep.equal([
       `declares ${other}`,
     ]);
+  });
+});
+
+describe("the pool pages, without a network", () => {
+  /** A pool page's 64-byte prefix, then a zero slot for each one handed out. */
+  const pageBytes = (
+    page: number,
+    capacity: number,
+    reserve: number,
+    bump: number,
+    freeLen = 0,
+  ) => {
+    const data = Buffer.alloc(64 + bump * 128);
+    data.write("nwpool__", 0);
+    data[8] = 1;
+    data.writeUInt32LE(page, 12);
+    data.writeUInt32LE(capacity, 16);
+    data.writeUInt32LE(bump, 20);
+    data.writeUInt32LE(freeLen, 28);
+    data.writeUInt32LE(reserve, 48);
+    return data;
+  };
+
+  it("reads a page's free slots above its reserve, and alerts under 30 percent of its slots", () => {
+    const roomy = pageSupply(1, pageBytes(1, 4_400, 64, 1_000))!;
+    expect(roomy).to.deep.equal({
+      page: 1,
+      capacity: 4_400,
+      reserve: 64,
+      open: 3_336,
+    });
+    expect(pageLine(1, roomy)).to.equal(
+      "page 1: 3336 of 4400 slots free above a reserve of 64 (75%)",
+    );
+    expect(pageAlert(roomy)).to.equal(null);
+
+    const tight = pageSupply(3, pageBytes(3, 4_400, 64, 4_000, 100))!;
+    expect(
+      tight.open,
+      "free list and never handed out, less the reserve",
+    ).to.equal(436);
+    expect(pageLine(3, tight)).to.match(
+      /^page 3: 436 of 4400 .*\(9%\), under 30%: grow it$/,
+    );
+    expect(pageAlert(tight)).to.match(
+      /^pool page 3: ALERT, 436 of 4400 slots free above its reserve, under 30%.*PAGE=3 APPLY=yes, up to 80 slots a call$/,
+    );
+
+    expect(pageRunsLow(pageSupply(2, pageBytes(2, 100, 0, 70))!)).to.equal(
+      false,
+    );
+    expect(pageRunsLow(pageSupply(2, pageBytes(2, 100, 0, 71))!)).to.equal(
+      true,
+    );
+    expect(
+      pageSupply(4, pageBytes(4, 100, 40, 80))!.open,
+      "a reserve above the free slots leaves none open",
+    ).to.equal(0);
+  });
+
+  it("says a page the network does not serve cannot be read, and guesses nothing", () => {
+    expect(pageSupply(5, null)).to.equal(null);
+    expect(pageLine(5, null)).to.match(
+      /^page 5: not readable here \(a pool page is sealed/,
+    );
+  });
+
+  it("grows only a page it is given, by 1 to 80 slots, and sends only on APPLY=yes", () => {
+    expect(growRequest({})).to.deep.equal({
+      page: null,
+      slots: 80,
+      apply: false,
+    });
+    expect(growRequest({ PAGE: "3" })).to.deep.equal({
+      page: 3,
+      slots: 80,
+      apply: false,
+    });
+    expect(growRequest({ PAGE: "8", SLOTS: "10", APPLY: "yes" })).to.deep.equal(
+      { page: 8, slots: 10, apply: true },
+    );
+    for (const PAGE of ["0", "9", "1.5", "two"]) {
+      expect(() => growRequest({ PAGE }), PAGE).to.throw(
+        /^PAGE is .*: give a whole number from 1 to 8\. Nothing was sent\.$/,
+      );
+    }
+    for (const SLOTS of ["0", "81"]) {
+      expect(() => growRequest({ PAGE: "1", SLOTS }), SLOTS).to.throw(
+        /^SLOTS is .*from 1 to 80/,
+      );
+    }
+    expect(() => growRequest({ SLOTS: "5" })).to.throw(/name it with PAGE/);
+    expect(() => growRequest({ APPLY: "yes" })).to.throw(/name it with PAGE/);
+    expect(() => growRequest({ PAGE: "1", APPLY: "no" })).to.throw(
+      /APPLY is no/,
+    );
   });
 });
 

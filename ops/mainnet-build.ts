@@ -1,23 +1,29 @@
 /**
- * Refuses a mainnet build that could write a price or does not declare the
- * program id it was built for: `make check-mainnet` runs it on the build's
- * interface file and binary. The build must have `sync_price` and
- * `sync_quote`, in both, and none of the test networks' price writers
- * (`publish_price`, `reset_price`, `publish_price_v4`, `reset_price_v4`,
- * `dev_activate_v4`), in either: an instruction that is in the binary but left out of the interface
- * file would still run.
+ * Refuses a mainnet build that could write a price, carries a test network's
+ * instruction or does not declare the program id it was built for: `make
+ * check-mainnet` runs it on the build's interface file and binary. The build
+ * must have `sync_price` and `sync_quote`, in both, and none of the test
+ * networks' instructions in either: the price writers (`publish_price`,
+ * `reset_price`, `publish_price_v4`, `reset_price_v4`, `dev_activate_v4`) and
+ * the ones that create a risk page, the sidecar or a pool page's reserve
+ * outside the migration (`dev_create_risk_page_v4`, `dev_sidecar_v4`,
+ * `dev_pool_reserve_v4`). An instruction that is in the binary but left out of
+ * the interface file would still run.
  */
 import { createHash } from "crypto";
 import { readFileSync } from "fs";
 
 type Idl = { address: string; instructions: { name: string }[] };
 
-const PRICE_WRITERS = [
+const TEST_NETWORK_ONLY = [
   "publish_price",
   "reset_price",
   "publish_price_v4",
   "reset_price_v4",
   "dev_activate_v4",
+  "dev_create_risk_page_v4",
+  "dev_sidecar_v4",
+  "dev_pool_reserve_v4",
 ];
 const PRICE_SYNCS = ["sync_price", "sync_quote"];
 
@@ -36,7 +42,7 @@ export function mainnetBuildFaults(
     binary.includes(discriminator(name)),
   ];
   return [
-    ...PRICE_WRITERS.filter((name) => has(name).some(Boolean)).map(
+    ...TEST_NETWORK_ONLY.filter((name) => has(name).some(Boolean)).map(
       (name) => `has ${name}`,
     ),
     ...PRICE_SYNCS.filter((name) => !has(name).every(Boolean)).map(
@@ -62,7 +68,7 @@ function main(): void {
     process.exit(1);
   }
   console.log(
-    `The mainnet build for ${declaredId} (${binary.length} bytes) has sync_price and sync_quote and no instruction that writes a price.`,
+    `The mainnet build for ${declaredId} (${binary.length} bytes) has sync_price and sync_quote and no instruction that writes a price or exists only on a test network.`,
   );
 }
 

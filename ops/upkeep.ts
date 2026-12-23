@@ -353,6 +353,17 @@ export function errorCode(message: string): number | null {
 /** `RiskPageMismatch`: the risk pages a call named are not those of every perp market the root record holds. */
 export const RISK_PAGE_MISMATCH = 6192;
 
+/** `NoShortfallRecorded`: no market a next-layout reconcile call names records a shortfall now. */
+export const NO_SHORTFALL_RECORDED = 6202;
+
+/**
+ * Whether a refused reconcile call says its range has nothing left to lower: no
+ * market it names records a shortfall any more, so its other calls would be
+ * refused the same way and are not sent. Any other refusal is a failure.
+ */
+export const rangeIsClear = (message: string) =>
+  errorCode(message) === NO_SHORTFALL_RECORDED;
+
 /**
  * A keeper call built from the root record as the sweep read it: `call`, and
  * where the program refuses it `RiskPageMismatch`, since a perp market was
@@ -683,6 +694,27 @@ export function restOfRange(
   return from >= end ? null : { start: from, count: end - from };
 }
 
+/**
+ * What a `liquidate_range` call that failed with `message` is sent again as:
+ * its two halves, the lower first, when it ran out of compute and holds more
+ * than one seat, else nothing, and the failure stands. Such a call reverted
+ * whole, so sending the same range again would fail the same way. On the next
+ * layout the keeper's 400,000 units cover about 8 seats that each hold twelve
+ * markets, and 64 of them exceed even 1,400,000, while one seat with a
+ * takeover always fits, so halving reaches a call that goes through.
+ */
+export function rangesAfterFailure(
+  range: SeatRange,
+  message: string,
+): SeatRange[] {
+  if (range.count < 2 || !isComputeFailure(message)) return [];
+  const lower = Math.floor(range.count / 2);
+  return [
+    { start: range.start, count: lower },
+    { start: range.start + lower, count: range.count - lower },
+  ];
+}
+
 /** Whether a release sweep is due: none has run, or `everyMs` has passed since the last began. */
 export const releaseDue = (
   lastBeganAt: number | null,
@@ -755,11 +787,16 @@ export const endsSweep = (attempt: Attempt) =>
 
 /**
  * The alert line for a market the keeper cannot take over positions on: its
- * seat already holds positions or orders on four other markets.
+ * seat has no slot for it. On the current layout, and on the next one while
+ * its pool is off, that means positions or orders on four other markets. With
+ * the pool on, a fifth to twelfth market goes into the seat's home pool page,
+ * so it means twelve markets held, or a home page with no free slot (none
+ * above the reserve, and none of the reserve while the seat holds one).
  */
 export const slotsFullAlert = (marketId: number) =>
-  `market ${marketId}: ALERT, the keeper's seat holds positions or orders on four other markets, so it cannot take over a liquidation here. ` +
-  "Close the positions it holds (the keeper unwinds them on its next sweeps), and keep each keeper key to at most four markets: " +
+  `market ${marketId}: ALERT, the keeper's seat has no slot for this market, so it cannot take over a liquidation here: ` +
+  "it holds positions or orders on four other markets (on the next layout with the pool on: on twelve, or its home pool page has no free slot). " +
+  "Close the positions it holds (the keeper unwinds them on its next sweeps) or grow its home pool page (the pool-pages target), and while there is no pool keep each keeper key to at most four markets: " +
   "a fifth perp market needs a second keeper key with its own funded seat";
 
 /**

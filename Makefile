@@ -6,7 +6,8 @@
 #                       under target/mainnet/<id>; DECLARED_ID=<id> builds it to
 #                       declare that program id instead of the repository's own
 #   make check-mainnet  build that, then prove neither has an instruction that
-#                       writes a price and both declare that id
+#                       writes a price or exists only on a test network, and both
+#                       declare that id
 #   make test           build, then run the tests against a fresh local network
 #   make test-audit     the same, then the security audit's tests that need the network
 #   make test-wire      the same, then what one transaction can carry on the local network
@@ -206,12 +207,22 @@
 #                          account before the owner closes the seat. One PASS or FAIL line
 #                          per step with the program's error number; exits non-zero on any
 #                          FAIL. On mainnet nothing is funded and AMOUNT is refused
+#   make rehearsal-pool-pages   the next layout's eight pool pages: each page's free
+#                          slots above its reserve (a page is sealed, so only a network
+#                          whose port serves it shows them; elsewhere each reads as not
+#                          readable here), and with PAGE=<1 to 8> [SLOTS=<1 to 80, 80 by
+#                          default>] that page grown by grow_pool_page_v4 as the admin,
+#                          paid by the exchange: simulated first, a refusal stops the run,
+#                          and sent only with APPLY=yes. The keeper alerts on a page
+#                          under 30% free where it can read the pages; grow it before an
+#                          open the page cannot fit is refused (make local-pool-pages on
+#                          the local network)
 #   make mainnet-setup, mainnet-status, mainnet-smoke, mainnet-crank, mainnet-keeper,
 #   make mainnet-access, mainnet-propose-admin, mainnet-upgrade-authority,
 #   make mainnet-update-market, mainnet-set-price-source, mainnet-trigger-books, mainnet-layout,
 #   make mainnet-seat, mainnet-exit, mainnet-round-trip, mainnet-markcheck, mainnet-keeper-deposit,
-#   make mainnet-float-topup, mainnet-pause, mainnet-market-status,
-#   make mainnet-owner-actions   the same twenty-one on mainnet; refused
+#   make mainnet-float-topup, mainnet-pause, mainnet-market-status, mainnet-pool-pages,
+#   make mainnet-owner-actions   the same twenty-two on mainnet; refused
 #                          unless MAINNET_PROGRAM_ID names the program they send to
 #
 # The local network is a Solana validator, a private rollup and its query
@@ -285,11 +296,11 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
-	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout \
+	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
 	mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
-	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout
+	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages local-pool-pages
 
 help:
 	@grep -E '^#( |$$)' Makefile | sed -E 's/^# ?//' | sed '/^The Anchor version/,$$d'
@@ -643,6 +654,13 @@ local-fund: $(ADMIN_KEY) sdk-build
 	@[ -n "$$($(PORTS))" ] || { echo "The local network is not running. Run 'make up'." >&2; exit 1; }
 	@$(LOCAL) $(RUN) ops/fund.ts
 
+# The next layout's pool pages (ops/pool-pages.ts): each page's free slots
+# above its reserve, and with PAGE=<1 to 8> [SLOTS=<1 to 80>] [APPLY=yes] that
+# page grown by grow_pool_page_v4 as the admin.
+local-pool-pages: $(ADMIN_KEY) sdk-build
+	@[ -n "$$($(PORTS))" ] || { echo "The local network is not running. Run 'make up'." >&2; exit 1; }
+	@$(LOCAL) $(RUN) ops/pool-pages.ts
+
 # Gives the deployment a faucet (ops/faucet.ts), by AMOUNT=<whole tokens>.
 local-faucet: $(ADMIN_KEY) sdk-build
 	@[ -n "$$($(PORTS))" ] || { echo "The local network is not running. Run 'make up'." >&2; exit 1; }
@@ -809,6 +827,7 @@ TOOL_float-topup := $(RUN) ops/float-topup.ts
 TOOL_owner-actions := $(RUN) ops/owner-actions.ts
 TOOL_pause := $(RUN) ops/pause.ts
 TOOL_market-status := $(RUN) ops/market-status.ts
+TOOL_pool-pages := $(RUN) ops/pool-pages.ts
 # The program id is the program key's public key. A key that is missing stops
 # the target here: an empty PROGRAM_ID would mean the client's own id.
 PROGRAM_KEY_ID = [ -f $(1) ] || { echo "$(1) is missing: its public key is the program id. Nothing was sent." >&2; exit 1; }; \
@@ -818,14 +837,14 @@ DEPLOYED_AS = PROGRAM_ID=$$id BUILT_PROGRAM=$(CURDIR)/target/mainnet/$$id/noirwi
 rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
-	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout: rehearsal-%: sdk-build
+	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages: rehearsal-%: sdk-build
 	@$(call PROGRAM_KEY_ID,$(REHEARSAL_PROGRAM_KEY)); \
 	$(REHEARSAL) $(DEPLOYED_AS) $(TOOL_$*)
 
 mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
-	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout: mainnet-%: sdk-build
+	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages: mainnet-%: sdk-build
 	@[ -n "$(MAINNET_ROLLUP_URL)" ] && [ -n "$(MAINNET_VALIDATOR)" ] || { echo "Set MAINNET_ROLLUP_URL and MAINNET_VALIDATOR. Nothing was sent." >&2; exit 1; }
 	@$(call PROGRAM_KEY_ID,$(MAINNET_PROGRAM_KEY)); \
 	[ "$(MAINNET_PROGRAM_ID)" = "$$id" ] || { echo "This sends to mainnet, to the program $$id: run it with MAINNET_PROGRAM_ID=$$id. Nothing was sent." >&2; exit 1; }; \

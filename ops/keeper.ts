@@ -23,12 +23,18 @@
  * exchange each sweep, and nothing is kept on disk or set by hand. A sweep
  * sends `ORDER_KEYS` ranges of `KEEPER_RANGE` seats at a time, and a range a
  * call left unfinished (its takeover limit, or a seat the keeper's margin
- * could not carry) is sent again from where it stopped.
+ * could not carry) is sent again from where it stopped. A range that ran out
+ * of compute (seats holding many markets in the next layout's pool) is sent
+ * again as its two halves, down to one seat.
  *
  * Every `RELEASE_EVERY_MS` (ten minutes by default), beside the liquidation
  * sweep and never holding it up, the keeper also sends `release_empty_seats`
  * over the table in ranges of `RELEASE_RANGE` seats, which anyone may send: it
- * gives back the empty seats so the table does not fill with dust.
+ * gives back the empty seats so the table does not fill with dust. At the
+ * same cadence, while the next layout's pool is on, it reads the eight pool
+ * pages and alerts on one with under 30 percent of its slots free above its
+ * reserve, until a read finds it grown (the pool-pages target); a page is
+ * sealed, so this works only where the network serves it.
  *
  * Every instruction replaces the order key it signs with, so the keeper keeps
  * one set of keys for the life of the process and saves where they sit in the
@@ -115,6 +121,7 @@ import {
   ORDER_KEYS,
   ORDER_TYPE,
   OrderKeyManager,
+  POOL_PAGE_NUMBERS,
   RECONCILE_SEATS_PER_CALL,
   RELEASE_SEATS_PER_CALL,
   RESULT_STATUS,
@@ -161,6 +168,7 @@ import {
   type PerpMarket,
 } from "./keeper-reads";
 import { keepOrderKeys, keyAt, orderKeysFor, readingAs } from "./keys";
+import { pageAlert, pageSupply } from "./poolpages";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
 import { sweepCursorOf } from "./triggercursor";
@@ -178,6 +186,8 @@ import {
   reconcileCalls,
   positiveInteger,
   releaseDue,
+  rangesAfterFailure,
+  rangeIsClear,
   restOfRange,
   retriedOnPageMismatch,
   roundErrorKind,
@@ -229,9 +239,13 @@ type Settings = {
 const DEADLINE_SECONDS = 180;
 
 /**
- * The seats one `liquidate_range` call looks at, unless `KEEPER_RANGE` says
- * another number. The call has the 400,000 units `extend_compute` gives: 64
- * seats with four takeovers measure about 250,000, while 128 already exceed it.
+ * The seats one `liquidate_range` call looks at first, unless `KEEPER_RANGE`
+ * says another number. The call has the 400,000 units `extend_compute` gives:
+ * on the current layout 64 seats with four takeovers measure about 250,000,
+ * while 128 already exceed it. On the next layout a seat holding twelve
+ * markets costs about 33,000 units to value and 39,000 more to take over, so
+ * a range of such seats fits at about 8 and 64 of them exceed even 1,400,000;
+ * a range that runs out of compute is sent again in halves, down to one seat.
  */
 const DEFAULT_RANGE_SEATS = 64;
 /** The most takeovers one `liquidate_range` call makes before it ends. */
@@ -491,7 +505,9 @@ async function unwound(
  * One sweep of one market over the whole table, `ORDER_KEYS` ranges at a time
  * at the mark read just before each batch, until done or a stale price (or a
  * keeper seat with no slot left for the market) ends it. A range a call left
- * unfinished is sent again from where it stopped. Resolves to what the calls
+ * unfinished is sent again from where it stopped, and one that ran out of
+ * compute is sent again as its two halves (`rangesAfterFailure`), down to one
+ * seat; only a failure that halving cannot help counts as failed. Resolves to what the calls
  * came to, counted, and whether an alert stands: a seat the keeper's margin
  * could not take, or a position it could not close. The order keys' places are
  * saved after each batch, so a restart is never more than a batch behind them.
@@ -520,6 +536,7 @@ async function swept(
     mark = await markOf(on, market.id);
     signal.throwIfAborted();
     const batch = pending.splice(0, ORDER_KEYS);
+    const halves: SeatRange[] = [];
     const results = await Promise.all(
       batch.map((range) =>
         retriedOnPageMismatch(
@@ -549,9 +566,19 @@ async function swept(
             return { range, result, attempt };
           })
           .catch((error: Error) => {
+            const seats = `seats ${range.start} to ${range.start + range.count - 1}`;
+            const again = rangesAfterFailure(range, error.message);
+            if (again.length > 0) {
+              counted("halved");
+              halves.push(...again);
+              console.log(
+                `${at()} market ${market.id} ${seats}: out of compute, sent again as ${again.map(({ count }) => count).join(" and ")} seats`,
+              );
+              return null;
+            }
             counted("failed");
             console.log(
-              `${at()} market ${market.id} seats ${range.start} to ${range.start + range.count - 1}: failed, ${errorLine(error)}`,
+              `${at()} market ${market.id} ${seats}: failed, ${errorLine(error)}`,
             );
             return null;
           }),
@@ -573,7 +600,7 @@ async function swept(
       const rest = restOfRange(range, result);
       return rest === null ? [] : [rest];
     });
-    pending.unshift(...rests);
+    pending.unshift(...halves, ...rests);
   }
   const summary = [...counts]
     .map(([what, count]) => `${count} ${what}`)
@@ -621,6 +648,45 @@ async function released(
   );
 }
 
+/** Whether the keeper has said that the pool pages cannot be read here, which it says once. */
+let poolPagesUnreadSaid = false;
+
+/**
+ * Reads the eight pool pages while the pool is on, with the release sweep's
+ * cadence, and says an alert for each whose free slots above its reserve run
+ * low (`pageAlert`). Resolves to whether one does, which stands as an alert
+ * until the next read. The pages are read through the watch like every other
+ * account. A page is sealed, so where the network does not serve it the keeper
+ * says once that it cannot watch the pages, and alerts nothing.
+ */
+async function poolPagesLow(on: Target): Promise<boolean> {
+  const { addresses, programId } = on.instructions;
+  if (!(await heldPerpMarketIds(addresses, rollupWatch)).poolOn) return false;
+  const next = new AddressesV4(programId);
+  let low = false;
+  let unread = 0;
+  for (const page of POOL_PAGE_NUMBERS) {
+    const account = await rollupWatch.get(next.poolPage(page));
+    const supply = pageSupply(page, account?.data ?? null);
+    if (supply === null) {
+      unread += 1;
+      continue;
+    }
+    const alertLine = pageAlert(supply);
+    if (alertLine) {
+      console.log(`${at()} ${alertLine}`);
+      low = true;
+    }
+  }
+  if (unread > 0 && !poolPagesUnreadSaid) {
+    poolPagesUnreadSaid = true;
+    console.log(
+      `${at()} ${unread} of the pool pages are not readable here: they are sealed, so the keeper cannot watch their free slots`,
+    );
+  }
+  return low;
+}
+
 /**
  * RULES 8.6: while a market records a shortfall, sends the calls that read the
  * whole table, one per transaction, for each range of markets the layout
@@ -628,7 +694,10 @@ async function released(
  * risk page of an owed market on the next). The sweep's cursor is kept on
  * chain, so each pass advances a sweep and one from idle completes within the
  * pass for each range. A call that fails is said and the rest of the pass goes
- * on. Resolves to whether any of it failed.
+ * on. On the next layout a range whose markets record nothing any more (its
+ * record came down earlier in the pass, or a cover cleared it) is refused
+ * `NoShortfallRecorded`, which ends that range's calls and is no failure.
+ * Resolves to whether any of it failed.
  */
 async function reconciled(
   on: Target,
@@ -650,14 +719,23 @@ async function reconciled(
   for (const [index, instruction] of ranges.entries()) {
     for (let call = 1; call <= calls; call += 1) {
       signal.throwIfAborted();
-      await send(sender, withFullBudget(instruction), owner).catch(
+      const clear = await send(sender, withFullBudget(instruction), owner).then(
+        () => false,
         (error: Error) => {
+          if (rangeIsClear(error.message)) return true;
           failed = true;
           console.log(
             `${at()} reconcile call ${call} of ${calls}, range ${index + 1} of ${ranges.length}, failed: ${errorLine(error)}`,
           );
+          return false;
         },
       );
+      if (clear) {
+        console.log(
+          `${at()} reconcile range ${index + 1} of ${ranges.length}: no market in it records a shortfall now, its calls stop`,
+        );
+        break;
+      }
     }
   }
   return failed;
@@ -980,6 +1058,7 @@ async function keeper(on: Target): Promise<void> {
   const held: HeldKeys = { manager: null };
   let releasing = false;
   let releaseBeganAt: number | null = null;
+  let poolLow = false;
   const triggerSweep = { inFlight: false, failing: false };
   const sweepWindows = new Map<number, SweepWindow>();
   for (;;) {
@@ -1059,9 +1138,17 @@ async function keeper(on: Target): Promise<void> {
           .finally(() => {
             releasing = false;
           });
+        void poolPagesLow(on)
+          .then((low) => {
+            poolLow = low;
+          })
+          .catch((error: Error) =>
+            console.log(`${at()} pool page read failed: ${errorLine(error)}`),
+          );
       }
       failed = sweep.failed || socketFault;
       alert = sweep.alert || triggerSweep.failing;
+      if (poolLow) alert = true;
       stale = staleSince(stale, sweep.stale, Date.now());
       first = false;
       erroredInARow = 0;
