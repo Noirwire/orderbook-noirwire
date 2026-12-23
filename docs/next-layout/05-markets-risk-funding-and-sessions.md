@@ -545,7 +545,7 @@ Per-instruction rules.
 - `reset_price_v4`, `publish_price_v4`: as the existing instructions; they additionally restart the funding window and rewrite the row. They are refused while the effective session is closed.
 - `set_session_v4`: 7.1 and 7.2.
 - `sync_price_v4`: ordinary `sync_source`; refused while the stored session is closed **and the health is HEALTHY** (when the health is not HEALTHY it is allowed, 7.2, to confirm a settling print); rewrites the row including status.
-- `update_funding_v4`: 6.3.
+- `update_funding_v4`: 6.3. As built (`instructions/v4_funding.rs`), before the extension and the new rule exist, it lists exchange, market (w), book (w), price feed, risk page (w), applies the live rule (`update_funding`, `instructions/funding.rs`: refused while the exchange is paused, `ExchangePaused`, and reading no feature gate, as file 06 3.1 classes it) and rewrites the row's `funding_index`; `schedule_funding_v4` (file 06 3.4) schedules it.
 
 Worst case per instruction (derived):
 

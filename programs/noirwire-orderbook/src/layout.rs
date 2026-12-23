@@ -115,6 +115,16 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("withdraw_v4", Gate::NextOnly),
     ("withdraw_by_key_v4", Gate::NextOnly),
     ("set_features_v4", Gate::NextOnly),
+    ("liquidate_v4", Gate::NextOnly),
+    ("liquidate_range_v4", Gate::NextOnly),
+    ("cover_shortfall_v4", Gate::NextOnly),
+    ("cover_shortfall_range_v4", Gate::NextOnly),
+    ("reconcile_shortfall_v4", Gate::NextOnly),
+    ("fund_insurance_v4", Gate::NextOnly),
+    ("move_fees_to_insurance_v4", Gate::NextOnly),
+    ("collect_fees_v4", Gate::NextOnly),
+    ("update_funding_v4", Gate::NextOnly),
+    ("schedule_funding_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -226,9 +236,12 @@ mod tests {
         include_str!("instructions/migration.rs"),
         include_str!("instructions/v4_exits.rs"),
         include_str!("instructions/v4_features.rs"),
+        include_str!("instructions/v4_funding.rs"),
+        include_str!("instructions/v4_liquidation.rs"),
         include_str!("instructions/v4_markets.rs"),
         include_str!("instructions/v4_prices.rs"),
         include_str!("instructions/v4_trading.rs"),
+        include_str!("instructions/v4_treasury.rs"),
     ];
 
     /// `text` after the first `{ ... }` block it opens, nested braces included. An item
@@ -657,8 +670,8 @@ mod tests {
 
     /// The operator's calls and the layouts each runs under, before activation, after it,
     /// on the next layout and on a layout that is none of them. `move_fees_to_insurance`
-    /// moves balance between two seats, which the next layout's seats do not hold yet, so
-    /// it stays on the current layout.
+    /// moves balance between two seats of the current layout's ledger, so it stays on the
+    /// current layout; the next layout has its own, `move_fees_to_insurance_v4`.
     const OPERATOR_CALLS: [(&str, [bool; 4]); 10] = [
         ("set_paused", [true, true, true, false]),
         ("propose_admin", [true, true, true, false]),
@@ -691,7 +704,7 @@ mod tests {
 
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
-    const REWRITES_THE_ROW: [&str; 8] = [
+    const REWRITES_THE_ROW: [&str; 14] = [
         "create_market_v4",
         "publish_price_v4",
         "place_order_v4",
@@ -700,12 +713,18 @@ mod tests {
         "reset_price_v4",
         "resume_market_v4",
         "restrict_market_v4",
+        "liquidate_v4",
+        "liquidate_range_v4",
+        "cover_shortfall_v4",
+        "cover_shortfall_range_v4",
+        "reconcile_shortfall_v4",
+        "update_funding_v4",
     ];
 
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 16] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 20] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -777,6 +796,26 @@ mod tests {
             "set_features_v4",
             "it writes the root record's feature gates, which no row holds",
         ),
+        (
+            "fund_insurance_v4",
+            "it credits the insurance seat and moves tokens into custody; no market account \
+             is written",
+        ),
+        (
+            "move_fees_to_insurance_v4",
+            "it moves collateral from the fee seat to the insurance seat; no market account \
+             is written",
+        ),
+        (
+            "collect_fees_v4",
+            "it reads the rows, debits the fee seat and pays out of custody; no market \
+             account is written",
+        ),
+        (
+            "schedule_funding_v4",
+            "it hands the scheduler a task and writes no account of its own; each run of the \
+             task is an update_funding_v4, which sets the row",
+        ),
     ];
 
     const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
@@ -843,6 +882,16 @@ mod tests {
                 "withdraw_v4",
                 "withdraw_by_key_v4",
                 "set_features_v4",
+                "liquidate_v4",
+                "liquidate_range_v4",
+                "cover_shortfall_v4",
+                "cover_shortfall_range_v4",
+                "reconcile_shortfall_v4",
+                "fund_insurance_v4",
+                "move_fees_to_insurance_v4",
+                "collect_fees_v4",
+                "update_funding_v4",
+                "schedule_funding_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

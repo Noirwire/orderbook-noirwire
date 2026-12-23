@@ -68,6 +68,7 @@ import {
 } from "../orderbook/world";
 import { NEXT_FEEDS } from "../upgrade/price-fixtures";
 import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
+import { UNFINISHED_LIMITS, openLiquidationSeats } from "./liquidation-seats";
 
 export const NEXT_MARKET = 7;
 const FIVE_DECIMALS = 5;
@@ -208,6 +209,7 @@ export const EXACT_MARGIN = 150_700n;
 
 describe("the next layout's skeleton", () => {
   before(async () => {
+    await openLiquidationSeats();
     cast.seller = await fundedTrader(20n * USD);
     cast.holder = await fundedTrader(10n * USD);
     cast.maker = await fundedTrader(20n * USD);
@@ -292,6 +294,11 @@ describe("the next layout's skeleton", () => {
       "an unfinished market",
     );
     await setupMarket(rollup, admin, UNFINISHED, perpMarket());
+    await send(
+      rollup,
+      instructions.updateMarket(admin.publicKey, UNFINISHED, UNFINISHED_LIMITS),
+      admin,
+    );
     await refuses(
       send(
         rollup,

@@ -1,4 +1,4 @@
-use core::ops::Deref;
+use core::ops::{Deref, DerefMut};
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
@@ -10,9 +10,11 @@ use noirwire_orderbook_engine::{
 
 use crate::custody::{custody_leg, token_account, transfer_out};
 use crate::errors::{engine, OrderbookError};
-use crate::instructions::trader::AssetKind;
+use crate::instructions::trader::{AssetKind, LoadLedger};
 use crate::layout::require_gate;
-use crate::loader::{load_ledger_mut, load_market_mut, load_market_ref, load_mut, Scope};
+use crate::loader::{
+    load_ledger_mut, load_market_mut, load_market_ref, load_mut, LedgerAccount, Scope,
+};
 use crate::state::{Exchange, MarketData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
 
 #[derive(Accounts)]
@@ -69,11 +71,11 @@ pub struct ReconcileShortfall<'info> {
     pub ledger: UncheckedAccount<'info>,
 }
 
-/// The remaining accounts as every perp market the exchange has, by rising
+/// The remaining accounts as every perp market of `perp_markets`, by rising
 /// id, each checked like any market account. A market left out is refused,
 /// so nothing is decided against a partial picture.
-fn every_perp_market<'a, 'info, M: Deref<Target = MarketData>>(
-    exchange: &Exchange,
+pub(crate) fn every_perp_market<'a, 'info, M: Deref<Target = MarketData>>(
+    perp_markets: u8,
     remaining: &'a [AccountInfo<'info>],
     load_market: impl Fn(&'a AccountInfo<'info>) -> Result<(u8, M)>,
 ) -> Result<Vec<M>> {
@@ -92,10 +94,7 @@ fn every_perp_market<'a, 'info, M: Deref<Target = MarketData>>(
         seen |= 1 << market_id;
         loaded.push(market);
     }
-    require!(
-        seen == exchange.perp_markets,
-        OrderbookError::MarketDataMissing
-    );
+    require!(seen == perp_markets, OrderbookError::MarketDataMissing);
     Ok(loaded)
 }
 
@@ -109,15 +108,26 @@ pub fn reconcile_shortfall(ctx: Context<ReconcileShortfall>, count: u16) -> Resu
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_shortfall")?;
     let mut loaded = every_perp_market(
-        &accounts.exchange,
+        accounts.exchange.perp_markets,
         ctx.remaining_accounts,
         load_market_mut::<MarketData>,
     )?;
-    let mut params: Vec<MarketParams> = loaded.iter().map(|market| market.params).collect();
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    reconcile(&mut ledger, &mut loaded, count)
+}
+
+/// RULES 8.6, whichever layout it runs under: reads the next `count` seats of the table
+/// and, on the call that reads the last seat, lowers the shortfall `markets` record, every
+/// perp market by rising id.
+pub(crate) fn reconcile<M: DerefMut<Target = MarketData>>(
+    ledger: &mut LedgerAccount<'_>,
+    markets: &mut [M],
+    count: u16,
+) -> Result<()> {
+    let mut params: Vec<MarketParams> = markets.iter().map(|market| market.params).collect();
     let mut seats = ledger.engine();
     engine_reconcile(&mut seats, &mut params, count).map_err(engine)?;
-    for (market, after) in loaded.iter_mut().zip(params) {
+    for (market, after) in markets.iter_mut().zip(params) {
         market.params.uncovered_shortfall = after.uncovered_shortfall;
     }
     Ok(())
@@ -148,7 +158,7 @@ pub struct ResumeMarket<'info> {
 pub fn resume_market(ctx: Context<ResumeMarket>, market_id: u8) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "resume_market")?;
     let markets: Vec<MarketParams> = every_perp_market(
-        &ctx.accounts.exchange,
+        ctx.accounts.exchange.perp_markets,
         ctx.remaining_accounts,
         load_market_ref::<MarketData>,
     )?
@@ -187,7 +197,13 @@ pub struct MoveFees<'info> {
 /// Nothing leaves custody.
 pub fn move_fees_to_insurance(ctx: Context<MoveFees>, amount: u64) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "move_fees_to_insurance")?;
-    let mut ledger = load_ledger_mut(&ctx.accounts.exchange, &ctx.accounts.ledger)?;
+    move_fees(ctx.accounts, load_ledger_mut, amount)
+}
+
+/// RULES 12a, whichever layout it runs under: `amount` of collateral from the fee seat to
+/// the insurance seat, in the ledger `load_ledger` loads.
+pub(crate) fn move_fees(accounts: &MoveFees, load_ledger: LoadLedger, amount: u64) -> Result<()> {
+    let mut ledger = load_ledger(&accounts.exchange, &accounts.ledger)?;
     let mut seats = ledger.engine();
     engine_move(&mut seats, amount).map_err(engine)
 }
@@ -224,34 +240,74 @@ pub struct CollectFees<'info> {
 pub fn collect_fees(ctx: Context<CollectFees>, asset: AssetKind, amount: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "collect_fees")?;
-    let (token_index, pool) = asset.resolve(&accounts.exchange);
+    collect(
+        &FeeAccounts {
+            exchange: &accounts.exchange,
+            ledger: &accounts.ledger,
+            custody_authority: &accounts.custody_authority,
+            custody: &accounts.custody,
+            to: &accounts.to,
+            token_program: &accounts.token_program,
+        },
+        || {
+            Ok(every_perp_market(
+                accounts.exchange.perp_markets,
+                ctx.remaining_accounts,
+                load_market_ref::<MarketData>,
+            )?
+            .iter()
+            .map(|market| market.params)
+            .collect())
+        },
+        load_ledger_mut,
+        asset,
+        amount,
+    )
+}
+
+/// The accounts every fee payout reads and pays out through.
+pub(crate) struct FeeAccounts<'a, 'info> {
+    pub exchange: &'a Account<'info, Exchange>,
+    pub ledger: &'a AccountInfo<'info>,
+    pub custody_authority: &'a AccountInfo<'info>,
+    pub custody: &'a AccountInfo<'info>,
+    pub to: &'a AccountInfo<'info>,
+    pub token_program: &'a AccountInfo<'info>,
+}
+
+/// RULES 12a, 11 and 6: every fee payout's rules, whichever layout it runs under. The
+/// destination is checked, then the parameters of every perp market are read through
+/// `markets_of`, then the fee seat is debited and the destination paid from custody. The
+/// layout supplies `markets_of` and `load_ledger`; nothing else differs.
+pub(crate) fn collect(
+    accounts: &FeeAccounts<'_, '_>,
+    markets_of: impl FnOnce() -> Result<Vec<MarketParams>>,
+    load_ledger: LoadLedger,
+    asset: AssetKind,
+    amount: u64,
+) -> Result<()> {
+    let exchange = accounts.exchange;
+    let (token_index, pool) = asset.resolve(exchange);
     let token = custody_leg(
-        &accounts.exchange,
+        exchange,
         token_index,
-        &accounts.custody_authority,
-        &accounts.custody,
-        &accounts.token_program,
+        accounts.custody_authority,
+        accounts.custody,
+        accounts.token_program,
     )?;
-    accounts.exchange.require_not_custody(accounts.to.key)?;
-    let to = token_account(&accounts.to)?;
+    exchange.require_not_custody(accounts.to.key)?;
+    let to = token_account(accounts.to)?;
     require_keys_eq!(to.mint, token.mint, OrderbookError::WrongMint);
-    let markets: Vec<MarketParams> = every_perp_market(
-        &accounts.exchange,
-        ctx.remaining_accounts,
-        load_market_ref::<MarketData>,
-    )?
-    .iter()
-    .map(|market| market.params)
-    .collect();
+    let markets = markets_of()?;
     {
-        let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+        let mut ledger = load_ledger(exchange, accounts.ledger)?;
         let mut seats = ledger.engine();
         engine_collect(&mut seats, &markets, pool, amount).map_err(engine)?;
     }
     transfer_out(
-        &accounts.custody,
-        &accounts.to,
-        &accounts.custody_authority,
+        accounts.custody,
+        accounts.to,
+        accounts.custody_authority,
         token,
         amount,
     )

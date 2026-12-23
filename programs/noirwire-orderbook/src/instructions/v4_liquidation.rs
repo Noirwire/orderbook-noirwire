@@ -1,0 +1,283 @@
+//! The next layout's liquidations and the shortfall they can leave: taking over a
+//! position under maintenance margin, covering a flat seat's debt, and lowering the
+//! recorded shortfall to what flat seats still owe. Each lowers risk, so none reads the
+//! feature gates or the pause flag.
+
+use anchor_lang::prelude::*;
+use noirwire_orderbook_engine::{
+    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range, EngineError,
+    LiquidationRequest, RiskRow, Trader,
+};
+
+use crate::errors::{engine, OrderbookError};
+use crate::instructions::trading::{
+    key_call_of, liquidated_once, swept_range, Liquidation, LiquidationInput, RangeInput,
+};
+use crate::instructions::treasury::{every_perp_market, reconcile};
+use crate::instructions::v4_trading::PlaceOrderV4;
+use crate::layout::require_gate;
+use crate::loader::{load, load_market_mut, load_mut, load_next_ledger_mut, Scope};
+use crate::market::{exit_env, MarketAccounts};
+use crate::risk::RiskTable;
+use crate::state::{Exchange, MarketData, StatsData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
+use crate::v4::{mirror_market, page_of, refresh_row, Root4Data, RISK_SEED, ROOT4_SEED};
+use crate::view::seated_index;
+
+/// `liquidate` on the next layout, with the accounts of `place_order_v4`. Every perp market
+/// the root record names is valued from its risk row in a page the transaction passes,
+/// which covers every market the target and the liquidator hold, and the liquidated market
+/// from its own accounts. Every refusal that depends on the target is an outcome, as on
+/// the current layout. It runs while the exchange is paused and while the core switch is
+/// closed. The liquidated market's row is then rewritten from its accounts, in the same
+/// instruction, so a shortfall the takeover recorded is in the row at once.
+pub fn liquidate_v4(
+    ctx: Context<PlaceOrderV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+    request: LiquidationInput,
+) -> Result<()> {
+    let LiquidationInput {
+        target,
+        size,
+        worst_price,
+    } = request;
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "liquidate_v4")?;
+    let call = KeyedLiquidation {
+        expires_at,
+        replacement,
+        client_order_id,
+        market_id,
+    };
+    let now = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+        liquidated_once(
+            liquidation,
+            &LiquidationRequest {
+                target,
+                size,
+                worst_price,
+            },
+        )
+    })?;
+    mirror_market(
+        page_of(ctx.remaining_accounts, market_id)?,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+        now,
+    )
+}
+
+/// `liquidate_range` on the next layout: `liquidate_v4` tried against each seat of the
+/// range in turn, with its accounts and valuation. Every target the sweep passes over
+/// stays blind: only the liquidator's own takeovers, summed, are written.
+pub fn liquidate_range_v4(
+    ctx: Context<PlaceOrderV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+    request: RangeInput,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "liquidate_range_v4")?;
+    let call = KeyedLiquidation {
+        expires_at,
+        replacement,
+        client_order_id,
+        market_id,
+    };
+    let now = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+        swept_range(liquidation, &request.to_engine())
+    })?;
+    mirror_market(
+        page_of(ctx.remaining_accounts, market_id)?,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+        now,
+    )
+}
+
+/// The order key's part of a liquidation's arguments.
+struct KeyedLiquidation {
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+}
+
+/// What both next-layout liquidations do before and around the engine: the key is used,
+/// the liquidator's seat found, and the risk table filled from the pages and the
+/// liquidated market's own accounts; `liquidate` then runs against the engine. Returns
+/// the clock. Every account it loads is let go before it returns.
+fn liquidated_v4(
+    accounts: &PlaceOrderV4<'_>,
+    pages: &[AccountInfo<'_>],
+    call: &KeyedLiquidation,
+    liquidate: impl FnOnce(&mut Liquidation<'_, '_, '_>) -> Result<()>,
+) -> Result<i64> {
+    let market_id = call.market_id;
+    let (created_mask, perp_mask) = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        (root.created_mask, root.perp_mask)
+    };
+    let (now, mut view, owner) = key_call_of(
+        &accounts.view,
+        accounts.order_key.key,
+        call.expires_at,
+        &call.replacement,
+    )?;
+    let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let liquidator = Trader {
+        seat: seated_index(&view, &ledger.seats)?,
+        owner: &owner,
+    };
+    let mut loaded = MarketAccounts::load(
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
+    let mut stats = load_mut::<StatsData>(&accounts.stats, Scope::Global)?;
+    let mut risk = RiskTable::new();
+    risk.set(market_id, loaded.risk())?;
+    if (created_mask >> market_id) & 1 == 0 {
+        return Err(engine(EngineError::RiskRowMissing));
+    }
+    risk.add_pages(pages, created_mask, perp_mask, Some(market_id))?;
+    let env = exit_env(&accounts.exchange, now, &risk.markets);
+    liquidate(&mut Liquidation {
+        env: &env,
+        liquidator,
+        client_order_id: call.client_order_id,
+        market_id,
+        ledger: &mut ledger,
+        loaded: &mut loaded,
+        stats: &mut stats,
+        view: &mut view,
+    })?;
+    Ok(now)
+}
+
+/// The accounts of `cover_shortfall_v4` and `cover_shortfall_range_v4`.
+#[derive(Accounts)]
+#[instruction(market_id: u8)]
+pub struct CoverShortfallV4<'info> {
+    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    #[account(mut, seeds = [MARKET_SEED, &[market_id]], bump)]
+    pub market: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; the page
+    /// the market's row is in.
+    #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
+    pub risk_page: UncheckedAccount<'info>,
+}
+
+/// `cover_shortfall` on the next layout: the insurance seat, then the fee seat, pays a flat
+/// seat's negative collateral down to what the market records, and the market's row takes
+/// the lowered record in the same instruction. A seat that does not qualify changes
+/// nothing, so the call says nothing about it.
+pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u32) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "cover_shortfall_v4")?;
+    let recorded = {
+        let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+        let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
+        engine_cover(&mut ledger.engine(), &mut market.params, seat).map_err(engine)?;
+        market.params.uncovered_shortfall
+    };
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        Clock::get()?.unix_timestamp,
+        |row| Ok(with_shortfall(row, recorded)),
+    )
+}
+
+/// `cover_shortfall_v4` for each seat of `start..start + count` that exists, with its
+/// accounts, so a keeper can cover a table of thousands in calls that fit the compute
+/// limit. The call returns nothing, so it says nothing about any seat.
+pub fn cover_shortfall_range_v4(
+    ctx: Context<CoverShortfallV4>,
+    market_id: u8,
+    start: u32,
+    count: u16,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "cover_shortfall_range_v4")?;
+    let recorded = {
+        let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+        let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
+        engine_cover_range(&mut ledger.engine(), &mut market.params, start, count)
+            .map_err(engine)?;
+        market.params.uncovered_shortfall
+    };
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        Clock::get()?.unix_timestamp,
+        |row| Ok(with_shortfall(row, recorded)),
+    )
+}
+
+/// `row` holding `recorded` as its market's shortfall, the one field a cover or a
+/// reconcile changes of those a row mirrors.
+fn with_shortfall(row: RiskRow, recorded: u64) -> RiskRow {
+    RiskRow {
+        uncovered_shortfall: recorded,
+        ..row
+    }
+}
+
+/// The accounts of `reconcile_shortfall_v4`. The remaining accounts are the market account
+/// of every perp market the root record names, by rising id and writable, then risk pages,
+/// in any order and each at most once, writable, together holding those markets' rows.
+#[derive(Accounts)]
+pub struct ReconcileShortfallV4<'info> {
+    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: the sweep fields of its header.
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+}
+
+/// `reconcile_shortfall` on the next layout: reads the next `count` seats of the table, and
+/// on the call that reads the last seat lowers the records of every perp market the root
+/// record names to what flat seats still owe; each market's row takes its record in the
+/// same instruction.
+pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "reconcile_shortfall_v4")?;
+    let perp_mask = load::<Root4Data>(&accounts.root4, Scope::Global)?.perp_mask;
+    let perp_markets = u8::try_from(perp_mask).map_err(|_| OrderbookError::MathOverflow)?;
+    let named = (perp_markets.count_ones() as usize).min(ctx.remaining_accounts.len());
+    let (markets, pages) = ctx.remaining_accounts.split_at(named);
+    let recorded: Vec<(u8, u64)> = {
+        let mut loaded = every_perp_market(perp_markets, markets, load_market_mut::<MarketData>)?;
+        let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+        reconcile(&mut ledger, &mut loaded, count)?;
+        loaded
+            .iter()
+            .map(|market| (market.params.market_id, market.params.uncovered_shortfall))
+            .collect()
+    };
+    let now = Clock::get()?.unix_timestamp;
+    for (market_id, shortfall) in recorded {
+        refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+            Ok(with_shortfall(row, shortfall))
+        })?;
+    }
+    Ok(())
+}

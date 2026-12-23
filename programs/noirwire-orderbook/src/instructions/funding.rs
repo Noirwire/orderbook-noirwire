@@ -42,14 +42,26 @@ pub fn update_funding(ctx: Context<UpdateFunding>, market_id: u8) -> Result<()> 
         &accounts.price_feed,
         market_id,
     )?;
+    apply_funding(
+        &accounts.exchange,
+        &mut loaded,
+        market_id,
+        Clock::get()?.unix_timestamp,
+    )
+}
+
+/// RULES 7 through the engine, on a market's loaded accounts, whichever layout it runs
+/// under. The exchange's pause refuses it with `ExchangePaused`.
+pub(crate) fn apply_funding(
+    exchange: &Exchange,
+    loaded: &mut MarketAccounts,
+    market_id: u8,
+    now: i64,
+) -> Result<()> {
     let incident = loaded.incident();
     let mut risk = RiskTable::new();
     risk.set(market_id, loaded.risk())?;
-    let env = env(
-        &accounts.exchange,
-        Clock::get()?.unix_timestamp,
-        &risk.markets,
-    );
+    let env = env(exchange, now, &risk.markets);
     engine_update(&mut loaded.as_engine(), &incident, &env).map_err(engine)?;
     Ok(())
 }
@@ -91,17 +103,12 @@ pub fn schedule_funding(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "schedule_funding")?;
-    require!(
-        interval_ms > 0 && iterations > 0,
-        OrderbookError::InvalidSchedule
-    );
-    {
-        let market = load::<MarketData>(&accounts.market, Scope::Market(market_id))?;
-        require!(
-            market.params.kind == KIND_PERP,
-            OrderbookError::NotPerpMarket
-        );
-    }
+    let schedule = Schedule {
+        task_id,
+        interval_ms,
+        iterations,
+    };
+    require_schedulable(&accounts.market, market_id, &schedule)?;
     let tick = Instruction {
         program_id: crate::ID,
         accounts: vec![
@@ -112,31 +119,68 @@ pub fn schedule_funding(
         ],
         data: anchor_lang::InstructionData::data(&crate::instruction::UpdateFunding { market_id }),
     };
-    let schedule = Instruction::new_with_bincode(
-        MAGIC_PROGRAM_ID,
-        &MagicBlockInstruction::ScheduleTask(ScheduleTaskArgs {
-            task_id,
-            execution_interval_millis: interval_ms,
-            iterations,
-            instructions: vec![tick],
-        }),
-        vec![
-            AccountMeta::new(accounts.admin.key(), true),
-            AccountMeta::new_readonly(accounts.exchange.key(), false),
-            AccountMeta::new(accounts.market.key(), false),
-            AccountMeta::new(accounts.book.key(), false),
-            AccountMeta::new_readonly(accounts.price_feed.key(), false),
-        ],
-    );
-    invoke(
-        &schedule,
+    schedule_task(
+        &accounts.admin.to_account_info(),
+        tick,
         &[
-            accounts.admin.to_account_info(),
             accounts.exchange.to_account_info(),
             accounts.market.to_account_info(),
             accounts.book.to_account_info(),
             accounts.price_feed.to_account_info(),
         ],
-    )?;
+        &schedule,
+    )
+}
+
+/// When the scheduler runs a funding task: every `interval_ms`, `iterations` times.
+pub(crate) struct Schedule {
+    pub task_id: i64,
+    pub interval_ms: i64,
+    pub iterations: i64,
+}
+
+/// Refuses a schedule that never runs, and a market that is not a perp.
+pub(crate) fn require_schedulable(
+    market: &AccountInfo,
+    market_id: u8,
+    schedule: &Schedule,
+) -> Result<()> {
+    require!(
+        schedule.interval_ms > 0 && schedule.iterations > 0,
+        OrderbookError::InvalidSchedule
+    );
+    let market = load::<MarketData>(market, Scope::Market(market_id))?;
+    require!(
+        market.params.kind == KIND_PERP,
+        OrderbookError::NotPerpMarket
+    );
+    Ok(())
+}
+
+/// Asks the rollup's scheduler to send `tick` on `schedule`, with `admin` as the task's
+/// authority, the only key that can cancel it. `accounts` are the tick's, in its order.
+pub(crate) fn schedule_task<'info>(
+    admin: &AccountInfo<'info>,
+    tick: Instruction,
+    accounts: &[AccountInfo<'info>],
+    schedule: &Schedule,
+) -> Result<()> {
+    let metas = core::iter::once(AccountMeta::new(*admin.key, true))
+        .chain(tick.accounts.iter().cloned())
+        .collect();
+    let task = Instruction::new_with_bincode(
+        MAGIC_PROGRAM_ID,
+        &MagicBlockInstruction::ScheduleTask(ScheduleTaskArgs {
+            task_id: schedule.task_id,
+            execution_interval_millis: schedule.interval_ms,
+            iterations: schedule.iterations,
+            instructions: vec![tick],
+        }),
+        metas,
+    );
+    let infos: Vec<AccountInfo<'info>> = core::iter::once(admin.clone())
+        .chain(accounts.iter().cloned())
+        .collect();
+    invoke(&task, &infos)?;
     Ok(())
 }

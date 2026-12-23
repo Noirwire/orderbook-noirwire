@@ -27,6 +27,16 @@ pub(crate) fn env<'a>(exchange: &Exchange, now: i64, markets: &'a [MarketRisk]) 
     }
 }
 
+/// `env` for a next-layout instruction that only lowers risk, which the exchange's pause
+/// does not stop (docs/next-layout/02-money-margin-and-liquidation.md, 10.2): the engine is told the
+/// exchange is not paused, and everything else is as `env` reads it.
+pub(crate) fn exit_env<'a>(exchange: &Exchange, now: i64, markets: &'a [MarketRisk]) -> Env<'a> {
+    Env {
+        exchange_paused: false,
+        ..env(exchange, now, markets)
+    }
+}
+
 /// One market's accounts, loaded and checked: its settings, its book and its
 /// price feed.
 pub(crate) struct MarketAccounts<'a> {

@@ -3,11 +3,14 @@
  * the order book's story sets it up, then moved to the next layout, with a second
  * perp market whose price feed stores five decimals; then markets read from price
  * accounts of three and five decimals, whose risk rows follow every sync; then seats
- * cancel and withdraw on it, and the operator closes, pauses and opens it again. It is
- * one story, and no part runs alone.
+ * cancel and withdraw on it, and the operator closes, pauses and opens it again; then
+ * seats under maintenance are liquidated, a gap's bad debt is paid and covered, and
+ * funding is applied and settled through the risk rows. It is one story, and no part
+ * runs alone.
  */
 import "./orderbook/exchange-on-solana";
 import "./orderbook/set-up";
 import "./v4/tracer";
 import "./v4/prices";
 import "./v4/exits";
+import "./v4/liquidation";

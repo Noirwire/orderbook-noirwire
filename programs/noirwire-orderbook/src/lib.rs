@@ -622,4 +622,91 @@ pub mod noirwire_orderbook {
     pub fn set_features_v4(ctx: Context<SetFeaturesV4>, gates: u32) -> Result<()> {
         instructions::set_features_v4(ctx, gates)
     }
+
+    pub fn liquidate_v4(
+        ctx: Context<PlaceOrderV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        request: LiquidationInput,
+    ) -> Result<()> {
+        instructions::liquidate_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            request,
+        )
+    }
+
+    pub fn liquidate_range_v4(
+        ctx: Context<PlaceOrderV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        request: RangeInput,
+    ) -> Result<()> {
+        instructions::liquidate_range_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            request,
+        )
+    }
+
+    pub fn cover_shortfall_v4(
+        ctx: Context<CoverShortfallV4>,
+        market_id: u8,
+        seat: u32,
+    ) -> Result<()> {
+        instructions::cover_shortfall_v4(ctx, market_id, seat)
+    }
+
+    pub fn cover_shortfall_range_v4(
+        ctx: Context<CoverShortfallV4>,
+        market_id: u8,
+        start: u32,
+        count: u16,
+    ) -> Result<()> {
+        instructions::cover_shortfall_range_v4(ctx, market_id, start, count)
+    }
+
+    pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) -> Result<()> {
+        instructions::reconcile_shortfall_v4(ctx, count)
+    }
+
+    pub fn fund_insurance_v4(ctx: Context<FundInsurance>, amount: u64) -> Result<()> {
+        instructions::fund_insurance_v4(ctx, amount)
+    }
+
+    pub fn move_fees_to_insurance_v4(ctx: Context<MoveFees>, amount: u64) -> Result<()> {
+        instructions::move_fees_to_insurance_v4(ctx, amount)
+    }
+
+    pub fn collect_fees_v4(
+        ctx: Context<CollectFeesV4>,
+        asset: AssetKind,
+        amount: u64,
+    ) -> Result<()> {
+        instructions::collect_fees_v4(ctx, asset, amount)
+    }
+
+    pub fn update_funding_v4(ctx: Context<UpdateFundingV4>, market_id: u8) -> Result<()> {
+        instructions::update_funding_v4(ctx, market_id)
+    }
+
+    pub fn schedule_funding_v4(
+        ctx: Context<ScheduleFundingV4>,
+        market_id: u8,
+        task_id: i64,
+        interval_ms: i64,
+        iterations: i64,
+    ) -> Result<()> {
+        instructions::schedule_funding_v4(ctx, market_id, task_id, interval_ms, iterations)
+    }
 }

@@ -598,6 +598,12 @@ pub struct FundInsurance<'info> {
 pub fn fund_insurance(ctx: Context<FundInsurance>, amount: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "fund_insurance")?;
+    insure(accounts, load_ledger_mut, amount)
+}
+
+/// What `fund_insurance` does, whichever layout it runs under: the layout supplies
+/// `load_ledger`, and nothing else differs.
+pub(crate) fn insure(accounts: &FundInsurance, load_ledger: LoadLedger, amount: u64) -> Result<()> {
     let token = custody_leg(
         &accounts.exchange,
         accounts.exchange.collateral_token,
@@ -607,7 +613,7 @@ pub fn fund_insurance(ctx: Context<FundInsurance>, amount: u64) -> Result<()> {
     )?;
     checked_holding(&accounts.from, &token.mint, accounts.admin.key)?;
 
-    let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let mut ledger = load_ledger(&accounts.exchange, &accounts.ledger)?;
     let mut seats = ledger.engine();
     deposit(&mut seats, INSURANCE_SEAT, Asset::Collateral, amount).map_err(engine)?;
     transfer_in(&accounts.from, &accounts.custody, &accounts.admin, amount)

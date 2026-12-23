@@ -13,6 +13,7 @@ import {
   marketSettingsData,
   orderKeyCall,
   type AssetKind,
+  type LiquidationRange,
   type MarketSettings,
   type OrderInput,
   type OrderKeyCall,
@@ -269,40 +270,242 @@ export class InstructionsV4 {
     );
   }
 
-  /** `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`. */
-  placeOrder(call: PlaceOrderV4Call, order: OrderInput) {
-    const own = Math.floor(call.marketId / RISK_ROWS_PER_PAGE);
-    const data = instructionData("place_order_v4")
+  /** The data `place_order_v4` and the liquidations start with: the order key's call. */
+  private keyedData(
+    name: "place_order_v4" | "liquidate_v4" | "liquidate_range_v4",
+    call: PlaceOrderV4Call,
+  ) {
+    return instructionData(name)
       .i64(call.expiresAt)
       .pubkey(call.replacement)
       .u64(call.clientOrderId)
-      .u8(call.marketId)
-      .u8(order.side)
-      .u8(order.orderType)
-      .u64(order.price)
-      .u64(order.size)
-      .fixed(order.secret, SECRET_LEN)
-      .bool(order.reduceOnly)
-      .i64(order.expiry ?? 0n);
+      .u8(call.marketId);
+  }
+
+  /** The accounts of `place_order_v4`, which the liquidations name too. */
+  private orderMetas(call: PlaceOrderV4Call): Meta[] {
+    const own = Math.floor(call.marketId / RISK_ROWS_PER_PAGE);
+    return [
+      signer(call.orderKey),
+      writable(this.addresses.view(call.owner)),
+      readonly(this.addresses.exchange),
+      readonly(this.next.root4),
+      writable(this.addresses.ledger),
+      writable(this.addresses.market(call.marketId)),
+      writable(this.addresses.book(call.marketId)),
+      readonly(this.addresses.priceFeed(call.marketId)),
+      writable(this.addresses.tape(call.marketId)),
+      writable(this.addresses.stats),
+      ...call.riskPages.map((page) =>
+        page === own
+          ? writable(this.next.riskPage(page))
+          : readonly(this.next.riskPage(page)),
+      ),
+    ];
+  }
+
+  /** `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`. */
+  placeOrder(call: PlaceOrderV4Call, order: OrderInput) {
+    return this.instruction(
+      this.orderMetas(call),
+      this.keyedData("place_order_v4", call)
+        .u8(order.side)
+        .u8(order.orderType)
+        .u64(order.price)
+        .u64(order.size)
+        .fixed(order.secret, SECRET_LEN)
+        .bool(order.reduceOnly)
+        .i64(order.expiry ?? 0n)
+        .build(),
+    );
+  }
+
+  /**
+   * `liquidate` on the next layout, with the accounts of `placeOrder`: every perp market
+   * is valued from the risk pages in `call.riskPages`, and the market's own page is
+   * rewritten. It runs while the exchange is paused and while the core switch is closed.
+   */
+  liquidate(
+    call: PlaceOrderV4Call,
+    target: number,
+    size: bigint,
+    worstPrice: bigint,
+  ) {
+    return this.instruction(
+      this.orderMetas(call),
+      this.keyedData("liquidate_v4", call)
+        .u32(target)
+        .u64(size)
+        .u64(worstPrice)
+        .build(),
+    );
+  }
+
+  /**
+   * `liquidateRange` on the next layout, with the accounts and valuation of `liquidate`.
+   * Send it with `extendCompute` and a compute budget above the default.
+   */
+  liquidateRange(call: PlaceOrderV4Call, range: LiquidationRange) {
+    return this.instruction(
+      this.orderMetas(call),
+      this.keyedData("liquidate_range_v4", call)
+        .u32(range.start)
+        .u16(range.count)
+        .u64(range.size)
+        .u64(range.worstPrice)
+        .u8(range.maxTakeovers)
+        .build(),
+    );
+  }
+
+  /** The accounts of the next layout's shortfall covers. */
+  private coverMetas(marketId: number): Meta[] {
+    return [
+      readonly(this.addresses.exchange),
+      writable(this.addresses.ledger),
+      writable(this.addresses.market(marketId)),
+      writable(this.next.riskPageOf(marketId)),
+    ];
+  }
+
+  /** `coverShortfall` on the next layout, which also writes the market's risk row. */
+  coverShortfall(marketId: number, seat: number) {
+    return this.instruction(
+      this.coverMetas(marketId),
+      instructionData("cover_shortfall_v4").u8(marketId).u32(seat).build(),
+    );
+  }
+
+  /** `coverShortfallRange` on the next layout, which also writes the market's risk row. */
+  coverShortfallRange(marketId: number, start: number, count: number) {
+    return this.instruction(
+      this.coverMetas(marketId),
+      instructionData("cover_shortfall_range_v4")
+        .u8(marketId)
+        .u32(start)
+        .u16(count)
+        .build(),
+    );
+  }
+
+  /**
+   * `reconcileShortfall` on the next layout. `perpMarketIds` must be every perp market
+   * the exchange has, in rising order, and `riskPages` the pages that hold their rows,
+   * each rewritten when its market's record changes. Send it with the compute limit
+   * `reconcileShortfall` names.
+   */
+  reconcileShortfall(
+    perpMarketIds: number[],
+    riskPages: number[],
+    count: number,
+  ) {
     return this.instruction(
       [
-        signer(call.orderKey),
-        writable(this.addresses.view(call.owner)),
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.addresses.ledger),
-        writable(this.addresses.market(call.marketId)),
-        writable(this.addresses.book(call.marketId)),
-        readonly(this.addresses.priceFeed(call.marketId)),
-        writable(this.addresses.tape(call.marketId)),
-        writable(this.addresses.stats),
-        ...call.riskPages.map((page) =>
-          page === own
-            ? writable(this.next.riskPage(page))
-            : readonly(this.next.riskPage(page)),
-        ),
+        ...perpMarketIds.map((id) => writable(this.addresses.market(id))),
+        ...riskPages.map((page) => writable(this.next.riskPage(page))),
       ],
-      data.build(),
+      instructionData("reconcile_shortfall_v4").u16(count).build(),
+    );
+  }
+
+  /** `fundInsurance` on the next layout. */
+  fundInsurance(
+    admin: PublicKey,
+    from: PublicKey,
+    token: CustodyToken,
+    amount: bigint,
+  ) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.addresses.ledger),
+        ...this.current.custodyLeg(token, from),
+      ],
+      instructionData("fund_insurance_v4").u64(amount).build(),
+    );
+  }
+
+  /** `moveFeesToInsurance` on the next layout. */
+  moveFeesToInsurance(admin: PublicKey, amount: bigint) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.addresses.ledger),
+      ],
+      instructionData("move_fees_to_insurance_v4").u64(amount).build(),
+    );
+  }
+
+  /**
+   * `collectFees` on the next layout. `riskPages` are the pages that hold the row of
+   * every perp market the exchange has; collateral is refused while any of them records
+   * a shortfall or a source that is not healthy.
+   */
+  collectFees(
+    admin: PublicKey,
+    to: PublicKey,
+    token: CustodyToken,
+    asset: AssetKind,
+    amount: bigint,
+    riskPages: number[],
+  ) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        ...this.current.custodyLeg(token, to),
+        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
+      ],
+      assetKind(instructionData("collect_fees_v4"), asset).u64(amount).build(),
+    );
+  }
+
+  /** What `update_funding_v4` names, which `schedule_funding_v4` names again for the task. */
+  private fundingMetas(marketId: number): Meta[] {
+    return [
+      readonly(this.addresses.exchange),
+      writable(this.addresses.market(marketId)),
+      writable(this.addresses.book(marketId)),
+      readonly(this.addresses.priceFeed(marketId)),
+      writable(this.next.riskPageOf(marketId)),
+    ];
+  }
+
+  /** `updateFunding` on the next layout, which also writes the funding index to the market's risk row. */
+  updateFunding(marketId: number) {
+    return this.instruction(
+      this.fundingMetas(marketId),
+      instructionData("update_funding_v4").u8(marketId).build(),
+    );
+  }
+
+  /** `scheduleFunding` on the next layout: the task calls `update_funding_v4`. */
+  scheduleFunding(
+    admin: PublicKey,
+    marketId: number,
+    taskId: bigint,
+    intervalMs: bigint,
+    iterations: bigint,
+  ) {
+    return this.instruction(
+      [
+        { pubkey: admin, isSigner: true, isWritable: true },
+        ...this.fundingMetas(marketId),
+        readonly(MAGIC_PROGRAM_ID),
+      ],
+      instructionData("schedule_funding_v4")
+        .u8(marketId)
+        .i64(taskId)
+        .i64(intervalMs)
+        .i64(iterations)
+        .build(),
     );
   }
 

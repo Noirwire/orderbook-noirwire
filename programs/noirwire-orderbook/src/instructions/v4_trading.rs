@@ -16,8 +16,10 @@ use crate::state::{
 use crate::v4::{page_of, refresh_row, Root4Data, ROOT4_SEED};
 use crate::view::seated_index;
 
-/// The accounts of `place_order_v4`. The remaining accounts are risk pages, in any order,
-/// each at most once; the page the traded market's row is in is writable.
+/// The accounts of `place_order_v4`, `liquidate_v4` and `liquidate_range_v4`, the same for
+/// each, so that no public account's signature list tells an order from a liquidation
+/// (DESIGN 1). The remaining accounts are risk pages, in any order, each at most once; the
+/// page the market's row is in is writable.
 #[derive(Accounts)]
 #[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
 pub struct PlaceOrderV4<'info> {

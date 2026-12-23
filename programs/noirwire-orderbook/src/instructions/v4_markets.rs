@@ -210,8 +210,12 @@ pub struct ResumeMarketV4<'info> {
 }
 
 /// The parameters of every perp market the root record names, as far as `resume_market`
-/// reads them: each one's recorded shortfall, from its risk row in a page of `pages`.
-fn perp_shortfalls(root: &AccountInfo, pages: &[AccountInfo]) -> Result<Vec<MarketParams>> {
+/// and `collect_fees` read them: each one's kind, recorded shortfall and source health,
+/// from its risk row in a page of `pages`.
+pub(crate) fn perp_markets_of(
+    root: &AccountInfo,
+    pages: &[AccountInfo],
+) -> Result<Vec<MarketParams>> {
     let root = load::<Root4Data>(root, Scope::Global)?;
     let rows = read_rows(pages, root.created_mask, root.perp_mask)?;
     let mut markets = Vec::new();
@@ -220,7 +224,9 @@ fn perp_shortfalls(root: &AccountInfo, pages: &[AccountInfo]) -> Result<Vec<Mark
         if (root.perp_mask >> market_id) & 1 == 1 {
             let row = rows.get(market_id).map_err(engine)?;
             markets.push(MarketParams {
+                kind: row.kind,
                 uncovered_shortfall: row.uncovered_shortfall,
+                oracle_health: row.oracle_health,
                 ..MarketParams::zeroed()
             });
         }
@@ -236,7 +242,7 @@ fn perp_shortfalls(root: &AccountInfo, pages: &[AccountInfo]) -> Result<Vec<Mark
 pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "resume_market_v4")?;
-    let markets = perp_shortfalls(&accounts.root4, ctx.remaining_accounts)?;
+    let markets = perp_markets_of(&accounts.root4, ctx.remaining_accounts)?;
     {
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         resume(&mut market, &markets)?;

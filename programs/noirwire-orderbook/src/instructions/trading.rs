@@ -577,23 +577,58 @@ pub fn liquidate(
     risk.add_remaining(ctx.remaining_accounts)?;
     risk.require_all(accounts.exchange.perp_markets)?;
     let env = env(&accounts.exchange, now, &risk.markets);
+    liquidated_once(
+        &mut Liquidation {
+            env: &env,
+            liquidator: trader,
+            client_order_id,
+            market_id,
+            ledger: &mut ledger,
+            loaded: &mut loaded,
+            stats: &mut stats,
+            view: &mut view,
+        },
+        &LiquidationRequest {
+            target,
+            size,
+            worst_price,
+        },
+    )
+}
 
+/// Everything a liquidation needs once its accounts are loaded, whichever layout it runs
+/// under, handed over by reference so the frame that holds the journal is its own.
+pub(crate) struct Liquidation<'a, 'b, 'l> {
+    pub env: &'a Env<'a>,
+    pub liquidator: Trader<'a>,
+    pub client_order_id: u64,
+    pub market_id: u8,
+    pub ledger: &'a mut LedgerAccount<'l>,
+    pub loaded: &'a mut MarketAccounts<'b>,
+    pub stats: &'a mut StatsData,
+    pub view: &'a mut ViewData,
+}
+
+/// RULES 8 through the engine against one target, and the liquidator's view records the
+/// outcome. Every refusal that depends on the target is an outcome.
+#[inline(never)]
+pub(crate) fn liquidated_once(
+    liquidation: &mut Liquidation<'_, '_, '_>,
+    request: &LiquidationRequest,
+) -> Result<()> {
     let mut entries = vec![JournalEntry::zeroed(); LIQUIDATION_JOURNAL_ENTRIES];
     let mut journal = Journal::new(&mut entries);
-    let mut market = loaded.as_engine();
+    let mut market = liquidation.loaded.as_engine();
+    let ledger = &mut *liquidation.ledger;
     let outcome = {
         let mut seats = ledger.engine();
         engine_api::liquidate(
             &mut seats,
             &mut market,
             &mut journal,
-            &env,
-            trader,
-            &LiquidationRequest {
-                target,
-                size,
-                worst_price,
-            },
+            liquidation.env,
+            liquidation.liquidator,
+            request,
         )
     };
     let outcome = outcome.map_err(engine)?;
@@ -603,11 +638,66 @@ pub fn liquidate(
         // public and has to stay true, so the book's figure is published, and
         // it does move when the liquidator's own position offsets what it
         // takes over.
-        publish_open_interest(&mut stats, market_id, market.book.open_interest)?;
+        publish_open_interest(
+            liquidation.stats,
+            liquidation.market_id,
+            market.book.open_interest,
+        )?;
     }
-    engine_api::snapshot_seat(&ledger.seats, &market, trader, &mut view.snapshot)
-        .map_err(engine)?;
-    push_result(&mut view, liquidated(client_order_id, &outcome)?)
+    engine_api::snapshot_seat(
+        &ledger.seats,
+        &market,
+        liquidation.liquidator,
+        &mut liquidation.view.snapshot,
+    )
+    .map_err(engine)?;
+    push_result(
+        liquidation.view,
+        liquidated(liquidation.client_order_id, &outcome)?,
+    )
+}
+
+/// RULES 8 through the engine over a range of seats, and the liquidator's view records
+/// the takeovers, summed. Every target the sweep passes over stays blind.
+#[inline(never)]
+pub(crate) fn swept_range(
+    liquidation: &mut Liquidation<'_, '_, '_>,
+    request: &RangeRequest,
+) -> Result<()> {
+    let mut entries = vec![JournalEntry::zeroed(); LIQUIDATION_JOURNAL_ENTRIES];
+    let mut journal = Journal::new(&mut entries);
+    let mut market = liquidation.loaded.as_engine();
+    let ledger = &mut *liquidation.ledger;
+    let outcome = {
+        let mut seats = ledger.engine();
+        engine_api::liquidate_range(
+            &mut seats,
+            &mut market,
+            &mut journal,
+            liquidation.env,
+            liquidation.liquidator,
+            request,
+        )
+    };
+    let outcome = outcome.map_err(engine)?;
+    if outcome.taken > 0 {
+        publish_open_interest(
+            liquidation.stats,
+            liquidation.market_id,
+            market.book.open_interest,
+        )?;
+    }
+    engine_api::snapshot_seat(
+        &ledger.seats,
+        &market,
+        liquidation.liquidator,
+        &mut liquidation.view.snapshot,
+    )
+    .map_err(engine)?;
+    push_result(
+        liquidation.view,
+        swept(liquidation.client_order_id, &outcome),
+    )
 }
 
 /// The result status of an engine liquidation status that is the liquidator's own state:
@@ -710,34 +800,31 @@ pub fn liquidate_range(
     risk.add_remaining(ctx.remaining_accounts)?;
     risk.require_all(accounts.exchange.perp_markets)?;
     let env = env(&accounts.exchange, now, &risk.markets);
+    swept_range(
+        &mut Liquidation {
+            env: &env,
+            liquidator: trader,
+            client_order_id,
+            market_id,
+            ledger: &mut ledger,
+            loaded: &mut loaded,
+            stats: &mut stats,
+            view: &mut view,
+        },
+        &request.to_engine(),
+    )
+}
 
-    let mut entries = vec![JournalEntry::zeroed(); LIQUIDATION_JOURNAL_ENTRIES];
-    let mut journal = Journal::new(&mut entries);
-    let mut market = loaded.as_engine();
-    let outcome = {
-        let mut seats = ledger.engine();
-        engine_api::liquidate_range(
-            &mut seats,
-            &mut market,
-            &mut journal,
-            &env,
-            trader,
-            &RangeRequest {
-                start: request.start,
-                count: request.count,
-                size: request.size,
-                worst_price: request.worst_price,
-                max_takeovers: request.max_takeovers,
-            },
-        )
-    };
-    let outcome = outcome.map_err(engine)?;
-    if outcome.taken > 0 {
-        publish_open_interest(&mut stats, market_id, market.book.open_interest)?;
+impl RangeInput {
+    pub(crate) fn to_engine(self) -> RangeRequest {
+        RangeRequest {
+            start: self.start,
+            count: self.count,
+            size: self.size,
+            worst_price: self.worst_price,
+            max_takeovers: self.max_takeovers,
+        }
     }
-    engine_api::snapshot_seat(&ledger.seats, &market, trader, &mut view.snapshot)
-        .map_err(engine)?;
-    push_result(&mut view, swept(client_order_id, &outcome))
 }
 
 /// What the liquidator's view records for a sweep. `filled` is the lots taken

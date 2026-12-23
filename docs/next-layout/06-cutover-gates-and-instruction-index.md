@@ -119,9 +119,11 @@ A bit set means the feature is enabled. No bit is set by the migration. **Readin
 
 | Group | Instructions | `core4` clear | A feature bit clear | Exchange paused |
 | --- | --- | --- | --- | --- |
-| Exit | `withdraw_v4`, `withdraw_by_key_v4`, `cancel_order_v4`, `cancel_all_v4`, `cancel_trigger_v4`, `reap_exits_v4`, `audit_heap_v4`, `release_empty_seats_v4`, `close_trader_v4`, `set_order_keys_v4`, `set_order_keys_signed_v4`, `upgrade_view_v4`, `sync_view_v4`, `close_budget_v4`, `cover_shortfall_v4`, `cover_shortfall_range_v4`, `reconcile_scan_v4`, `reconcile_apply_v4`, `sync_price_v4`, `set_session_v4`, `restrict_market_v4`, `vault_cancel_deposit_v4`, `vault_request_withdraw_v4`, `vault_close_epoch_v4`, `vault_claim_v4`, `vault_cancel_v4`, `acknowledge_sweep_v4`, `set_inbox_mode_v4`, `set_features_v4` (clearing only), `set_custody_cap_v4` | run | run | run |
-| Exit, stops when paused | `liquidate_v4`, `liquidate_range_v4`, `fire_triggers_v4`, `update_funding_v4` | run | run | refused (`ExchangePaused`): the old rule that a pause stops funding and liquidation (code `instructions/exchange.rs:86`) |
-| Admission | every other `New` row of 11.4: orders, `deposit_v4`, `open_trader*`, `transfer_between_balances_v4`, `move_isolated_v4` inflow, `fund_insurance_v4`, `collect_fees_v4`, `set_trigger_v4`, markets and setters, `vault_init_v4`, `vault_bootstrap_v4`, `vault_request_deposit_v4`, `vault_place_v4`, `inbox_credit_v4`, `enable_shared_budget_v4` | refused (195) | refused (195) if its bit or a prerequisite is clear | refused (`ExchangePaused`) |
+| Exit | `withdraw_v4`, `withdraw_by_key_v4`, `cancel_order_v4`, `cancel_all_v4`, `cancel_trigger_v4`, `reap_exits_v4`, `audit_heap_v4`, `release_empty_seats_v4`, `close_trader_v4`, `set_order_keys_v4`, `set_order_keys_signed_v4`, `upgrade_view_v4`, `sync_view_v4`, `close_budget_v4`, `liquidate_v4`, `liquidate_range_v4`, `cover_shortfall_v4`, `cover_shortfall_range_v4`, `reconcile_scan_v4`, `reconcile_apply_v4`, `fund_insurance_v4`, `move_fees_to_insurance_v4`, `collect_fees_v4`, `sync_price_v4`, `set_session_v4`, `restrict_market_v4`, `vault_cancel_deposit_v4`, `vault_request_withdraw_v4`, `vault_close_epoch_v4`, `vault_claim_v4`, `vault_cancel_v4`, `acknowledge_sweep_v4`, `set_inbox_mode_v4`, `set_features_v4` (clearing only), `set_custody_cap_v4` | run | run | run |
+| Exit, stops when paused | `fire_triggers_v4`, `update_funding_v4` | run | run | refused (`ExchangePaused`): the old rule that a pause stops funding (code `instructions/exchange.rs:86`) |
+| Admission | every other `New` row of 11.4: orders, `deposit_v4`, `open_trader*`, `transfer_between_balances_v4`, `move_isolated_v4` inflow, `set_trigger_v4`, markets and setters, `vault_init_v4`, `vault_bootstrap_v4`, `vault_request_deposit_v4`, `vault_place_v4`, `inbox_credit_v4`, `enable_shared_budget_v4` | refused (195) | refused (195) if its bit or a prerequisite is clear | refused (`ExchangePaused`) |
+
+A liquidation only lowers risk, so it runs while the exchange is paused (file 02 10.2 item 1). The treasury calls keep the live rules (`instructions/treasury.rs`, `instructions/trader.rs`): admin only, and neither the pause nor `core4` stops them, so the operator can stock insurance and cover a shortfall while new activity is shut.
 
 A reduction, a cancel, a withdrawal and a claim never test a feature bit. A withdrawal that needs a fresh mark still needs one; that is margin, not a gate.
 
@@ -159,7 +161,7 @@ The admin structural instructions marked "yes, but" are not blocked by the progr
 
 Base-chain (read no layout, run under all three values): `init_inbox`, `configure_inbox`, `base_deposit`, `ack_inbox`, `sweep_inbox`, `refund_deposit` (file 03). They write the base-chain inbox only, which no rollup instruction of the old layout reads.
 
-Exchange-level (run under `NWX3` and `NWX4`, refuse under `NWM4` with 218, because each opens with its own gate row): `initialize_exchange`, `update_exchange`, `propose_admin`, `accept_admin`, `delegate_exchange`, `undelegate_exchange`, `withdraw_exchange`, `create_ledger`, `finalize_ledger`, `finalize_market`, `sync_quote`, `set_quote_source_v2`, `extend_compute`, `close_unused_trader` (its loader accepts view schemas 0 and 1), `grow_account` and `set_paused`. `grow_account` refuses the trigger-book kind under `NWX4` (`LayoutAlreadyActive`). Decided once: `register_token`, `schedule_funding` and `move_fees_to_insurance` are **class `Old`** (`move_fees_to_insurance` moves balance from the fee seat to the insurance seat, seat data the old ledger loader writes, `instructions/treasury.rs`) (the token table is fixed for life by the manifest, and `schedule_funding` cannot inspect a `MarketExt` in its existing accounts and would schedule the retired update, `instructions/funding.rs:59-108`); `set_quote_source_v2` stays `Free` (it writes the exchange's quote guard, which the new layout also reads, same ABI).
+Exchange-level (run under `NWX3` and `NWX4`, refuse under `NWM4` with 218, because each opens with its own gate row): `initialize_exchange`, `update_exchange`, `propose_admin`, `accept_admin`, `delegate_exchange`, `undelegate_exchange`, `withdraw_exchange`, `create_ledger`, `finalize_ledger`, `finalize_market`, `sync_quote`, `set_quote_source_v2`, `extend_compute`, `close_unused_trader` (its loader accepts view schemas 0 and 1), `grow_account` and `set_paused`. `grow_account` refuses the trigger-book kind under `NWX4` (`LayoutAlreadyActive`). Decided once: `register_token`, `schedule_funding` and `move_fees_to_insurance` are **class `Old`** (`move_fees_to_insurance` moves balance from the fee seat to the insurance seat, seat data the old ledger loader writes, `instructions/treasury.rs`) (the token table is fixed for life by the manifest, and `schedule_funding` cannot inspect a `MarketExt` in its existing accounts and would schedule the retired update, `instructions/funding.rs:59-108`). Until the new funding rule is built, `schedule_funding` and `move_fees_to_insurance` each have a `_v4` successor (11.2): `schedule_funding_v4` schedules `update_funding_v4`, which applies the live rule and writes the market's risk row, and `move_fees_to_insurance_v4` writes the next ledger; `set_quote_source_v2` stays `Free` (it writes the exchange's quote guard, which the new layout also reads, same ABI).
 
 ---
 
@@ -636,13 +638,13 @@ Owner label is the file that specifies the instruction. W and accounts for tradi
 
 ### 11.1 Unchanged (class `Free`; ABI as the live program)
 
-`initialize_exchange` e06974a6e4cf6013 (stamps NWX3), `update_exchange` fd7d2b49911beac2, `set_paused` 5b3c7dc0b0e1a6da, `propose_admin` 79d6c7d4572775ea, `accept_admin` 702a2d5a74b50daa, `delegate_exchange` 21f4eed0a9c99977, `undelegate_exchange` 09557a18f2ae94b1, `withdraw_exchange` df42cde00dd354e2, `create_ledger` 5a282047376c18d8, `finalize_ledger` 6cfeb265c1246010, `finalize_market` 10e1261cd5d901f7, `sync_quote` 76a8983df50ec4af, `set_quote_source_v2` 8d46b77f0cbbb760, `extend_compute` 285f621c5ddcbe1f, `move_fees_to_insurance` c5f9f751e5cf3e06, `close_unused_trader` 38d0580ef6818e4e (loader accepts view schemas 0 and 1), `grow_account` 3df666915bc25eed (trigger kind refused under NWX4).
+`initialize_exchange` e06974a6e4cf6013 (stamps NWX3), `update_exchange` fd7d2b49911beac2, `set_paused` 5b3c7dc0b0e1a6da, `propose_admin` 79d6c7d4572775ea, `accept_admin` 702a2d5a74b50daa, `delegate_exchange` 21f4eed0a9c99977, `undelegate_exchange` 09557a18f2ae94b1, `withdraw_exchange` df42cde00dd354e2, `create_ledger` 5a282047376c18d8, `finalize_ledger` 6cfeb265c1246010, `finalize_market` 10e1261cd5d901f7, `sync_quote` 76a8983df50ec4af, `set_quote_source_v2` 8d46b77f0cbbb760, `extend_compute` 285f621c5ddcbe1f, `close_unused_trader` 38d0580ef6818e4e (loader accepts view schemas 0 and 1), `grow_account` 3df666915bc25eed (trigger kind refused under NWX4).
 
-`register_token` 209224f050b72454 and `schedule_funding` e843a43d5802234f are class `Old` (section 3.4) and are listed in 11.2 with no `_v4` successor.
+`register_token` 209224f050b72454, `schedule_funding` e843a43d5802234f and `move_fees_to_insurance` c5f9f751e5cf3e06 are class `Old` (section 3.4); `register_token` has no `_v4` successor, and the other two are listed in 11.2 with theirs.
 
 ### 11.2 Old, replaced by a `_v4` name (class `Old`: NWX3 only; NWM4 refuses 218; NWX4 refuses 176)
 
-The Owner column names the file that specifies the new instruction. Instructions of the order, cancel, seat and trader calls are file 07's (section numbers in 11.4); `set_trigger_v4`, `cancel_trigger_v4` and `fire_triggers_v4` are file 01's. `register_token` and `schedule_funding` have no successor: the token table is fixed for life by the manifest, and funding is scheduled by `update_funding_v4` alone.
+The Owner column names the file that specifies the new instruction. Instructions of the order, cancel, seat and trader calls are file 07's (section numbers in 11.4); `set_trigger_v4`, `cancel_trigger_v4` and `fire_triggers_v4` are file 01's. `register_token` has no successor: the token table is fixed for life by the manifest.
 
 | Old name (discriminator) | New name (discriminator) | Owner |
 | --- | --- | --- |
@@ -671,11 +673,13 @@ The Owner column names the file that specifies the new instruction. Instructions
 | `reset_price` beb978269a07e6f7 (test oracle builds only) | `reset_price_v4` 58b1e6fbc9fa6ab6 (test oracle builds only) | file 05 |
 | `cover_shortfall` ca258823928bacef | `cover_shortfall_v4` 0f142f4cc079c7e0 | file 02 |
 | `cover_shortfall_range` 9b73d1eb0fc86b92 | `cover_shortfall_range_v4` 28cd4099ea67da17 | file 02 |
-| `reconcile_shortfall` f7980161a7780525 | `reconcile_scan_v4` 77d7915ae9b94776 and `reconcile_apply_v4` cf186ea64ecc3fa0 | file 02 |
+| `reconcile_shortfall` f7980161a7780525 | `reconcile_scan_v4` 77d7915ae9b94776 and `reconcile_apply_v4` cf186ea64ecc3fa0; as built, before the meter exists, `reconcile_shortfall_v4` 28f66c80bc872e30 (file 02 11) | file 02 |
 | `transfer_between_balances` f41cdb162ba39be6 | `transfer_between_balances_v4` cfb8d7be6ec0be9c | file 02 |
 | `collect_fees` a498cf631eba13b6 | `collect_fees_v4` e71a630e10f1dd0b | file 02 |
 | `update_funding` e04209464b515e58 | `update_funding_v4` 9a0fd65f325950f2 | file 05 |
+| `schedule_funding` e843a43d5802234f | `schedule_funding_v4` 064fd5f225051b66 | this file (3.4) |
 | `fund_insurance` 3ad825a2c9321442 | `fund_insurance_v4` d9cabd6670274971 | file 02 |
+| `move_fees_to_insurance` c5f9f751e5cf3e06 | `move_fees_to_insurance_v4` 71230efcc7038085 | file 02 |
 | `set_market_access` f3f96c0615106343 | `set_market_access_v4` f04f11aa05d854aa | file 07 (10.6) |
 | `set_seat_access` 2ed0506f3c3ceb8d | `set_seat_access_v4` 94d2e49720be834c | file 07 (10.5) |
 | `resume_market` c67868572c676c8f | `resume_market_v4` 231150265a227632 | file 05 |
@@ -720,8 +724,9 @@ One row per instruction. Owner is the file that specifies the accounts. W counts
 | `reap_exits_v4` 4e30d53696ab993d | 01 (12.6) | anyone | `Exit`; none | 5 | 9 |
 | `audit_heap_v4` 695bc52d172fdbe1 | 01 (12.7) | anyone | `Exit`; none | 1 | up to 11 |
 | `deposit_v4` | 03 (6), 02 (7) | depositor | `New`; none beyond `core4` | 7 | 12 |
-| `fund_insurance_v4` | 02 (11) | admin | `New`; none beyond `core4` | 5 | 10 |
-| `collect_fees_v4` | 02 (11) | admin | `New`; none beyond `core4` | 5 | 19 |
+| `fund_insurance_v4` | 02 (11) | admin | `Exit` (the live rules, 3.1); none | 5 | 10 |
+| `move_fees_to_insurance_v4` 71230efcc7038085 | 02 (11) | admin | `Exit` (the live rules, 3.1); none | 2 | 4 |
+| `collect_fees_v4` | 02 (11) | admin | `Exit` (the live rules, 3.1); none | 5 | 19 |
 | `withdraw_v4` | 02 (11) | owner | `Exit`; none (never blocked by a bit; refused only while insurance is in distress, 235) | 7 | 22 |
 | `withdraw_by_key_v4` | 02 (11) | order key | `Exit`; same | 7 | 22 |
 | `transfer_between_balances_v4` | 02 (11) | owner or order key | `New`; none beyond `core4` | 3 | 15 |
@@ -730,12 +735,13 @@ One row per instruction. Owner is the file that specifies the accounts. W counts
 | `set_house_v4` 764e8af9b62d4f54 | 02 (11) | admin | `New`; none beyond `core4` | 3 | 8 |
 | `enable_shared_budget_v4` 0007b6c0e0d654c8 | 02 (11) | owner | `New`; bit 5 | 5 | 11 |
 | `close_budget_v4` 1acd342335fe8bbb | 02 (11) | owner, anyone for an orphan | `Exit`; none | 5 | 8 |
-| `liquidate_v4` | 02 (11) | liquidator key | `Exit`, refused while paused; none (the market's heap and home page are writable, 07 3.7) | 13 | 22 |
-| `liquidate_range_v4` | 02 (11) | liquidator key | `Exit`, refused while paused; none (heap and home pages writable) | 18 | 27 |
+| `liquidate_v4` | 02 (11) | liquidator key | `Exit`, runs while paused; none (the market's heap and home page are writable, 07 3.7) | 13 | 22 |
+| `liquidate_range_v4` | 02 (11) | liquidator key | `Exit`, runs while paused; none (heap and home pages writable) | 18 | 27 |
 | `cover_shortfall_v4` | 02 (11) | anyone | `Exit`; none | 4 | 15 |
 | `cover_shortfall_range_v4` | 02 (11) | anyone | `Exit`; none | 4 | 15 |
 | `reconcile_scan_v4` | 02 (11) | anyone | `Exit`; none | 3 | 14 |
 | `reconcile_apply_v4` | 02 (11) | anyone | `Exit`; none | 11 | 15 |
+| `reconcile_shortfall_v4` 28f66c80bc872e30 (as built until the meter exists) | 02 (11) | anyone | `Exit`; none | 3 + perp markets, 11 at eight | 6 + perp markets, 14 at eight |
 | `backstop_reduce_v4` 5bbd9e023fae4c9d | 02 (11) | admin | `New`; none beyond `core4` (heap and home pages writable) | up to 18 | up to 27 |
 | `init_inbox` 030152913d31c573 | 03 (4.1) | program upgrade authority | `Free` (base chain, no layout read); none | 2 | 8 |
 | `configure_inbox` 08dc915cb5da3abd | 03 | inbox admin | `Free` (base chain); none | 2 | 3 |
@@ -762,6 +768,7 @@ One row per instruction. Owner is the file that specifies the accounts. W counts
 | `set_session_v4` 6a55daf9e65eb9d5 | 05 | admin or session authority | `Exit`; none | 6 | 10 |
 | `sync_price_v4` | 05 | anyone | `Exit`; none | 4 | 10 |
 | `update_funding_v4` | 05 | anyone | `Exit`, refused while paused; none | 4 | 9 |
+| `schedule_funding_v4` 064fd5f225051b66 | this file (3.4) | admin | `Exit`; none | 4 | 8 |
 | `grow_book_v4` 2d4fec07ce3b57e0 | 05 | admin | `New`; none beyond `core4` | 5 | 9 |
 | `place_order_v4` | 07 (3) | order key | `New`; bit 1 for a claim, bit 2 when an order carries exits, bit 3 for a stop entry, bit 4 isolated, bit 5 shared (file 01 4, 10; file 07 3.3) | 18 | 29 (28 without a budget) |
 | `cancel_order_v4`, `cancel_all_v4` | 07 (4, 5) | order key (or owner on a schema-0 view) | `Exit`; none (never refused for market state); the writable trigger heap and the seat's home page are in the list because a cancel that releases dormant children writes the heap's record counter | 7 | 11 |
