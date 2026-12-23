@@ -72,7 +72,8 @@ pub enum EngineError {
     SeatBlocked = 90,
     MakerNotListed = 91,
     TakerNotListed = 92,
-    /// RULES 6: the seat already holds positions or orders on `SEAT_SLOTS` other markets.
+    /// RULES 6: the seat already holds positions or orders on `SEAT_SLOTS` other markets,
+    /// or on `MAX_POSITIONS - 1` where the call has the pool for overflow positions.
     SlotsFull = 93,
     /// RULES 12: the seat's epoch is at `u32::MAX` and cannot rise, so neither a
     /// generation rollover nor an owner key reset of the seat can proceed.
@@ -111,9 +112,14 @@ pub enum EngineError {
     /// The market has no row: its bit is not in the created mask.
     RiskRowMissing = 193,
 
-    /// A change of a market's margins while it takes orders that open positions, or a
-    /// rise of its maintenance margin by more than `MAX_MM_RISE_BPS` in one update.
+    /// A change of a market's margins while it takes orders that open positions, a rise
+    /// of its maintenance margin by more than `MAX_MM_RISE_BPS` in one update, or a second
+    /// rise before the market is resumed.
     LeverageChangeUnsafe = 196,
+
+    /// A seat's overflow positions are not exactly the chain its sidecar row records on its
+    /// home page, or that page was not given.
+    ChainIncomplete = 198,
 }
 
 impl EngineError {

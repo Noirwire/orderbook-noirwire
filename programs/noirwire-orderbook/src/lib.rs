@@ -16,6 +16,7 @@ pub mod loader;
 pub mod magicblock_oracle;
 pub mod market;
 pub mod owner_auth;
+pub mod pool;
 pub mod program_data;
 pub mod risk;
 #[cfg(test)]
@@ -804,5 +805,18 @@ pub mod noirwire_orderbook {
         blocked: bool,
     ) -> Result<()> {
         instructions::set_seat_access_v4(ctx, owner, taker_markets, blocked)
+    }
+
+    pub fn add_pool_page_v4(ctx: Context<AddPoolPageV4>, page: u32, slots: u16) -> Result<()> {
+        instructions::add_pool_page_v4(ctx, page, slots)
+    }
+
+    pub fn grow_pool_page_v4(ctx: Context<GrowPoolPageV4>, page: u32, slots: u16) -> Result<()> {
+        instructions::grow_pool_page_v4(ctx, page, slots)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_sidecar_v4(ctx: Context<DevSidecarV4>) -> Result<()> {
+        instructions::dev_sidecar_v4(ctx)
     }
 }

@@ -16,7 +16,8 @@ use crate::v4::mirror_market;
 
 /// `update_market_v2` on the next layout: the same limits under the same bounds, and a
 /// change of the margins only while the market is reduce-only or paused, with maintenance
-/// rising by at most `MAX_MM_RISE_BPS` (`LeverageChangeUnsafe`). The price age, the
+/// rising by at most `MAX_MM_RISE_BPS`, once until the market is resumed
+/// (`LeverageChangeUnsafe`). The price age, the
 /// margins and the status the row mirrors are set in the market's risk row in the same
 /// instruction, so the next order on any market is margined with them.
 pub fn update_market_v4(
@@ -30,7 +31,7 @@ pub fn update_market_v4(
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         market
             .params
-            .check_leverage_change(limits.im_bps, limits.mm_bps)
+            .change_leverage(limits.im_bps, limits.mm_bps)
             .map_err(engine)?;
         limits.apply_to(&mut market.params)?;
     }

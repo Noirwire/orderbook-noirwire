@@ -14,12 +14,20 @@
  * keeper sends `sync_price_v4` for every perp market whose row has passed half
  * its max price age, which anyone may send. The current layout has no row:
  * there the crank keeps the prices fresh.
+ *
+ * Once the root record turns the pool on, a seat may keep positions beyond its
+ * four slots in the pool, and every call that may touch another seat reads
+ * every seat whole: the keeper's order, sweep and reconcile name the sidecar
+ * and all eight pool pages, and so do its covers, without which a seat with a
+ * position in the pool is not covered, and the sync of its own view, which may
+ * hold a position it took over in the pool.
  */
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT_NEXT,
   Instructions,
   InstructionsV4,
+  POOL_PAGE_NUMBERS,
   RISK_ROWS_PER_PAGE,
   type LiquidationRange,
   type OrderInput,
@@ -93,7 +101,8 @@ export const riskPagesOf = (marketIds: number[]): number[] =>
 /**
  * The builders the keeper's client signs its order-key calls with on the
  * next layout: an order (the unwind), the sync of its view and the liquidation
- * sweep are their `_v4` forms, valued against `riskPages`.
+ * sweep are their `_v4` forms, valued against `riskPages`, with the pool pages
+ * `poolPages` when the pool is on.
  */
 class NextLayoutKeyCalls extends Instructions {
   private readonly v4: InstructionsV4;
@@ -101,22 +110,26 @@ class NextLayoutKeyCalls extends Instructions {
   constructor(
     programId: PublicKey,
     private readonly riskPages: number[],
+    private readonly poolPages: number[] | undefined,
   ) {
     super(programId);
     this.v4 = new InstructionsV4(programId);
   }
 
   override placeOrder(call: OrderKeyCall, order: OrderInput) {
-    return this.v4.placeOrder({ ...call, riskPages: this.riskPages }, order);
+    return this.v4.placeOrder(
+      { ...call, riskPages: this.riskPages, poolPages: this.poolPages },
+      order,
+    );
   }
 
   override syncView(call: OrderKeyCall) {
-    return this.v4.syncView(call);
+    return this.v4.syncView({ ...call, poolPages: this.poolPages });
   }
 
   override liquidateRange(call: OrderKeyCall, range: LiquidationRange) {
     return this.v4.liquidateRange(
-      { ...call, riskPages: this.riskPages },
+      { ...call, riskPages: this.riskPages, poolPages: this.poolPages },
       range,
     );
   }
@@ -147,12 +160,14 @@ export type KeeperCalls = {
 
 /**
  * The keeper's instructions for an exchange whose layout word is `layout` and
- * whose perp markets, on that layout, are `perpIds`.
+ * whose perp markets, on that layout, are `perpIds`; `poolOn` when the root
+ * record turns the pool on.
  */
 export function keeperCalls(
   current: Instructions,
   layout: number,
   perpIds: number[],
+  poolOn = false,
 ): KeeperCalls {
   if (layout !== EXCHANGE_LAYOUT_NEXT) {
     return {
@@ -166,13 +181,14 @@ export function keeperCalls(
     };
   }
   const riskPages = riskPagesOf(perpIds);
+  const poolPages = poolOn ? POOL_PAGE_NUMBERS : undefined;
   const next = new InstructionsV4(current.programId);
   return {
-    client: new NextLayoutKeyCalls(current.programId, riskPages),
+    client: new NextLayoutKeyCalls(current.programId, riskPages, poolPages),
     reconcileShortfall: (_swept, count) =>
-      next.reconcileShortfall(perpIds, riskPages, count),
+      next.reconcileShortfall(perpIds, riskPages, count, poolPages),
     coverShortfallRange: (marketId, start, count) =>
-      next.coverShortfallRange(marketId, start, count),
+      next.coverShortfallRange(marketId, start, count, poolPages),
     upkeep: false,
     refreshes: (rows, now) => rowRefreshes(next, rows, now),
   };

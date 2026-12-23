@@ -127,7 +127,7 @@ pub enum OrderbookError {
     MakerNotListed = 91,
     #[msg("This market takes orders that match only from seats listed as its takers")]
     TakerNotListed = 92,
-    #[msg("The seat already holds positions or orders on four other markets")]
+    #[msg("The seat already holds positions or orders on four other markets, or on eleven on the next layout")]
     SlotsFull = 93,
     #[msg("The seat's epoch cannot rise any further")]
     SeatEpochExhausted = 94,
@@ -318,8 +318,14 @@ pub enum OrderbookError {
     FeatureGateClosed = 194,
     #[msg("A price is stored with 8, 5 or 3 decimals and no other count")]
     DecimalsInvalid = 195,
-    #[msg("A market's margins change only while it is reduce-only or paused, and maintenance rises by at most 100 bps at a time")]
+    #[msg("A market's margins change only while it is reduce-only or paused, and maintenance rises by at most 100 bps, once until the market is resumed")]
     LeverageChangeUnsafe = 196,
+    #[msg("The owner's signed message that opened this view can still be sent; close it once the message has expired")]
+    SignedOpenStillValid = 197,
+    #[msg("A seat's overflow positions do not form the chain its sidecar row records, or the pool page they are on was not given")]
+    ChainIncomplete = 198,
+    #[msg("A pool page is not one of pages 1 to 8, is named twice, or the call leaves one out where it must name all eight")]
+    PoolPageMismatch = 199,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -413,6 +419,7 @@ engine_errors!(
     RiskPageMismatch,
     RiskRowMissing,
     LeverageChangeUnsafe,
+    ChainIncomplete,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -511,6 +518,9 @@ mod tests {
             (OrderbookError::FeatureGateClosed, 194),
             (OrderbookError::DecimalsInvalid, 195),
             (OrderbookError::LeverageChangeUnsafe, 196),
+            (OrderbookError::SignedOpenStillValid, 197),
+            (OrderbookError::ChainIncomplete, 198),
+            (OrderbookError::PoolPageMismatch, 199),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

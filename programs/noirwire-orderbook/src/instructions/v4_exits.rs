@@ -4,17 +4,21 @@
 use anchor_lang::prelude::*;
 
 use crate::instructions::trader::{keyed_owner, withdraw_core, AssetKind, WithdrawAccounts};
-use crate::instructions::trading::{cancel_one, cancel_seat_orders, key_call_of};
+use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
 use crate::market::MarketAccounts;
+use crate::pool::{named_pool, seats_of, split_remaining, PoolAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
     Exchange, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
 };
 use crate::v4::{Root4Data, ROOT4_SEED};
 
-/// The accounts of `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4`.
+/// The accounts of `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4`. The remaining
+/// accounts, if any, are the sidecar and the pool pages the seat's slots live on
+/// (`pool::named_pool`); a seat that holds a position in the pool must name them for a
+/// cancel, or the call is refused with `ChainIncomplete`.
 #[derive(Accounts)]
 #[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
 pub struct CancelV4<'info> {
@@ -63,11 +67,14 @@ pub fn cancel_order_v4(
         &replacement,
     )?;
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    cancel_one(
+    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    cancel_one_in(
         &mut ledger,
         &mut view,
         &owner,
         || accounts.market(market_id),
+        overflow.as_mut(),
         client_order_id,
         order_seq,
     )
@@ -92,11 +99,14 @@ pub fn cancel_all_v4(
         &replacement,
     )?;
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    cancel_seat_orders(
+    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    cancel_seat_orders_in(
         &mut ledger,
         &mut view,
         &owner,
         || accounts.market(market_id),
+        overflow.as_mut(),
         client_order_id,
         max_cancels,
     )
@@ -114,8 +124,24 @@ pub(crate) fn perp_rows(root4: &AccountInfo, pages: &[AccountInfo]) -> Result<Ri
     Ok(risk)
 }
 
+/// A call's remaining accounts on the caller's own seat split into the risk pages of every
+/// perp market (`perp_rows`) and the pool accounts it names after them, loaded, if any.
+pub(crate) fn own_seat_accounts<'a, 'info>(
+    root4: &AccountInfo,
+    ledger: &AccountInfo,
+    remaining: &'a [AccountInfo<'info>],
+) -> Result<(&'a [AccountInfo<'info>], Option<PoolAccounts<'a, 'info>>)> {
+    let home_pages = load::<Root4Data>(root4, Scope::Global)?.home_pages;
+    let (pages, pool_accounts) = split_remaining(remaining, home_pages);
+    let pool = named_pool(pool_accounts, seats_of(ledger)?, false)?;
+    Ok((pages, pool))
+}
+
 /// The accounts of `withdraw_v4`. The remaining accounts are exactly the risk pages that
-/// hold the rows of the perp markets, by rising page number.
+/// hold the rows of the perp markets, by rising page number, then, once the root record
+/// turns the pool on, optionally the sidecar and the pool pages the seat's slots live on
+/// (`pool::named_pool`). A seat that holds a position in the pool must name them, or the
+/// call is refused with `ChainIncomplete`.
 #[derive(Accounts)]
 pub struct WithdrawV4<'info> {
     pub owner: Signer<'info>,
@@ -149,6 +175,9 @@ pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> R
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "withdraw_v4")?;
     let owner = accounts.owner.key();
+    let (pages, mut pool) =
+        own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     withdraw_core(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
@@ -159,12 +188,13 @@ pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> R
             to: &accounts.to,
             token_program: &accounts.token_program,
         },
-        || perp_rows(&accounts.root4, ctx.remaining_accounts),
+        || perp_rows(&accounts.root4, pages),
         load_next_ledger_mut,
         &owner,
         false,
         asset,
         amount,
+        overflow.as_mut(),
     )
 }
 
@@ -212,6 +242,9 @@ pub fn withdraw_by_key_v4(
         expires_at,
         &replacement,
     )?;
+    let (pages, mut pool) =
+        own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     withdraw_core(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
@@ -222,11 +255,12 @@ pub fn withdraw_by_key_v4(
             to: &accounts.to,
             token_program: &accounts.token_program,
         },
-        || perp_rows(&accounts.root4, ctx.remaining_accounts),
+        || perp_rows(&accounts.root4, pages),
         load_next_ledger_mut,
         &owner,
         true,
         asset,
         amount,
+        overflow.as_mut(),
     )
 }

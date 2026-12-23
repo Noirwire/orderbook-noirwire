@@ -325,6 +325,8 @@ pub struct World {
     pub sane_numbers: bool,
     /// How every order is held to its market's minimum notional.
     pub minimum: MinimumNotional,
+    /// Whether every order runs while the exchange takes new risk.
+    pub trading: Trading,
     next_key: u8,
 }
 
@@ -346,6 +348,7 @@ impl World {
             custody_spot: [0; SPOT_TOKENS],
             sane_numbers: true,
             minimum: MinimumNotional::EveryOrderAtItsPrice,
+            trading: Trading::Open,
             next_key: 1,
         };
         for reserved in [FEE_SEAT, INSURANCE_SEAT] {
@@ -560,6 +563,7 @@ impl World {
                 Trader { seat, owner: &key },
                 &new_order,
                 w.minimum,
+                w.trading,
                 &mut w.fills,
             )
         });

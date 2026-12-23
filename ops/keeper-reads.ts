@@ -9,6 +9,7 @@ import { PublicKey } from "@solana/web3.js";
 import {
   AddressesV4,
   EXCHANGE_LAYOUT_NEXT,
+  HOME_PAGES_ON,
   MARKET_IDS,
   RISK_ROWS_PER_PAGE,
   decodeExchange,
@@ -78,21 +79,30 @@ export function perpIdsOfLayout(
   );
 }
 
-/** The exchange's layout word and every perp market of that layout (`perpIdsOfLayout`). */
+/**
+ * The exchange's layout word, every perp market of that layout (`perpIdsOfLayout`),
+ * and whether the root record turns the pool on.
+ */
 export async function perpMarketIds(
   addresses: Addresses,
   held: Held,
-): Promise<{ layout: number; ids: number[] }> {
+): Promise<{ layout: number; ids: number[]; poolOn: boolean }> {
   const account = await held.get(addresses.exchange);
   if (!account) throw new SetupError("The exchange is not in the rollup.");
   const exchange = decodeExchange(account.data);
   if (exchange.layout !== EXCHANGE_LAYOUT_NEXT) {
-    return { layout: exchange.layout, ids: perpIdsOfLayout(exchange, null) };
+    return {
+      layout: exchange.layout,
+      ids: perpIdsOfLayout(exchange, null),
+      poolOn: false,
+    };
   }
-  const root4 = await held.get(new AddressesV4(addresses.programId).root4);
+  const held4 = await held.get(new AddressesV4(addresses.programId).root4);
+  const root4 = held4 && decodeRoot4(held4.data);
   return {
     layout: exchange.layout,
-    ids: perpIdsOfLayout(exchange, root4 && decodeRoot4(root4.data)),
+    ids: perpIdsOfLayout(exchange, root4),
+    poolOn: root4 !== null && root4.homePages === HOME_PAGES_ON,
   };
 }
 

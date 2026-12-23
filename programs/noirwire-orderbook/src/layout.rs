@@ -137,6 +137,9 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_market_access_v4", Gate::NextOnly),
     ("dev_create_risk_page_v4", Gate::NextOnly),
     ("set_seat_access_v4", Gate::NextOnly),
+    ("add_pool_page_v4", Gate::NextOnly),
+    ("grow_pool_page_v4", Gate::NextOnly),
+    ("dev_sidecar_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -251,6 +254,7 @@ mod tests {
         include_str!("instructions/v4_funding.rs"),
         include_str!("instructions/v4_liquidation.rs"),
         include_str!("instructions/v4_markets.rs"),
+        include_str!("instructions/v4_pool.rs"),
         include_str!("instructions/v4_prices.rs"),
         include_str!("instructions/v4_seats.rs"),
         include_str!("instructions/v4_settings.rs"),
@@ -739,7 +743,7 @@ mod tests {
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 31] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 34] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -885,6 +889,19 @@ mod tests {
             "it writes one seat's taker list and block, which no row holds; no market account \
              is read or written",
         ),
+        (
+            "add_pool_page_v4",
+            "it creates an empty pool page; no market account is read or written",
+        ),
+        (
+            "grow_pool_page_v4",
+            "it adds free slots to a pool page; no market account is read or written",
+        ),
+        (
+            "dev_sidecar_v4",
+            "it creates or grows the sidecar and turns the pool on in the root record; no \
+             market account is read or written",
+        ),
     ];
 
     const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
@@ -973,6 +990,9 @@ mod tests {
                 "set_market_access_v4",
                 "dev_create_risk_page_v4",
                 "set_seat_access_v4",
+                "add_pool_page_v4",
+                "grow_pool_page_v4",
+                "dev_sidecar_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

@@ -2,7 +2,8 @@ use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     close_seat, deposit, release_empty_seats as engine_release_empty_seats, release_if_empty,
-    reset_seat_epoch, take_seat, withdraw, Asset, Env, LedgerMut, INSURANCE_SEAT,
+    reset_seat_epoch, take_seat, withdraw, withdraw_with_pool, Asset, Env, LedgerMut,
+    OverflowStore, INSURANCE_SEAT,
 };
 
 use super::trading::now_before;
@@ -791,6 +792,7 @@ pub fn withdraw_tokens(ctx: Context<Withdraw>, asset: AssetKind, amount: u64) ->
         false,
         asset,
         amount,
+        None,
     )
 }
 
@@ -859,6 +861,7 @@ pub fn withdraw_tokens_by_key(
         true,
         asset,
         amount,
+        None,
     )
 }
 
@@ -894,7 +897,9 @@ pub(crate) type LoadLedger =
 /// RULES 6, 9 and 11: every withdrawal's rules, whichever layout it runs under. The
 /// destination is checked, then the risk of every perp market is read through `risk_of`,
 /// then the seat is debited if margin allows and the owner paid from custody. The layout
-/// supplies `risk_of` and `load_ledger`; nothing else differs.
+/// supplies `risk_of`, `load_ledger` and, on the next layout once the pool is on, the
+/// seat's overflow positions; nothing else differs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn withdraw_core(
     accounts: &WithdrawAccounts<'_, '_>,
     risk_of: impl FnOnce() -> Result<RiskTable>,
@@ -903,6 +908,7 @@ pub(crate) fn withdraw_core(
     require_ata: bool,
     asset: AssetKind,
     amount: u64,
+    overflow: Option<&mut OverflowStore<'_>>,
 ) -> Result<()> {
     let exchange = accounts.exchange;
     let (token_index, pool) = asset.resolve(exchange);
@@ -928,7 +934,14 @@ pub(crate) fn withdraw_core(
         let mut view = load_mut::<ViewData>(accounts.view, Scope::Owner(owner))?;
         require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
         let mut ledger = load_ledger(exchange, accounts.ledger)?;
-        debit_view(&env, &mut view, &mut ledger.engine(), pool, amount)?;
+        debit_view(
+            &env,
+            &mut view,
+            &mut ledger.engine(),
+            pool,
+            amount,
+            overflow,
+        )?;
     }
     transfer_out(
         accounts.custody,
@@ -941,16 +954,24 @@ pub(crate) fn withdraw_core(
 
 /// Debits the view's seat, and gives the seat back when that left it empty and unpinned.
 /// Security: a view that does not hold the seat it records is refused with `NotSeated`
-/// before the engine runs, so a withdrawal never touches another owner's seat.
+/// before the engine runs, so a withdrawal never touches another owner's seat. With the
+/// pool, the withdrawal is valued with the seat's overflow positions; without it, a seat
+/// that holds any is refused with `ChainIncomplete`. A seat that holds any is never
+/// given back.
 pub(crate) fn debit_view(
     env: &Env<'_>,
     view: &mut ViewData,
     ledger: &mut LedgerMut<'_>,
     pool: Asset,
     amount: u64,
+    overflow: Option<&mut OverflowStore<'_>>,
 ) -> Result<()> {
     let index = seated_index(view, ledger.seats)?;
-    withdraw(ledger, env, trader(view), pool, amount).map_err(engine)?;
+    match overflow {
+        Some(overflow) => withdraw_with_pool(ledger, overflow, env, trader(view), pool, amount),
+        None => withdraw(ledger, env, trader(view), pool, amount),
+    }
+    .map_err(engine)?;
     if release_if_empty(ledger, index) {
         unseat(view);
         return Ok(());

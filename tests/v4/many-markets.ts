@@ -18,8 +18,6 @@
 import { expect } from "chai";
 import {
   CORE4,
-  FEE_SEAT,
-  INSURANCE_SEAT,
   LIQUIDATION_STATUS,
   MARKET_IDS,
   MARKET_STATUS,
@@ -34,28 +32,21 @@ import {
   decodeRoot4,
   positionOn,
   rollupRent,
-  type MarketLimits,
   type OrderInput,
 } from "../../sdk/dist/index.js";
 import { riskPagesOf } from "../../ops/keeper-layout";
-import { limitsOf } from "../../ops/limits";
 import {
   admin,
   balanceOf,
-  computeUnits,
   fundingThroughThePort,
-  ledgerThroughThePort,
-  reportUnits,
   rollup,
   rollupNow,
   send,
   throughThePort,
-  until,
 } from "../support";
 import {
   COLLATERAL,
   USD,
-  attempted,
   custodyMatchesLedger,
   custodyOf,
   exchangeBalance,
@@ -63,11 +54,19 @@ import {
   mints,
   order,
   refuses,
-  resultFor,
   stranger,
   tokenAccount,
   type Trader,
 } from "../orderbook/world";
+import {
+  bid,
+  fundingApplied,
+  measured,
+  offer,
+  reportedUnits,
+  reserves,
+  updating,
+} from "./markets";
 import { NEXT_FEEDS } from "../upgrade/price-fixtures";
 import {
   nextFixturesOnSolana,
@@ -228,79 +227,12 @@ const story = {} as {
   blocked: Trader;
 };
 
-const bid = (price: bigint, lots: bigint): OrderInput =>
-  order(SIDE.bid, ORDER_TYPE.immediateOrCancel, price, lots);
-const offer = (price: bigint, lots: bigint): OrderInput =>
-  order(SIDE.ask, ORDER_TYPE.postOnly, price, lots);
-
 /** An order on `marketId` valued against the pages of every perp market. */
 const placedOnAll = (trader: Trader, marketId: number, sample: OrderInput) =>
   placed(trader, marketId, sample, PAGES);
 
-/** `update_market_v4` of `marketId`: the limits the market holds, with `change`. */
-async function updating(
-  marketId: number,
-  change: Partial<MarketLimits>,
-): Promise<string> {
-  const held = { ...limitsOf(await marketOf(marketId)), ...change };
-  return send(
-    rollup,
-    next.updateMarket(admin.publicKey, marketId, held),
-    admin,
-  );
-}
-
 const resumingOnAll = (marketId: number) =>
   send(rollup, next.resumeMarket(admin.publicKey, marketId, PAGES), admin);
-
-/** The collateral of the insurance seat and of the fee seat. */
-async function reserves() {
-  const all = (await ledgerThroughThePort()).seats;
-  return {
-    insurance: all[INSURANCE_SEAT].collateral,
-    fees: all[FEE_SEAT].collateral,
-  };
-}
-
-/** Sends `build` by `trader`; its result, its signature and the accounts it named. */
-async function measured(trader: Trader, build: KeyedBuild) {
-  let accounts = 0;
-  const { clientOrderId, signature } = await attempted(
-    trader,
-    (use, clientOrderId, expiresAt) => {
-      const built = build(use, clientOrderId, expiresAt);
-      accounts = built.keys.length;
-      return built;
-    },
-  );
-  return {
-    result: await resultFor(trader, clientOrderId),
-    signature,
-    accounts,
-  };
-}
-
-/** Reports the compute a call used against the seat table's size. */
-async function reportedUnits(name: string, signature: string): Promise<void> {
-  reportUnits(
-    name,
-    (await ledgerThroughThePort()).openSeats,
-    await computeUnits(signature),
-  );
-}
-
-/** `update_funding_v4` on `marketId`, sent until it applies an interval past `after`. */
-const fundingApplied = (marketId: number, after: { lastTime: bigint }) =>
-  until(
-    async () => {
-      await send(rollup, next.updateFunding(marketId), stranger);
-      const now = await fundingThroughThePort(marketId);
-      return now.lastTime > after.lastTime && now;
-    },
-    `market ${marketId}'s funding interval to pass`,
-    60_000,
-    1_000,
-  );
 
 /** `liquidate_v4` on id 7 against `target`, by the liquidator, naming the four pages. */
 const liquidating =

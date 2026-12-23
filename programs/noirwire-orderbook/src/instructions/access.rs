@@ -2,7 +2,8 @@ use anchor_lang::prelude::*;
 use core::cell::RefMut;
 use noirwire_orderbook_engine::{
     set_market_access as engine_set_market_access, set_seat_access as engine_set_seat_access,
-    take_seat, PerpBook, SeatAccess,
+    set_seat_access_with_pool as engine_set_seat_access_with_pool, take_seat, OverflowStore,
+    PerpBook, SeatAccess,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -11,6 +12,7 @@ use crate::layout::require_gate;
 use crate::loader::{
     load, load_ledger_mut, load_market_mut, load_mut, load_next_ledger_mut, LedgerAccount, Scope,
 };
+use crate::pool::{named_pool, PoolAccounts};
 use crate::state::{
     BookData, Exchange, MarketData, ViewData, EXCHANGE_SEED, LEDGER_SEED, VIEW_SEED,
 };
@@ -152,6 +154,7 @@ pub fn set_seat_access(
         &mut ledger,
         &mut view,
         &mut perp_books,
+        None,
         Some(maker_markets),
         taker_markets,
         blocked,
@@ -166,6 +169,7 @@ fn write_seat_access(
     ledger: &mut LedgerAccount<'_>,
     view: &mut ViewData,
     perp_books: &mut [PerpBook<'_>],
+    overflow: Option<&mut OverflowStore<'_>>,
     maker_markets: Option<u8>,
     taker_markets: u8,
     blocked: bool,
@@ -193,7 +197,13 @@ fn write_seat_access(
         blocked,
     };
     let mut seats = ledger.engine();
-    engine_set_seat_access(&mut seats, perp_books, trader(view), access).map_err(engine)?;
+    match overflow {
+        Some(overflow) => {
+            engine_set_seat_access_with_pool(&mut seats, perp_books, overflow, trader(view), access)
+        }
+        None => engine_set_seat_access(&mut seats, perp_books, trader(view), access),
+    }
+    .map_err(engine)?;
     Ok(())
 }
 
@@ -228,6 +238,9 @@ pub struct SetSeatAccessV4<'info> {
 /// while a seat holds its lists in one byte, ids 0 to 7 only; anything else is
 /// `InvalidSettings`. Refused with `FeatureGateClosed` while the core switch is off. An
 /// owner whose view holds no seat gets one when anything is set, as `set_seat_access`.
+/// The remaining accounts, if any, are the sidecar and the pool pages the seat's slots
+/// live on; a seat that holds a position in the pool must name them, or the call is
+/// refused with `ChainIncomplete`.
 pub fn set_seat_access_v4(
     ctx: Context<SetSeatAccessV4>,
     owner: Pubkey,
@@ -248,10 +261,13 @@ pub fn set_seat_access_v4(
     let mut view = load_mut::<ViewData>(&accounts.view, Scope::Owner(&owner))?;
     require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     write_seat_access(
         &mut ledger,
         &mut view,
         &mut [],
+        overflow.as_mut(),
         None,
         taker_markets,
         blocked,

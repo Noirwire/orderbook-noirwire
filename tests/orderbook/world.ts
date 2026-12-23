@@ -61,8 +61,12 @@ import {
   viewThroughThePort,
 } from "../support";
 
-/** Enough to pay for the ledger's growth to its limit as well as the views the story opens. */
-export const EXCHANGE_FLOAT = 0.6 * LAMPORTS_PER_SOL;
+/**
+ * Enough to pay for the ledger's growth to its limit as well as the views the story
+ * opens, and on the next layout for thirteen more markets, each about 5,200,000 lamports
+ * of book and tape, with the eight pool pages and the sidecar, about 11,500,000.
+ */
+export const EXCHANGE_FLOAT = 0.75 * LAMPORTS_PER_SOL;
 export const SEATS_PER_DAY = 1_000;
 export const SECONDS_PER_DAY = 86_400n;
 

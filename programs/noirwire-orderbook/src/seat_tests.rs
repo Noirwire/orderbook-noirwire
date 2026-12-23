@@ -73,7 +73,14 @@ fn debit(view: &mut ViewData, ledger: &mut LedgerAccount<'_>, amount: u64) -> Re
         markets: &risks,
         hash,
     };
-    debit_view(&env, view, &mut ledger.engine(), Asset::Collateral, amount)
+    debit_view(
+        &env,
+        view,
+        &mut ledger.engine(),
+        Asset::Collateral,
+        amount,
+        None,
+    )
 }
 
 fn view_bytes(view: &ViewData) -> Vec<u8> {

@@ -347,6 +347,54 @@ impl<'a> Pool<'a> {
         live_slot_mut(self.slots, self.header.bump, handle).map(|slot| &mut slot.body)
     }
 
+    /// `resolve`, and only when the slot was claimed for `owner_seat`, so a handle can
+    /// never read a slot another seat holds.
+    pub fn resolve_owned<K: PoolKind>(
+        &self,
+        handle: Handle<K>,
+        owner_seat: u32,
+    ) -> Option<&[u8; POOL_BODY_SIZE]> {
+        let slot = self.slots.get(live_index(self.header.bump, handle)?)?;
+        (names_slot(slot, handle) && slot.header.owner_seat == owner_seat).then_some(&slot.body)
+    }
+
+    pub fn resolve_owned_mut<K: PoolKind>(
+        &mut self,
+        handle: Handle<K>,
+        owner_seat: u32,
+    ) -> Option<&mut [u8; POOL_BODY_SIZE]> {
+        live_slot_mut(self.slots, self.header.bump, handle)
+            .filter(|slot| slot.header.owner_seat == owner_seat)
+            .map(|slot| &mut slot.body)
+    }
+
+    /// Whether `claims` more unprivileged claims of kind `K` would all be granted now,
+    /// with the errors `claim` gives, in its order: the kind limit, a full pool, then the
+    /// reserve. Changes nothing.
+    pub fn admits<K: PoolKind>(&self, claims: u32) -> EngineResult<()> {
+        let available = self.available()?;
+        let live = self
+            .header
+            .live(K::CODE)
+            .checked_add(claims)
+            .ok_or(EngineError::MathOverflow)?;
+        if live > self.header.limit(K::CODE) {
+            return Err(EngineError::PoolKindLimit);
+        }
+        if available < claims {
+            return Err(EngineError::PoolFull);
+        }
+        let floor = self
+            .header
+            .reserve
+            .checked_add(claims)
+            .ok_or(EngineError::MathOverflow)?;
+        if available < floor {
+            return Err(EngineError::PoolReserveOnly);
+        }
+        Ok(())
+    }
+
     /// Raises the capacity. It never shrinks, and the slice must hold the new slots.
     pub fn grow(&mut self, new_capacity: u32) -> EngineResult<()> {
         if new_capacity < self.header.capacity || index(new_capacity)? > self.slots.len() {

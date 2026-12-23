@@ -3,8 +3,11 @@ use core::mem::size_of;
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::count;
+use crate::overflow::{wide_of, At, OverflowStore};
 use crate::seats::owned_seat;
-use crate::state::{MarketMut, Order, Seat, Side, Trader, MAX_OPEN_ORDERS, ORDER_FLAG_ASK};
+use crate::state::{
+    MarketMut, Order, PerpSlot, Seat, Side, Trader, MAX_OPEN_ORDERS, ORDER_FLAG_ASK,
+};
 use crate::triggers::{RecordStatus, SeatTriggerStatus};
 
 #[repr(C)]
@@ -76,6 +79,27 @@ pub struct TriggerStatusBlock {
 
 const _: () = assert!(size_of::<TriggerStatusBlock>() == 24);
 const _: () = assert!(size_of::<TriggerStatusBlock>() <= 144);
+
+/// `OverflowPositionBlock::tag` of a block that holds a position the seat keeps in the
+/// pool.
+pub const OVERFLOW_POSITION_TAG: u8 = 2;
+
+/// The position of the snapshot's market when the seat holds it in the pool rather than
+/// in one of its four slots, laid at the start of `SeatSnapshot::_seat_reserved` by the
+/// next layout, which keeps no trigger status there. Zero when the seat holds the market
+/// inline or not at all.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct OverflowPositionBlock {
+    pub tag: u8,
+    pub market_id: u8,
+    pub order_count: u8,
+    pub _padding: [u8; 5],
+    pub position: PerpSlot,
+}
+
+const _: () = assert!(size_of::<OverflowPositionBlock>() == 48);
+const _: () = assert!(size_of::<OverflowPositionBlock>() <= 144);
 
 impl TriggerStatusBlock {
     pub fn new(market_id: u8, status: &SeatTriggerStatus) -> TriggerStatusBlock {
@@ -175,5 +199,36 @@ pub fn snapshot_seat(
     snapshot.market_id = market.params.market_id;
     snapshot.layout = SNAPSHOT_LAYOUT_IDENTITY;
     *out = snapshot;
+    Ok(())
+}
+
+/// `snapshot_seat` for a seat that may hold positions in the pool: when it holds the
+/// snapshot's market there, that position is laid in an `OverflowPositionBlock`, so the
+/// view shows the seat's position on the market it is synced on wherever it is kept.
+pub fn snapshot_seat_with_pool(
+    seats: &[Seat],
+    market: &MarketMut<'_>,
+    overflow: &OverflowStore<'_>,
+    trader: Trader<'_>,
+    out: &mut SeatSnapshot,
+) -> EngineResult<()> {
+    snapshot_seat(seats, market, trader, out)?;
+    let wide = wide_of(trader.seat, owned_seat(seats, trader)?, Some(overflow))?;
+    let market_id = market.params.market_id;
+    let at = usize::from(market_id);
+    if let Some(At::Overflow(_)) = wide.locate(at)? {
+        let block = OverflowPositionBlock {
+            tag: OVERFLOW_POSITION_TAG,
+            market_id,
+            order_count: wide.open_order_count(at)?,
+            _padding: [0; 5],
+            position: *wide.slot(at)?,
+        };
+        let bytes = bytemuck::bytes_of(&block);
+        out._seat_reserved
+            .get_mut(..bytes.len())
+            .ok_or(EngineError::InvariantBroken)?
+            .copy_from_slice(bytes);
+    }
     Ok(())
 }

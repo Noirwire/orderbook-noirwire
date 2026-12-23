@@ -5,8 +5,10 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range, has_market,
-    market_bit, EngineError, LiquidationRequest, RiskRow, Trader,
+    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range,
+    cover_shortfall_range_with_pool as engine_cover_range_with_pool,
+    cover_shortfall_with_pool as engine_cover_with_pool, has_market, market_bit, EngineError,
+    LiquidationRequest, RiskRow, Trader,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -20,6 +22,7 @@ use crate::loader::{
     is_unready, load, load_market_mut, load_mut, load_next_ledger_mut, stated_market_id, Scope,
 };
 use crate::market::{exit_env, MarketAccounts};
+use crate::pool::{every_seat_pool, named_pool, split_remaining, PoolAccounts};
 use crate::risk::RiskTable;
 use crate::state::{Exchange, MarketData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
 use crate::v4::{
@@ -121,15 +124,16 @@ struct KeyedLiquidation {
 /// the clock. Every account it loads is let go before it returns.
 fn liquidated_v4(
     accounts: &PlaceOrderV4<'_>,
-    pages: &[AccountInfo<'_>],
+    remaining: &[AccountInfo<'_>],
     call: &KeyedLiquidation,
-    liquidate: impl FnOnce(&mut Liquidation<'_, '_, '_>) -> Result<()>,
+    liquidate: impl FnOnce(&mut Liquidation<'_, '_, '_, '_>) -> Result<()>,
 ) -> Result<i64> {
     let market_id = call.market_id;
-    let (created_mask, perp_mask) = {
+    let (created_mask, perp_mask, home_pages) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        (root.created_mask, root.perp_mask)
+        (root.created_mask, root.perp_mask, root.home_pages)
     };
+    let (pages, pool_accounts) = split_remaining(remaining, home_pages);
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
         accounts.order_key.key,
@@ -154,6 +158,8 @@ fn liquidated_v4(
         return Err(engine(EngineError::RiskRowMissing));
     }
     risk.add_pages(pages, created_mask, perp_mask, Some(market_id))?;
+    let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     let env = exit_env(&accounts.exchange, now, &risk.markets);
     liquidate(&mut Liquidation {
         env: &env,
@@ -164,6 +170,7 @@ fn liquidated_v4(
         loaded: &mut loaded,
         stats: &mut *stats,
         view: &mut view,
+        overflow: overflow.as_mut(),
     })?;
     Ok(now)
 }
@@ -189,14 +196,23 @@ pub struct CoverShortfallV4<'info> {
 /// `cover_shortfall` on the next layout: the insurance seat, then the fee seat, pays a flat
 /// seat's negative collateral down to what the market records, and the market's row takes
 /// the lowered record in the same instruction. A seat that does not qualify changes
-/// nothing, so the call says nothing about it.
+/// nothing, so the call says nothing about it. The remaining accounts, if any, are the
+/// sidecar and all eight pool pages; without them a seat that holds a position in the
+/// pool is not read as flat, so it does not qualify.
 pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u32) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "cover_shortfall_v4")?;
     let recorded = {
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
-        engine_cover(&mut ledger.engine(), &mut market.params, seat).map_err(engine)?;
+        let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
+        match pool.as_mut().map(PoolAccounts::store).transpose()? {
+            Some(overflow) => {
+                engine_cover_with_pool(&mut ledger.engine(), &mut market.params, &overflow, seat)
+            }
+            None => engine_cover(&mut ledger.engine(), &mut market.params, seat),
+        }
+        .map_err(engine)?;
         market.params.uncovered_shortfall
     };
     refresh_row(
@@ -221,8 +237,18 @@ pub fn cover_shortfall_range_v4(
     let recorded = {
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
-        engine_cover_range(&mut ledger.engine(), &mut market.params, start, count)
-            .map_err(engine)?;
+        let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
+        match pool.as_mut().map(PoolAccounts::store).transpose()? {
+            Some(overflow) => engine_cover_range_with_pool(
+                &mut ledger.engine(),
+                &mut market.params,
+                &overflow,
+                start,
+                count,
+            ),
+            None => engine_cover_range(&mut ledger.engine(), &mut market.params, start, count),
+        }
+        .map_err(engine)?;
         market.params.uncovered_shortfall
     };
     refresh_row(
@@ -244,7 +270,9 @@ fn with_shortfall(row: RiskRow, recorded: u64) -> RiskRow {
 
 /// The accounts of `reconcile_shortfall_v4`. The remaining accounts are the market account
 /// of every perp market the root record names, by rising id and writable, then exactly the
-/// risk pages that hold those markets' rows, by rising page number and writable.
+/// risk pages that hold those markets' rows, by rising page number and writable, then, once
+/// the root record turns the pool on, the sidecar and all eight pool pages, so every seat
+/// is read whole.
 #[derive(Accounts)]
 pub struct ReconcileShortfallV4<'info> {
     #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
@@ -290,15 +318,21 @@ fn finished_markets<'info>(
 pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_shortfall_v4")?;
-    let perp_mask = load::<Root4Data>(&accounts.root4, Scope::Global)?.perp_mask;
+    let (perp_mask, home_pages) = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        (root.perp_mask, root.home_pages)
+    };
     let named = (perp_mask.count_ones() as usize).min(ctx.remaining_accounts.len());
-    let (markets, pages) = ctx.remaining_accounts.split_at(named);
+    let (markets, after_markets) = ctx.remaining_accounts.split_at(named);
+    let (pages, pool_accounts) = split_remaining(after_markets, home_pages);
     named_pages(pages, perp_mask)?;
     let (finished, markets) = finished_markets(perp_mask, markets)?;
     let recorded: Vec<(u8, u64)> = {
         let mut loaded = every_perp_market(finished, &markets, load_market_mut::<MarketData>)?;
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-        reconcile(&mut ledger, &mut loaded, count)?;
+        let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
+        let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+        reconcile(&mut ledger, &mut loaded, overflow.as_ref(), count)?;
         loaded
             .iter()
             .map(|market| (market.params.market_id, market.params.uncovered_shortfall))

@@ -461,6 +461,10 @@ describe("market settings on the next layout", () => {
     expect((await riskRowOnChain(PERP)).mmBps, "a rise of 100").to.equal(
       MM + MM_RISE,
     );
+    await unchanged(
+      updating(PERP, { mmBps: MM + 2 * MM_RISE }),
+      "LeverageChangeUnsafe",
+    );
     await updating(PERP, { mmBps: MM });
     expect(
       (await riskRowOnChain(PERP)).mmBps,
@@ -483,6 +487,33 @@ describe("market settings on the next layout", () => {
       MM,
       MARKET_STATUS.active,
     ]);
+
+    /*
+     * A restriction takes one rise of maintenance, however many updates it holds and
+     * however short it is: one transaction that restricts, raises it by 100 twice and
+     * resumes is refused whole, so maintenance rises by at most 100 bps between two
+     * resumes.
+     */
+    const limits = limitsOf(perp);
+    await unchanged(
+      send(
+        rollup,
+        [
+          next.restrictMarket(admin.publicKey, PERP, MARKET_STATUS.reduceOnly),
+          next.updateMarket(admin.publicKey, PERP, {
+            ...limits,
+            mmBps: MM + MM_RISE,
+          }),
+          next.updateMarket(admin.publicKey, PERP, {
+            ...limits,
+            mmBps: MM + 2 * MM_RISE,
+          }),
+          next.resumeMarket(admin.publicKey, PERP, [0]),
+        ],
+        admin,
+      ),
+      "LeverageChangeUnsafe",
+    );
   });
 
   it("(c) refuses an order under one USDC of notional, a market order valued at the mark, and lets a reduce-only order close a smaller position", async () => {

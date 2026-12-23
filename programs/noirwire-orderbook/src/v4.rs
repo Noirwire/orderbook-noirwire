@@ -20,7 +20,8 @@ use crate::ephemeral;
 use crate::errors::{engine, OrderbookError};
 use crate::loader::{load, ready_data, ready_data_mut, stated_market_id, Scope};
 use crate::state::{
-    counted_fill, BookData, Exchange, MarketData, PriceData, RollupAccount, Statistics, HEADER_LEN,
+    counted_fill, BookData, Exchange, MarketData, PriceData, RollupAccount, Statistics, ViewData,
+    HEADER_LEN,
 };
 
 pub const ROOT4_SEED: &[u8] = b"root4";
@@ -31,6 +32,11 @@ pub const STATS4_SEED: &[u8] = b"stats4";
 const SCHEMA_AT: usize = 11;
 const SCHEMA: u8 = 1;
 
+/// The four header bytes after the schema byte, which no view uses otherwise: a view the
+/// next layout opens on its owner's signed message keeps there that message's expiry, in
+/// seconds, little endian.
+const SIGNED_OPEN_EXPIRY_AT: usize = 12;
+
 /// The root record of the next layout: which markets exist and which of them are perps.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -40,7 +46,13 @@ pub struct Root4Data {
     /// Bit `m` is set when market `m` is a perp.
     pub perp_mask: u64,
     pub gates: u32,
-    pub reserved: [u8; 220],
+    /// Byte 36: the pool pages the seats' overflow positions live on, zero until the
+    /// sidecar is complete and every page is ready (`pool::HOME_PAGES_ON`). While it is
+    /// zero no seat holds an overflow position and no call names a pool account; once it
+    /// is not, every call that reads seats other than the caller's names the sidecar and
+    /// every page.
+    pub home_pages: u8,
+    pub reserved: [u8; 219],
 }
 
 impl RollupAccount for Root4Data {
@@ -49,6 +61,7 @@ impl RollupAccount for Root4Data {
 }
 
 const _: () = assert!(Root4Data::LEN == 256);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, home_pages) == 36);
 
 /// Bit 0 of `Root4Data::gates`, the core switch: while it is clear the next layout admits
 /// nothing that opens risk, and every exit still runs.
@@ -123,11 +136,59 @@ pub fn create_account<'info, T: RollupAccount>(
     scope: Scope<'_>,
     bump: u8,
 ) -> Result<()> {
-    ephemeral::create::<T>(exchange, account, vault, scope, bump)?;
+    create_sized_account::<T>(exchange, account, vault, scope, bump, T::LEN)
+}
+
+/// `create_account` for a kind whose full length `len` is not one constant: it is created
+/// at one growth step at most and grown to `len` before it is finalised.
+pub fn create_sized_account<'info, T: RollupAccount>(
+    exchange: &Account<'info, Exchange>,
+    account: &AccountInfo<'info>,
+    vault: &AccountInfo<'info>,
+    scope: Scope<'_>,
+    bump: u8,
+    len: usize,
+) -> Result<()> {
+    ephemeral::create_with_len::<T>(exchange, account, vault, scope, bump, len)?;
     let mut data = account.try_borrow_mut_data()?;
     *data
         .get_mut(SCHEMA_AT)
         .ok_or(OrderbookError::AccountMissing)? = SCHEMA;
+    Ok(())
+}
+
+/// Records on a view just opened on its owner's signed message when that message expires.
+pub fn record_signed_open(view: &AccountInfo, owner: &Pubkey, expires_at: i64) -> Result<()> {
+    load::<ViewData>(view, Scope::Owner(owner))?;
+    let expiry = u32::try_from(expires_at).map_err(|_| OrderbookError::MathOverflow)?;
+    let mut data = view.try_borrow_mut_data()?;
+    data.get_mut(SIGNED_OPEN_EXPIRY_AT..SIGNED_OPEN_EXPIRY_AT + 4)
+        .ok_or(OrderbookError::AccountMissing)?
+        .copy_from_slice(&expiry.to_le_bytes());
+    Ok(())
+}
+
+/// Refuses with `SignedOpenStillValid` while the signed message that opened `view` could
+/// be sent again. Security: the message carries no counter, so a view closed before it
+/// expires would be reopened by the same message with the order keys it named, which
+/// the owner may have replaced since.
+pub fn require_signed_open_spent(view: &AccountInfo, owner: &Pubkey) -> Result<()> {
+    load::<ViewData>(view, Scope::Owner(owner))?;
+    let expiry = {
+        let data = view.try_borrow_data()?;
+        let bytes = data
+            .get(SIGNED_OPEN_EXPIRY_AT..SIGNED_OPEN_EXPIRY_AT + 4)
+            .ok_or(OrderbookError::AccountMissing)?;
+        let mut expiry = [0u8; 4];
+        expiry.copy_from_slice(bytes);
+        i64::from(u32::from_le_bytes(expiry))
+    };
+    if expiry != 0 {
+        require!(
+            Clock::get()?.unix_timestamp > expiry,
+            OrderbookError::SignedOpenStillValid
+        );
+    }
     Ok(())
 }
 

@@ -1,25 +1,28 @@
 //! The next layout's trading instructions.
 
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{has_market, EngineError, MinimumNotional, Trader};
+use noirwire_orderbook_engine::{has_market, EngineError, MinimumNotional, Trader, Trading};
 
 use crate::errors::engine;
 use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, exit_env, MarketAccounts};
+use crate::pool::{every_seat_pool, split_remaining, PoolAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
     Exchange, TapeData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, TAPE_SEED,
 };
-use crate::v4::{page_of, refresh_row, Root4Data, Stats4Data, ROOT4_SEED, STATS4_SEED};
+use crate::v4::{page_of, refresh_row, Root4Data, Stats4Data, CORE4, ROOT4_SEED, STATS4_SEED};
 use crate::view::seated_index;
 
 /// The accounts of `place_order_v4`, `liquidate_v4` and `liquidate_range_v4`, the same for
 /// each, so that no public account's signature list tells an order from a liquidation
 /// (DESIGN 1). The remaining accounts are risk pages: exactly the pages of every market the
 /// call values and of the market itself, by rising page number (`v4::named_pages`); the
-/// page the market's row is in is writable.
+/// page the market's row is in is writable. Once the root record turns the pool on, the
+/// sidecar and all eight pool pages follow them, writable, by rising page number
+/// (`pool::every_seat_pool`): the call may touch any seat, so it reads every seat whole.
 #[derive(Accounts)]
 #[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
 pub struct PlaceOrderV4<'info> {
@@ -57,7 +60,10 @@ pub struct PlaceOrderV4<'info> {
 /// `ExchangePaused` while the exchange is paused. A reduce-only order is neither: it only
 /// lowers the seat's position (it never rests, is clipped to the position and is refused
 /// where it would grow or flip it, as on the current layout), and clearing a gate never
-/// blocks a reduce (docs/next-layout/02-money-margin-and-liquidation.md, M18). A perp
+/// blocks a reduce (docs/next-layout/02-money-margin-and-liquidation.md, M18). While
+/// either stop holds, it fills a resting order only when the fill takes that order's maker
+/// no further from flat either: matching stops in front of the first one it would, which
+/// stays on the book, and the remainder is cancelled (`Trading::Stopped`). A perp
 /// market's order is valued against every perp market the root record names, each from
 /// its risk row in a page the transaction passes, and the traded market from its own
 /// accounts. The traded market's row is then rewritten from its accounts, in the same
@@ -74,12 +80,18 @@ pub fn place_order_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_order_v4")?;
-    let (created_mask, perp_mask) = {
+    let (created_mask, perp_mask, trading, home_pages) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !order.reduce_only {
             root.require_core()?;
         }
-        (root.created_mask, root.perp_mask)
+        let stopped = accounts.exchange.paused || root.gates & CORE4 == 0;
+        let trading = if stopped {
+            Trading::Stopped
+        } else {
+            Trading::Open
+        };
+        (root.created_mask, root.perp_mask, trading, root.home_pages)
     };
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
@@ -109,12 +121,10 @@ pub fn place_order_v4(
         return Err(engine(EngineError::RiskRowMissing));
     }
     let needed = if loaded.is_perp() { perp_mask } else { 0 };
-    risk.add_pages(
-        ctx.remaining_accounts,
-        created_mask,
-        needed,
-        Some(market_id),
-    )?;
+    let (pages, pool_accounts) = split_remaining(ctx.remaining_accounts, home_pages);
+    risk.add_pages(pages, created_mask, needed, Some(market_id))?;
+    let mut pool = every_seat_pool(home_pages, pool_accounts, ledger_account.seats.len())?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     {
         let env = if new_order.reduce_only {
             exit_env(&accounts.exchange, now, &risk.markets)
@@ -126,6 +136,7 @@ pub fn place_order_v4(
             trader,
             order: &new_order,
             minimum: MinimumNotional::ClosingExempt,
+            trading,
             client_order_id,
             market_id,
             ledger: &mut ledger_account,
@@ -133,13 +144,11 @@ pub fn place_order_v4(
             tape: &mut tape,
             stats: &mut *stats,
             view: &mut view,
+            overflow: overflow.as_mut(),
         };
         matched(&mut placement)?;
     }
-    refresh_row(
-        page_of(ctx.remaining_accounts, market_id)?,
-        market_id,
-        now,
-        |row| loaded.mirror(row),
-    )
+    refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+        loaded.mirror(row)
+    })
 }

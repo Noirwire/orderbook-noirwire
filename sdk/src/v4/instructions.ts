@@ -50,27 +50,38 @@ const readonly = (pubkey: PublicKey): Meta => ({
 /** The decimals a market's price may be stored with. */
 export const PRICE_DECIMALS = [8, 5, 3] as const;
 
+/**
+ * The pool accounts a call names after its risk pages: the sidecar, then the pool pages
+ * by number, 1 to 8, each once and writable. Left out, the call names none. Once the
+ * pool is on, a call that may touch another seat (an order, a liquidation, a reconcile)
+ * names all eight, `POOL_PAGE_NUMBERS`; a call on the caller's own seat names at least
+ * its home page (`homePageOf`) when the seat holds a position in the pool.
+ */
+export type PoolPart = { poolPages?: number[] };
+
 /** What `place_order_v4` takes besides an order key's usual call: the risk pages the order is valued against. */
-export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> & {
-  /**
-   * The risk pages to pass, by page number: exactly the pages that hold the row of the
-   * market and, for a perp market or a liquidation, of every perp market the exchange
-   * has, in rising order, each once. The market's own page is writable.
-   */
-  riskPages: number[];
-};
+export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> &
+  PoolPart & {
+    /**
+     * The risk pages to pass, by page number: exactly the pages that hold the row of the
+     * market and, for a perp market or a liquidation, of every perp market the exchange
+     * has, in rising order, each once. The market's own page is writable.
+     */
+    riskPages: number[];
+  };
 
 /** What `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4` take: an order key's usual call, with no risk markets. */
-export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets">;
+export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets"> & PoolPart;
 
 /**
  * What `transfer_between_balances_v4` takes: an order key's usual call with no market,
  * and exactly the risk pages, by number and in rising order, that hold the row of every
  * perp market the exchange has.
  */
-export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> & {
-  riskPages: number[];
-};
+export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> &
+  PoolPart & {
+    riskPages: number[];
+  };
 
 /** An account the rollup creates or closes with its owner-only permission: the account, then the permission. */
 const sealed = (account: PublicKey): Meta[] => [
@@ -115,6 +126,65 @@ export class InstructionsV4 {
       page === own
         ? writable(this.next.riskPage(page))
         : readonly(this.next.riskPage(page)),
+    );
+  }
+
+  /** The sidecar and the pool pages `poolPages` names, writable; nothing when it is left out. */
+  private poolMetas(poolPages?: number[]): Meta[] {
+    if (poolPages === undefined) return [];
+    return [
+      writable(this.next.sidecar),
+      ...poolPages.map((page) => writable(this.next.poolPage(page))),
+    ];
+  }
+
+  /**
+   * Admin only: creates pool page `page`, 1 to 8, with `slots` slots, 1 to
+   * `POOL_CREATE_SLOTS`, sealed and paid by the exchange.
+   */
+  addPoolPage(admin: PublicKey, page: number, slots: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        ...sealed(this.next.poolPage(page)),
+        ...this.rollupPrograms(),
+      ],
+      instructionData("add_pool_page_v4").u32(page).u16(slots).build(),
+    );
+  }
+
+  /** Admin only: adds `slots` slots, 1 to `POOL_GROW_SLOTS`, to pool page `page`, paid by the exchange. */
+  growPoolPage(admin: PublicKey, page: number, slots: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        writable(this.next.poolPage(page)),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
+      ],
+      instructionData("grow_pool_page_v4").u32(page).u16(slots).build(),
+    );
+  }
+
+  /**
+   * A test network's build only: the admin creates the sidecar, then grows it a step per
+   * call, paid by the exchange. The call that gives it a row for every seat names the
+   * eight pool pages, `poolPages`, and turns the pool on.
+   */
+  devSidecar(admin: PublicKey, poolPages: number[] = []) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        writable(this.next.root4),
+        readonly(this.addresses.ledger),
+        ...sealed(this.next.sidecar),
+        ...this.rollupPrograms(),
+        ...poolPages.map((page) => writable(this.next.poolPage(page))),
+      ],
+      instructionData("dev_sidecar_v4").build(),
     );
   }
 
@@ -368,13 +438,14 @@ export class InstructionsV4 {
    * `setSeatAccess` on the next layout: the admin sets the taker list and the block of
    * `owner`'s seat, both at once, and keeps its maker list, so no order is cancelled. A
    * blocked seat sends reduce-only orders only. `takerMarkets` names perp markets of ids
-   * 0 to 7 only.
+   * 0 to 7 only. A seat that holds a position in the pool needs `poolPages`.
    */
   setSeatAccess(
     admin: PublicKey,
     owner: PublicKey,
     takerMarkets: bigint,
     blocked: boolean,
+    poolPages?: number[],
   ) {
     return this.instruction(
       [
@@ -383,6 +454,7 @@ export class InstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         writable(this.addresses.view(owner)),
+        ...this.poolMetas(poolPages),
       ],
       instructionData("set_seat_access_v4")
         .pubkey(owner)
@@ -418,6 +490,7 @@ export class InstructionsV4 {
       writable(this.addresses.tape(call.marketId)),
       writable(this.next.stats4),
       ...this.riskPageMetas(call.riskPages, call.marketId),
+      ...this.poolMetas(call.poolPages),
     ];
   }
 
@@ -476,27 +549,36 @@ export class InstructionsV4 {
   }
 
   /** The accounts of the next layout's shortfall covers. */
-  private coverMetas(marketId: number): Meta[] {
+  private coverMetas(marketId: number, poolPages?: number[]): Meta[] {
     return [
       readonly(this.addresses.exchange),
       writable(this.addresses.ledger),
       writable(this.addresses.market(marketId)),
       writable(this.next.riskPageOf(marketId)),
+      ...this.poolMetas(poolPages),
     ];
   }
 
-  /** `coverShortfall` on the next layout, which also writes the market's risk row. */
-  coverShortfall(marketId: number, seat: number) {
+  /**
+   * `coverShortfall` on the next layout, which also writes the market's risk row. Without
+   * `poolPages`, all eight, a seat that holds a position in the pool is not read as flat.
+   */
+  coverShortfall(marketId: number, seat: number, poolPages?: number[]) {
     return this.instruction(
-      this.coverMetas(marketId),
+      this.coverMetas(marketId, poolPages),
       instructionData("cover_shortfall_v4").u8(marketId).u32(seat).build(),
     );
   }
 
-  /** `coverShortfallRange` on the next layout, which also writes the market's risk row. */
-  coverShortfallRange(marketId: number, start: number, count: number) {
+  /** `coverShortfallRange` on the next layout, which also writes the market's risk row; `poolPages` as `coverShortfall`. */
+  coverShortfallRange(
+    marketId: number,
+    start: number,
+    count: number,
+    poolPages?: number[],
+  ) {
     return this.instruction(
-      this.coverMetas(marketId),
+      this.coverMetas(marketId, poolPages),
       instructionData("cover_shortfall_range_v4")
         .u8(marketId)
         .u32(start)
@@ -509,12 +591,13 @@ export class InstructionsV4 {
    * `reconcileShortfall` on the next layout. `perpMarketIds` must be every perp market
    * the exchange has, in rising order, and `riskPages` the pages that hold their rows,
    * each rewritten when its market's record changes. Send it with the compute limit
-   * `reconcileShortfall` names.
+   * `reconcileShortfall` names. Once the pool is on, `poolPages` are all eight.
    */
   reconcileShortfall(
     perpMarketIds: number[],
     riskPages: number[],
     count: number,
+    poolPages?: number[],
   ) {
     return this.instruction(
       [
@@ -523,6 +606,7 @@ export class InstructionsV4 {
         writable(this.addresses.ledger),
         ...perpMarketIds.map((id) => writable(this.addresses.market(id))),
         ...riskPages.map((page) => writable(this.next.riskPage(page))),
+        ...this.poolMetas(poolPages),
       ],
       instructionData("reconcile_shortfall_v4").u16(count).build(),
     );
@@ -635,6 +719,7 @@ export class InstructionsV4 {
       writable(this.addresses.market(call.marketId)),
       writable(this.addresses.book(call.marketId)),
       readonly(this.addresses.priceFeed(call.marketId)),
+      ...this.poolMetas(call.poolPages),
     ];
   }
 
@@ -660,7 +745,8 @@ export class InstructionsV4 {
 
   /**
    * `withdraw` on the next layout. `riskPages` are the pages, by number, that hold the
-   * row of every perp market the exchange has; a withdrawal without one is refused.
+   * row of every perp market the exchange has; a withdrawal without one is refused. A
+   * seat that holds a position in the pool needs `poolPages`.
    */
   withdraw(
     owner: PublicKey,
@@ -669,9 +755,10 @@ export class InstructionsV4 {
     asset: AssetKind,
     amount: bigint,
     riskPages: number[],
+    poolPages?: number[],
   ) {
     return this.instruction(
-      this.withdrawMetas(owner, owner, to, token, riskPages),
+      this.withdrawMetas(owner, owner, to, token, riskPages, poolPages),
       assetKind(instructionData("withdraw_v4"), asset).u64(amount).build(),
     );
   }
@@ -683,6 +770,7 @@ export class InstructionsV4 {
     to: PublicKey,
     token: CustodyToken,
     riskPages: number[],
+    poolPages?: number[],
   ): Meta[] {
     return [
       signer(signedBy),
@@ -692,6 +780,7 @@ export class InstructionsV4 {
       writable(this.addresses.view(owner)),
       ...this.current.custodyLeg(token, to),
       ...this.riskPageMetas(riskPages),
+      ...this.poolMetas(poolPages),
     ];
   }
 
@@ -826,6 +915,7 @@ export class InstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         ...this.riskPageMetas(call.riskPages),
+        ...this.poolMetas(call.poolPages),
       ],
       instructionData("transfer_between_balances_v4")
         .i64(call.expiresAt)
@@ -846,7 +936,7 @@ export class InstructionsV4 {
     );
   }
 
-  /** `withdrawByKey` on the next layout, with the risk pages `withdraw` takes. */
+  /** `withdrawByKey` on the next layout, with the risk pages and pool pages `withdraw` takes. */
   withdrawByKey(
     orderKey: PublicKey,
     owner: PublicKey,
@@ -857,9 +947,10 @@ export class InstructionsV4 {
     asset: AssetKind,
     amount: bigint,
     riskPages: number[],
+    poolPages?: number[],
   ) {
     return this.instruction(
-      this.withdrawMetas(orderKey, owner, to, token, riskPages),
+      this.withdrawMetas(orderKey, owner, to, token, riskPages, poolPages),
       assetKind(
         instructionData("withdraw_by_key_v4")
           .i64(expiresAt)

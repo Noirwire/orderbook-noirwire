@@ -144,6 +144,12 @@ const BELOW_FEE = 595n;
 const BELOW_FEE_TO_INSURANCE = 119n;
 /** 4,800 under the mark: past the crossing band, where the lowest ask on the tick is 115,100. */
 const PAST_BAND = 115_000n;
+/**
+ * Where the liquidator, long `PERP` from its takeovers, bids for 10 lots: one tick above
+ * `maker`'s 119,000, so a sale meets it first, and 700 under the mark of 119,800, inside
+ * the band. A fill would take the liquidator's long further from flat.
+ */
+const GROWING_BID = 119_100n;
 
 /** The admin's nUSD token account, from the gap on. */
 let adminUsd: PublicKey;
@@ -654,6 +660,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       "a reduce-only bid on a long",
     );
     const beforeReducing = await seatOf(paused);
+    const makerShort = positionOn(await seatOf(seats.maker), PERP).base;
     const reserved = await reserves();
     const reduced = await placed(
       paused,
@@ -675,6 +682,13 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       insurance: reserved.insurance + 479n,
       fees: reserved.fees + 2_396n - 479n,
     });
+    expect(
+      [
+        makerShort <= -REDUCED_LOTS,
+        positionOn(await seatOf(seats.maker), PERP).base,
+      ],
+      "the maker is short and buys 40 lots of it back, nearer flat, as a stop allows",
+    ).to.deep.equal([true, makerShort + REDUCED_LOTS]);
     /*
      * 2,883,604 - 7,088,273 + 39 * 119,800 = 467,531 of equity against 5% of 4,672,200
      * = 233,610: nothing is left to liquidate.
@@ -710,6 +724,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     const sellingBelowTheMark = async (expected: bigint, when: string) => {
       const before = await equityAtTheMark();
       const reserved = await reserves();
+      const makerShort = positionOn(await seatOf(maker), PERP).base;
       const sold = await placed(paused, PERP, {
         ...order(
           SIDE.ask,
@@ -738,7 +753,42 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
         insurance: reserved.insurance + BELOW_FEE_TO_INSURANCE,
         fees: reserved.fees + BELOW_FEE - BELOW_FEE_TO_INSURANCE,
       });
+      expect(
+        [makerShort <= -BELOW_LOTS, positionOn(await seatOf(maker), PERP).base],
+        `${when}: the maker is short and buys 10 lots of it back, nearer flat`,
+      ).to.deep.equal([true, makerShort + BELOW_LOTS]);
     };
+    /*
+     * The liquidator's bid, which a fill would grow, is passed over under a stop: the
+     * sale meets it first, fills nothing, and its remainder is cancelled; the bid stays
+     * on the book whole, which its cancel shows, and no seat changes.
+     */
+    const passingOverTheGrowingBid = async (when: string) => {
+      const before = (await ledgerThroughThePort()).seats;
+      const sold = await placed(paused, PERP, {
+        ...order(
+          SIDE.ask,
+          ORDER_TYPE.immediateOrCancel,
+          BELOW_MARK,
+          BELOW_LOTS,
+        ),
+        reduceOnly: true,
+      });
+      expect(
+        [sold.status, sold.filled, sold.cancelled, sold.fee],
+        `${when}: the sale stops in front of the bid that would grow its maker`,
+      ).to.deep.equal([RESULT_STATUS.remainderCancelled, 0n, BELOW_LOTS, 0n]);
+      const after = (await ledgerThroughThePort()).seats;
+      for (const seat of [paused, seats.liquidator, maker]) {
+        expect(after[seat.seat], when).to.deep.equal(before[seat.seat]);
+      }
+    };
+    const growingBid = () =>
+      rested(
+        seats.liquidator,
+        PERP,
+        order(SIDE.bid, ORDER_TYPE.postOnly, GROWING_BID, BELOW_LOTS),
+      );
     const coverChangesNothing = async () => {
       const held = (await ledgerThroughThePort()).seats;
       await send(rollup, next.coverShortfall(PERP, paused.seat), stranger);
@@ -757,6 +807,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
      * 10 * 800 + 595 = 8,595 off it: 458,936, then 450,341, each well above the
      * maintenance of 5% of 29 or 19 lots at 119,800 (173,710 and 113,810).
      */
+    const pausedBid = await growingBid();
     await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
     expect((await exchangeOnChain()).paused).to.equal(true);
     expect(await gatesOnChain()).to.equal(CORE4);
@@ -778,18 +829,15 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       "PriceOutsideBand",
       "a reduce-only ask past the crossing band",
     );
+    await passingOverTheGrowingBid("while paused");
+    await cancelled(seats.liquidator, pausedBid);
     await sellingBelowTheMark(458_936n, "while paused");
     await leftAlone(paused);
     await coverChangesNothing();
 
-    await send(
-      rollup,
-      [
-        instructions.setPaused(admin.publicKey, false),
-        next.setFeatures(admin.publicKey, 0),
-      ],
-      admin,
-    );
+    await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+    const closedBid = await growingBid();
+    await send(rollup, next.setFeatures(admin.publicKey, 0), admin);
     expect((await exchangeOnChain()).paused).to.equal(false);
     expect(await gatesOnChain()).to.equal(0);
     await refuses(
@@ -803,6 +851,8 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
       (await fundingThroughThePort(UNFINISHED)).index,
       "funding runs with the switch closed, and with no fill off the mark it moves nothing",
     ).to.equal(index);
+    await passingOverTheGrowingBid("with the switch closed");
+    await cancelled(seats.liquidator, closedBid);
     await sellingBelowTheMark(450_341n, "with the switch closed");
     await leftAlone(paused);
     await coverChangesNothing();

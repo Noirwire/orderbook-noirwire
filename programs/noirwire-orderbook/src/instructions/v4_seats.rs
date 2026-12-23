@@ -18,13 +18,14 @@ use crate::instructions::trader::{
 use crate::instructions::trading::{
     key_call_of, move_between_balances, result, snapshot_view, TransferInput,
 };
-use crate::instructions::v4_exits::{perp_rows, CancelV4};
+use crate::instructions::v4_exits::{own_seat_accounts, perp_rows, CancelV4};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
+use crate::pool::{named_pool, PoolAccounts};
 use crate::state::{
     Exchange, EXCHANGE_SEED, LEDGER_SEED, ORDER_KEYS, PERMISSION_SEED, RESULT_SYNC, VIEW_SEED,
 };
-use crate::v4::{Root4Data, ROOT4_SEED};
+use crate::v4::{record_signed_open, require_signed_open_spent, Root4Data, ROOT4_SEED};
 use crate::view::push_result;
 
 /// Refuses with `FeatureGateClosed` while the core switch is off, then with
@@ -126,7 +127,8 @@ pub struct OpenTraderSignedV4<'info> {
 }
 
 /// `open_trader_signed` on the next layout: `open_trader_v4` for an owner who does not
-/// sign the transaction, on the owner's Ed25519 proof in the instruction before it.
+/// sign the transaction, on the owner's Ed25519 proof in the instruction before it. The
+/// view records the proof's expiry, before which `close_trader_v4` refuses it.
 pub fn open_trader_signed_v4(
     mut ctx: Context<OpenTraderSignedV4>,
     order_keys: [Pubkey; ORDER_KEYS],
@@ -152,7 +154,8 @@ pub fn open_trader_signed_v4(
         &owner,
         ctx.bumps.view,
         order_keys,
-    )
+    )?;
+    record_signed_open(&accounts.view, &owner, expires_at)
 }
 
 /// The accounts of `deposit_v4`: those of `deposit` with the root record.
@@ -237,7 +240,11 @@ pub fn set_order_keys_signed_v4(
 
 /// `sync_view` on the next layout, with the accounts of the cancels: copies the seat and
 /// its orders on one market into the view, or repairs a view that holds no seat. The
-/// view's trigger status stays clear: the next layout keeps no trigger book.
+/// view's trigger status stays clear: the next layout keeps no trigger book. The remaining
+/// accounts, if any, are the sidecar and the pool pages the seat's slots live on: with
+/// them, a position the seat keeps in the pool on that market is copied too, as
+/// `snapshot_seat_with_pool` lays it out; without them the view shows the seat's count of
+/// such positions and no position on that market.
 pub fn sync_view_v4(
     ctx: Context<CancelV4>,
     expires_at: i64,
@@ -254,14 +261,22 @@ pub fn sync_view_v4(
         &replacement,
     )?;
     let ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    snapshot_view(&mut view, &ledger.seats, &owner, || {
-        accounts.market(market_id)
-    })?;
+    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    snapshot_view(
+        &mut view,
+        &ledger.seats,
+        &owner,
+        || accounts.market(market_id),
+        overflow.as_ref(),
+    )?;
     push_result(&mut view, result(client_order_id, RESULT_SYNC))
 }
 
-/// The accounts of `transfer_between_balances_v4`. The remaining accounts are exactly the
-/// risk pages that hold the rows of the perp markets, by rising page number.
+/// The accounts of `transfer_between_balances_v4`. The remaining accounts are the risk
+/// pages that hold the rows of the perp markets, by rising page number, then, once the
+/// pool is on, optionally the sidecar and the pool pages the seat's slots live on; a seat
+/// that holds a position in the pool must name them.
 #[derive(Accounts)]
 pub struct TransferV4<'info> {
     pub order_key: Signer<'info>,
@@ -298,6 +313,9 @@ pub fn transfer_between_balances_v4(
         expires_at,
         &replacement,
     )?;
+    let (pages, mut pool) =
+        own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
+    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     move_between_balances(
         &accounts.exchange,
@@ -305,7 +323,8 @@ pub fn transfer_between_balances_v4(
         &mut view,
         &owner,
         now,
-        || perp_rows(&accounts.root4, ctx.remaining_accounts),
+        || perp_rows(&accounts.root4, pages),
+        overflow.as_mut(),
         client_order_id,
         transfer,
     )
@@ -315,9 +334,11 @@ pub fn transfer_between_balances_v4(
 /// view holds one, then the view and its permission, with the rent back to the exchange.
 /// A seat that holds a balance, a position or a resting order on any market is refused
 /// with `SeatNotEmpty`; that is read from the seat's own bytes, so no market account is
-/// named.
+/// named. A view opened on its owner's signed message is refused with
+/// `SignedOpenStillValid` until that message has expired.
 pub fn close_trader_v4(ctx: Context<CloseTrader>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "close_trader_v4")?;
+    require_signed_open_spent(&accounts.view, &accounts.owner.key())?;
     close_own_trader(accounts, load_next_ledger_mut, ctx.bumps.view)
 }

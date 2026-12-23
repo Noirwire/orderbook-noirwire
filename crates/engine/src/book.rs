@@ -2,7 +2,8 @@ use bytemuck::Zeroable;
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{base_atoms, credit, debit};
-use crate::state::{MarketKind, MarketParams, Order, Seat, Side};
+use crate::overflow::Wide;
+use crate::state::{MarketKind, MarketParams, Order, Side};
 
 /// RULES 4: whether a taker with this limit price trades against a resting price.
 pub(crate) fn crosses(taker_side: Side, limit: u64, resting: u64) -> bool {
@@ -149,7 +150,7 @@ pub(crate) fn find_by_sequence(live: &[Order], sequence: u64) -> Option<(usize, 
 /// RULES 5: on cancel or end of an order, whatever it still has locked returns to
 /// `available`. For a perp order the open lots stop counting toward initial margin.
 pub(crate) fn release_order(
-    seat: &mut Seat,
+    seat: &mut Wide,
     params: &MarketParams,
     side: Side,
     order: &Order,
@@ -157,13 +158,13 @@ pub(crate) fn release_order(
     let market = usize::from(params.market_id);
     match (params.kind()?, side) {
         (MarketKind::Spot, Side::Bid) => {
-            let quote = seat.token_mut(params.quote_token)?;
+            let quote = seat.seat.token_mut(params.quote_token)?;
             let amount = u128::from(order.locked);
             debit(&mut quote.locked, amount, EngineError::InvariantBroken)?;
             credit(&mut quote.available, amount)?;
         }
         (MarketKind::Spot, Side::Ask) => {
-            let base = seat.token_mut(params.base_token)?;
+            let base = seat.seat.token_mut(params.base_token)?;
             let amount = base_atoms(order.remaining, params.base_lot)?;
             debit(&mut base.locked, amount, EngineError::InvariantBroken)?;
             credit(&mut base.available, amount)?;
@@ -186,7 +187,7 @@ pub(crate) fn release_order(
     close_order_slot(seat, market)
 }
 
-pub(crate) fn close_order_slot(seat: &mut Seat, market: usize) -> EngineResult<()> {
+pub(crate) fn close_order_slot(seat: &mut Wide, market: usize) -> EngineResult<()> {
     let open = seat.open_order_count_mut(market)?;
     *open = open.checked_sub(1).ok_or(EngineError::InvariantBroken)?;
     Ok(())
@@ -195,7 +196,7 @@ pub(crate) fn close_order_slot(seat: &mut Seat, market: usize) -> EngineResult<(
 /// Releases up to `budget` orders of `seat`, best first, and reports the lowest index
 /// released so the book can drop exactly those orders once the call is certain to succeed.
 pub(crate) fn release_seat_orders(
-    seat: &mut Seat,
+    seat: &mut Wide,
     params: &MarketParams,
     side: Side,
     live: &[Order],

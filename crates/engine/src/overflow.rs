@@ -1,0 +1,863 @@
+//! Positions of a seat beyond its `SEAT_SLOTS` inline slots
+//! (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, sections 3 to 5 and 8).
+//! Each one is a slot of kind position on the seat's home page, chained from the seat's
+//! row of the sidecar.
+//!
+//! A call reads a seat with its overflow positions as one owned `Wide` and writes it back
+//! through the `OverflowStore`. The store keeps every body it overwrites until the call
+//! ends, and claims or releases a slot only when the call succeeds, so a refused call
+//! changes no byte of the pool pages or the sidecar.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::bytes::{get_array, put};
+use crate::error::{EngineError, EngineResult};
+use crate::journal::PLACE_JOURNAL_EXTRA_ENTRIES;
+use crate::math::index;
+use crate::pool::{Handle, Pool, PositionHandle, PositionKind, POOL_BODY_SIZE};
+use crate::state::{slot_tag, PerpSlot, Seat, EMPTY_SLOT, MAX_FILLS, SEAT_SLOTS};
+
+/// Pool pages; the seat `s` keeps its slots on page `1 + s % HOME_PAGES`.
+pub const HOME_PAGES: usize = 8;
+/// The most markets one seat holds a slot on, inline and overflow together. A claim past
+/// it is `SlotsFull`, so no call that values a seat outgrows a transaction.
+pub const MAX_POSITIONS: usize = 12;
+pub const OVERFLOW_SLOTS: usize = MAX_POSITIONS - SEAT_SLOTS;
+/// Bytes of one seat's row of the sidecar; the row of seat `s` starts at `s * 128` of the
+/// bytes after the sidecar's prefix.
+pub const SIDECAR_ROW_LEN: usize = 128;
+/// Bodies one call can overwrite: every overflow position of the sender, then one per
+/// other seat a call can touch.
+pub const OVERFLOW_UNDO_ENTRIES: usize = MAX_FILLS + PLACE_JOURNAL_EXTRA_ENTRIES + OVERFLOW_SLOTS;
+/// New overflow positions one call can open: the sender's, and a liquidator's.
+const PENDING_CLAIMS: usize = 2;
+
+const ROW_HEAD: usize = 96;
+const ROW_INCARNATION: usize = 112;
+const ROW_COUNT: usize = 120;
+const BODY_NEXT: usize = 48;
+const BODY_GENERATION: usize = 64;
+const BODY_INCARNATION: usize = 68;
+const BODY_ORDERS: usize = 73;
+const BODY_MARKET: usize = 74;
+
+const NO_HANDLE: PositionHandle = Handle::new(0, 0);
+
+/// A seat's overflow positions as one call sees them. Entry `k` belongs to the market
+/// `markets[k] - 1`; zero means the entry is free. Bit `k` of `stored` is set when the
+/// entry is held in the pool slot `handles[k]`; an entry without it is opened by this
+/// call and gets its slot when the call succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overflow {
+    pub markets: [u8; OVERFLOW_SLOTS],
+    pub orders: [u8; OVERFLOW_SLOTS],
+    /// Rises by one whenever a nonzero position of the entry ends or flips.
+    pub generations: [u32; OVERFLOW_SLOTS],
+    pub stored: u32,
+    pub handles: [PositionHandle; OVERFLOW_SLOTS],
+    pub perp: [PerpSlot; OVERFLOW_SLOTS],
+}
+
+pub const NO_OVERFLOW: Overflow = Overflow {
+    markets: [0; OVERFLOW_SLOTS],
+    orders: [0; OVERFLOW_SLOTS],
+    generations: [0; OVERFLOW_SLOTS],
+    stored: 0,
+    handles: [NO_HANDLE; OVERFLOW_SLOTS],
+    perp: [EMPTY_SLOT; OVERFLOW_SLOTS],
+};
+
+impl Overflow {
+    fn is_stored(&self, entry: usize) -> bool {
+        u32::try_from(entry)
+            .ok()
+            .and_then(|bit| 1u32.checked_shl(bit))
+            .is_some_and(|bit| self.stored & bit != 0)
+    }
+
+    /// RULES 6: no position, no open lots and no resting orders, as for an inline slot.
+    fn entry_is_empty(&self, entry: usize) -> bool {
+        let orders = self.orders.get(entry).copied().unwrap_or(0);
+        self.perp
+            .get(entry)
+            .is_none_or(|slot| slot_is_flat_and_idle(slot) && orders == 0)
+    }
+
+    /// The entries that hold a market and are not empty: the positions that keep or get
+    /// a pool slot when the call ends.
+    fn live(&self) -> EngineResult<u8> {
+        let held = (0..OVERFLOW_SLOTS)
+            .filter(|entry| {
+                self.markets.get(*entry).is_some_and(|tag| *tag != 0)
+                    && !self.entry_is_empty(*entry)
+            })
+            .count();
+        u8::try_from(held).map_err(|_| EngineError::MathOverflow)
+    }
+}
+
+fn slot_is_flat_and_idle(slot: &PerpSlot) -> bool {
+    slot.base == 0 && slot.quote == 0 && slot.open_bid_lots == 0 && slot.open_ask_lots == 0
+}
+
+/// Where a market's slot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum At {
+    Inline(usize),
+    Overflow(usize),
+}
+
+/// A seat with its overflow positions: every walk of a seat's markets goes through this,
+/// so no position is left out of a valuation, a funding settlement or an emptiness test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wide {
+    pub seat: Seat,
+    pub overflow: Overflow,
+}
+
+impl Wide {
+    /// A seat that holds no overflow position, which is every seat of the current layout.
+    pub const fn inline(seat: Seat) -> Self {
+        Wide {
+            seat,
+            overflow: NO_OVERFLOW,
+        }
+    }
+
+    pub(crate) fn locate(&self, market: usize) -> EngineResult<Option<At>> {
+        let tag = slot_tag(market)?;
+        if let Some(at) = self.seat.slot_markets.iter().position(|t| *t == tag) {
+            return Ok(Some(At::Inline(at)));
+        }
+        Ok(self
+            .overflow
+            .markets
+            .iter()
+            .position(|t| *t == tag)
+            .map(At::Overflow))
+    }
+
+    /// Whether the seat holds a slot of `market`, inline or overflow, empty or not.
+    pub fn holds_slot(&self, market: usize) -> EngineResult<bool> {
+        Ok(self.locate(market)?.is_some())
+    }
+
+    /// RULES 6: the market's slot, or a flat slot with no orders when it has none.
+    pub fn slot(&self, market: usize) -> EngineResult<&PerpSlot> {
+        match self.locate(market)? {
+            Some(At::Inline(at)) => self.seat.perp.get(at),
+            Some(At::Overflow(at)) => self.overflow.perp.get(at),
+            None => Some(&EMPTY_SLOT),
+        }
+        .ok_or(EngineError::InvariantBroken)
+    }
+
+    /// RULES 6: the market's slot, for writing. A seat without one is a broken invariant.
+    pub(crate) fn slot_mut(&mut self, market: usize) -> EngineResult<&mut PerpSlot> {
+        match self.locate(market)? {
+            Some(At::Inline(at)) => self.seat.perp.get_mut(at),
+            Some(At::Overflow(at)) => self.overflow.perp.get_mut(at),
+            None => None,
+        }
+        .ok_or(EngineError::InvariantBroken)
+    }
+
+    /// RULES 6: every slot that belongs to a market, inline then overflow, with that
+    /// market's id, empty ones included.
+    pub fn positions(&self) -> impl Iterator<Item = (usize, &PerpSlot)> {
+        let overflow = self
+            .overflow
+            .markets
+            .iter()
+            .zip(self.overflow.perp.iter())
+            .filter_map(|(tag, slot)| tag.checked_sub(1).map(|market| (usize::from(market), slot)));
+        self.seat.tagged_slots().chain(overflow)
+    }
+
+    pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = (usize, &mut PerpSlot)> {
+        let overflow = self
+            .overflow
+            .markets
+            .iter()
+            .zip(self.overflow.perp.iter_mut())
+            .filter_map(|(tag, slot)| tag.checked_sub(1).map(|market| (usize::from(market), slot)));
+        self.seat.tagged_slots_mut().chain(overflow)
+    }
+
+    /// RULES 6: resting orders of the seat on `market`; zero when it has no slot.
+    pub fn open_order_count(&self, market: usize) -> EngineResult<u8> {
+        Ok(match self.locate(market)? {
+            Some(At::Inline(at)) => self.seat.slot_orders.get(at).copied(),
+            Some(At::Overflow(at)) => self.overflow.orders.get(at).copied(),
+            None => Some(0),
+        }
+        .unwrap_or(0))
+    }
+
+    pub(crate) fn open_order_count_mut(&mut self, market: usize) -> EngineResult<&mut u8> {
+        match self.locate(market)? {
+            Some(At::Inline(at)) => self.seat.slot_orders.get_mut(at),
+            Some(At::Overflow(at)) => self.overflow.orders.get_mut(at),
+            None => None,
+        }
+        .ok_or(EngineError::InvariantBroken)
+    }
+
+    /// RULES 6, 12: a nonzero position on `market` ended or flipped. An inline slot's
+    /// generation rises as `Seat::bump_generation` says; an overflow position's rises by
+    /// one, and past `u32::MAX` the seat's epoch rises and it starts again from zero.
+    pub(crate) fn position_ended(&mut self, market: usize) -> EngineResult<()> {
+        match self.locate(market)?.ok_or(EngineError::InvariantBroken)? {
+            At::Inline(at) => self.seat.bump_generation(at),
+            At::Overflow(at) => {
+                let generation = self
+                    .overflow
+                    .generations
+                    .get_mut(at)
+                    .ok_or(EngineError::InvariantBroken)?;
+                match generation.checked_add(1) {
+                    Some(next) => *generation = next,
+                    None => {
+                        self.seat.next_epoch()?;
+                        *self
+                            .overflow
+                            .generations
+                            .get_mut(at)
+                            .ok_or(EngineError::InvariantBroken)? = 0;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The seat as it is written back: its `overflow_count` is the number of overflow
+    /// positions it keeps once the call ends.
+    pub(crate) fn counted_seat(&self) -> EngineResult<Seat> {
+        let mut seat = self.seat;
+        seat.overflow_count = self.overflow.live()?;
+        Ok(seat)
+    }
+
+    /// No position on any market, inline or overflow.
+    pub fn is_flat(&self) -> bool {
+        self.positions().all(|(_, slot)| slot.base == 0)
+    }
+
+    /// RULES 6: claims an inline slot for `market` as `Seat::claim_slot` does, or reports
+    /// `false` when all `SEAT_SLOTS` hold something. A market the seat already holds,
+    /// inline or overflow, needs no claim.
+    pub(crate) fn claim_inline(&mut self, market: usize) -> EngineResult<bool> {
+        if self.holds_slot(market)? {
+            return Ok(true);
+        }
+        match self.seat.claim_slot(market) {
+            Ok(_) => Ok(true),
+            Err(EngineError::SlotsFull) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Takes the first free overflow entry for `market`, zeroed. `SlotsFull` when the seat
+    /// already holds `MAX_POSITIONS` markets.
+    pub(crate) fn claim_overflow(&mut self, market: usize) -> EngineResult<()> {
+        let tag = slot_tag(market)?;
+        let at = self
+            .overflow
+            .markets
+            .iter()
+            .position(|t| *t == 0)
+            .ok_or(EngineError::SlotsFull)?;
+        let overflow = &mut self.overflow;
+        *overflow
+            .markets
+            .get_mut(at)
+            .ok_or(EngineError::InvariantBroken)? = tag;
+        *overflow
+            .perp
+            .get_mut(at)
+            .ok_or(EngineError::InvariantBroken)? = EMPTY_SLOT;
+        *overflow
+            .orders
+            .get_mut(at)
+            .ok_or(EngineError::InvariantBroken)? = 0;
+        *overflow
+            .generations
+            .get_mut(at)
+            .ok_or(EngineError::InvariantBroken)? = 0;
+        Ok(())
+    }
+}
+
+/// The seat `seat_index` with its overflow positions when the call has the pool, and
+/// alone, as every seat of the current layout is, when it has not. Security: a seat that
+/// holds an overflow position is never read without the pool (`ChainIncomplete`), so
+/// leaving the pool out of a call hides no position from it.
+pub(crate) fn wide_of(
+    seat_index: u32,
+    seat: &Seat,
+    store: Option<&OverflowStore<'_>>,
+) -> EngineResult<Wide> {
+    let overflow = match store {
+        Some(store) => store.load(seat_index, seat)?,
+        None if seat.overflow_count == 0 => NO_OVERFLOW,
+        None => return Err(EngineError::ChainIncomplete),
+    };
+    Ok(Wide {
+        seat: *seat,
+        overflow,
+    })
+}
+
+/// A body as it was before a call overwrote it, kept until the call ends.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct BodyUndo {
+    pub seat: u32,
+    pub index: u32,
+    pub generation: u32,
+    pub _padding: u32,
+    pub body: [u8; POOL_BODY_SIZE],
+}
+
+/// An overflow position this call opened, which gets its pool slot when the call
+/// succeeds and is dropped if it is empty by then.
+#[derive(Clone, Copy)]
+struct Pending {
+    seat: Option<u32>,
+    tag: u8,
+    orders: u8,
+    generation: u32,
+    perp: PerpSlot,
+}
+
+const NO_PENDING: Pending = Pending {
+    seat: None,
+    tag: 0,
+    orders: 0,
+    generation: 0,
+    perp: EMPTY_SLOT,
+};
+
+/// The sidecar rows and the pool pages one call was given.
+pub struct OverflowStore<'a> {
+    rows: &'a mut [u8],
+    pages: [Option<Pool<'a>>; HOME_PAGES],
+    undo: &'a mut [BodyUndo],
+    undone: usize,
+    pending: [Pending; PENDING_CLAIMS],
+}
+
+fn home_at(seat: u32) -> EngineResult<usize> {
+    index(seat)?
+        .checked_rem(HOME_PAGES)
+        .ok_or(EngineError::MathOverflow)
+}
+
+/// The page id of seat `seat`'s home page, from 1.
+pub fn home_page(seat: u32) -> EngineResult<u32> {
+    let at = home_at(seat)?
+        .checked_add(1)
+        .ok_or(EngineError::MathOverflow)?;
+    u32::try_from(at).map_err(|_| EngineError::MathOverflow)
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> EngineResult<u32> {
+    get_array(bytes, at)
+        .map(u32::from_le_bytes)
+        .ok_or(EngineError::ChainIncomplete)
+}
+
+fn write_u32(bytes: &mut [u8], at: usize, value: u32) -> EngineResult<()> {
+    put(bytes, at, &value.to_le_bytes()).ok_or(EngineError::ChainIncomplete)
+}
+
+fn read_byte(bytes: &[u8], at: usize) -> EngineResult<u8> {
+    bytes.get(at).copied().ok_or(EngineError::ChainIncomplete)
+}
+
+fn write_byte(bytes: &mut [u8], at: usize, value: u8) -> EngineResult<()> {
+    *bytes.get_mut(at).ok_or(EngineError::ChainIncomplete)? = value;
+    Ok(())
+}
+
+/// A stored handle is the slot index plus one, then the generation: all zero is none,
+/// and a zero slot with any other generation is a broken chain.
+fn read_handle(bytes: &[u8], at: usize) -> EngineResult<Option<PositionHandle>> {
+    let slot = read_u32(bytes, at)?;
+    let generation = read_u32(bytes, at.checked_add(4).ok_or(EngineError::MathOverflow)?)?;
+    match slot.checked_sub(1) {
+        Some(index) => Ok(Some(Handle::new(index, generation))),
+        None if generation == 0 => Ok(None),
+        None => Err(EngineError::ChainIncomplete),
+    }
+}
+
+fn write_handle(bytes: &mut [u8], at: usize, handle: Option<PositionHandle>) -> EngineResult<()> {
+    let (slot, generation) = match handle {
+        Some(handle) => (
+            handle
+                .index
+                .checked_add(1)
+                .ok_or(EngineError::MathOverflow)?,
+            handle.generation,
+        ),
+        None => (0, 0),
+    };
+    write_u32(bytes, at, slot)?;
+    write_u32(
+        bytes,
+        at.checked_add(4).ok_or(EngineError::MathOverflow)?,
+        generation,
+    )
+}
+
+fn read_perp(body: &[u8]) -> EngineResult<PerpSlot> {
+    let bytes = body
+        .get(..core::mem::size_of::<PerpSlot>())
+        .ok_or(EngineError::ChainIncomplete)?;
+    bytemuck::try_pod_read_unaligned(bytes).map_err(|_| EngineError::ChainIncomplete)
+}
+
+fn write_body(
+    body: &mut [u8],
+    perp: &PerpSlot,
+    orders: u8,
+    generation: u32,
+    tag: u8,
+) -> EngineResult<()> {
+    put(body, 0, bytemuck::bytes_of(perp)).ok_or(EngineError::ChainIncomplete)?;
+    write_u32(body, BODY_GENERATION, generation)?;
+    write_byte(body, BODY_ORDERS, orders)?;
+    write_byte(
+        body,
+        BODY_MARKET,
+        tag.checked_sub(1).ok_or(EngineError::InvariantBroken)?,
+    )
+}
+
+impl<'a> OverflowStore<'a> {
+    /// `rows` are the sidecar's bytes after its prefix; `pages[p]` is the pool page `p + 1`
+    /// after its account header, `None` when the call was not given it; `undo` is scratch
+    /// for `OVERFLOW_UNDO_ENTRIES` bodies.
+    pub fn new(
+        rows: &'a mut [u8],
+        pages: [Option<&'a mut [u8]>; HOME_PAGES],
+        undo: &'a mut [BodyUndo],
+    ) -> EngineResult<Self> {
+        let mut pools: [Option<Pool<'a>>; HOME_PAGES] = core::array::from_fn(|_| None);
+        for (pool, bytes) in pools.iter_mut().zip(pages) {
+            if let Some(bytes) = bytes {
+                *pool = Some(Pool::from_bytes(bytes)?);
+            }
+        }
+        Ok(OverflowStore {
+            rows,
+            pages: pools,
+            undo,
+            undone: 0,
+            pending: [NO_PENDING; PENDING_CLAIMS],
+        })
+    }
+
+    fn row(&self, seat: u32) -> EngineResult<&[u8]> {
+        let start = index(seat)?
+            .checked_mul(SIDECAR_ROW_LEN)
+            .ok_or(EngineError::MathOverflow)?;
+        let end = start
+            .checked_add(SIDECAR_ROW_LEN)
+            .ok_or(EngineError::MathOverflow)?;
+        self.rows
+            .get(start..end)
+            .ok_or(EngineError::ChainIncomplete)
+    }
+
+    fn row_mut(&mut self, seat: u32) -> EngineResult<&mut [u8]> {
+        let start = index(seat)?
+            .checked_mul(SIDECAR_ROW_LEN)
+            .ok_or(EngineError::MathOverflow)?;
+        let end = start
+            .checked_add(SIDECAR_ROW_LEN)
+            .ok_or(EngineError::MathOverflow)?;
+        self.rows
+            .get_mut(start..end)
+            .ok_or(EngineError::ChainIncomplete)
+    }
+
+    fn page(&self, seat: u32) -> EngineResult<&Pool<'a>> {
+        self.pages
+            .get(home_at(seat)?)
+            .and_then(Option::as_ref)
+            .ok_or(EngineError::ChainIncomplete)
+    }
+
+    fn page_mut(&mut self, seat: u32) -> EngineResult<&mut Pool<'a>> {
+        self.pages
+            .get_mut(home_at(seat)?)
+            .and_then(Option::as_mut)
+            .ok_or(EngineError::ChainIncomplete)
+    }
+
+    /// The number of overflow positions the seat's row records. Needs no page.
+    pub fn count(&self, seat: u32) -> EngineResult<u8> {
+        read_byte(self.row(seat)?, ROW_COUNT)
+    }
+
+    /// The handles of the seat's chain, in chain order, each checked to name a live
+    /// position slot of the seat on its home page: exactly `count` of them, then the end.
+    fn chain(&self, seat: u32) -> EngineResult<([Option<PositionHandle>; OVERFLOW_SLOTS], usize)> {
+        let row = self.row(seat)?;
+        let count = usize::from(read_byte(row, ROW_COUNT)?);
+        let mut handles = [None; OVERFLOW_SLOTS];
+        let mut next = read_handle(row, ROW_HEAD)?;
+        if count > OVERFLOW_SLOTS {
+            return Err(EngineError::ChainIncomplete);
+        }
+        if count == 0 {
+            return match next {
+                None => Ok((handles, 0)),
+                Some(_) => Err(EngineError::ChainIncomplete),
+            };
+        }
+        let page = self.page(seat)?;
+        for held in handles.iter_mut().take(count) {
+            let handle = next.ok_or(EngineError::ChainIncomplete)?;
+            let body = page
+                .resolve_owned(handle, seat)
+                .ok_or(EngineError::PoolStaleHandle)?;
+            next = read_handle(body, BODY_NEXT)?;
+            *held = Some(handle);
+        }
+        match next {
+            None => Ok((handles, count)),
+            Some(_) => Err(EngineError::ChainIncomplete),
+        }
+    }
+
+    /// The seat's overflow positions: its chain on its home page, each body checked to
+    /// carry the row's incarnation and a market no other slot of the seat has, then the
+    /// positions this call opened for it.
+    pub fn load(&self, seat_index: u32, seat: &Seat) -> EngineResult<Overflow> {
+        let (handles, count) = self.chain(seat_index)?;
+        let incarnation = read_u32(self.row(seat_index)?, ROW_INCARNATION)?;
+        let mut overflow = NO_OVERFLOW;
+        for (entry, handle) in handles.iter().take(count).enumerate() {
+            let handle = handle.ok_or(EngineError::ChainIncomplete)?;
+            let body = self
+                .page(seat_index)?
+                .resolve_owned(handle, seat_index)
+                .ok_or(EngineError::PoolStaleHandle)?;
+            if read_u32(body, BODY_INCARNATION)? != incarnation {
+                return Err(EngineError::ChainIncomplete);
+            }
+            let tag = slot_tag(usize::from(read_byte(body, BODY_MARKET)?))
+                .map_err(|_| EngineError::ChainIncomplete)?;
+            if seat.slot_markets.contains(&tag) || overflow.markets.contains(&tag) {
+                return Err(EngineError::ChainIncomplete);
+            }
+            let bit = 1u32
+                .checked_shl(u32::try_from(entry).map_err(|_| EngineError::MathOverflow)?)
+                .ok_or(EngineError::MathOverflow)?;
+            *overflow
+                .markets
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = tag;
+            *overflow
+                .orders
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = read_byte(body, BODY_ORDERS)?;
+            *overflow
+                .generations
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = read_u32(body, BODY_GENERATION)?;
+            *overflow
+                .handles
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = handle;
+            *overflow
+                .perp
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = read_perp(body)?;
+            overflow.stored |= bit;
+        }
+        for pending in self.pending.iter().filter(|p| p.seat == Some(seat_index)) {
+            let entry = overflow
+                .markets
+                .iter()
+                .position(|t| *t == 0)
+                .ok_or(EngineError::InvariantBroken)?;
+            *overflow
+                .markets
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = pending.tag;
+            *overflow
+                .orders
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = pending.orders;
+            *overflow
+                .generations
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = pending.generation;
+            *overflow
+                .perp
+                .get_mut(entry)
+                .ok_or(EngineError::InvariantBroken)? = pending.perp;
+        }
+        Ok(overflow)
+    }
+
+    /// Refuses, with the pool's own error, unless the seat's home page can grant one more
+    /// claim on top of the ones this call already holds there.
+    pub(crate) fn admit(&self, seat: u32) -> EngineResult<()> {
+        let home = home_at(seat)?;
+        let mut held: u32 = 0;
+        for pending in &self.pending {
+            if let Some(other) = pending.seat {
+                if home_at(other)? == home {
+                    held = held.checked_add(1).ok_or(EngineError::MathOverflow)?;
+                }
+            }
+        }
+        let claims = held.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        self.page(seat)?.admits::<PositionKind>(claims)
+    }
+
+    /// Writes `overflow` back for the seat: each stored entry into its body, keeping the
+    /// body it overwrites, and each new one as pending. Reports whether any byte changed.
+    pub(crate) fn write(&mut self, seat: u32, overflow: &Overflow) -> EngineResult<bool> {
+        let mut changed = false;
+        for entry in 0..OVERFLOW_SLOTS {
+            let tag = *overflow
+                .markets
+                .get(entry)
+                .ok_or(EngineError::InvariantBroken)?;
+            let perp = *overflow
+                .perp
+                .get(entry)
+                .ok_or(EngineError::InvariantBroken)?;
+            let orders = *overflow
+                .orders
+                .get(entry)
+                .ok_or(EngineError::InvariantBroken)?;
+            let generation = *overflow
+                .generations
+                .get(entry)
+                .ok_or(EngineError::InvariantBroken)?;
+            if overflow.is_stored(entry) {
+                let handle = *overflow
+                    .handles
+                    .get(entry)
+                    .ok_or(EngineError::InvariantBroken)?;
+                changed |= self.write_stored(seat, handle, &perp, orders, generation, tag)?;
+            } else if tag != 0 {
+                changed |= self.write_pending(seat, &perp, orders, generation, tag)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn write_stored(
+        &mut self,
+        seat: u32,
+        handle: PositionHandle,
+        perp: &PerpSlot,
+        orders: u8,
+        generation: u32,
+        tag: u8,
+    ) -> EngineResult<bool> {
+        let before = *self
+            .page(seat)?
+            .resolve_owned(handle, seat)
+            .ok_or(EngineError::PoolStaleHandle)?;
+        let mut after = before;
+        if read_byte(&before, BODY_MARKET)?.checked_add(1) != Some(tag) {
+            return Err(EngineError::InvariantBroken);
+        }
+        write_body(&mut after, perp, orders, generation, tag)?;
+        if after == before {
+            return Ok(false);
+        }
+        self.remember(seat, handle, &before)?;
+        *self
+            .page_mut(seat)?
+            .resolve_owned_mut(handle, seat)
+            .ok_or(EngineError::PoolStaleHandle)? = after;
+        Ok(true)
+    }
+
+    fn write_pending(
+        &mut self,
+        seat: u32,
+        perp: &PerpSlot,
+        orders: u8,
+        generation: u32,
+        tag: u8,
+    ) -> EngineResult<bool> {
+        let found = self
+            .pending
+            .iter()
+            .position(|p| p.seat == Some(seat) && p.tag == tag);
+        let at = match found {
+            Some(at) => at,
+            None => self
+                .pending
+                .iter()
+                .position(|p| p.seat.is_none())
+                .ok_or(EngineError::InvariantBroken)?,
+        };
+        let slot = self
+            .pending
+            .get_mut(at)
+            .ok_or(EngineError::InvariantBroken)?;
+        let next = Pending {
+            seat: Some(seat),
+            tag,
+            orders,
+            generation,
+            perp: *perp,
+        };
+        let changed = found.is_none()
+            || slot.orders != orders
+            || slot.generation != generation
+            || slot.perp != *perp;
+        *slot = next;
+        Ok(changed)
+    }
+
+    fn remember(
+        &mut self,
+        seat: u32,
+        handle: PositionHandle,
+        body: &[u8; POOL_BODY_SIZE],
+    ) -> EngineResult<()> {
+        let page = home_at(seat)?;
+        let recorded = self
+            .undo
+            .iter()
+            .take(self.undone)
+            .any(|entry| home_at(entry.seat).ok() == Some(page) && entry.index == handle.index);
+        if recorded {
+            return Ok(());
+        }
+        let entry = self
+            .undo
+            .get_mut(self.undone)
+            .ok_or(EngineError::JournalFull)?;
+        *entry = BodyUndo {
+            seat,
+            index: handle.index,
+            generation: handle.generation,
+            _padding: 0,
+            body: *body,
+        };
+        self.undone = self
+            .undone
+            .checked_add(1)
+            .ok_or(EngineError::MathOverflow)?;
+        Ok(())
+    }
+
+    /// Puts back every body this call overwrote and forgets the positions it opened.
+    pub(crate) fn rollback(&mut self) {
+        for at in (0..self.undone).rev() {
+            let Some(entry) = self.undo.get(at).copied() else {
+                continue;
+            };
+            let handle: PositionHandle = Handle::new(entry.index, entry.generation);
+            if let Ok(page) = self.page_mut(entry.seat) {
+                if let Some(body) = page.resolve_owned_mut(handle, entry.seat) {
+                    *body = entry.body;
+                }
+            }
+        }
+        self.undone = 0;
+        self.pending = [NO_PENDING; PENDING_CLAIMS];
+    }
+
+    /// The call succeeded: for each seat it touched, every overflow position that is now
+    /// empty gives its slot back, every position it opened that is not empty claims one,
+    /// and the seat's chain is linked again in that order.
+    pub(crate) fn commit(&mut self) -> EngineResult<()> {
+        let mut touched = [None; OVERFLOW_UNDO_ENTRIES + PENDING_CLAIMS];
+        let undone = self.undo.iter().take(self.undone).map(|entry| entry.seat);
+        let opened = self.pending.iter().filter_map(|p| p.seat);
+        for seat in undone.chain(opened) {
+            if !touched.contains(&Some(seat)) {
+                let free = touched
+                    .iter_mut()
+                    .find(|t| t.is_none())
+                    .ok_or(EngineError::InvariantBroken)?;
+                *free = Some(seat);
+            }
+        }
+        for seat in touched.into_iter().flatten() {
+            self.relink(seat)?;
+        }
+        self.undone = 0;
+        self.pending = [NO_PENDING; PENDING_CLAIMS];
+        Ok(())
+    }
+
+    fn relink(&mut self, seat: u32) -> EngineResult<()> {
+        let (chain, count) = self.chain(seat)?;
+        let incarnation = read_u32(self.row(seat)?, ROW_INCARNATION)?;
+        let mut kept = [None; OVERFLOW_SLOTS];
+        let mut len = 0usize;
+        for handle in chain.into_iter().take(count).flatten() {
+            let body = self
+                .page(seat)?
+                .resolve_owned(handle, seat)
+                .ok_or(EngineError::PoolStaleHandle)?;
+            let idle =
+                slot_is_flat_and_idle(&read_perp(body)?) && read_byte(body, BODY_ORDERS)? == 0;
+            if idle {
+                self.page_mut(seat)?.release(handle)?;
+            } else {
+                *kept.get_mut(len).ok_or(EngineError::InvariantBroken)? = Some(handle);
+                len = len.checked_add(1).ok_or(EngineError::MathOverflow)?;
+            }
+        }
+        for at in 0..PENDING_CLAIMS {
+            let pending = *self.pending.get(at).ok_or(EngineError::InvariantBroken)?;
+            let opened = pending.seat == Some(seat)
+                && !(slot_is_flat_and_idle(&pending.perp) && pending.orders == 0);
+            if !opened {
+                continue;
+            }
+            let page = self.page_mut(seat)?;
+            let handle = page.claim::<PositionKind>(seat, false)?;
+            let body = page
+                .resolve_owned_mut(handle, seat)
+                .ok_or(EngineError::PoolStaleHandle)?;
+            write_body(
+                body,
+                &pending.perp,
+                pending.orders,
+                pending.generation,
+                pending.tag,
+            )?;
+            write_u32(body, BODY_INCARNATION, incarnation)?;
+            *kept.get_mut(len).ok_or(EngineError::InvariantBroken)? = Some(handle);
+            len = len.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        }
+        for at in 0..len {
+            let handle = kept
+                .get(at)
+                .copied()
+                .flatten()
+                .ok_or(EngineError::InvariantBroken)?;
+            let following = at.checked_add(1).ok_or(EngineError::MathOverflow)?;
+            let next = kept.get(following).copied().flatten();
+            let body = self
+                .page_mut(seat)?
+                .resolve_owned_mut(handle, seat)
+                .ok_or(EngineError::PoolStaleHandle)?;
+            write_handle(body, BODY_NEXT, next)?;
+        }
+        let head = kept.first().copied().flatten();
+        let count = u8::try_from(len).map_err(|_| EngineError::MathOverflow)?;
+        let row = self.row_mut(seat)?;
+        write_handle(row, ROW_HEAD, head)?;
+        write_byte(row, ROW_COUNT, count)
+    }
+}

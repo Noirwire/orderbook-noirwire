@@ -45,6 +45,7 @@ import {
   ORDER_TYPE,
   OrderKeyManager,
   PERP_TRIGGER_BOOK_LEN,
+  POOL_PAGE_NUMBERS,
   PROGRAM_ID,
   QUOTE_STATE,
   RECONCILE_SEATS_PER_CALL,
@@ -2635,6 +2636,66 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(flat(client.liquidateRange(call, range))).to.deep.equal(
         flat(next.liquidateRange({ ...call, riskPages: [0, 1, 2, 6] }, range)),
       );
+    });
+
+    it("names the sidecar and all eight pool pages, after the risk pages, in every sweep, reconcile, cover, unwind and view sync once the pool is on, and none while it is off", () => {
+      const perps = [1, 7, 8, 17];
+      const pages = [0, 1, 2];
+      const v4 = new AddressesV4(PROGRAM_ID);
+      const pool = [
+        v4.sidecar,
+        ...[1, 2, 3, 4, 5, 6, 7, 8].map((page) => v4.poolPage(page)),
+      ].map((key) => `${key.toBase58()} false true`);
+      const tail = (built: TransactionInstruction) =>
+        flat(built).keys.slice(-pool.length);
+      const on = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps, true);
+      const client = clientWith(on.client);
+      const valued = {
+        ...call,
+        riskPages: pages,
+        poolPages: POOL_PAGE_NUMBERS,
+      };
+      expect(POOL_PAGE_NUMBERS).to.deep.equal([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(flat(client.liquidateRange(call, range))).to.deep.equal(
+        flat(next.liquidateRange(valued, range)),
+      );
+      expect(flat(client.placeOrder(call, unwind))).to.deep.equal(
+        flat(next.placeOrder(valued, unwind)),
+      );
+      expect(flat(client.syncView(call))).to.deep.equal(
+        flat(next.syncView({ ...call, poolPages: POOL_PAGE_NUMBERS })),
+      );
+      const reconcile = on.reconcileShortfall([], RECONCILE_SEATS_PER_CALL);
+      const cover = on.coverShortfallRange(8, 0, 256);
+      for (const built of [
+        client.liquidateRange(call, range),
+        client.placeOrder(call, unwind),
+        client.syncView(call),
+        reconcile,
+        cover,
+      ]) {
+        expect(tail(built)).to.deep.equal(pool);
+      }
+      expect(
+        flat(reconcile).keys.length,
+        "3 accounts, 4 markets, 3 pages and 9",
+      ).to.equal(19);
+
+      const off = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps);
+      const offClient = clientWith(off.client);
+      for (const built of [
+        offClient.liquidateRange(call, range),
+        offClient.placeOrder(call, unwind),
+        offClient.syncView(call),
+        off.reconcileShortfall([], RECONCILE_SEATS_PER_CALL),
+        off.coverShortfallRange(8, 0, 256),
+      ]) {
+        const keys = flat(built).keys;
+        expect(
+          keys.some((key) => pool.includes(key)),
+          "no pool account while the pool is off",
+        ).to.equal(false);
+      }
     });
 
     it("builds the crank's price sync of the exchange's layout: sync_price on the current one, sync_price_v4 on the next", () => {

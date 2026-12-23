@@ -5,7 +5,7 @@ use crate::book::{
     release_order, release_seat_orders, remove_at, remove_seat_orders, replace_at, truncate,
 };
 use crate::error::{EngineError, EngineResult};
-use crate::journal::{commit_seat, Journal, Tx, PLACE_JOURNAL_EXTRA_ENTRIES};
+use crate::journal::{commit_wide, Journal, Tx, PLACE_JOURNAL_EXTRA_ENTRIES};
 use crate::margin::{
     apply_trade, equity_of, fill_grows_position, is_fresh, margin_times_bps, meets_initial_margin,
     not_riskier, require_fresh_positions, require_valued, settle_positions, settle_slot,
@@ -16,6 +16,7 @@ use crate::math::{
     increment, index, mul, notional, signed, sub, u64_from, BPS_DENOMINATOR,
     BPS_DENOMINATOR_SIGNED,
 };
+use crate::overflow::{wide_of, OverflowStore, Wide};
 use crate::price::{breaches_crossing_band, breaches_outer_band};
 use crate::seats::{owned_seat, owned_seat_mut, refuse_reserved_seat, Env, Sha256};
 use crate::state::{
@@ -60,6 +61,16 @@ pub enum MinimumNotional {
     /// reduce-only order that closes the seat's whole position on the market passes
     /// however small it is.
     ClosingExempt,
+}
+
+/// Whether the exchange takes new risk. The next layout stops it while the exchange is
+/// paused or its core switch is closed (`docs/next-layout/07-orders-seats-and-trader-calls.md`,
+/// P2), when only reduce-only orders run, and each of them fills a resting order only
+/// when the fill does not take that order's maker further from flat either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trading {
+    Open,
+    Stopped,
 }
 
 /// RULES 2: a market order's price is its worst acceptable price.
@@ -351,7 +362,7 @@ fn fee_balance_after(seat: &Seat, ctx: &Matching<'_>, amount: u128) -> EngineRes
 }
 
 fn store_fee_balance(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     seat: u32,
     balance: FeeBalance,
@@ -370,11 +381,12 @@ fn store_fee_balance(
 /// filled size, the buyer pays the fill notional, the difference returns to `available`
 /// and base `available` rises by the filled lots. Makers pay no fee.
 fn settle_spot_maker(
-    seat: &mut Seat,
+    wide: &mut Wide,
     ctx: &Matching<'_>,
     maker: &Order,
     size: u64,
 ) -> EngineResult<u64> {
+    let seat = &mut wide.seat;
     let params = ctx.params;
     let paid = notional(maker.price, size)?;
     let lots = base_atoms(size, params.base_lot)?;
@@ -412,7 +424,7 @@ fn settle_spot_maker(
         }
     };
     if size == maker.remaining {
-        close_order_slot(seat, ctx.market)?;
+        close_order_slot(wide, ctx.market)?;
     }
     Ok(locked_after)
 }
@@ -454,7 +466,7 @@ fn settle_spot_taker(
 
 /// RULES 6 and 7: the maker's funding is settled, then its side of the fill applied.
 fn settle_perp_maker(
-    seat: &mut Seat,
+    seat: &mut Wide,
     ctx: &Matching<'_>,
     maker: &Order,
     size: u64,
@@ -483,14 +495,14 @@ fn settle_perp_maker(
 
 /// RULES 6: the taker's fee is taken from collateral.
 fn settle_perp_taker(
-    seat: &mut Seat,
+    seat: &mut Wide,
     ctx: &Matching<'_>,
     price: u64,
     size: u64,
     fee: u128,
 ) -> EngineResult<()> {
     apply_trade(seat, ctx.market, signed_lots(ctx.taker_side, size)?, price)?;
-    credit_signed(&mut seat.collateral, sub(0, signed(fee)?)?)
+    credit_signed(&mut seat.seat.collateral, sub(0, signed(fee)?)?)
 }
 
 /// Which margin a side must still meet after a fill that grows its position.
@@ -509,8 +521,8 @@ enum FillRole {
 /// margin holds afterwards, or else if it leaves the account no riskier than it found
 /// it.
 fn passes_fill_check(
-    before: &Seat,
-    after: &Seat,
+    before: &Wide,
+    after: &Wide,
     ctx: &Matching<'_>,
     risk: &Risk<'_>,
     role: FillRole,
@@ -550,27 +562,22 @@ fn passes_fill_check(
     )
 }
 
-fn long_lots(seat: &Seat, market: usize) -> EngineResult<i128> {
+fn long_lots(seat: &Wide, market: usize) -> EngineResult<i128> {
     Ok(i128::from(seat.slot(market)?.base.max(0)))
 }
 
-/// RULES 6: total long size after a fill, or `None` when the fill would raise it above
-/// the market's cap.
+/// RULES 6: total long size after a fill that changes each side's long lots by
+/// `long_changes`, or `None` when the fill would raise it above the market's cap.
 fn open_interest_after(
     ctx: &Matching<'_>,
     open_interest: u64,
-    before: [&Seat; 2],
-    after: [&Seat; 2],
+    long_changes: [i128; 2],
 ) -> EngineResult<Option<u64>> {
     if ctx.kind == MarketKind::Spot {
         return Ok(Some(open_interest));
     }
     let mut total = i128::from(open_interest);
-    for (seat_before, seat_after) in before.iter().zip(after.iter()) {
-        let change = sub(
-            long_lots(seat_after, ctx.market)?,
-            long_lots(seat_before, ctx.market)?,
-        )?;
+    for change in long_changes {
         total = add(total, change)?;
     }
     let total = u64::try_from(total).map_err(|_| EngineError::InvariantBroken)?;
@@ -591,13 +598,45 @@ enum FillVerdict {
     TakerFails,
 }
 
+/// One side of a proposed fill: `after` becomes a copy of the side's seat with the fill
+/// applied by `settle`. `None` when the side cannot take the fill or fails its check;
+/// otherwise what `settle` reports and the change in the side's long lots on the market.
+/// Kept out of `try_fill` so that each side's two copies live in a frame of their own.
+#[inline(never)]
+fn checked_side(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    ctx: &Matching<'_>,
+    risk: &Risk<'_>,
+    seat: u32,
+    role: FillRole,
+    after: &mut Wide,
+    settle: impl FnOnce(&mut Wide) -> EngineResult<u64>,
+) -> EngineResult<Option<(u64, i128)>> {
+    let before = tx.wide(seat)?;
+    *after = before;
+    let passes = settle(after).and_then(|reported| {
+        passes_fill_check(&before, after, ctx, risk, role).map(|passes| passes.then_some(reported))
+    });
+    let Ok(Some(reported)) = passes else {
+        return Ok(None);
+    };
+    let long_change = match ctx.kind {
+        MarketKind::Spot => 0,
+        MarketKind::Perp => sub(
+            long_lots(after, ctx.market)?,
+            long_lots(&before, ctx.market)?,
+        )?,
+    };
+    Ok(Some((reported, long_change)))
+}
+
 /// Applies one fill to copies of both seats, checks them (RULES 6), and only then
 /// writes anything. A side that cannot take the fill for any reason, an arithmetic
 /// limit included, is a verdict and never an error, because the reason lies in the
 /// book or in another trader's seat (RULES 3).
 #[inline(never)]
 fn try_fill(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     risk: &Risk<'_>,
     maker: &Order,
@@ -609,37 +648,44 @@ fn try_fill(
     };
     let (to_fee_seat, to_insurance) = split_fee(ctx.params, ctx.kind, fee)?;
 
-    let maker_before = tx.seat(maker.seat)?;
-    let mut maker_after = *maker_before;
-    let maker_settled = match ctx.kind {
-        MarketKind::Spot => settle_spot_maker(&mut maker_after, ctx, maker, size),
-        MarketKind::Perp => settle_perp_maker(&mut maker_after, ctx, maker, size).map(|()| 0),
-    };
-    let maker_passes = maker_settled.and_then(|locked| {
-        passes_fill_check(maker_before, &maker_after, ctx, risk, FillRole::Maker)
-            .map(|passes| passes.then_some(locked))
-    });
-    let Ok(Some(maker_locked_after)) = maker_passes else {
+    let mut maker_after = Wide::inline(Seat::zeroed());
+    let maker_side = checked_side(
+        tx,
+        ctx,
+        risk,
+        maker.seat,
+        FillRole::Maker,
+        &mut maker_after,
+        |wide| match ctx.kind {
+            MarketKind::Spot => settle_spot_maker(wide, ctx, maker, size),
+            MarketKind::Perp => settle_perp_maker(wide, ctx, maker, size).map(|()| 0),
+        },
+    )?;
+    let Some((maker_locked_after, maker_long_change)) = maker_side else {
         return Ok(FillVerdict::MakerFails);
     };
 
-    let taker_before = tx.seat(ctx.taker)?;
-    let mut taker_after = *taker_before;
-    let taker_settled = match ctx.kind {
-        MarketKind::Spot => settle_spot_taker(&mut taker_after, ctx, maker.price, size, fee),
-        MarketKind::Perp => settle_perp_taker(&mut taker_after, ctx, maker.price, size, fee),
-    };
-    let taker_passes = taker_settled
-        .and_then(|()| passes_fill_check(taker_before, &taker_after, ctx, risk, FillRole::Taker));
-    if taker_passes != Ok(true) {
-        return Ok(FillVerdict::TakerFails);
-    }
-    let Some(open_interest_after) = open_interest_after(
+    let mut taker_after = Wide::inline(Seat::zeroed());
+    let taker_side = checked_side(
+        tx,
         ctx,
-        open_interest,
-        [maker_before, taker_before],
-        [&maker_after, &taker_after],
-    )?
+        risk,
+        ctx.taker,
+        FillRole::Taker,
+        &mut taker_after,
+        |wide| {
+            match ctx.kind {
+                MarketKind::Spot => settle_spot_taker(&mut wide.seat, ctx, maker.price, size, fee),
+                MarketKind::Perp => settle_perp_taker(wide, ctx, maker.price, size, fee),
+            }
+            .map(|()| 0)
+        },
+    )?;
+    let Some((_, taker_long_change)) = taker_side else {
+        return Ok(FillVerdict::TakerFails);
+    };
+    let Some(open_interest_after) =
+        open_interest_after(ctx, open_interest, [maker_long_change, taker_long_change])?
     else {
         return Ok(FillVerdict::TakerFails);
     };
@@ -661,8 +707,8 @@ fn try_fill(
     if let Some(Ok(balance)) = insurance_after {
         store_fee_balance(tx, ctx, INSURANCE_SEAT, balance)?;
     }
-    *tx.seat_mut(maker.seat)? = maker_after;
-    *tx.seat_mut(ctx.taker)? = taker_after;
+    tx.put(maker.seat, &maker_after)?;
+    tx.put(ctx.taker, &taker_after)?;
     Ok(FillVerdict::Filled {
         fee,
         maker_locked_after,
@@ -685,7 +731,7 @@ fn fee_rounding_headroom(params: &MarketParams, order: &NewOrder, max_steps: u32
 
 /// RULES 3.6, spot: the trader's available balance covers the lock.
 fn accept_spot(
-    tx: &Tx<'_, '_, '_>,
+    tx: &Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     order: &NewOrder,
     max_steps: u32,
@@ -715,7 +761,7 @@ fn accept_spot(
 /// counted the way it could weigh most. RULES 9: needs a fresh feed on this market
 /// and on every market where the seat holds a position.
 fn require_initial_margin(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     risk: &Risk<'_>,
     pending: &PendingOrder,
@@ -724,10 +770,12 @@ fn require_initial_margin(
     if !risk.priced(ctx.market)?.is_fresh(now) {
         return Err(EngineError::StalePrice);
     }
-    let seat = tx.seat_mut(ctx.taker)?;
-    require_fresh_positions(seat, risk, now)?;
-    settle_positions(seat, risk)?;
-    if meets_initial_margin(seat, risk, Some(pending))? {
+    let meets = tx.update(ctx.taker, |seat| {
+        require_fresh_positions(seat, risk, now)?;
+        settle_positions(seat, risk)?;
+        meets_initial_margin(seat, risk, Some(pending))
+    })?;
+    if meets {
         Ok(())
     } else {
         Err(EngineError::InsufficientMargin)
@@ -744,18 +792,19 @@ fn require_initial_margin(
 /// that cannot be valued, because it holds something on a dislocated market, is refused
 /// here rather than by the fill checks.
 fn accept_reduce_only(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     risk: &Risk<'_>,
     order: &NewOrder,
     now: i64,
 ) -> EngineResult<u64> {
-    require_valued(tx.seat(ctx.taker)?, risk)?;
-    let seat = tx.seat_mut(ctx.taker)?;
-    if seat.slot_index(ctx.market).is_some() {
-        settle_slot(seat.slot_mut(ctx.market)?, ctx.funding_index)?;
-    }
-    let slot = *seat.slot(ctx.market)?;
+    require_valued(&tx.wide(ctx.taker)?, risk)?;
+    let slot = tx.update(ctx.taker, |seat| {
+        if seat.holds_slot(ctx.market)? {
+            settle_slot(seat.slot_mut(ctx.market)?, ctx.funding_index)?;
+        }
+        Ok(*seat.slot(ctx.market)?)
+    })?;
     if !shrinks(order.side, slot.base) {
         return Err(EngineError::ReduceOnlyWouldIncrease);
     }
@@ -779,14 +828,15 @@ fn accept_reduce_only(
 /// `position_cap` together. A position on the other side does not offset them, so no
 /// later close leaves an open order that the cap would stop from filling.
 fn accept_perp(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     risk: &Risk<'_>,
     order: &NewOrder,
     now: i64,
 ) -> EngineResult<()> {
-    let seat = tx.seat_mut(ctx.taker)?;
-    settle_slot(seat.slot_mut(ctx.market)?, ctx.funding_index)?;
+    tx.update(ctx.taker, |seat| {
+        settle_slot(seat.slot_mut(ctx.market)?, ctx.funding_index)
+    })?;
     let resting_in_full = PendingOrder {
         market: ctx.market,
         resting: Some((order.side, order.size)),
@@ -794,7 +844,7 @@ fn accept_perp(
         fee: taker_fee(ctx.params, order.price, order.size)?,
     };
     require_initial_margin(tx, ctx, risk, &resting_in_full, now)?;
-    let slot = tx.seat(ctx.taker)?.slot(ctx.market)?;
+    let slot = *tx.wide(ctx.taker)?.slot(ctx.market)?;
     let base = i128::from(slot.base);
     let (on_side, open_on_side) = match order.side {
         Side::Bid => (base.max(0), slot.open_bid_lots),
@@ -813,14 +863,18 @@ fn accept_perp(
 /// RULES 5: a resting spot order locks what it could spend. A resting perp order
 /// counts its lots toward worst-case size.
 fn rest_on_seat(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     ctx: &Matching<'_>,
     price: u64,
     size: u64,
 ) -> EngineResult<u64> {
+    tx.claim_slot(ctx.taker, ctx.market)?;
+    tx.update(ctx.taker, |wide| rest_on_wide(wide, ctx, price, size))
+}
+
+fn rest_on_wide(wide: &mut Wide, ctx: &Matching<'_>, price: u64, size: u64) -> EngineResult<u64> {
     let params = ctx.params;
-    let seat = tx.seat_mut(ctx.taker)?;
-    seat.claim_slot(ctx.market)?;
+    let seat = &mut wide.seat;
     let mut order_lock = 0u64;
     match (ctx.kind, ctx.taker_side) {
         (MarketKind::Spot, Side::Bid) => {
@@ -845,7 +899,7 @@ fn rest_on_seat(
             credit(&mut base.locked, amount)?;
         }
         (MarketKind::Perp, side) => {
-            let slot = seat.slot_mut(ctx.market)?;
+            let slot = wide.slot_mut(ctx.market)?;
             let open_lots = match side {
                 Side::Bid => &mut slot.open_bid_lots,
                 Side::Ask => &mut slot.open_ask_lots,
@@ -855,7 +909,7 @@ fn rest_on_seat(
                 .ok_or(EngineError::MathOverflow)?;
         }
     }
-    let open = seat.open_order_count_mut(ctx.market)?;
+    let open = wide.open_order_count_mut(ctx.market)?;
     *open = open.checked_add(1).ok_or(EngineError::MathOverflow)?;
     Ok(order_lock)
 }
@@ -881,7 +935,7 @@ fn check_access(params: &MarketParams, seat: &Seat, order: &NewOrder) -> EngineR
 
 /// Whether a reduce-only order covers the seat's whole position on `market`, from the
 /// side that closes it.
-fn closes_position(seat: &Seat, market: usize, order: &NewOrder) -> EngineResult<bool> {
+fn closes_position(seat: &Wide, market: usize, order: &NewOrder) -> EngineResult<bool> {
     if !order.reduce_only {
         return Ok(false);
     }
@@ -897,12 +951,24 @@ fn shrinks(side: Side, base: i64) -> bool {
     }
 }
 
+/// Whether trading `size` lots on `side` takes a position of `base` lots further from
+/// zero.
+fn grows(side: Side, base: i64, size: u64) -> EngineResult<bool> {
+    let size = i64::try_from(size).map_err(|_| EngineError::MathOverflow)?;
+    let after = match side {
+        Side::Bid => base.checked_add(size),
+        Side::Ask => base.checked_sub(size),
+    }
+    .ok_or(EngineError::MathOverflow)?;
+    Ok(after.unsigned_abs() > base.unsigned_abs())
+}
+
 /// RULES 3.4: the price `order`'s notional is judged at under `minimum`, or `None` when
 /// the rule lets it through at any size.
 fn minimum_price(
     minimum: MinimumNotional,
     market: &MarketMut<'_>,
-    seat: &Seat,
+    seat: &Wide,
     order: &NewOrder,
 ) -> EngineResult<Option<u64>> {
     let market_id = usize::from(market.params.market_id);
@@ -924,7 +990,7 @@ fn check_acceptance(
     market: &MarketMut<'_>,
     env: &Env<'_>,
     kind: MarketKind,
-    seat: &Seat,
+    seat: &Wide,
     order: &NewOrder,
     minimum: MinimumNotional,
 ) -> EngineResult<()> {
@@ -949,7 +1015,7 @@ fn check_acceptance(
     if kind == MarketKind::Perp && !env.quote_ok && !order.reduce_only {
         return Err(EngineError::QuoteGuardTripped);
     }
-    check_access(params, seat, order)?;
+    check_access(params, &seat.seat, order)?;
     if order.size == 0 || order.size < params.min_size {
         return Err(EngineError::SizeTooSmall);
     }
@@ -987,13 +1053,15 @@ fn check_acceptance(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_place(
-    tx: &mut Tx<'_, '_, '_>,
+    tx: &mut Tx<'_, '_, '_, '_>,
     market: &MarketMut<'_>,
     env: &Env<'_>,
     trader: Trader<'_>,
     order: &NewOrder,
     minimum: MinimumNotional,
+    trading: Trading,
     fills: &mut Fills,
 ) -> EngineResult<Planned> {
     let kind = market.checked_kind()?;
@@ -1009,7 +1077,8 @@ fn plan_place(
             .checked_add(PLACE_JOURNAL_EXTRA_ENTRIES)
             .ok_or(EngineError::MathOverflow)?,
     )?;
-    let seat = owned_seat(tx.seats, trader)?;
+    owned_seat(tx.seats, trader)?;
+    let seat = tx.wide(trader.seat)?;
     if params.taker_fee_bps > 0 && tx.seat(FEE_SEAT).is_err() {
         return Err(EngineError::FeeSeatNotOpen);
     }
@@ -1018,11 +1087,11 @@ fn plan_place(
     if insurance_takes_fees && tx.seat(INSURANCE_SEAT).is_err() {
         return Err(EngineError::InsuranceSeatNotOpen);
     }
-    check_acceptance(market, env, kind, seat, order, minimum)?;
+    check_acceptance(market, env, kind, &seat, order, minimum)?;
     let needs_slot =
-        kind == MarketKind::Perp && !(order.reduce_only && seat.slot_index(market_index).is_none());
+        kind == MarketKind::Perp && (!order.reduce_only || seat.holds_slot(market_index)?);
     if needs_slot {
-        tx.seat_mut(trader.seat)?.claim_slot(market_index)?;
+        tx.claim_slot(trader.seat, market_index)?;
     }
 
     let maker_side = order.side.opposite();
@@ -1090,7 +1159,7 @@ fn plan_place(
     while remaining > 0 {
         if order.reduce_only {
             let position = tx
-                .seat(trader.seat)?
+                .wide(trader.seat)?
                 .slot(market_index)?
                 .base
                 .unsigned_abs();
@@ -1110,11 +1179,23 @@ fn plan_place(
         let breaches_band = breaches_crossing_band(maker_side, maker.price, mark, params.band_bps)?;
         let barred = !tx.seat(maker.seat)?.may_make(params);
         if maker.seat == trader.seat || breaches_band || barred || maker.is_expired(env.now) {
-            release_order(tx.seat_mut(maker.seat)?, params, maker_side, &maker)?;
+            tx.update(maker.seat, |seat| {
+                release_order(seat, params, maker_side, &maker)
+            })?;
             cursor = position;
             continue;
         }
         let size = remaining.min(maker.remaining);
+        let grows_maker = trading == Trading::Stopped
+            && kind == MarketKind::Perp
+            && grows(
+                maker_side,
+                tx.wide(maker.seat)?.slot(market_index)?.base,
+                size,
+            )?;
+        if grows_maker {
+            break;
+        }
         let verdict = try_fill(tx, &ctx, &risk, &maker, size, open_interest)?;
         let (fee, locked_after) = match verdict {
             FillVerdict::Filled {
@@ -1126,7 +1207,9 @@ fn plan_place(
                 (fee, maker_locked_after)
             }
             FillVerdict::MakerFails => {
-                release_order(tx.seat_mut(maker.seat)?, params, maker_side, &maker)?;
+                tx.update(maker.seat, |seat| {
+                    release_order(seat, params, maker_side, &maker)
+                })?;
                 cursor = position;
                 continue;
             }
@@ -1188,7 +1271,9 @@ fn plan_place(
     let mut own_len_after = own.len();
     if let Some(removed) = evicted {
         let dropped = own.get(removed).ok_or(EngineError::InvariantBroken)?;
-        release_order(tx.seat_mut(dropped.seat)?, params, order.side, dropped)?;
+        tx.update(dropped.seat, |seat| {
+            release_order(seat, params, order.side, dropped)
+        })?;
         own_len_after = own_len_after
             .checked_sub(1)
             .ok_or(EngineError::InvariantBroken)?;
@@ -1307,11 +1392,15 @@ pub fn place_order(
         trader,
         order,
         MinimumNotional::EveryOrderAtItsPrice,
+        Trading::Open,
         fills,
     )
 }
 
-/// `place_order` with the order held to its market's minimum by `minimum`.
+/// `place_order` with the order held to its market's minimum by `minimum`, while the
+/// exchange takes new risk or, under `Trading::Stopped`, only fills that take no maker
+/// further from flat: matching stops at the first resting order such a fill would, which
+/// stays on the book as it was.
 #[allow(clippy::too_many_arguments)]
 pub fn place_order_under(
     ledger: &mut LedgerMut<'_>,
@@ -1321,6 +1410,57 @@ pub fn place_order_under(
     trader: Trader<'_>,
     order: &NewOrder,
     minimum: MinimumNotional,
+    trading: Trading,
+    fills: &mut Fills,
+) -> EngineResult<PlaceOutcome> {
+    place(
+        ledger, market, journal, None, env, trader, order, minimum, trading, fills,
+    )
+}
+
+/// `place_order_under` with the pool: the sender and every maker it meets are valued
+/// with their overflow positions, and a market beyond the sender's inline slots opens an
+/// overflow position on its home page (`docs/next-layout/01-seats-pool-and-conditional-orders.md`,
+/// 9). A home page that cannot grant it refuses the order with the pool's error before
+/// anything changes.
+#[allow(clippy::too_many_arguments)]
+pub fn place_order_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: &mut OverflowStore<'_>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    minimum: MinimumNotional,
+    trading: Trading,
+    fills: &mut Fills,
+) -> EngineResult<PlaceOutcome> {
+    place(
+        ledger,
+        market,
+        journal,
+        Some(overflow),
+        env,
+        trader,
+        order,
+        minimum,
+        trading,
+        fills,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    minimum: MinimumNotional,
+    trading: Trading,
     fills: &mut Fills,
 ) -> EngineResult<PlaceOutcome> {
     fills.clear();
@@ -1329,19 +1469,20 @@ pub fn place_order_under(
         let mut tx = Tx {
             seats: &mut *ledger.seats,
             journal: &mut *journal,
+            overflow: overflow.as_deref_mut(),
         };
-        plan_place(&mut tx, market, env, trader, order, minimum, fills)
+        plan_place(&mut tx, market, env, trader, order, minimum, trading, fills)
     };
     let accepted = match planned {
         Ok(Planned::Refused(outcome)) => {
-            journal.rollback(ledger.seats);
+            journal.undo(ledger.seats, overflow);
             fills.clear();
             return Ok(outcome);
         }
         Ok(Planned::Accepted(plan)) => Ok(plan),
         Err(error) => Err(error),
     };
-    match journal.conclude(ledger.seats, accepted) {
+    match journal.conclude(ledger.seats, overflow, accepted) {
         Ok(plan) => {
             plan.apply(market);
             Ok(plan.outcome)
@@ -1362,6 +1503,28 @@ pub fn cancel_order(
     trader: Trader<'_>,
     order_seq: u64,
 ) -> EngineResult<()> {
+    cancel_one(ledger, market, None, trader, order_seq)
+}
+
+/// `cancel_order` for a seat that may rest the order on an overflow position. A
+/// position left empty gives its pool slot back.
+pub fn cancel_order_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    overflow: &mut OverflowStore<'_>,
+    trader: Trader<'_>,
+    order_seq: u64,
+) -> EngineResult<()> {
+    cancel_one(ledger, market, Some(overflow), trader, order_seq)
+}
+
+fn cancel_one(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    trader: Trader<'_>,
+    order_seq: u64,
+) -> EngineResult<()> {
     market.checked_kind()?;
     let stored = owned_seat_mut(ledger.seats, trader)?;
     let on_bids = find_by_sequence(market.live(Side::Bid)?, order_seq).map(|hit| (Side::Bid, hit));
@@ -1372,9 +1535,9 @@ pub fn cancel_order(
         .ok_or(EngineError::OrderNotFound)?;
     let len = market.live(side)?.len();
     let count_after = count(len.checked_sub(1).ok_or(EngineError::InvariantBroken)?)?;
-    let mut working = *stored;
+    let mut working = wide_of(trader.seat, stored, overflow.as_deref())?;
     release_order(&mut working, market.params, side, &order)?;
-    commit_seat(stored, working)?;
+    commit_wide(stored, trader.seat, overflow, working)?;
     let (orders, live_count) = market.side_mut(side);
     remove_at(orders, len, position);
     *live_count = count_after;
@@ -1389,10 +1552,31 @@ pub fn cancel_all(
     trader: Trader<'_>,
     max_cancels: u32,
 ) -> EngineResult<u32> {
+    cancel_many(ledger, market, None, trader, max_cancels)
+}
+
+/// `cancel_all` for a seat that may rest the orders on an overflow position.
+pub fn cancel_all_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    overflow: &mut OverflowStore<'_>,
+    trader: Trader<'_>,
+    max_cancels: u32,
+) -> EngineResult<u32> {
+    cancel_many(ledger, market, Some(overflow), trader, max_cancels)
+}
+
+fn cancel_many(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    trader: Trader<'_>,
+    max_cancels: u32,
+) -> EngineResult<u32> {
     market.checked_kind()?;
     let stored = owned_seat_mut(ledger.seats, trader)?;
     let budget = index(max_cancels)?;
-    let mut working = *stored;
+    let mut working = wide_of(trader.seat, stored, overflow.as_deref())?;
     let bids = market.live(Side::Bid)?;
     let asks = market.live(Side::Ask)?;
     let from_bids = release_seat_orders(
@@ -1431,7 +1615,7 @@ pub fn cancel_all(
             .checked_add(from_asks.released)
             .ok_or(EngineError::MathOverflow)?,
     )?;
-    commit_seat(stored, working)?;
+    commit_wide(stored, trader.seat, overflow, working)?;
     remove_seat_orders(market.bids, bid_len, trader.seat, from_bids.from);
     remove_seat_orders(market.asks, ask_len, trader.seat, from_asks.from);
     market.book.bid_count = bid_count;

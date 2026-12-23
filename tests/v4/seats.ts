@@ -42,6 +42,7 @@ import {
   rollup,
   rollupNow,
   send,
+  until,
   viewThroughThePort,
 } from "../support";
 import {
@@ -944,10 +945,11 @@ describe("new traders on the next layout", () => {
     await walkedTo(PERP, PRICE);
   });
 
-  it("reopens a closed view with the keys its owner retired when the owner's signed open is sent again before it expires: the open message carries no counter", async () => {
+  it("refuses to close a view opened on its owner's signed message until the message expires, so the message can never reopen it with the keys the owner retired", async () => {
     const owner = Keypair.generate();
     const first = OrderKeyManager.fresh(orderKeySeed()).publicKeys;
-    const expiresAt = BigInt((await rollupNow()) + 90);
+    /* 20 s: room for the open, the key replacement and the refused close before it passes. */
+    const expiresAt = BigInt((await rollupNow()) + 20);
     const message = ownerActionMessage(
       "open",
       PROGRAM_ID,
@@ -975,24 +977,37 @@ describe("new traders on the next layout", () => {
     const replaced = await view();
     expect(replaced.orderKeys.map(String)).to.deep.equal(rotated.map(String));
     expect(replaced.ownerNonce).to.equal(1);
+
+    /*
+     * An owner's signed open is bounded by its expiry alone: its text carries no counter,
+     * and the counter that makes a signed key replacement stale lives in the view. A view
+     * closed before the message expires could be opened again by the same message, with
+     * the keys the owner retired. So the view keeps the message's expiry, and
+     * `close_trader_v4` refuses it until that has passed; after it, the message is
+     * refused as expired.
+     */
+    expect(BigInt(await rollupNow()) <= expiresAt).to.equal(true);
+    await refuses(
+      send(rollup, next.closeTrader(owner.publicKey), owner),
+      "SignedOpenStillValid",
+    );
+    expect((await view()).orderKeys.map(String)).to.deep.equal(
+      rotated.map(String),
+    );
+    await until(
+      async () => BigInt(await rollupNow()) > expiresAt,
+      "the owner's signed open to expire",
+      40_000,
+      250,
+    );
     await send(rollup, next.closeTrader(owner.publicKey), owner);
     expect(
       await rollup.getAccountInfo(addresses.view(owner.publicKey)),
     ).to.equal(null);
-
-    /*
-     * The rules bound an owner's signed open by its expiry alone: its text carries no
-     * counter, and the counter that makes a signed key replacement stale lives in the
-     * view, which closing removed. So the same proof, sent again in a new transaction the
-     * gate signs before the expiry passes, is accepted, and it opens the view again with
-     * the keys the owner retired, its counter back at zero and no seat.
-     */
-    expect(BigInt(await rollupNow()) < expiresAt).to.equal(true);
-    await send(rollup, signedOpen(), gate);
-    const reopened = await view();
-    expect(reopened.orderKeys.map(String)).to.deep.equal(first.map(String));
-    expect([reopened.ownerNonce, reopened.seat]).to.deep.equal([0, NO_SEAT]);
-    await send(rollup, next.closeTrader(owner.publicKey), owner);
+    await refuses(send(rollup, signedOpen(), gate), "Expired");
+    expect(
+      await rollup.getAccountInfo(addresses.view(owner.publicKey)),
+    ).to.equal(null);
   });
 
   it("refuses the current layout's open, deposit, key, sync, transfer and close with the layout error", async () => {

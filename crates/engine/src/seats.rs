@@ -2,11 +2,12 @@ use bytemuck::Zeroable;
 
 use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
-use crate::journal::commit_seat;
+use crate::journal::{commit_seat, commit_wide};
 use crate::margin::{
     meets_initial_margin, require_fresh_positions, settle_positions, MarketRisk, Risk,
 };
 use crate::math::{count, credit_signed, credit_token, debit, increment, index, signed, sub};
+use crate::overflow::{wide_of, OverflowStore, Wide};
 use crate::state::{
     listed_on, LedgerMut, MarketParams, Order, PerpBook, Seat, Side, Trader, ACCESS_MAKERS_LISTED,
     ACCESS_TAKERS_LISTED, FEE_SEAT, INSURANCE_SEAT, KIND_PERP, MARKETS, MAX_FREE_LINK,
@@ -380,9 +381,30 @@ pub fn cover_shortfall_range(
     start: u32,
     count: u16,
 ) -> EngineResult<u64> {
+    cover_range_in(ledger, params, None, start, count)
+}
+
+/// `cover_shortfall_range` with the pool, each seat as `cover_shortfall_with_pool` reads it.
+pub fn cover_shortfall_range_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: &OverflowStore<'_>,
+    start: u32,
+    count: u16,
+) -> EngineResult<u64> {
+    cover_range_in(ledger, params, Some(overflow), start, count)
+}
+
+fn cover_range_in(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: Option<&OverflowStore<'_>>,
+    start: u32,
+    count: u16,
+) -> EngineResult<u64> {
     let mut total = 0u64;
     for seat in seats_in_range(ledger.seats.len(), start, count) {
-        let paid = cover_shortfall(ledger, params, seat)?;
+        let paid = cover_in(ledger, params, overflow, seat)?;
         total = total.checked_add(paid).ok_or(EngineError::MathOverflow)?;
     }
     Ok(total)
@@ -392,17 +414,42 @@ pub fn cover_shortfall_range(
 /// negative collateral. The insurance seat pays what it can, then the fee seat, never
 /// more than the market has recorded, and the market's recorded amount falls by the
 /// same. Returns what was paid. A seat that does not qualify is not an error: nothing
-/// changes and zero is returned, so the call reveals nothing about the seat.
+/// changes and zero is returned, so the call reveals nothing about the seat. A seat that
+/// holds an overflow position is not read as flat without the pool, so it does not
+/// qualify here; `cover_shortfall_with_pool` reads it whole.
 pub fn cover_shortfall(
     ledger: &mut LedgerMut<'_>,
     params: &mut MarketParams,
+    seat: u32,
+) -> EngineResult<u64> {
+    cover_in(ledger, params, None, seat)
+}
+
+/// `cover_shortfall` with the pool: a seat that holds a position on an overflow market
+/// is not flat and is not covered.
+pub fn cover_shortfall_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: &OverflowStore<'_>,
+    seat: u32,
+) -> EngineResult<u64> {
+    cover_in(ledger, params, Some(overflow), seat)
+}
+
+fn cover_in(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: Option<&OverflowStore<'_>>,
     seat: u32,
 ) -> EngineResult<u64> {
     params.check_next_layout()?;
     let Some(debtor) = usize::try_from(seat).ok().and_then(|i| ledger.seats.get(i)) else {
         return Ok(0);
     };
-    let flat = debtor.perp.iter().all(|slot| slot.base == 0);
+    let flat = match overflow {
+        None if debtor.overflow_count != 0 => false,
+        _ => wide_of(seat, debtor, overflow)?.is_flat(),
+    };
     let reserved = seat == INSURANCE_SEAT || seat == FEE_SEAT;
     if !debtor.is_open() || !flat || debtor.collateral >= 0 || reserved {
         return Ok(0);
@@ -467,6 +514,26 @@ pub fn reconcile_shortfall(
     markets: &mut [MarketParams],
     count: u16,
 ) -> EngineResult<u64> {
+    reconcile_in(ledger, markets, None, count)
+}
+
+/// `reconcile_shortfall` with the pool: a seat counts as flat only when no overflow
+/// position holds a position either.
+pub fn reconcile_shortfall_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    markets: &mut [MarketParams],
+    overflow: &OverflowStore<'_>,
+    count: u16,
+) -> EngineResult<u64> {
+    reconcile_in(ledger, markets, Some(overflow), count)
+}
+
+fn reconcile_in(
+    ledger: &mut LedgerMut<'_>,
+    markets: &mut [MarketParams],
+    overflow: Option<&OverflowStore<'_>>,
+    count: u16,
+) -> EngineResult<u64> {
     if count == 0 {
         return Err(EngineError::ZeroAmount);
     }
@@ -475,17 +542,19 @@ pub fn reconcile_shortfall(
         ledger.header.reconcile_owed = 0;
     }
     let seats = seats_in_range(ledger.seats.len(), ledger.header.reconcile_cursor, count);
-    let read = ledger
-        .seats
-        .get(index(seats.start)?..index(seats.end)?)
-        .ok_or(EngineError::InvariantBroken)?;
-    let owed: u64 = read
-        .iter()
-        .filter(|seat| seat.is_open() && seat.collateral < 0)
-        .filter(|seat| seat.perp.iter().all(|slot| slot.base == 0))
-        .map(|seat| seat.collateral.unsigned_abs())
-        .try_fold(ledger.header.reconcile_owed, u64::checked_add)
-        .unwrap_or(u64::MAX);
+    let mut owed = Some(ledger.header.reconcile_owed);
+    for seat_index in seats.clone() {
+        let seat = ledger
+            .seats
+            .get(index(seat_index)?)
+            .ok_or(EngineError::InvariantBroken)?;
+        let debtor =
+            seat.is_open() && seat.collateral < 0 && wide_of(seat_index, seat, overflow)?.is_flat();
+        if debtor {
+            owed = owed.and_then(|sum| sum.checked_add(seat.collateral.unsigned_abs()));
+        }
+    }
+    let owed = owed.unwrap_or(u64::MAX);
     ledger.header.reconcile_owed = owed;
     ledger.header.reconcile_cursor = seats.end;
     if index(seats.end)? < ledger.seats.len() {
@@ -519,7 +588,8 @@ pub fn reconcile_shortfall(
 /// recorded shortfall, and while this market's price source is not healthy. A record
 /// says where a debt was recorded, not whose it is: `cover_shortfall` lowers the
 /// market it names and `reconcile_shortfall` market 0 first, so only their sum is a
-/// fact about what flat seats owe.
+/// fact about what flat seats owe. Resuming ends the restriction, so the next one may
+/// raise maintenance once again (`MarketParams::change_leverage`).
 pub fn resume_market(params: &mut MarketParams, markets: &[MarketParams]) -> EngineResult<()> {
     params.check_next_layout()?;
     let shortfall_recorded = markets.iter().any(|m| m.uncovered_shortfall > 0);
@@ -530,6 +600,7 @@ pub fn resume_market(params: &mut MarketParams, markets: &[MarketParams]) -> Eng
         return Err(EngineError::OracleIncident);
     }
     params.status = STATUS_ACTIVE;
+    params.margin_risen = 0;
     Ok(())
 }
 
@@ -540,6 +611,30 @@ pub fn resume_market(params: &mut MarketParams, markets: &[MarketParams]) -> Eng
 /// perp position blocks every withdrawal.
 pub fn withdraw(
     ledger: &mut LedgerMut<'_>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    asset: Asset,
+    amount: u64,
+) -> EngineResult<()> {
+    withdraw_in(ledger, None, env, trader, asset, amount)
+}
+
+/// `withdraw` with the pool: the margin check values the overflow positions too, and
+/// their funding is settled with the inline ones.
+pub fn withdraw_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    overflow: &mut OverflowStore<'_>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    asset: Asset,
+    amount: u64,
+) -> EngineResult<()> {
+    withdraw_in(ledger, Some(overflow), env, trader, asset, amount)
+}
+
+fn withdraw_in(
+    ledger: &mut LedgerMut<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
     env: &Env<'_>,
     trader: Trader<'_>,
     asset: Asset,
@@ -558,30 +653,30 @@ pub fn withdraw(
         return Err(EngineError::OracleIncident);
     }
     let stored = owned_seat_mut(ledger.seats, trader)?;
-    let mut working = *stored;
+    let mut working = wide_of(trader.seat, stored, overflow.as_deref())?;
     let risk = Risk::new(env.markets);
     require_fresh_positions(&working, &risk, env.now)?;
     settle_positions(&mut working, &risk)?;
     match asset {
         Asset::Collateral => {
-            if i128::from(working.collateral) < i128::from(amount) {
+            if i128::from(working.seat.collateral) < i128::from(amount) {
                 return Err(EngineError::InsufficientCollateral);
             }
             let debit_amount = signed(u128::from(amount))?
                 .checked_neg()
                 .ok_or(EngineError::MathOverflow)?;
-            credit_signed(&mut working.collateral, debit_amount)?;
+            credit_signed(&mut working.seat.collateral, debit_amount)?;
             if !meets_initial_margin(&working, &risk, None)? {
                 return Err(EngineError::InsufficientMargin);
             }
         }
         Asset::Spot(token) => debit(
-            &mut working.token_mut(token)?.available,
+            &mut working.seat.token_mut(token)?.available,
             u128::from(amount),
             EngineError::InsufficientBalance,
         )?,
     }
-    commit_seat(stored, working)
+    commit_wide(stored, trader.seat, overflow, working)
 }
 
 /// RULES 12: moves the open trader seat at `trader.seat`, which `trader.owner` must own,
@@ -641,7 +736,7 @@ fn live(orders: &[Order], live_count: u32) -> EngineResult<&[Order]> {
 /// does not hold every order the seat counts on that market is refused with
 /// `InvariantBroken`.
 fn plan_book_cancel(
-    working: &mut Seat,
+    working: &mut Wide,
     seat: u32,
     at: usize,
     book: &PerpBook<'_>,
@@ -698,13 +793,34 @@ pub fn set_seat_access(
     trader: Trader<'_>,
     access: SeatAccess,
 ) -> EngineResult<u32> {
+    access_in(ledger, books, None, trader, access)
+}
+
+/// `set_seat_access` for a seat that may rest orders on overflow positions.
+pub fn set_seat_access_with_pool(
+    ledger: &mut LedgerMut<'_>,
+    books: &mut [PerpBook<'_>],
+    overflow: &mut OverflowStore<'_>,
+    trader: Trader<'_>,
+    access: SeatAccess,
+) -> EngineResult<u32> {
+    access_in(ledger, books, Some(overflow), trader, access)
+}
+
+fn access_in(
+    ledger: &mut LedgerMut<'_>,
+    books: &mut [PerpBook<'_>],
+    overflow: Option<&mut OverflowStore<'_>>,
+    trader: Trader<'_>,
+    access: SeatAccess,
+) -> EngineResult<u32> {
     if index(trader.seat)? < RESERVED_SEATS {
         return Err(EngineError::SeatNotOpen);
     }
     let seat = trader.seat;
     let stored = owned_seat_mut(ledger.seats, trader)?;
     let cleared = stored.maker_markets & !access.maker_markets;
-    let mut working = *stored;
+    let mut working = wide_of(seat, stored, overflow.as_deref())?;
     let mut cancels: [Option<BookCancel>; MARKETS] = [None; MARKETS];
     for (market, cancel) in cancels.iter_mut().enumerate() {
         let market_id = u8::try_from(market).map_err(|_| EngineError::InvariantBroken)?;
@@ -718,10 +834,10 @@ pub fn set_seat_access(
         let book = books.get(at).ok_or(EngineError::InvariantBroken)?;
         *cancel = Some(plan_book_cancel(&mut working, seat, at, book)?);
     }
-    working.maker_markets = access.maker_markets;
-    working.taker_markets = access.taker_markets;
-    working.blocked = u8::from(access.blocked);
-    commit_seat(stored, working)?;
+    working.seat.maker_markets = access.maker_markets;
+    working.seat.taker_markets = access.taker_markets;
+    working.seat.blocked = u8::from(access.blocked);
+    commit_wide(stored, seat, overflow, working)?;
     for cancel in cancels.iter().flatten() {
         if let Some(book) = books.get_mut(cancel.book) {
             remove_seat_orders(book.bids, cancel.bid_len, seat, cancel.bids.from);

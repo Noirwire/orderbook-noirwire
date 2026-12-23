@@ -163,8 +163,12 @@ pub struct Seat {
     pub taker_markets: u8,
     /// Byte 121: the high byte of slot 3's generation.
     pub generation_ext_top: u8,
-    /// Bytes 122..=123: zero.
-    pub _reserved: [u8; 2],
+    /// Byte 122: how many overflow positions the seat holds in the pool, as its sidecar
+    /// row counts them; zero on the current layout. A seat with any is read only together
+    /// with its home page, and is never empty.
+    pub overflow_count: u8,
+    /// Byte 123: zero.
+    pub _reserved: u8,
     /// RULES 12: counts the owner key resets of the seat and the generation rollovers.
     /// A trigger record carries the value it was set under. Carried through release and
     /// take of the seat, like `version`, never reset.
@@ -210,7 +214,7 @@ pub(crate) const EMPTY_SLOT: PerpSlot = PerpSlot {
 
 /// The tag of the slot that belongs to `market`: its id plus one, for any id of either
 /// layout.
-fn slot_tag(market: usize) -> EngineResult<u8> {
+pub(crate) fn slot_tag(market: usize) -> EngineResult<u8> {
     if market >= MARKET_IDS {
         return Err(EngineError::InvalidMarketParams);
     }
@@ -402,17 +406,6 @@ impl Seat {
             .map_or(&EMPTY_SLOT, |(_, slot)| slot))
     }
 
-    /// RULES 6: the market's slot, for writing. A seat without one is a broken
-    /// invariant: callers reach it only after a claim, or where a position or a resting
-    /// order proves the slot exists.
-    pub(crate) fn slot_mut(&mut self, market: usize) -> EngineResult<&mut PerpSlot> {
-        slot_tag(market)?;
-        let at = self
-            .slot_index(market)
-            .ok_or(EngineError::InvariantBroken)?;
-        self.perp.get_mut(at).ok_or(EngineError::InvariantBroken)
-    }
-
     /// RULES 6: the slots that belong to a market, with that market's id, empty ones
     /// included.
     pub(crate) fn tagged_slots(&self) -> impl Iterator<Item = (usize, &PerpSlot)> {
@@ -468,20 +461,11 @@ impl Seat {
             .unwrap_or(0))
     }
 
-    pub(crate) fn open_order_count_mut(&mut self, market: usize) -> EngineResult<&mut u8> {
-        slot_tag(market)?;
-        let at = self
-            .slot_index(market)
-            .ok_or(EngineError::InvariantBroken)?;
-        self.slot_orders
-            .get_mut(at)
-            .ok_or(EngineError::InvariantBroken)
-    }
-
-    /// RULES 12: no balance, no position, no open lot and no resting order. Tags do not
-    /// count. A seat in debt holds something.
+    /// RULES 12: no balance, no position, no open lot and no resting order, and no
+    /// overflow position. Tags do not count. A seat in debt holds something.
     pub fn holds_nothing(&self) -> bool {
         self.collateral == 0
+            && self.overflow_count == 0
             && self.spot.iter().all(|b| *b == TokenBalance::default())
             && (0..SEAT_SLOTS).all(|at| self.slot_is_empty(at))
     }
@@ -658,7 +642,10 @@ pub struct MarketParams {
     pub oracle_health: u8,
     /// RULES 3a: `ACCESS_MAKERS_LISTED` and `ACCESS_TAKERS_LISTED`. Always zero on spot.
     pub access: u8,
-    pub _padding: [u8; 1],
+    /// Nonzero once maintenance margin has risen since the market was last resumed: the
+    /// next layout lets it rise once per restriction (`change_leverage`), and only
+    /// `resume_market` clears it.
+    pub margin_risen: u8,
 }
 
 impl MarketParams {
@@ -731,17 +718,30 @@ impl MarketParams {
     /// Whether the margins may move from what the market holds to `im_bps` and `mm_bps`
     /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 5.3): only while the
     /// market is reduce-only or paused, so no order opens at a ratio that is about to
-    /// change, and maintenance rises by `MAX_MM_RISE_BPS` at most, so the seats one
-    /// update makes liquidatable are bounded. A fall is not limited.
+    /// change, and maintenance rises by `MAX_MM_RISE_BPS` at most and only once until the
+    /// market is resumed, so the seats one restriction makes liquidatable are bounded
+    /// however many updates it holds. A fall is not limited.
     pub fn check_leverage_change(&self, im_bps: u16, mm_bps: u16) -> EngineResult<()> {
         let changed = im_bps != self.im_bps || mm_bps != self.mm_bps;
         let restricted = self.status == STATUS_REDUCE_ONLY || self.status == STATUS_PAUSED;
-        let rise_fits = mm_bps <= self.mm_bps.saturating_add(MAX_MM_RISE_BPS);
+        let rises = mm_bps > self.mm_bps;
+        let rise_fits = !rises
+            || (self.margin_risen == 0 && mm_bps <= self.mm_bps.saturating_add(MAX_MM_RISE_BPS));
         if !changed || (restricted && rise_fits) {
             Ok(())
         } else {
             Err(EngineError::LeverageChangeUnsafe)
         }
+    }
+
+    /// `check_leverage_change`, and a rise of maintenance is recorded so the restriction
+    /// takes no second one.
+    pub fn change_leverage(&mut self, im_bps: u16, mm_bps: u16) -> EngineResult<()> {
+        self.check_leverage_change(im_bps, mm_bps)?;
+        if mm_bps > self.mm_bps {
+            self.margin_risen = 1;
+        }
+        Ok(())
     }
 
     /// RULES 12, perps: the interval is at most one period, funding at a nonzero cap
@@ -923,7 +923,8 @@ const _: () = assert!(offset_of!(Seat, maker_markets) == 112);
 const _: () = assert!(offset_of!(Seat, generation_ext) == 113);
 const _: () = assert!(offset_of!(Seat, taker_markets) == 120);
 const _: () = assert!(offset_of!(Seat, generation_ext_top) == 121);
-const _: () = assert!(offset_of!(Seat, _reserved) == 122);
+const _: () = assert!(offset_of!(Seat, overflow_count) == 122);
+const _: () = assert!(offset_of!(Seat, _reserved) == 123);
 const _: () = assert!(offset_of!(Seat, seat_epoch) == 124);
 const _: () = assert!(offset_of!(Seat, perp) == 128);
 const _: () = assert!(offset_of!(Seat, slot_markets) == 288);
@@ -938,7 +939,7 @@ const _: () = assert!(offset_of!(MarketParams, _reserved) == 56);
 const _: () = assert!(offset_of!(MarketParams, open_interest_cap) == 64);
 const _: () = assert!(offset_of!(MarketParams, oracle_health) == 117);
 const _: () = assert!(offset_of!(MarketParams, access) == 118);
-const _: () = assert!(offset_of!(MarketParams, _padding) == 119);
+const _: () = assert!(offset_of!(MarketParams, margin_risen) == 119);
 const _: () = assert!(size_of::<Price>() == 24);
 const _: () = assert!(size_of::<SourceRecord>() == 40);
 const _: () = assert!(size_of::<SourceBinding>() == 72);

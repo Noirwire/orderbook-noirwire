@@ -305,11 +305,11 @@ const perpMarkets = (on: Target, fresh = false) =>
 
 /** The instructions this sweep sends, for the layout the exchange reads now. */
 async function callsNow(on: Target): Promise<KeeperCalls> {
-  const { layout, ids } = await heldPerpMarketIds(
+  const { layout, ids, poolOn } = await heldPerpMarketIds(
     on.instructions.addresses,
     rollupWatch,
   );
-  return keeperCalls(on.instructions, layout, ids);
+  return keeperCalls(on.instructions, layout, ids, poolOn);
 }
 
 /** The capacity after this sweep's read of the exchange, said when it grew. */

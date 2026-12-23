@@ -1,5 +1,6 @@
 use crate::error::{EngineError, EngineResult};
 use crate::math::{add, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
+use crate::overflow::Wide;
 use crate::state::{
     BookHeader, MarketKind, MarketParams, PerpSlot, Price, Seat, Side, EMPTY_SLOT,
     ORACLE_DISLOCATED, ORACLE_HEALTHY,
@@ -160,8 +161,8 @@ pub(crate) fn settle_slot(slot: &mut PerpSlot, funding_index: i64) -> EngineResu
     Ok(())
 }
 
-pub(crate) fn settle_positions(seat: &mut Seat, risk: &Risk<'_>) -> EngineResult<()> {
-    for (market, slot) in seat.tagged_slots_mut() {
+pub(crate) fn settle_positions(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult<()> {
+    for (market, slot) in seat.positions_mut() {
         if slot.base != 0 {
             settle_slot(slot, risk.priced(market)?.funding_index)?;
         }
@@ -172,28 +173,25 @@ pub(crate) fn settle_positions(seat: &mut Seat, risk: &Risk<'_>) -> EngineResult
 /// RULES 6: buyer `base += s`, `quote -= p*s`; seller the reverse. When `base` returns
 /// to zero, `quote` is added to collateral and reset. No division.
 pub(crate) fn apply_trade(
-    seat: &mut Seat,
+    seat: &mut Wide,
     market: usize,
     signed_lots: i128,
     price: u64,
 ) -> EngineResult<()> {
-    let at = seat
-        .slot_index(market)
-        .ok_or(EngineError::InvariantBroken)?;
-    let slot = seat.perp.get_mut(at).ok_or(EngineError::InvariantBroken)?;
+    let slot = seat.slot_mut(market)?;
     let before = slot.base;
     let base = i64_from(add(i128::from(slot.base), signed_lots)?)?;
     let quote = sub(i128::from(slot.quote), mul(i128::from(price), signed_lots)?)?;
     slot.base = base;
     if base == 0 {
         slot.quote = 0;
-        seat.collateral = i64_from(add(i128::from(seat.collateral), quote)?)?;
+        seat.seat.collateral = i64_from(add(i128::from(seat.seat.collateral), quote)?)?;
     } else {
         slot.quote = i64_from(quote)?;
     }
     let position_ended = before != 0 && (base == 0 || (before > 0) != (base > 0));
     if position_ended {
-        seat.bump_generation(at)?;
+        seat.position_ended(market)?;
     }
     Ok(())
 }
@@ -218,9 +216,9 @@ pub(crate) fn worst_case_lots(
 }
 
 /// RULES 6: equity = collateral + sum of (`base * mark + quote`), funding settled.
-pub(crate) fn equity_of(seat: &Seat, risk: &Risk<'_>) -> EngineResult<i128> {
-    let mut total = i128::from(seat.collateral);
-    for (market, slot) in seat.tagged_slots() {
+pub(crate) fn equity_of(seat: &Wide, risk: &Risk<'_>) -> EngineResult<i128> {
+    let mut total = i128::from(seat.seat.collateral);
+    for (market, slot) in seat.positions() {
         if slot.base == 0 && slot.quote == 0 {
             continue;
         }
@@ -235,20 +233,24 @@ pub(crate) fn equity_of(seat: &Seat, risk: &Risk<'_>) -> EngineResult<i128> {
 /// RULES 6: the margin requirement multiplied by 10,000, so no division is needed.
 /// Initial uses worst-case size, maintenance uses `|base|`.
 pub(crate) fn margin_times_bps(
-    seat: &Seat,
+    seat: &Wide,
     risk: &Risk<'_>,
     kind: MarginKind,
     pending: Option<&PendingOrder>,
 ) -> EngineResult<i128> {
     let mut total: i128 = 0;
-    for (market, slot) in seat.tagged_slots() {
+    for (market, slot) in seat.positions() {
         let on_this_market = pending.filter(|order| order.market == market);
         total = add(
             total,
             slot_requirement(slot, market, risk, kind, on_this_market)?,
         )?;
     }
-    if let Some(order) = pending.filter(|order| seat.slot_index(order.market).is_none()) {
+    let unheld = match pending {
+        Some(order) if !seat.holds_slot(order.market)? => Some(order),
+        _ => None,
+    };
+    if let Some(order) = unheld {
         total = add(
             total,
             slot_requirement(&EMPTY_SLOT, order.market, risk, kind, Some(order))?,
@@ -282,7 +284,7 @@ fn slot_requirement(
 
 /// RULES 6: accepted only if equity, less the reserved fee, is at least initial margin.
 pub(crate) fn meets_initial_margin(
-    seat: &Seat,
+    seat: &Wide,
     risk: &Risk<'_>,
     pending: Option<&PendingOrder>,
 ) -> EngineResult<bool> {
@@ -296,18 +298,18 @@ pub(crate) fn meets_initial_margin(
 }
 
 /// RULES 8: liquidatable when equity is below maintenance margin.
-pub(crate) fn below_maintenance(seat: &Seat, risk: &Risk<'_>) -> EngineResult<bool> {
+pub(crate) fn below_maintenance(seat: &Wide, risk: &Risk<'_>) -> EngineResult<bool> {
     let equity = equity_of(seat, risk)?;
     let required = margin_times_bps(seat, risk, MarginKind::Maintenance, None)?;
     Ok(mul(equity, BPS_DENOMINATOR_SIGNED)? < required)
 }
 
 fn positions_fresh_by(
-    seat: &Seat,
+    seat: &Wide,
     risk: &Risk<'_>,
     fresh: impl Fn(&MarketRisk) -> bool,
 ) -> EngineResult<bool> {
-    for (market, slot) in seat.tagged_slots() {
+    for (market, slot) in seat.positions() {
         if slot.base != 0 && !fresh(&risk.priced(market)?) {
             return Ok(false);
         }
@@ -315,14 +317,14 @@ fn positions_fresh_by(
     Ok(true)
 }
 
-pub(crate) fn positions_are_fresh(seat: &Seat, risk: &Risk<'_>, now: i64) -> EngineResult<bool> {
+pub(crate) fn positions_are_fresh(seat: &Wide, risk: &Risk<'_>, now: i64) -> EngineResult<bool> {
     positions_fresh_by(seat, risk, |market| market.is_fresh(now))
 }
 
 /// RULES 8: a liquidation values every market where the seat holds a position, and
 /// needs each of them healthy with a mark no older than that market's `max_price_age`.
 pub(crate) fn positions_are_usable_for_liquidation(
-    seat: &Seat,
+    seat: &Wide,
     risk: &Risk<'_>,
     now: i64,
 ) -> EngineResult<bool> {
@@ -333,11 +335,11 @@ pub(crate) fn positions_are_usable_for_liquidation(
 /// which prices every market where it rests orders too, so those markets must be
 /// usable as well as the ones where it holds a position.
 pub(crate) fn liquidator_markets_are_usable(
-    seat: &Seat,
+    seat: &Wide,
     risk: &Risk<'_>,
     now: i64,
 ) -> EngineResult<bool> {
-    for (market, slot) in seat.tagged_slots() {
+    for (market, slot) in seat.positions() {
         let holds = slot.base != 0 || slot.open_bid_lots != 0 || slot.open_ask_lots != 0;
         if holds && risk.priced(market)?.usable_mark(now).is_none() {
             return Ok(false);
@@ -348,8 +350,8 @@ pub(crate) fn liquidator_markets_are_usable(
 
 /// RULES 9: a seat with a position or an order on a dislocated market cannot be
 /// valued, so nothing that depends on its equity is decided until the incident ends.
-pub(crate) fn require_valued(seat: &Seat, risk: &Risk<'_>) -> EngineResult<()> {
-    for (market, slot) in seat.tagged_slots() {
+pub(crate) fn require_valued(seat: &Wide, risk: &Risk<'_>) -> EngineResult<()> {
+    for (market, slot) in seat.positions() {
         let holds =
             slot.base != 0 || slot.quote != 0 || slot.open_bid_lots != 0 || slot.open_ask_lots != 0;
         if holds {
@@ -361,7 +363,7 @@ pub(crate) fn require_valued(seat: &Seat, risk: &Risk<'_>) -> EngineResult<()> {
 
 /// RULES 9: a stale feed on any market where the seat holds a position blocks every
 /// decision that depends on the seat's equity.
-pub(crate) fn require_fresh_positions(seat: &Seat, risk: &Risk<'_>, now: i64) -> EngineResult<()> {
+pub(crate) fn require_fresh_positions(seat: &Wide, risk: &Risk<'_>, now: i64) -> EngineResult<()> {
     if positions_are_fresh(seat, risk, now)? {
         Ok(())
     } else {
@@ -381,50 +383,80 @@ fn round_up_to_atoms(times_bps: i128) -> EngineResult<i128> {
     }
 }
 
-/// RULES 6: equity in quote atoms, with unpaid funding counted as already paid.
+/// RULES 6: equity in quote atoms, with unpaid funding counted as already paid, of a
+/// seat that holds no overflow position. `Wide::equity` values one that may.
 pub fn equity(seat: &Seat, markets: &[MarketRisk]) -> EngineResult<i128> {
-    equity_of(seat, &Risk::new(markets))
+    Wide::inline(*seat).equity(markets)
 }
 
-/// RULES 6: initial margin in quote atoms, rounded up. For whole-atom equity,
-/// `equity >= initial_margin` is exactly the unrounded comparison.
+/// RULES 6: initial margin in quote atoms, rounded up, of a seat that holds no overflow
+/// position. For whole-atom equity, `equity >= initial_margin` is exactly the
+/// unrounded comparison.
 pub fn initial_margin(seat: &Seat, markets: &[MarketRisk]) -> EngineResult<i128> {
-    round_up_to_atoms(margin_times_bps(
-        seat,
-        &Risk::new(markets),
-        MarginKind::Initial,
-        None,
-    )?)
+    Wide::inline(*seat).initial_margin(markets)
 }
 
-/// RULES 6: maintenance margin in quote atoms, rounded up.
+/// RULES 6: maintenance margin in quote atoms, rounded up, of a seat that holds no
+/// overflow position.
 pub fn maintenance_margin(seat: &Seat, markets: &[MarketRisk]) -> EngineResult<i128> {
-    round_up_to_atoms(margin_times_bps(
-        seat,
-        &Risk::new(markets),
-        MarginKind::Maintenance,
-        None,
-    )?)
+    Wide::inline(*seat).maintenance_margin(markets)
 }
 
-/// RULES 8: equity below maintenance margin and a usable mark, healthy and no older than
-/// `max_price_age`, on `market`, the one to be liquidated, and on every market the seat
-/// holds a position on, as `liquidate` requires. A seat holding an unusable market reads
-/// as not liquidatable, which is what `liquidate` reports for it.
+/// RULES 8: `Wide::is_liquidatable` for a seat that holds no overflow position.
 pub fn is_liquidatable(
     seat: &Seat,
     markets: &[MarketRisk],
     market: usize,
     now: i64,
 ) -> EngineResult<bool> {
-    let risk = Risk::new(markets);
-    let priced = risk.priced(market)?;
-    let usable = priced.usable_mark(now).is_some()
-        && matches!(
-            positions_are_usable_for_liquidation(seat, &risk, now),
-            Ok(true)
-        );
-    Ok(usable && below_maintenance(seat, &risk)?)
+    Wide::inline(*seat).is_liquidatable(markets, market, now)
+}
+
+impl Wide {
+    /// RULES 6: equity in quote atoms over every position, inline and overflow.
+    pub fn equity(&self, markets: &[MarketRisk]) -> EngineResult<i128> {
+        equity_of(self, &Risk::new(markets))
+    }
+
+    /// RULES 6: initial margin in quote atoms, rounded up.
+    pub fn initial_margin(&self, markets: &[MarketRisk]) -> EngineResult<i128> {
+        round_up_to_atoms(margin_times_bps(
+            self,
+            &Risk::new(markets),
+            MarginKind::Initial,
+            None,
+        )?)
+    }
+
+    /// RULES 6: maintenance margin in quote atoms, rounded up.
+    pub fn maintenance_margin(&self, markets: &[MarketRisk]) -> EngineResult<i128> {
+        round_up_to_atoms(margin_times_bps(
+            self,
+            &Risk::new(markets),
+            MarginKind::Maintenance,
+            None,
+        )?)
+    }
+
+    /// RULES 8: equity below maintenance margin and a usable mark, healthy and no older
+    /// than `max_price_age`, on `market`, the one to be liquidated, and on every market
+    /// the seat holds a position on, as `liquidate` requires. A seat holding an unusable
+    /// market reads as not liquidatable, which is what `liquidate` reports for it.
+    pub fn is_liquidatable(
+        &self,
+        markets: &[MarketRisk],
+        market: usize,
+        now: i64,
+    ) -> EngineResult<bool> {
+        let risk = Risk::new(markets);
+        let priced = risk.priced(market)?;
+        let usable = priced.usable_mark(now).is_some()
+            && matches!(
+                positions_are_usable_for_liquidation(self, &risk, now),
+                Ok(true)
+            );
+        Ok(usable && below_maintenance(self, &risk)?)
+    }
 }
 
 /// RULES 6, "Fill checks", for a fill that does not grow the position: the account

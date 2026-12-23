@@ -18,6 +18,8 @@ pub enum Scope<'a> {
     Global,
     Market(u8),
     Owner(&'a Pubkey),
+    /// A pool page, by its page number as four little-endian bytes.
+    Page([u8; 4]),
 }
 
 impl Scope<'_> {
@@ -26,6 +28,7 @@ impl Scope<'_> {
             Scope::Global => &[],
             Scope::Market(id) => core::slice::from_ref(id),
             Scope::Owner(owner) => owner.as_ref(),
+            Scope::Page(page) => page,
         }
     }
 
@@ -121,6 +124,23 @@ pub(crate) fn ready_data_mut<'a, 'info>(
     let data = account.try_borrow_mut_data()?;
     let header = checked_header(account, scope, &data, tag, seed)?;
     ready_body(&data, &header, len)?;
+    Ok(data)
+}
+
+/// The data of a ready, writable account of the kind with `tag` and `seed` whose length
+/// is not one constant, borrowed for writing once its owner, address, tag and readiness
+/// are checked. The caller checks the length against what the body states.
+#[inline(never)]
+pub(crate) fn ready_sized_data_mut<'a, 'info>(
+    account: &'a AccountInfo<'info>,
+    scope: Scope<'_>,
+    tag: [u8; 8],
+    seed: &[u8],
+) -> Result<RefMut<'a, &'info mut [u8]>> {
+    require!(account.is_writable, ErrorCode::ConstraintMut);
+    let data = account.try_borrow_mut_data()?;
+    let header = checked_header(account, scope, &data, tag, seed)?;
+    require!(header.ready == READY, OrderbookError::NotReady);
     Ok(data)
 }
 
@@ -539,7 +559,17 @@ pub fn finalize_whole<T: RollupAccount>(
     scope: Scope<'_>,
     prepare: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<()> {
-    let (header, mut data) = unready_full_data(account, scope, T::TAG, T::SEED, T::LEN)?;
+    finalize_sized::<T>(account, scope, T::LEN, prepare)
+}
+
+/// `finalize_whole` for a kind whose full length `len` is not one constant.
+pub fn finalize_sized<T: RollupAccount>(
+    account: &AccountInfo,
+    scope: Scope<'_>,
+    len: usize,
+    prepare: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let (header, mut data) = unready_full_data(account, scope, T::TAG, T::SEED, len)?;
     prepare(&mut data)?;
     mark_ready(&mut data, header)
 }

@@ -4,8 +4,9 @@ use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     collect_fees as engine_collect, cover_shortfall as engine_cover,
     cover_shortfall_range as engine_cover_range, market_bit, move_fees_to_insurance as engine_move,
-    reconcile_shortfall as engine_reconcile, resume_market as engine_resume, MarketParams,
-    KIND_PERP,
+    reconcile_shortfall as engine_reconcile,
+    reconcile_shortfall_with_pool as engine_reconcile_with_pool, resume_market as engine_resume,
+    MarketParams, OverflowStore, KIND_PERP,
 };
 
 use crate::custody::{custody_leg, token_account, transfer_out};
@@ -111,7 +112,7 @@ pub fn reconcile_shortfall(ctx: Context<ReconcileShortfall>, count: u16) -> Resu
         load_market_mut::<MarketData>,
     )?;
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    reconcile(&mut ledger, &mut loaded, count)
+    reconcile(&mut ledger, &mut loaded, None, count)
 }
 
 /// RULES 8.6, whichever layout it runs under: reads the next `count` seats of the table
@@ -120,11 +121,16 @@ pub fn reconcile_shortfall(ctx: Context<ReconcileShortfall>, count: u16) -> Resu
 pub(crate) fn reconcile<M: DerefMut<Target = MarketData>>(
     ledger: &mut LedgerAccount<'_>,
     markets: &mut [M],
+    overflow: Option<&OverflowStore<'_>>,
     count: u16,
 ) -> Result<()> {
     let mut params: Vec<MarketParams> = markets.iter().map(|market| market.params).collect();
     let mut seats = ledger.engine();
-    engine_reconcile(&mut seats, &mut params, count).map_err(engine)?;
+    match overflow {
+        Some(overflow) => engine_reconcile_with_pool(&mut seats, &mut params, overflow, count),
+        None => engine_reconcile(&mut seats, &mut params, count),
+    }
+    .map_err(engine)?;
     for (market, after) in markets.iter_mut().zip(params) {
         market.params.uncovered_shortfall = after.uncovered_shortfall;
     }

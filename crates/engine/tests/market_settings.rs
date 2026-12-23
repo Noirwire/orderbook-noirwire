@@ -212,3 +212,63 @@ fn a_raised_initial_margin_judges_the_next_opening_order_and_leaves_what_is_held
         "the position opened at five times stays"
     );
 }
+
+/// Sets the margins as the next layout's market update does.
+fn changed(params: &mut MarketParams, im_bps: u16, mm_bps: u16) -> EngineResult<()> {
+    params.change_leverage(im_bps, mm_bps)?;
+    params.im_bps = im_bps;
+    params.mm_bps = mm_bps;
+    Ok(())
+}
+
+#[test]
+fn maintenance_rises_once_per_restriction_however_many_updates_it_holds() {
+    let mut params = five_times(STATUS_REDUCE_ONLY);
+    assert_eq!(changed(&mut params, 2_000, 600), Ok(()));
+    assert_eq!(params.margin_risen, 1);
+    for (im_bps, mm_bps) in [(2_000, 601), (2_000, 700)] {
+        assert_eq!(
+            changed(&mut params, im_bps, mm_bps),
+            Err(EngineError::LeverageChangeUnsafe),
+            "a second rise of the same restriction, to {mm_bps}"
+        );
+    }
+    assert_eq!(params.mm_bps, 600);
+    assert_eq!(
+        changed(&mut params, 2_000, 550),
+        Ok(()),
+        "a fall is not limited"
+    );
+    assert_eq!(
+        changed(&mut params, 2_000, 600),
+        Err(EngineError::LeverageChangeUnsafe),
+        "nor is rising back what fell"
+    );
+    assert_eq!(
+        changed(&mut params, 2_500, 550),
+        Ok(()),
+        "initial margin moves alone"
+    );
+    params.status = STATUS_PAUSED;
+    assert_eq!(
+        changed(&mut params, 2_500, 560),
+        Err(EngineError::LeverageChangeUnsafe),
+        "pausing a reduce-only market is the same restriction"
+    );
+}
+
+#[test]
+fn resuming_ends_the_restriction_and_the_next_one_may_raise_maintenance_again() {
+    let (mut w, m) = perp_world(five_times(STATUS_REDUCE_ONLY));
+    assert_eq!(changed(&mut w.markets[m].params, 2_000, 600), Ok(()));
+    assert_eq!(w.resume(m), Ok(()));
+    assert_eq!(w.markets[m].params.margin_risen, 0);
+    assert_eq!(
+        changed(&mut w.markets[m].params, 2_000, 700),
+        Err(EngineError::LeverageChangeUnsafe),
+        "an active market takes no change"
+    );
+    w.markets[m].params.status = STATUS_PAUSED;
+    assert_eq!(changed(&mut w.markets[m].params, 2_000, 700), Ok(()));
+    assert_eq!(w.markets[m].params.mm_bps, 700);
+}
