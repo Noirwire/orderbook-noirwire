@@ -68,6 +68,22 @@ export function rowRefreshes(
     }));
 }
 
+/**
+ * The price sync of an exchange whose layout word is `layout`: `sync_price` on
+ * the current layout and `sync_price_v4` on the next, which also refreshes the
+ * market's risk row. The crank builds its price syncs here.
+ */
+export function priceSync(
+  current: Instructions,
+  layout: number,
+): (marketId: number, oraclePrice: PublicKey) => TransactionInstruction {
+  if (layout !== EXCHANGE_LAYOUT_NEXT) {
+    return (marketId, oraclePrice) => current.syncPrice(marketId, oraclePrice);
+  }
+  const next = new InstructionsV4(current.programId);
+  return (marketId, oraclePrice) => next.syncPrice(marketId, oraclePrice);
+}
+
 /** The pages that hold the risk rows of `marketIds`, rising, each once. */
 export const riskPagesOf = (marketIds: number[]): number[] =>
   [...new Set(marketIds.map((id) => Math.floor(id / RISK_ROWS_PER_PAGE)))].sort(

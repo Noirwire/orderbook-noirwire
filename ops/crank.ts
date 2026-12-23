@@ -119,7 +119,6 @@ import {
   decodeMarket,
   decodePriceFeed,
   decodeStats,
-  perpMarketIdsOf,
 } from "../sdk/dist/index.js";
 import { observationIn } from "../sdk/dist/operator/index.js";
 import {
@@ -131,6 +130,8 @@ import {
   type Target,
 } from "./deployment";
 import { HEARTBEAT_LABEL, at, heartbeatTo, heartbeatUrl } from "./heartbeat";
+import { priceSync } from "./keeper-layout";
+import { perpMarketIds } from "./keeper-reads";
 import { keyAt } from "./keys";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
@@ -278,7 +279,9 @@ async function guardState(rig: Rig): Promise<SourceState> {
  * say, and the name of each perp market whose market or price feed account
  * could not be read, so its failure is counted rather than skipped. A market
  * bound to no source has nothing to sync and is neither. `perp` is every perp
- * market the exchange has, which a trigger pass names as its risk markets.
+ * market of the exchange's layout (the root record's on the next layout), which
+ * a trigger pass names as its risk markets. Each sync is the layout's own
+ * (`priceSync`).
  */
 async function sources(
   rig: Rig,
@@ -292,7 +295,8 @@ async function sources(
   const exchange = decodeExchange(exchangeAccount.data);
   const found: Source[] = [];
   const unreadable: string[] = [];
-  const perp = perpMarketIdsOf(exchange);
+  const { layout, ids: perp } = await perpMarketIds(addresses, watch);
+  const syncPrice = priceSync(on.instructions, layout);
   for (const id of perp) {
     const [market, feed] = await Promise.all([
       watch.get(addresses.market(id)),
@@ -313,7 +317,7 @@ async function sources(
       account: binding.account,
       recorded: Number(source.publishTime),
       maxAge: Number(params.maxPriceAge),
-      sync: on.instructions.syncPrice(id, binding.account),
+      sync: syncPrice(id, binding.account),
       touched: [addresses.market(id), addresses.priceFeed(id)],
       state: () => marketState(rig, id),
     });

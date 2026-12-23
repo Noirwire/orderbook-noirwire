@@ -9,7 +9,7 @@ import { PublicKey } from "@solana/web3.js";
 import {
   AddressesV4,
   EXCHANGE_LAYOUT_NEXT,
-  MAX_MARKETS,
+  MARKET_IDS,
   RISK_ROWS_PER_PAGE,
   decodeExchange,
   decodeHeader,
@@ -73,7 +73,7 @@ export function perpIdsOfLayout(
       "The exchange is on the next layout, but its root record is not in the rollup.",
     );
   }
-  return Array.from({ length: MAX_MARKETS }, (_, id) => id).filter(
+  return Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
     (id) => (root4.perpMask >> BigInt(id)) & 1n,
   );
 }

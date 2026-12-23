@@ -25,6 +25,7 @@ import {
 import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
+  AddressesV4,
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
   FEE_SEAT,
@@ -312,6 +313,7 @@ import {
 } from "../ops/keeper-reads";
 import {
   keeperCalls,
+  priceSync,
   refreshAfterSeconds,
   riskPagesOf,
   rowRefreshes,
@@ -2602,6 +2604,56 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.throw(/root record/);
       expect(riskPagesOf([1, 2, 5, 7])).to.deep.equal([0]);
       expect(riskPagesOf([17, 1, 9, 8])).to.deep.equal([0, 1, 2]);
+    });
+
+    it("reads perp markets of ids 8 to 55 from the root record and names their pages, 1 to 6", () => {
+      const mask = [1, 7, 8, 9, 17, 55].reduce(
+        (bits, id) => bits | (1n << BigInt(id)),
+        0n,
+      );
+      const perps = perpIdsOfLayout(
+        { layout: EXCHANGE_LAYOUT_NEXT, perpMarkets: 0b1000_0010 },
+        { perpMask: mask | (1n << 56n) | (1n << 63n) },
+      );
+      expect(perps, "no id past 55 is a market").to.deep.equal([
+        1, 7, 8, 9, 17, 55,
+      ]);
+      expect(riskPagesOf(perps)).to.deep.equal([0, 1, 2, 6]);
+      const calls = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps);
+      expect(
+        flat(calls.reconcileShortfall([], RECONCILE_SEATS_PER_CALL)),
+      ).to.deep.equal(
+        flat(
+          next.reconcileShortfall(
+            perps,
+            [0, 1, 2, 6],
+            RECONCILE_SEATS_PER_CALL,
+          ),
+        ),
+      );
+      const client = clientWith(calls.client);
+      expect(flat(client.liquidateRange(call, range))).to.deep.equal(
+        flat(next.liquidateRange({ ...call, riskPages: [0, 1, 2, 6] }, range)),
+      );
+    });
+
+    it("builds the crank's price sync of the exchange's layout: sync_price on the current one, sync_price_v4 on the next", () => {
+      const oracle = Keypair.generate().publicKey;
+      const current = priceSync(instructions, EXCHANGE_LAYOUT)(55, oracle);
+      expect(flat(current)).to.deep.equal(
+        flat(instructions.syncPrice(55, oracle)),
+      );
+      named(current, "sync_price");
+      const synced = priceSync(instructions, EXCHANGE_LAYOUT_NEXT)(55, oracle);
+      expect(flat(synced)).to.deep.equal(flat(next.syncPrice(55, oracle)));
+      named(synced, "sync_price_v4");
+      expect(
+        synced.keys.map(({ pubkey }) => pubkey.toBase58()),
+        "the row of market 55 is on page 6",
+      ).to.include(new AddressesV4(PROGRAM_ID).riskPage(6).toBase58());
+      const crank = readFileSync("ops/crank.ts", "utf8");
+      expect(crank).to.include("priceSync(on.instructions, layout)");
+      expect(crank).to.not.match(/on\.instructions\.syncPrice/);
     });
 
     it("syncs, on the next layout only, each bound market whose row has passed half its max price age", () => {
