@@ -675,7 +675,7 @@ They hold after every instruction. They extend RULES.md section 13.
 - **M15 Scan safety.** `sweep_surplus <= recorded - flat debts` at the time it is applied (flat debts counted exactly: `cross_open == 0` for cross, `base == 0` for a bucket); a pending sweep applies only while `sweep_epoch = debt_epoch`; a scan never starts over a pending sweep; the apply order is physical page 0 first.
 - **M16 House registry.** Registry entries and sidecar house flags agree on `(seat, incarnation)`.
 - **M17 Headroom.** Every stored field is within the bounds of 8.2; every i64 narrowing in a close, a liquidation, a takeover and a funding settlement succeeds under H1 to H7.
-- **M18 Gates.** Clearing a gate never blocks cancel, reduce, close, withdraw, liquidate, cover, reconcile.
+- **M18 Gates.** Clearing a gate never blocks cancel, reduce, close, withdraw, liquidate, cover, reconcile. Nor does it let a reduce grow anyone: while a gate is clear or the exchange paused, a reduce-only order fills only resting orders whose makers the fill takes no further from flat (file 07 R1).
 - **M19 Journal.** After a refused call every seat and every bucket cash is byte-identical to its state before the call.
 - **M20 Fill order.** The maker's and the taker's checks run on copies; a fill that fails either is never partially applied.
 

@@ -30,7 +30,7 @@ Marks used on every number: (code) a value read from the source, with `file:line
 | --- | --- | --- | --- |
 | `SEAT_SLOTS` (inline) | 4 | 4 | (code) `crates/engine/src/state.rs:53` |
 | Seat size | 304 | 304 | (code) `crates/engine/src/state.rs:877` |
-| Overflow positions per seat | 0 | up to 52 = 56 - 4 | (derived) |
+| Overflow positions per seat | 0 | up to 52 = 56 - 4 by the format; as built 8, so `MAX_POSITIONS` = 12 markets per seat (4.1) | (derived); (code) `crates/engine/src/overflow.rs:24-25` |
 | `MAX_OPEN_ORDERS` | 32 | 32 per seat per market | (code) `crates/engine/src/state.rs:12` |
 | `MAX_FILLS` | 32 | 32 | (code) `crates/engine/src/state.rs:14` |
 | `GENERATION_MAX` (inline, 24 bits) | 0x00FF_FFFF | 0x00FF_FFFF | (code) `crates/engine/src/state.rs:187` |
@@ -92,6 +92,8 @@ A key reset therefore never orphans a live overflow position, a house flag or a 
 ### 3.1 Account
 
 Seed `["sidecar"]`, tag `nwside__`, schema 1, read: program only, written by any instruction that touches a seat's overflow chain, buckets, counts, flags or taker mask. Created by the migration or the setup and extended with the ledger in the same `extend_ledger_v4` call (33 seats per call, 4,224 bytes of sidecar per call: 33 * 128, derived; `EXTEND_SEATS_PER_CALL` = 33, code `programs/noirwire-orderbook/src/state.rs:59`).
+
+As built, before the migration and `extend_ledger_v4` exist, the sidecar is created only by the test seam `dev_sidecar_v4` (4.1, file 06 4.4), sized to the ledger's seats at that moment.
 
 Length `96 + 128 * seats`. At 2,048 seats 262,240 bytes; at 34,492 seats (`MAX_SEATS`, code `programs/noirwire-orderbook/src/state.rs:35`) 4,415,072 bytes (derived). Rent at that size `(4,415,072 + 60) * 32` = 141,284,224 lamports (derived).
 
@@ -197,6 +199,31 @@ Counters: `bump` is the number of slots ever handed out. On every page `bump = f
 The slot bodies are read by byte codecs. Every body below is laid out so its u64 and i64 fields are multiples of 8 from the body start, and the body start is a multiple of 8 from the account start (16 + 48 + 16 + 128 k), so a Pod view is legal whenever the account data is 8-aligned. It is not relied on.
 
 **Growth.** `add_pool_page_v4` creates a page at 10,240 bytes; `grow_pool_page_v4` adds `slots` (1..=80) whole slots per call, never past `max_page_slots`; one call is one growth step. Both calls raise `PoolHeader.capacity` in the same instruction. Reaching 4,400 slots is 1 create (79 slots) and 55 grow calls (79 + 54 * 80 = 4,399, plus one more slot in the last call: 55 calls, derived).
+
+### 4.1 As built: overflow positions only
+
+The pool as built stores overflow positions and nothing else. Conditional records, the protection placeholders, the trigger heap and the take and release hooks of 3.5 are not built; when they are, they use bytes this build leaves zero. Where this subsection and the rest of the file disagree about what runs, this subsection is what the code does (code `crates/engine/src/overflow.rs`, `programs/noirwire-orderbook/src/pool.rs`, `programs/noirwire-orderbook/src/instructions/v4_pool.rs`).
+
+1. **Bound.** A seat holds at most `MAX_POSITIONS` = 12 markets, 4 inline and 8 in the pool (code `crates/engine/src/overflow.rs:24-25`); a thirteenth is `SlotsFull`, refused before anything is written. The bound keeps a seat's working copy (the seat with its eight overflow entries) small enough for the program's 4,096-byte stack frames, which hold two such copies during a fill. The transaction figures at 12 positions are in item 9.
+2. **Turning the pool on.** `Root4.home_pages` (offset 36) is 0 until the sidecar is complete. While it is 0 every remaining account of a call is a risk page, as before the pool existed, and a fifth market is `SlotsFull`. The admin creates the eight pages with `add_pool_page_v4` (1 to 79 slots, one growth step), grows them with `grow_pool_page_v4` (1 to 80 slots a call, to at most 32,768), then creates the sidecar with `dev_sidecar_v4` (file 06 4.4), whose last call needs the eight ready pages and sets `home_pages` to 8. All three are admin only, and the exchange pays the rent: a page of `c` slots is `64 + 128 * c + 64` bytes at `(len + 60) * 32` lamports, and each page and the sidecar carry the permission of a sealed account, 68 bytes, 4,096 lamports (measured). At launch size, 4,400 slots a page, the eight pages hold 35,200 positions for 144,227,328 lamports (4) and 32,768 more for their permissions, and the sidecar of 2,048 seats costs 8,393,600 (3.1) and 4,096; at 32,768 slots a page, 262,144 positions for 1,073,789,952 (derived: 8 * 134,223,744).
+3. **The accounts a call names.** After the risk pages, which are the leading remaining accounts that carry the risk page tag (so a risk page left out is `RiskPageMismatch` and is never read as a pool account), come the sidecar and pool pages, each page once, in any order (a page twice is `PoolPageMismatch`).
+   - A call that may value or fill a seat other than the caller's (`place_order_v4`, `liquidate_v4`, `liquidate_range_v4`, `reconcile_shortfall_v4`) names the sidecar and all eight pages while the pool is on: none is `ChainIncomplete`, fewer pages `PoolPageMismatch`. Whether it succeeds therefore never depends on where any seat keeps its positions.
+   - A call on the caller's own seat (`withdraw_v4`, `withdraw_by_key_v4`, `transfer_between_balances_v4`, `cancel_order_v4`, `cancel_all_v4`, `sync_view_v4`, `set_seat_access_v4`) names the sidecar with any pages, or no pool account. `cover_shortfall_v4` and `cover_shortfall_range_v4` name the pool or not, all eight pages when they do; without it a seat with a pool position is passed over as not flat. `close_trader_v4` names none: Seat byte 122 mirrors the row's `overflow_count`, and the seat is not empty while it is non-zero.
+   - Security: a seat with a pool position is never read without the sidecar and its home page; that is `ChainIncomplete` (code `crates/engine/src/overflow.rs:296`), so leaving an account out never hides a position.
+4. **Admission.** One pool slot per overflow position, with no placeholder, a reserve of 0 and page limits of `u32::MAX`; Root4's `max_page_slots` and `pool_reserve` are not written. A position takes a free inline slot first (an empty inline slot is retagged as before), else an overflow entry. The page's check (`PoolFull`, `PoolReserveOnly`, `PoolKindLimit`) runs when the order is planned, before matching, counting the claims the call already holds on that page, so an order that would open a pool position on a full home page is refused whole, whether or not it would fill, and nothing changes. A liquidator that needs a new slot is checked the same way, and a refusal for space is its outcome `LiquidatorSlotsFull`, not an error (9.6). Reductions, closes, cancels, withdrawals and liquidations of a market the seat already holds claim nothing and are never refused for space.
+5. **Write-through and commit, in place of the staging of 14.1 and 14.2.** A fill writes an existing pool position's body in place, first keeping the body it overwrites in an undo list of at most `OVERFLOW_UNDO_ENTRIES` = 44 bodies (`MAX_FILLS` 32, the 4 more seats a placement journals and the 8 overflow entries, code `crates/engine/src/overflow.rs:31`); a refused fill or a failed call puts them back. A new pool position stays pending in the call, at most two, and is claimed at commit. At commit each seat the call touched is linked again: the positions it kept in their order, a position with no base, no quote, no open lots and no order released (its slot generation rises by one, its kind, owner and body are zeroed, and it heads the free list), then the positions it opened; `overflow_head` is the first and `overflow_count` the length. A commit cannot fail for space; a failure part way through is a hard error that reverts the transaction.
+6. **Bodies.** As in 5, with `exit_head`, `exit_count`, `pflags` and `held` zero. `incarnation` is copied from the row, where it stays 0 because no take hook runs yet. `economic_gen` starts at 0 at each claim and rises when the position ends or flips, as an inline slot's generation does. `market` is the market id. A reused slot keeps nothing of its earlier position: a release zeroes the body and a claim writes it whole.
+7. **The view.** `sync_view_v4` with the pool copies the synced market's pool position into the snapshot's seat reserve as a 48-byte block of tag 2 (code `crates/engine/src/snapshot.rs`); without the pool the view shows `overflow_count` (Seat byte 122) and no position.
+8. **Walks.** Every walk of a seat's positions visits the inline ones, then the overflow ones in chain order: equity and both margins, the freshness of the marks, funding settled on touch, the liquidation target's valuation and the liquidator's own margin and marks, the flatness a shortfall cover or reconcile reads, and the open interest a fill adds to Stats4.
+9. **Measured** (local rollup, `tests/v4/pool.ts`). With the pool on, `place_order_v4` and `liquidate_v4` name 25 accounts (10 of the call, 6 risk pages, the sidecar and 8 pages), 17 of them writable with the fee payer (limit 37), and `withdraw_v4` names 17 (9, 6 risk pages, the sidecar and the home page). Compute units, by the seat's positions (inline plus pool):
+
+   | Call | 4 (4 + 0) | 8 (4 + 4) | 12 (4 + 8) |
+   | --- | --- | --- | --- |
+   | `place_order_v4` (the seat's own order, nothing filled) | 138,768 | 157,750 | 176,618 |
+   | `withdraw_v4` (one atom; 1,500 more in another run, with another home page) | 89,546 | 97,261 | 104,957 |
+   | `liquidate_v4` (valuing the target, nothing taken) | 137,720 | 146,974 | 156,190 |
+
+   Each pool position adds about 4,700 units to an order, 1,900 to a withdrawal and 2,300 to a liquidation's valuation (derived from the table: 37,850, 15,411 and 18,470 over eight positions); an order at four positions with the pool on costs about 49,000 units more than one with the pool off and four risk pages (89,588, `tests/v4/many-markets.ts`). A takeover that writes positions costs 158,207 units inline or from the pool and 170,142 when the liquidator claims a pool slot, at five positions. The accounts an order names held 1,137,836 bytes with the small test pages; with eight pages of 4,400 slots and a sidecar of 2,048 seats that is 5,562,028 bytes, and with the ledger, the sidecar and the eight pages at their maximum (10,485,616, 4,415,072 and 33,555,456) 48,626,668, plus the program's 1,102,656 (a test build): 49,729,324, 74 percent of 67,108,864 (derived).
 
 ---
 
@@ -440,7 +467,7 @@ Every live entry in the audited range names a record whose `where` equals the en
 Every pool record a seat owns (overflow positions, conditional records and placeholders of inline and overflow positions alike) lives on **one** page: `home_page(seat) = 1 + (seat mod Root4.home_pages)`, with `home_pages` = 8 and never changed. Page id is the page's `aux` and its seed.
 
 - Page and seat are tied by arithmetic on public values: a keeper derives the page of any seat from its index. No private list, sidecar read or heap read is needed.
-- A transaction can always name every page: `home_pages = max_tx_pages = 8`. A call given all eight pages cannot be refused for a missing page. A call given fewer succeeds if the pages it needs are present and otherwise reports the missing page.
+- A transaction can always name every page: `home_pages = max_tx_pages = 8`. A call given all eight pages cannot be refused for a missing page. A call given fewer succeeds if the pages it needs are present and otherwise reports the missing page. As built (4.1), a call that may value or fill a seat other than the caller's names the sidecar and all eight pages whenever the pool is on.
 - The page is identified by its PDA, tag, `aux`, owner program, schema 1, ready 1 and length, never by position in the account list; two supplied pages with the same `aux` fail with `PageMismatch`.
 - Unions: no instruction names more than 8 distinct pages.
 
@@ -527,7 +554,7 @@ The launch provisioning is 8 pages of 4,400 slots (4,506,624 bytes, 144,227,328 
 | Attaching a further exit, a dormant child or a stop entry | One record slot and one heap place. | `PoolFull`, `PoolReserveOnly`, `HeapFull`, `ExitLimit`, `FeatureGateClosed` |
 | Opening a position or resting an order in a market where the seat has no slot | The market slot plus two placeholders (2 or 3 slots, 2 heap places). | `PoolFull`, `PoolReserveOnly`, `HeapFull`, `FeatureGateClosed` (`new_claims`) |
 | A stop entry on a market with no position | The market slot plus two placeholders, then the entry's own slot. | as above |
-| A liquidation takeover | **Never**: the liquidator must already hold the market's slot; otherwise the takeover goes to the backstop, whose slot is pinned and already claimed (the money part). | n/a |
+| A liquidation takeover | **Never**: the liquidator must already hold the market's slot; otherwise the takeover goes to the backstop, whose slot is pinned and already claimed (the money part). As built (4.1) there is no backstop: the liquidator takes a free inline slot or a slot of its home page, and a refusal for space is the outcome `LiquidatorSlotsFull`, never an error, so the target's call still succeeds. | n/a |
 
 If a page ever reports a corrupt counter, the call fails with `PoolCorrupt` and changes nothing.
 
@@ -666,8 +693,8 @@ Rent convention (file README, "Rent sponsor"): an instruction that creates or gr
 
 | Instruction | Accounts | Arguments | W | Keys |
 | --- | --- | --- | --- | --- |
-| `add_pool_page_v4` | admin (s, w), exchange (w, sponsor), root4, page (w, init), rent vault (w), magic program, system | `page u32` (1..=home_pages, not existing) | 4 | 8 |
-| `grow_pool_page_v4` | admin (s, w), exchange (w, sponsor), root4, page (w), rent vault (w), magic program | `slots u16` (1..=80) | 4 | 7 |
+| `add_pool_page_v4` | admin (s, w), exchange (w, sponsor), page (w, init), page permission (w), permission program, rent vault (w), magic program | `page u32` (1..=8, not existing, else `PoolPageMismatch` or `AccountExists`), `slots u16` (1..=79, else `InvalidGrowth`) | 5 | 8 |
+| `grow_pool_page_v4` | admin (s, w), exchange (w, sponsor), page (w), rent vault (w), magic program | `page u32`, `slots u16` (1..=80, never past 32,768, else `InvalidGrowth`) | 4 | 6 |
 | `add_heap_v4` (at market creation) | admin (s, w), exchange (w, sponsor), root4, heap (w, init), rent vault (w), magic program, system | `market u8` | 4 | 8 |
 | `grow_heap_v4` | admin (s, w), exchange (w, sponsor), root4, heap (w), rent vault (w), magic program | `steps u8` (must be 1; one growth step per call) | 4 | 7 |
 
@@ -793,7 +820,7 @@ They hold after every instruction. They replace or sharpen N1 to N7, N23 and N24
 
 ## 16. Errors (names; numbers from the errors table)
 
-Existing and reused: `PoolKindLimit` 82, `PoolFull` 83, `PoolReserveOnly` 84, `PoolStaleHandle` 85, `PoolCorrupt` 86, `PoolCapacity` 87 (code `crates/engine/src/error.rs:82-92`); `ChainIncomplete` 182, `PageMismatch` 183, `HeapFull` 184, `HeapCorrupt` 185, `ExitLimit` 186, `ExitInvalid` 187, `ExitNotFound` 188, `StopEntryInvalid` 189, `SidecarMismatch` 222. New name: 316 `SeatIncarnationRetired` (an incarnation that cannot rise); the numbers 314 and 315 of the earlier range are freed and unused; range 314 to 324 is this part's (file 06 12.3). Used from other parts: `FeatureGateClosed` 195, `SeatEpochExhausted` 94 (code `crates/engine/src/error.rs:79`), `SchemaUnknown` 215, `MarginModeLocked` (file 02), `BudgetStopped` (a receipt status, 8, not an error).
+Existing and reused: `PoolKindLimit` 82, `PoolFull` 83, `PoolReserveOnly` 84, `PoolStaleHandle` 85, `PoolCorrupt` 86, `PoolCapacity` 87 (code `crates/engine/src/error.rs:82-92`); `ChainIncomplete` 182 (as built 198, code `crates/engine/src/error.rs:122`), `PageMismatch` 183 (as built `PoolPageMismatch` 199 for a pool page, code `programs/noirwire-orderbook/src/errors.rs:328`; file 06 12.3), `HeapFull` 184, `HeapCorrupt` 185, `ExitLimit` 186, `ExitInvalid` 187, `ExitNotFound` 188, `StopEntryInvalid` 189, `SidecarMismatch` 222. New name: 316 `SeatIncarnationRetired` (an incarnation that cannot rise); the numbers 314 and 315 of the earlier range are freed and unused; range 314 to 324 is this part's (file 06 12.3). Used from other parts: `FeatureGateClosed` 195, `SeatEpochExhausted` 94 (code `crates/engine/src/error.rs:79`), `SchemaUnknown` 215, `MarginModeLocked` (file 02), `BudgetStopped` (a receipt status, 8, not an error).
 
 ---
 
@@ -826,4 +853,4 @@ Only decisions and measurements.
 7. **`exit_limit` default 8 plus one stop entry, 2 minimum, 63 maximum, and one stop entry per position.** Recommendation: as written; it changes only a rule if the product wants two stop entries.
 8. **Fire results.** The owner learns of a fire from the tape and the seat, not from a stored result. Recommendation: accept at launch.
 9. **`HEAP_CAP_MAX` 8,192** admits 4,096 market slots in use per market. Recommendation: accept for 2,048 seats; before the seat table grows past 4,096 holders of one market, raise the heap maximum (3,587,232 bytes for 34,492 holders) with a loaded-bytes check, since the fire at 3.6 MB of heap stays below 64 MiB.
-10. **Sealed pages and heaps.** Whether a pool page or a heap is a sealed account that needs a permission account (the book is, code `programs/noirwire-orderbook/src/instructions/setup.rs:268-277`) decides whether the create calls of 12.8 list one more writable account each. Recommendation: measure on devnet; no limit is near (W 4 against 37).
+10. **Sealed pages and heaps.** Whether a pool page or a heap is a sealed account that needs a permission account (the book is, code `programs/noirwire-orderbook/src/instructions/setup.rs:268-277`) decides whether the create calls of 12.8 list one more writable account each. Recommendation: measure on devnet; no limit is near (W 4 against 37). Resolved as built for pool pages and the sidecar: both are sealed, each with a permission account of no member created in the same call and paid by the exchange, so `add_pool_page_v4` lists the permission and the permission program (12.8; W 5).

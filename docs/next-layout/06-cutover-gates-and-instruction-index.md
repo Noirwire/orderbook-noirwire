@@ -181,7 +181,7 @@ Public read, written by admin instructions only; the hot path reads it and never
 | 16 | 8 | u64 | created_mask | bit m set when market m exists |
 | 24 | 8 | u64 | perp_mask | bit m set when market m is a perp |
 | 32 | 4 | u32 | gates | feature bits (3.2) |
-| 36 | 1 | u8 | home_pages | 8, fixed at creation |
+| 36 | 1 | u8 | home_pages | 8, fixed at creation. As built: 0 (the pool is off and every remaining account of a call is a risk page) until `dev_sidecar_v4` completes the sidecar, then 8 (file 01 4.1) |
 | 37 | 1 | u8 | risk_pages | 7 |
 | 38 | 1 | u8 | exit_limit_max | 63 (file 01 6.4: the exit count is stored in 6 bits) |
 | 39 | 1 | u8 | exit_limit_default | 8 |
@@ -198,8 +198,8 @@ Public read, written by admin instructions only; the hot path reads it and never
 | 76 | 4 | u32 | backstop_seat | 1 (code `crates/engine/src/state.rs:19`) |
 | 80 | 2 | u16 | book_capacity_default | 256 |
 | 82 | 2 | u16 | max_visits | 1,024 |
-| 84 | 4 | u32 | max_page_slots | 32,768 |
-| 88 | 4 | u32 | pool_reserve | 64 |
+| 84 | 4 | u32 | max_page_slots | 32,768. As built: not written; the program's constant 32,768 bounds `grow_pool_page_v4` (file 01 4.1) |
+| 88 | 4 | u32 | pool_reserve | 64. As built: not written; the pool's reserve is 0 (file 01 4.1) |
 | 92 | 4 | | reserved | 0 (file 01 D2) |
 | 96 | 32 | [u8; 32] | session_authority | key allowed to call `set_session_v4` besides the admin (file 05, open point 3); all zero means none |
 | 128 | 128 | | reserved | 0 |
@@ -304,6 +304,8 @@ Total 576 (derived: 544 + 32). Alignment: 464 = 58 * 8, 472 = 59 * 8, 496 = 62 *
 Retired by this layout: `["trigger", id]` (old trigger book), `["stats"]` (old stats), `["layout-scan"]` (old scan cursor, exists only if a scan ever ran). File 04 keeps holder entries inside the Vault account. Tag collision test: the 8-byte tags above are pairwise distinct (derived by inspection) and a test asserts it. Risk pages are addressed by index 0 to 6: page p holds market ids `8p .. 8p + 7`, so the SOL market (id 0) is row 0 of page 0 and the last page is 6 (file 05 4.2). Any cursor over risk pages is zero-based (file 02 names a risk page by its physical id 0 to 6).
 
 As built, before the migration exists, a test network's `dev_activate_v4` (test oracle builds only) creates Root4, risk page 0 and Stats4 (`orders`, `fills`, then `volume` and `open_interest` for each of the 56 ids, after the 16-byte header), and next-layout trading and liquidation count in Stats4, not in `["stats"]`. `dev_create_risk_page_v4(page u8)` (test oracle builds only, `Gate::NextOnly`, discriminator `6ace52f31fb16c04`) creates one of pages 1 to 6, empty: admin (s), exchange (w, sponsor), the page (w), rent vault (w), magic program, so W 4 and keys 6. Page 0 and any page past 6 are `RiskPageMismatch`, a page that exists `AccountExists`. Each page costs the exchange 27,520 lamports (measured, `tests/v4/many-markets.ts`), 165,120 for pages 1 to 6 (derived); Stats4's columns for ids 8 to 55 are 2 * 48 * 8 = 768 of its 928 bytes, 24,576 lamports of its 31,616 (derived).
+
+As built, the sidecar is created the same way, by `dev_sidecar_v4` (test oracle builds only, `Gate::NextOnly`, discriminator `7814bc314fd044b9`, no argument): admin (s), exchange (w, sponsor), root4 (w), ledger (r), sidecar (w), sidecar permission (w), permission program, rent vault (w), magic program, then the pool pages as remaining accounts; W 6 and keys 18 with eight pages. The first call creates `min(96 + 128 * seats, 10,240)` bytes for the ledger's seats at that moment and seals it; each later call grows it by one step of 10,240 bytes and zeroes them; the call that reaches the full length must name the eight ready pool pages, distinct (`PoolPageMismatch` otherwise), writes `capacity` and `rows_ready` = seats and sets `Root4.home_pages` to 8, which turns the pool on (file 01 4.1); a call after that is `AlreadyReady`. At 2,048 seats that is 262,240 bytes in 26 calls, `(262,240 + 60) * 32` = 8,393,600 lamports (derived) plus 4,096 for the permission, 68 bytes (measured, `tests/v4/pool.ts`). The migration's `shadow_create_v4` and `convert_seats_v4` replace it.
 
 ---
 
@@ -716,8 +718,8 @@ One row per instruction. Owner is the file that specifies the accounts. W counts
 | `set_features_v4` 44c525d617ec6a9e | 06 (3.2) | admin | `Exit` (clearing), `New` without bit (setting, after activation); none | 2 | 5 |
 | `upgrade_view_v4` 5fa102030b95dad0 | 06 (8) | owner or order key | `Exit`; none | 4 | 5 |
 | `extend_ledger_v4` 0ab68b72045a6881 | 06 (11.5) | admin | `New`; none beyond `core4` | 5 | 8 |
-| `add_pool_page_v4` 5b13f72003aed3a0 | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 8 |
-| `grow_pool_page_v4` c3a928af214fef47 | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 7 |
+| `add_pool_page_v4` 5b13f72003aed3a0 | 01 (12.8) | admin | `New`; none beyond `core4` | 5 | 8 |
+| `grow_pool_page_v4` c3a928af214fef47 | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 6 |
 | `add_heap_v4` 0015791ff0f0a55c | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 8 |
 | `grow_heap_v4` bbf5f9f10efa5352 | 01 (12.8) | admin | `New`; none beyond `core4` | 4 | 7 |
 | `set_trigger_v4` | 01 (12.3) | order key | `New`; bits 1, 2 | 5 | 11 |
@@ -806,7 +808,7 @@ The engine's error macro asserts engine and program codes are equal (code `progr
 
 ### 12.3 Ranges, by owner (proposed; section 13 explains)
 
-As built, codes are assigned in build order after the last code in use, never renumbered, and `programs/noirwire-orderbook/src/errors.rs` wins where it differs from the tables below: 182 `VaultTableFull`, 183 `VaultOutOfBounds`, 188 `HeapFull`, 189 `HeapCorrupt`, 190 `HeapCapacity`, 191 `RiskPageCorrupt`, 192 `RiskPageMismatch`, 193 `RiskRowMissing`, 194 `FeatureGateClosed`, 195 `DecimalsInvalid`, 196 `LeverageChangeUnsafe`. An undefined feature bit is refused with `InvalidSettings`, not `SettingOutOfRange`.
+As built, codes are assigned in build order after the last code in use, never renumbered, and `programs/noirwire-orderbook/src/errors.rs` wins where it differs from the tables below: 182 `VaultTableFull`, 183 `VaultOutOfBounds`, 188 `HeapFull`, 189 `HeapCorrupt`, 190 `HeapCapacity`, 191 `RiskPageCorrupt`, 192 `RiskPageMismatch`, 193 `RiskRowMissing`, 194 `FeatureGateClosed`, 195 `DecimalsInvalid`, 196 `LeverageChangeUnsafe`, 197 `SignedOpenStillValid` (file 07 10.1), 198 `ChainIncomplete`, 199 `PoolPageMismatch` (file 01 4.1 and 16). An undefined feature bit is refused with `InvalidSettings`, not `SettingOutOfRange`.
 
 | Range | Owner | Contents |
 | --- | --- | --- |
