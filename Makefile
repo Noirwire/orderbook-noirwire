@@ -10,6 +10,9 @@
 #   make test           build, then run the tests against a fresh local network
 #   make test-audit     the same, then the security audit's tests that need the network
 #   make test-wire      the same, then what one transaction can carry on the local network
+#   make probe-create   the same, then what the rollup does when a trader is opened at a
+#                       view address that already holds lamports, sent on the base chain
+#                       or inside the rollup; the outcome is written under target/probes
 #   make test-v4        the same, then the next layout: a second market with a
 #                       five-decimal price, valued across both markets through risk rows,
 #                       and markets bound to price accounts of five and three decimals
@@ -274,7 +277,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire test-v4 test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-wire probe-create test-v4 test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -398,6 +401,13 @@ test-audit:
 # is printed as WIRE lines.
 test-wire:
 	$(MAKE) test TESTS=tests/wire-limits.test.ts
+
+# A trader opened at a view address that was sent lamports first, on the local
+# base chain and inside the rollup, beside a control sent nothing. Only the
+# control is asserted; the other outcomes are recorded in
+# target/probes/create-at-funded-address.json. No other target runs it.
+probe-create:
+	$(MAKE) test TESTS=tests/probes/create-at-funded-address.test.ts
 
 # The next layout on the local network: a second market whose price feed stores
 # five decimals, trading beside the first, valued through risk rows; then markets
