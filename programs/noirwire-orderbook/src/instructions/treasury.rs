@@ -3,7 +3,7 @@ use core::ops::{Deref, DerefMut};
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     collect_fees as engine_collect, cover_shortfall as engine_cover,
-    cover_shortfall_range as engine_cover_range, move_fees_to_insurance as engine_move,
+    cover_shortfall_range as engine_cover_range, market_bit, move_fees_to_insurance as engine_move,
     reconcile_shortfall as engine_reconcile, resume_market as engine_resume, MarketParams,
     KIND_PERP,
 };
@@ -75,23 +75,21 @@ pub struct ReconcileShortfall<'info> {
 /// id, each checked like any market account. A market left out is refused,
 /// so nothing is decided against a partial picture.
 pub(crate) fn every_perp_market<'a, 'info, M: Deref<Target = MarketData>>(
-    perp_markets: u8,
+    perp_markets: u64,
     remaining: &'a [AccountInfo<'info>],
     load_market: impl Fn(&'a AccountInfo<'info>) -> Result<(u8, M)>,
 ) -> Result<Vec<M>> {
     let mut loaded = Vec::with_capacity(remaining.len());
-    let mut seen: u8 = 0;
+    let mut seen: u64 = 0;
     for account in remaining {
         let (market_id, market) = load_market(account)?;
         require!(
             market.params.kind == KIND_PERP && market_id as usize >= loaded.len(),
             OrderbookError::MalformedRemainingAccounts
         );
-        require!(
-            seen >> market_id == 0,
-            OrderbookError::MalformedRemainingAccounts
-        );
-        seen |= 1 << market_id;
+        let bit = market_bit(market_id).ok_or(OrderbookError::MalformedRemainingAccounts)?;
+        require!(seen < bit, OrderbookError::MalformedRemainingAccounts);
+        seen |= bit;
         loaded.push(market);
     }
     require!(seen == perp_markets, OrderbookError::MarketDataMissing);
@@ -108,7 +106,7 @@ pub fn reconcile_shortfall(ctx: Context<ReconcileShortfall>, count: u16) -> Resu
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_shortfall")?;
     let mut loaded = every_perp_market(
-        accounts.exchange.perp_markets,
+        u64::from(accounts.exchange.perp_markets),
         ctx.remaining_accounts,
         load_market_mut::<MarketData>,
     )?;
@@ -158,7 +156,7 @@ pub struct ResumeMarket<'info> {
 pub fn resume_market(ctx: Context<ResumeMarket>, market_id: u8) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "resume_market")?;
     let markets: Vec<MarketParams> = every_perp_market(
-        ctx.accounts.exchange.perp_markets,
+        u64::from(ctx.accounts.exchange.perp_markets),
         ctx.remaining_accounts,
         load_market_ref::<MarketData>,
     )?
@@ -251,7 +249,7 @@ pub fn collect_fees(ctx: Context<CollectFees>, asset: AssetKind, amount: u64) ->
         },
         || {
             Ok(every_perp_market(
-                accounts.exchange.perp_markets,
+                u64::from(accounts.exchange.perp_markets),
                 ctx.remaining_accounts,
                 load_market_ref::<MarketData>,
             )?

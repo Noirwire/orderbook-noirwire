@@ -2,8 +2,8 @@ use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     open_reserved_seat, push_new_seats, EngineError, MarketParams, SourceBinding, FEE_SEAT,
-    INSURANCE_SEAT, KIND_PERP, KIND_SPOT, ORACLE_HEALTHY, ORDERS_PER_SIDE, STATUS_PAUSED,
-    STATUS_REDUCE_ONLY,
+    INSURANCE_SEAT, KIND_PERP, KIND_SPOT, MARKET_IDS, ORACLE_HEALTHY, ORDERS_PER_SIDE,
+    STATUS_PAUSED, STATUS_REDUCE_ONLY,
 };
 
 use crate::ephemeral::{self, PermissionAccounts};
@@ -211,7 +211,7 @@ impl MarketLimits {
         params.fee_insurance_share_bps = self.fee_insurance_share_bps;
         params.settle_window = self.settle_window;
         params.position_cap = self.position_cap;
-        params.check().map_err(engine)?;
+        params.check_next_layout().map_err(engine)?;
         Ok(())
     }
 }
@@ -347,6 +347,34 @@ pub(crate) fn checked_new_market(
     if settings.kind == KIND_PERP {
         require_perp_room(perp_markets)?;
     }
+    new_market(exchange, market_id, settings, decimals)
+}
+
+/// `checked_new_market` on the next layout: the id is below `MARKET_IDS`, and a perp needs
+/// no room among the exchange's perps, since the root record holds the next layout's and a
+/// call values them from risk pages, not from three accounts each.
+pub(crate) fn checked_next_market(
+    exchange: &Exchange,
+    market_id: u8,
+    settings: &MarketSettings,
+    decimals: i32,
+) -> Result<(MarketParams, SourceBinding)> {
+    require!(
+        usize::from(market_id) < MARKET_IDS,
+        OrderbookError::InvalidSettings
+    );
+    new_market(exchange, market_id, settings, decimals)
+}
+
+/// The checks every new market passes on either layout once its id is known to fit: the
+/// capacity fits a side of the book, the settings pass, and the price source binds at
+/// `decimals`.
+fn new_market(
+    exchange: &Exchange,
+    market_id: u8,
+    settings: &MarketSettings,
+    decimals: i32,
+) -> Result<(MarketParams, SourceBinding)> {
     require!(
         settings.capacity > 0 && usize::from(settings.capacity) <= ORDERS_PER_SIDE,
         OrderbookError::InvalidCapacity
@@ -761,7 +789,9 @@ pub struct FinalizeMarket<'info> {
 /// Marks a market's four accounts ready once the book and the tape have their
 /// full size, and starts the funding clock. A seventh perp market is refused
 /// (`MAX_PERP_MARKETS`), so the accounts a liquidation or a withdrawal names stay within
-/// a transaction's limits.
+/// a transaction's limits. A perp whose id is past the exchange's byte of perps, which
+/// only the next layout creates, is recorded in the root record alone: the byte is
+/// neither counted nor written for it.
 pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "finalize_market")?;
@@ -774,16 +804,17 @@ pub fn finalize_market(ctx: Context<FinalizeMarket>, market_id: u8) -> Result<()
     })?;
     finalize::<TapeData>(&accounts.tape, scope, |_| Ok(()))?;
     finalize::<PriceData>(&accounts.price_feed, scope, |_| Ok(()))?;
+    let legacy_bit = 1u8.checked_shl(u32::from(market_id));
     let mut is_perp = false;
     finalize::<MarketData>(&accounts.market, scope, |market| {
         is_perp = market.params.kind == KIND_PERP;
-        if is_perp {
+        if is_perp && legacy_bit.is_some() {
             require_perp_room(accounts.exchange.perp_markets)?;
         }
         Ok(())
     })?;
-    if is_perp {
-        ctx.accounts.exchange.perp_markets |= 1 << market_id;
+    if let Some(bit) = legacy_bit.filter(|_| is_perp) {
+        ctx.accounts.exchange.perp_markets |= bit;
     }
     Ok(())
 }

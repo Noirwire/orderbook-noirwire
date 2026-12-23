@@ -135,6 +135,8 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("close_trader_v4", Gate::NextOnly),
     ("update_market_v4", Gate::NextOnly),
     ("set_market_access_v4", Gate::NextOnly),
+    ("dev_create_risk_page_v4", Gate::NextOnly),
+    ("set_seat_access_v4", Gate::NextOnly),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -737,7 +739,7 @@ mod tests {
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 29] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 31] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -873,6 +875,16 @@ mod tests {
             "it writes the market's maker and taker switches, which no row holds; an order \
              reads them from the market's own account",
         ),
+        (
+            "dev_create_risk_page_v4",
+            "it creates a risk page with no row present; a market's row is first written by \
+             create_market_v4",
+        ),
+        (
+            "set_seat_access_v4",
+            "it writes one seat's taker list and block, which no row holds; no market account \
+             is read or written",
+        ),
     ];
 
     const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
@@ -959,6 +971,8 @@ mod tests {
                 "close_trader_v4",
                 "update_market_v4",
                 "set_market_access_v4",
+                "dev_create_risk_page_v4",
+                "set_seat_access_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

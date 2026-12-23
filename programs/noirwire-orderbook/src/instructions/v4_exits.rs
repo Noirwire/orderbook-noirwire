@@ -103,18 +103,19 @@ pub fn cancel_all_v4(
 }
 
 /// The next layout's risk table for a withdrawal or a move between balances: every perp
-/// market the root record names, each from its row in the risk pages `pages`. A perp
-/// market whose page is not among them is refused, so a debit is never valued without a
-/// market the seat may hold a position on.
+/// market the root record names, each from its row in the risk pages `pages`, which are
+/// exactly the pages of those markets by rising page number. A perp market whose page is
+/// not among them is refused, so a debit is never valued without a market the seat may
+/// hold a position on.
 pub(crate) fn perp_rows(root4: &AccountInfo, pages: &[AccountInfo]) -> Result<RiskTable> {
     let root = load::<Root4Data>(root4, Scope::Global)?;
-    let mut risk = RiskTable::new();
+    let mut risk = RiskTable::next_layout();
     risk.add_pages(pages, root.created_mask, root.perp_mask, None)?;
     Ok(risk)
 }
 
-/// The accounts of `withdraw_v4`. The remaining accounts are risk pages, in any order,
-/// each at most once, together holding the row of every perp market.
+/// The accounts of `withdraw_v4`. The remaining accounts are exactly the risk pages that
+/// hold the rows of the perp markets, by rising page number.
 #[derive(Accounts)]
 pub struct WithdrawV4<'info> {
     pub owner: Signer<'info>,

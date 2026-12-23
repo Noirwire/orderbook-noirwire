@@ -72,9 +72,10 @@ pub use price::{
     QuoteRules, QuoteVerdict, MAX_PRICE_SCALE,
 };
 pub use risk_page::{
-    init_page as init_risk_page, page_header as risk_page_header, read_risk_rows, risk_location,
-    row as risk_row, write_row as write_risk_row, RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS,
-    RISK_PAGES, RISK_PAGE_SIZE, RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
+    has_market, init_page as init_risk_page, market_bit, page_header as risk_page_header,
+    read_risk_rows, risk_location, risk_pages_of, row as risk_row, write_row as write_risk_row,
+    RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES, RISK_PAGE_SIZE,
+    RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
 pub use seats::{
     close_seat, collect_fees, cover_shortfall, cover_shortfall_range, deposit,

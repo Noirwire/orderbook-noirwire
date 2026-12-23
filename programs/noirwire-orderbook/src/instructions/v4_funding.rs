@@ -11,6 +11,7 @@ use crate::errors::OrderbookError;
 use crate::instructions::funding::{apply_funding, require_schedulable, schedule_task, Schedule};
 use crate::layout::require_gate;
 use crate::market::MarketAccounts;
+use crate::risk::RiskTable;
 use crate::state::{Exchange, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PRICE_SEED};
 use crate::v4::{refresh_row, RISK_SEED};
 
@@ -48,7 +49,13 @@ pub fn update_funding_v4(ctx: Context<UpdateFundingV4>, market_id: u8) -> Result
         &accounts.price_feed,
         market_id,
     )?;
-    apply_funding(&accounts.exchange, &mut loaded, market_id, now)?;
+    apply_funding(
+        &accounts.exchange,
+        &mut loaded,
+        RiskTable::next_layout(),
+        market_id,
+        now,
+    )?;
     refresh_row(&accounts.risk_page, market_id, now, |row| {
         loaded.mirror(row)
     })

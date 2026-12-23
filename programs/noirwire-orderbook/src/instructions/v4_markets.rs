@@ -3,19 +3,22 @@
 use anchor_lang::prelude::*;
 use bytemuck::Zeroable;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
-use noirwire_orderbook_engine::{BookHeader, MarketParams, Price, RiskRow, KIND_PERP};
+use noirwire_orderbook_engine::{
+    has_market, market_bit, BookHeader, EngineError, MarketParams, Price, RiskRow, KIND_PERP,
+    MARKET_IDS,
+};
 
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::setup::{
-    checked_new_market, create_market_accounts, restrict, MarketBumps, MarketSettings,
+    checked_next_market, create_market_accounts, restrict, MarketBumps, MarketSettings,
     NewMarketAccounts,
 };
 use crate::instructions::treasury::resume;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
-    Exchange, MarketData, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, MAX_MARKETS, PERMISSION_SEED,
-    PRICE_SEED, TAPE_SEED,
+    Exchange, MarketData, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED,
+    TAPE_SEED,
 };
 use crate::v4::{mirror_market, page_of, put_row, read_rows, Root4Data, RISK_SEED, ROOT4_SEED};
 
@@ -24,11 +27,13 @@ use crate::instructions::oracle::require_unbound;
 #[cfg(feature = "test-oracle")]
 use crate::loader::{finalize, finalize_whole};
 #[cfg(feature = "test-oracle")]
-use crate::state::{BookData, PriceData, LAYOUT_V4};
+use crate::state::{BookData, PriceData, LAYOUT_V4, MAX_MARKETS};
 #[cfg(feature = "test-oracle")]
-use crate::v4::{create_account, refresh_row, RiskPageData};
+use crate::v4::{create_account, refresh_row, RiskPageData, Stats4Data, STATS4_SEED};
 #[cfg(feature = "test-oracle")]
-use noirwire_orderbook_engine::{init_risk_page, publish_price as engine_publish, write_risk_row};
+use noirwire_orderbook_engine::{
+    init_risk_page, publish_price as engine_publish, write_risk_row, RISK_PAGES,
+};
 
 #[cfg(feature = "test-oracle")]
 #[derive(Accounts)]
@@ -47,6 +52,9 @@ pub struct DevActivateV4<'info> {
     /// CHECK: Created here, inside the rollup.
     #[account(mut, seeds = [RISK_SEED, &[0u8]], bump)]
     pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [STATS4_SEED], bump)]
+    pub stats4: UncheckedAccount<'info>,
     /// CHECK: The rollup's rent vault, by its fixed address.
     #[account(mut, address = EPHEMERAL_VAULT_ID)]
     pub vault: UncheckedAccount<'info>,
@@ -94,11 +102,13 @@ pub(crate) fn rows_of_existing_markets(remaining: &[AccountInfo]) -> Result<Vec<
 }
 
 /// A test seam; the migration replaces it. Admin only, on an exchange of the current
-/// layout: creates the root record and risk page 0, writes a row for each market from
-/// that market's own accounts, every id below `MAX_MARKETS` named in the remaining
-/// accounts as `rows_of_existing_markets` reads them, sets the masks from them (every
-/// perp market the exchange has must be among them), leaves every feature gate closed,
-/// and stamps the next layout, so a test can reach it without the migration.
+/// layout: creates the root record, risk page 0 and the next layout's statistics (every
+/// column zero), writes a row for each market from that market's own accounts, every id
+/// below `MAX_MARKETS` named in the remaining accounts as `rows_of_existing_markets`
+/// reads them, sets the masks from them (every perp market the exchange has must be among
+/// them), leaves every feature gate closed, and stamps the next layout, so a test can
+/// reach it without the migration. The current layout has no id past 7, so every row is
+/// on page 0; `dev_create_risk_page_v4` creates the others.
 #[cfg(feature = "test-oracle")]
 pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
     let accounts = &mut ctx.accounts;
@@ -127,6 +137,14 @@ pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
         Scope::Market(0),
         ctx.bumps.risk_page,
     )?;
+    create_account::<Stats4Data>(
+        &accounts.exchange,
+        &accounts.stats4,
+        &accounts.vault,
+        Scope::Global,
+        ctx.bumps.stats4,
+    )?;
+    finalize::<Stats4Data>(&accounts.stats4, Scope::Global, |_| Ok(()))?;
     let now = Clock::get()?.unix_timestamp;
     finalize_whole::<RiskPageData>(&accounts.risk_page, Scope::Market(0), |bytes| {
         init_risk_page(bytes, 0).map_err(engine)?;
@@ -142,6 +160,57 @@ pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
     })?;
     accounts.exchange.layout = LAYOUT_V4;
     Ok(())
+}
+
+#[cfg(feature = "test-oracle")]
+#[derive(Accounts)]
+#[instruction(page: u8)]
+pub struct DevCreateRiskPageV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Created here, inside the rollup.
+    #[account(mut, seeds = [RISK_SEED, &[page]], bump)]
+    pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+}
+
+/// The test seam's second part: with `dev_activate_v4` it stands in for the migration,
+/// which creates every risk page up front. Admin only, on the next layout: creates risk
+/// page `page`, one of 1 to 6, with no row present, paid by the exchange like every
+/// account of the layout. One transaction cannot carry six new pages beside the seam's
+/// market list, so each page has its own call, sent before the first market of the page:
+/// `create_market_v4` writes the market's row into a page that must exist. Page 0 is the
+/// seam's own and a page past 6 holds no market id, so both are `RiskPageMismatch`; a page
+/// that exists is `AccountExists`.
+#[cfg(feature = "test-oracle")]
+pub fn dev_create_risk_page_v4(ctx: Context<DevCreateRiskPageV4>, page: u8) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "dev_create_risk_page_v4")?;
+    require!(
+        (1..RISK_PAGES).contains(&usize::from(page)),
+        OrderbookError::RiskPageMismatch
+    );
+    create_account::<RiskPageData>(
+        &accounts.exchange,
+        &accounts.risk_page,
+        &accounts.vault,
+        Scope::Market(page),
+        ctx.bumps.risk_page,
+    )?;
+    finalize_whole::<RiskPageData>(&accounts.risk_page, Scope::Market(page), |bytes| {
+        init_risk_page(bytes, page).map_err(engine)
+    })
 }
 
 /// The admin's accounts for a call that changes one market's record and sets its risk
@@ -217,17 +286,19 @@ pub struct ResumeMarketV4<'info> {
 
 /// The parameters of every perp market the root record names, as far as `resume_market`
 /// and `collect_fees` read them: each one's kind, recorded shortfall and source health,
-/// from its risk row in a page of `pages`.
+/// from its risk row in a page of `pages`, which are exactly the pages of those markets
+/// and of the markets in `written`, whose rows the caller rewrites.
 pub(crate) fn perp_markets_of(
     root: &AccountInfo,
     pages: &[AccountInfo],
+    written: u64,
 ) -> Result<Vec<MarketParams>> {
     let root = load::<Root4Data>(root, Scope::Global)?;
-    let rows = read_rows(pages, root.created_mask, root.perp_mask)?;
+    let rows = read_rows(pages, root.created_mask, root.perp_mask, written)?;
     let mut markets = Vec::new();
-    for market_id in 0..MAX_MARKETS {
+    for market_id in 0..MARKET_IDS {
         let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
-        if (root.perp_mask >> market_id) & 1 == 1 {
+        if has_market(root.perp_mask, market_id) {
             let row = rows.get(market_id).map_err(engine)?;
             markets.push(MarketParams {
                 kind: row.kind,
@@ -242,13 +313,14 @@ pub(crate) fn perp_markets_of(
 
 /// `resume_market` on the next layout: the same refusals, with the recorded shortfalls
 /// read from the risk rows of every perp market the root record names, in the pages
-/// passed as the remaining accounts, in any order and each at most once; the page the
-/// market's own row is in is writable. The market's status and health are set in its risk
-/// row in the same instruction.
+/// passed as the remaining accounts: exactly the pages of those markets and of the market
+/// resumed, by rising page number; the page the market's own row is in is writable. The
+/// market's status and health are set in its risk row in the same instruction.
 pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "resume_market_v4")?;
-    let markets = perp_markets_of(&accounts.root4, ctx.remaining_accounts)?;
+    let resumed = market_bit(market_id).ok_or(engine(EngineError::RiskRowMissing))?;
+    let markets = perp_markets_of(&accounts.root4, ctx.remaining_accounts, resumed)?;
     {
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         resume(&mut market, &markets)?;
@@ -314,8 +386,10 @@ pub struct CreateMarketV4<'info> {
 
 /// `create_market_v2` on the next layout, for a price the oracle stores with `decimals`
 /// decimals (8, 5 or 3; any other count is `DecimalsInvalid`). It opens new risk, so it
-/// is refused with `FeatureGateClosed` while the core switch is off. It also marks the
-/// market created, and a perp a perp, in the root record, and writes the market's risk
+/// is refused with `FeatureGateClosed` while the core switch is off. Any id below 56 may
+/// be created, once (`InvalidSettings` past it, `AccountExists` for an id already
+/// created), with no limit on the count of perps; its risk page must exist. It also marks
+/// the market created, and a perp a perp, in the root record, and writes the market's risk
 /// row.
 pub fn create_market_v4(
     ctx: Context<CreateMarketV4>,
@@ -327,18 +401,14 @@ pub fn create_market_v4(
     require_gate!(accounts.exchange, "create_market_v4")?;
     let mut root = load_mut::<Root4Data>(&accounts.root4, Scope::Global)?;
     root.require_core()?;
-    let perps = u8::try_from(root.perp_mask).map_err(|_| OrderbookError::MathOverflow)?;
-    let (params, binding) = checked_new_market(
+    let (params, binding) = checked_next_market(
         &accounts.exchange,
         market_id,
         &settings,
-        perps,
         i32::from(decimals),
     )?;
-    require!(
-        (root.created_mask >> market_id) & 1 == 0,
-        OrderbookError::AccountExists
-    );
+    let bit = market_bit(market_id).ok_or(OrderbookError::InvalidSettings)?;
+    require!(root.created_mask & bit == 0, OrderbookError::AccountExists);
     let row = RiskRow::default()
         .mirrored(&params, &Price::zeroed(), &BookHeader::zeroed())
         .map_err(engine)?;
@@ -371,9 +441,9 @@ pub fn create_market_v4(
         &row,
         Clock::get()?.unix_timestamp,
     )?;
-    root.created_mask |= 1u64 << market_id;
+    root.created_mask |= bit;
     if settings.kind == KIND_PERP {
-        root.perp_mask |= 1u64 << market_id;
+        root.perp_mask |= bit;
     }
     Ok(())
 }
@@ -419,7 +489,7 @@ pub fn publish_price_v4(
     let scope = Scope::Market(market_id);
     let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
     require!(
-        (root.created_mask >> market_id) & 1 == 1,
+        has_market(root.created_mask, market_id),
         OrderbookError::MarketDataMissing
     );
     let market = load::<MarketData>(&accounts.market, scope)?;

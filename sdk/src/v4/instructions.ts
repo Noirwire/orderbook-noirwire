@@ -53,8 +53,9 @@ export const PRICE_DECIMALS = [8, 5, 3] as const;
 /** What `place_order_v4` takes besides an order key's usual call: the risk pages the order is valued against. */
 export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> & {
   /**
-   * The risk pages to pass, by page number. The market's own page is writable.
-   * Every perp market the exchange has must be in a page named here.
+   * The risk pages to pass, by page number: exactly the pages that hold the row of the
+   * market and, for a perp market or a liquidation, of every perp market the exchange
+   * has, in rising order, each once. The market's own page is writable.
    */
   riskPages: number[];
 };
@@ -64,7 +65,8 @@ export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets">;
 
 /**
  * What `transfer_between_balances_v4` takes: an order key's usual call with no market,
- * and the risk pages, by number, that hold the row of every perp market the exchange has.
+ * and exactly the risk pages, by number and in rising order, that hold the row of every
+ * perp market the exchange has.
  */
 export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> & {
   riskPages: number[];
@@ -118,10 +120,11 @@ export class InstructionsV4 {
 
   /**
    * A test network's build only: the admin moves an exchange of the current layout to the
-   * next one, creating the root record and risk page 0 with a row for each of
-   * `marketIds`, which must be every market the exchange has, each ready. Every id below
-   * `MAX_MARKETS` is named in rising order: a market of `marketIds` by its market, book
-   * and price feed, and any other id by its market address alone.
+   * next one, creating the root record, the next layout's statistics and risk page 0 with
+   * a row for each of `marketIds`, which must be every market the exchange has, each
+   * ready. Every id below `MAX_MARKETS` is named in rising order: a market of
+   * `marketIds` by its market, book and price feed, and any other id by its market
+   * address alone.
    */
   devActivate(admin: PublicKey, marketIds: number[]) {
     return this.instruction(
@@ -130,6 +133,7 @@ export class InstructionsV4 {
         writable(this.addresses.exchange),
         writable(this.next.root4),
         writable(this.next.riskPage(0)),
+        writable(this.next.stats4),
         writable(EPHEMERAL_VAULT_ID),
         readonly(MAGIC_PROGRAM_ID),
         ...Array.from({ length: MAX_MARKETS }, (_, id) =>
@@ -141,6 +145,23 @@ export class InstructionsV4 {
           .map(readonly),
       ],
       instructionData("dev_activate_v4").build(),
+    );
+  }
+
+  /**
+   * A test network's build only: the admin creates risk page `page`, 1 to 6, empty and
+   * paid by the exchange, before the first market of ids `8 * page` to `8 * page + 7`.
+   */
+  devCreateRiskPage(admin: PublicKey, page: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        writable(this.next.riskPage(page)),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
+      ],
+      instructionData("dev_create_risk_page_v4").u8(page).build(),
     );
   }
 
@@ -343,6 +364,34 @@ export class InstructionsV4 {
     );
   }
 
+  /**
+   * `setSeatAccess` on the next layout: the admin sets the taker list and the block of
+   * `owner`'s seat, both at once, and keeps its maker list, so no order is cancelled. A
+   * blocked seat sends reduce-only orders only. `takerMarkets` names perp markets of ids
+   * 0 to 7 only.
+   */
+  setSeatAccess(
+    admin: PublicKey,
+    owner: PublicKey,
+    takerMarkets: bigint,
+    blocked: boolean,
+  ) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.addresses.view(owner)),
+      ],
+      instructionData("set_seat_access_v4")
+        .pubkey(owner)
+        .u64(takerMarkets)
+        .bool(blocked)
+        .build(),
+    );
+  }
+
   /** The data `place_order_v4` and the liquidations start with: the order key's call. */
   private keyedData(
     name: "place_order_v4" | "liquidate_v4" | "liquidate_range_v4",
@@ -367,7 +416,7 @@ export class InstructionsV4 {
       writable(this.addresses.book(call.marketId)),
       readonly(this.addresses.priceFeed(call.marketId)),
       writable(this.addresses.tape(call.marketId)),
-      writable(this.addresses.stats),
+      writable(this.next.stats4),
       ...this.riskPageMetas(call.riskPages, call.marketId),
     ];
   }

@@ -266,14 +266,47 @@ impl StatsData {
     }
 
     pub fn count_fill(&mut self, market: usize, price: u64, size: u64) -> Result<()> {
-        let volume = self
-            .volume
-            .get_mut(market)
-            .ok_or(OrderbookError::InvalidMarketParams)?;
-        let notional = u128::from(price).saturating_mul(u128::from(size));
-        *volume = volume.saturating_add(u64::try_from(notional).unwrap_or(u64::MAX));
-        self.fills = self.fills.saturating_add(1);
-        Ok(())
+        counted_fill(&mut self.fills, &mut self.volume, market, price, size)
+    }
+}
+
+/// One fill counted: its notional added to `market`'s column of `volume` and one to
+/// `fills`, each stopping at its largest value. A market with no column is refused.
+pub(crate) fn counted_fill(
+    fills: &mut u64,
+    volume: &mut [u64],
+    market: usize,
+    price: u64,
+    size: u64,
+) -> Result<()> {
+    let volume = volume
+        .get_mut(market)
+        .ok_or(OrderbookError::InvalidMarketParams)?;
+    let notional = u128::from(price).saturating_mul(u128::from(size));
+    *volume = volume.saturating_add(u64::try_from(notional).unwrap_or(u64::MAX));
+    *fills = fills.saturating_add(1);
+    Ok(())
+}
+
+/// The public counters a trade moves, in whichever layout's statistics account holds them.
+pub(crate) trait Statistics {
+    fn count_order(&mut self);
+    fn count_fill(&mut self, market: usize, price: u64, size: u64) -> Result<()>;
+    /// `market`'s open interest column; `None` for a market with no column.
+    fn open_interest_of(&mut self, market: u8) -> Option<&mut u64>;
+}
+
+impl Statistics for StatsData {
+    fn count_order(&mut self) {
+        StatsData::count_order(self);
+    }
+
+    fn count_fill(&mut self, market: usize, price: u64, size: u64) -> Result<()> {
+        StatsData::count_fill(self, market, price, size)
+    }
+
+    fn open_interest_of(&mut self, market: u8) -> Option<&mut u64> {
+        self.open_interest.get_mut(usize::from(market))
     }
 }
 

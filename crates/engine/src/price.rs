@@ -218,7 +218,7 @@ pub fn sync_source(
     observed: &Observation,
     now: i64,
 ) -> EngineResult<()> {
-    params.check()?;
+    params.check_next_layout()?;
     let price = accepted(
         observed,
         params.max_price_age,

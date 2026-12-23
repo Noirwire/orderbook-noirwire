@@ -5,8 +5,8 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range, EngineError,
-    LiquidationRequest, RiskRow, Trader,
+    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range, has_market,
+    market_bit, EngineError, LiquidationRequest, RiskRow, Trader,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -21,8 +21,10 @@ use crate::loader::{
 };
 use crate::market::{exit_env, MarketAccounts};
 use crate::risk::RiskTable;
-use crate::state::{Exchange, MarketData, StatsData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
-use crate::v4::{mirror_market, page_of, refresh_row, Root4Data, RISK_SEED, ROOT4_SEED};
+use crate::state::{Exchange, MarketData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
+use crate::v4::{
+    mirror_market, named_pages, page_of, refresh_row, Root4Data, Stats4Data, RISK_SEED, ROOT4_SEED,
+};
 use crate::view::seated_index;
 
 /// `liquidate` on the next layout, with the accounts of `place_order_v4`. Every perp market
@@ -145,10 +147,10 @@ fn liquidated_v4(
         &accounts.price_feed,
         market_id,
     )?;
-    let mut stats = load_mut::<StatsData>(&accounts.stats, Scope::Global)?;
-    let mut risk = RiskTable::new();
+    let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
+    let mut risk = RiskTable::next_layout();
     risk.set(market_id, loaded.risk())?;
-    if (created_mask >> market_id) & 1 == 0 {
+    if !has_market(created_mask, market_id) {
         return Err(engine(EngineError::RiskRowMissing));
     }
     risk.add_pages(pages, created_mask, perp_mask, Some(market_id))?;
@@ -160,7 +162,7 @@ fn liquidated_v4(
         market_id,
         ledger: &mut ledger,
         loaded: &mut loaded,
-        stats: &mut stats,
+        stats: &mut *stats,
         view: &mut view,
     })?;
     Ok(now)
@@ -241,8 +243,8 @@ fn with_shortfall(row: RiskRow, recorded: u64) -> RiskRow {
 }
 
 /// The accounts of `reconcile_shortfall_v4`. The remaining accounts are the market account
-/// of every perp market the root record names, by rising id and writable, then risk pages,
-/// in any order and each at most once, writable, together holding those markets' rows.
+/// of every perp market the root record names, by rising id and writable, then exactly the
+/// risk pages that hold those markets' rows, by rising page number and writable.
 #[derive(Accounts)]
 pub struct ReconcileShortfallV4<'info> {
     #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
@@ -261,10 +263,10 @@ pub struct ReconcileShortfallV4<'info> {
 /// readiness, must be a perp of the root record and is named once; it holds no order and
 /// no position, so a reconcile reads nothing of it.
 fn finished_markets<'info>(
-    perp_markets: u8,
+    perp_markets: u64,
     named: &[AccountInfo<'info>],
-) -> Result<(u8, Vec<AccountInfo<'info>>)> {
-    let mut unfinished: u8 = 0;
+) -> Result<(u64, Vec<AccountInfo<'info>>)> {
+    let mut unfinished: u64 = 0;
     let mut finished = Vec::with_capacity(named.len());
     for account in named {
         let market_id = stated_market_id(account)?;
@@ -272,8 +274,7 @@ fn finished_markets<'info>(
             finished.push(account.clone());
             continue;
         }
-        let bit = 1u8
-            .checked_shl(u32::from(market_id))
+        let bit = market_bit(market_id)
             .filter(|bit| perp_markets & bit != 0 && unfinished & bit == 0)
             .ok_or(OrderbookError::MalformedRemainingAccounts)?;
         unfinished |= bit;
@@ -290,10 +291,10 @@ pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) ->
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_shortfall_v4")?;
     let perp_mask = load::<Root4Data>(&accounts.root4, Scope::Global)?.perp_mask;
-    let perp_markets = u8::try_from(perp_mask).map_err(|_| OrderbookError::MathOverflow)?;
-    let named = (perp_markets.count_ones() as usize).min(ctx.remaining_accounts.len());
+    let named = (perp_mask.count_ones() as usize).min(ctx.remaining_accounts.len());
     let (markets, pages) = ctx.remaining_accounts.split_at(named);
-    let (finished, markets) = finished_markets(perp_markets, markets)?;
+    named_pages(pages, perp_mask)?;
+    let (finished, markets) = finished_markets(perp_mask, markets)?;
     let recorded: Vec<(u8, u64)> = {
         let mut loaded = every_perp_market(finished, &markets, load_market_mut::<MarketData>)?;
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;

@@ -45,21 +45,23 @@ pub fn update_funding(ctx: Context<UpdateFunding>, market_id: u8) -> Result<()> 
     apply_funding(
         &accounts.exchange,
         &mut loaded,
+        RiskTable::new(),
         market_id,
         Clock::get()?.unix_timestamp,
     )
 }
 
 /// RULES 7 through the engine, on a market's loaded accounts, whichever layout it runs
-/// under. The exchange's pause refuses it with `ExchangePaused`.
+/// under; `risk` is that layout's empty table. The exchange's pause refuses it with
+/// `ExchangePaused`.
 pub(crate) fn apply_funding(
     exchange: &Exchange,
     loaded: &mut MarketAccounts,
+    mut risk: RiskTable,
     market_id: u8,
     now: i64,
 ) -> Result<()> {
     let incident = loaded.incident();
-    let mut risk = RiskTable::new();
     risk.set(market_id, loaded.risk())?;
     let env = env(exchange, now, &risk.markets);
     engine_update(&mut loaded.as_engine(), &incident, &env).map_err(engine)?;

@@ -1,5 +1,5 @@
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::MarketRisk;
+use noirwire_orderbook_engine::{has_market, market_bit, MarketRisk, MARKET_IDS};
 
 use crate::errors::{engine, OrderbookError};
 use crate::loader::{load, load_market_ref, Scope};
@@ -10,9 +10,10 @@ use crate::v4;
 /// position on, so the caller passes the other markets as groups of three
 /// accounts, market then book then price feed. Each group gets the same checks
 /// as the market being traded; a market not supplied stays unknown to the
-/// engine, which refuses to value a position on it rather than guess.
+/// engine, which refuses to value a position on it rather than guess. Indexed by
+/// market id: the current layout's `MAX_MARKETS` ids, or the next layout's `MARKET_IDS`.
 pub struct RiskTable {
-    pub markets: [MarketRisk; MAX_MARKETS],
+    pub markets: Vec<MarketRisk>,
 }
 
 impl Default for RiskTable {
@@ -22,9 +23,17 @@ impl Default for RiskTable {
 }
 
 impl RiskTable {
+    /// The current layout's table, ids 0 to 7.
     pub fn new() -> Self {
         RiskTable {
-            markets: [MarketRisk::NONE; MAX_MARKETS],
+            markets: vec![MarketRisk::NONE; MAX_MARKETS],
+        }
+    }
+
+    /// The next layout's table, ids 0 to 55.
+    pub fn next_layout() -> Self {
+        RiskTable {
+            markets: vec![MarketRisk::NONE; MARKET_IDS],
         }
     }
 
@@ -55,7 +64,9 @@ impl RiskTable {
 
     /// The next layout's way to fill the table: the rows of the markets in `needed`, read
     /// from the risk pages in `pages` (see `v4::read_rows`), except market `traded` if one
-    /// is named, whose values the caller sets from its own accounts.
+    /// is named, whose values the caller sets from its own accounts and whose row it
+    /// rewrites. `pages` are exactly the pages of `needed` and of `traded`, by rising
+    /// number.
     pub fn add_pages(
         &mut self,
         pages: &[AccountInfo],
@@ -63,10 +74,11 @@ impl RiskTable {
         needed: u64,
         traded: Option<u8>,
     ) -> Result<()> {
-        let rows = v4::read_rows(pages, created_mask, needed)?;
-        for market_id in 0..MAX_MARKETS {
+        let written = traded.and_then(market_bit).unwrap_or(0);
+        let rows = v4::read_rows(pages, created_mask, needed, written)?;
+        for market_id in 0..MARKET_IDS {
             let market_id = u8::try_from(market_id).map_err(|_| OrderbookError::MathOverflow)?;
-            if traded != Some(market_id) && (needed >> market_id) & 1 == 1 {
+            if traded != Some(market_id) && has_market(needed, market_id) {
                 let row = rows.get(market_id).map_err(engine)?;
                 self.set(market_id, row.market_risk())?;
             }

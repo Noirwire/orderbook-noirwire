@@ -7,7 +7,11 @@ use crate::error::{EngineError, EngineResult};
 /// takes any number of seats.
 pub const MIN_SEATS: usize = 2_048;
 pub const ORDERS_PER_SIDE: usize = 1_024;
+/// The current layout's market ids, 0 to 7.
 pub const MARKETS: usize = 8;
+/// The next layout's market ids, 0 to 55: one row of a risk page each. A seat slot tag,
+/// the id plus one, fits a byte for each of them, and a u64 mask has a bit for each.
+pub const MARKET_IDS: usize = 56;
 pub const SPOT_TOKENS: usize = 4;
 pub const MAX_OPEN_ORDERS: usize = 32;
 /// Upper bound for the `max_steps` argument of one `place_order` (RULES 4).
@@ -54,6 +58,8 @@ pub const SEAT_SLOTS: usize = 4;
 
 const _: () = assert!(MARKETS <= u8::BITS as usize);
 const _: () = assert!(MARKETS <= u8::MAX as usize);
+const _: () = assert!(MARKETS <= MARKET_IDS && MARKET_IDS < u8::MAX as usize);
+const _: () = assert!(MARKET_IDS <= u64::BITS as usize);
 const _: () = assert!(MAX_OPEN_ORDERS <= u8::MAX as usize);
 
 /// Whether bit `market_id` of a per-market list is set. An id past the list's bits
@@ -202,9 +208,10 @@ pub(crate) const EMPTY_SLOT: PerpSlot = PerpSlot {
     open_ask_lots: 0,
 };
 
-/// The tag of the slot that belongs to `market`: its id plus one.
+/// The tag of the slot that belongs to `market`: its id plus one, for any id of either
+/// layout.
 fn slot_tag(market: usize) -> EngineResult<u8> {
-    if market >= MARKETS {
+    if market >= MARKET_IDS {
         return Err(EngineError::InvalidMarketParams);
     }
     market
@@ -663,9 +670,21 @@ impl MarketParams {
         }
     }
 
-    /// RULES 12: the settings every market must satisfy, spot or perp. A market that
-    /// fails is refused by every entry point before anything else is read.
+    /// RULES 12: the settings every market of the current layout must satisfy, spot or
+    /// perp, with an id below `MARKETS`.
     pub fn check(&self) -> EngineResult<MarketKind> {
+        self.checked_below(MARKETS)
+    }
+
+    /// `check` with the next layout's ids, below `MARKET_IDS`. Every entry point that runs
+    /// on a stored market checks it with this, so a market of either layout passes and a
+    /// market that fails is refused before anything else is read; the current layout
+    /// creates no id past `MARKETS`.
+    pub fn check_next_layout(&self) -> EngineResult<MarketKind> {
+        self.checked_below(MARKET_IDS)
+    }
+
+    fn checked_below(&self, ids: usize) -> EngineResult<MarketKind> {
         let kind = self.kind()?;
         let margins = 0 < self.mm_bps && self.mm_bps < self.im_bps && self.im_bps <= MAX_BPS;
         let margin_gap = self.im_bps.saturating_sub(self.mm_bps);
@@ -690,7 +709,7 @@ impl MarketParams {
             && self.oracle_health <= ORACLE_SETTLING
             && self.access & !(ACCESS_MAKERS_LISTED | ACCESS_TAKERS_LISTED) == 0
             && self.settle_window >= 0
-            && usize::from(self.market_id) < MARKETS
+            && usize::from(self.market_id) < ids
             && usize::from(self.max_open_orders) <= MAX_OPEN_ORDERS;
         let by_kind = match kind {
             MarketKind::Spot => {
@@ -833,7 +852,7 @@ pub struct MarketMut<'a> {
 
 impl MarketMut<'_> {
     pub(crate) fn checked_kind(&self) -> EngineResult<MarketKind> {
-        let kind = self.params.check()?;
+        let kind = self.params.check_next_layout()?;
         if self.book.market_id == self.params.market_id {
             Ok(kind)
         } else {

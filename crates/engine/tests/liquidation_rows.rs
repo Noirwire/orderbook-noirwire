@@ -3,7 +3,9 @@
 //! price ages, funding indexes and source health: every market's row reads back as the
 //! risk its accounts give, each seat is liquidatable on a market through the rows exactly
 //! when it is through the accounts, with the same equity and margins, and a liquidation
-//! run against each comes out the same, outcome and bytes.
+//! run against each comes out the same, outcome and bytes. The same markets moved to
+//! random ids anywhere in 0 to 55, their rows on whichever pages those ids fall on and
+//! read from those pages alone, value every seat exactly as the accounts do.
 
 mod common;
 
@@ -85,11 +87,19 @@ fn seat_case() -> impl Strategy<Value = SeatCase> {
         })
 }
 
-fn case() -> impl Strategy<Value = (Vec<MarketCase>, Vec<SeatCase>)> {
+/// Distinct market ids of the next layout, one for each of `count` markets, in random
+/// order, so the markets land on random pages.
+fn spread_ids(count: usize) -> impl Strategy<Value = Vec<u8>> {
+    let every: Vec<u8> = (0..MARKET_IDS as u8).collect();
+    prop::sample::subsequence(every, count).prop_shuffle()
+}
+
+fn case() -> impl Strategy<Value = (Vec<MarketCase>, Vec<SeatCase>, Vec<u8>)> {
     (2usize..=6).prop_flat_map(|count| {
         (
             prop::collection::vec(market_case(), count),
             prop::collection::vec(seat_case(), 1..=5),
+            spread_ids(count),
         )
     })
 }
@@ -178,6 +188,63 @@ fn from_rows(w: &World) -> Vec<MarketRisk> {
     risks
 }
 
+/// `risks`, market `m`'s at id `ids[m]` of a table of every market id of the next layout.
+fn spread(risks: &[MarketRisk], ids: &[u8]) -> Vec<MarketRisk> {
+    let mut spread = vec![MarketRisk::NONE; MARKET_IDS];
+    for (market, &id) in ids.iter().enumerate() {
+        spread[usize::from(id)] = risks[market];
+    }
+    spread
+}
+
+/// Market `m`'s row mirrored from its accounts and written at id `ids[m]`, on the page
+/// that id is on, then every row read back through the one reader from those pages
+/// alone, the others not passed.
+fn spread_rows(w: &World, ids: &[u8]) -> Vec<MarketRisk> {
+    let mut pages: Vec<Option<Vec<u8>>> = vec![None; RISK_PAGES];
+    let mut created = 0u64;
+    for (market, &id) in w.markets.iter().zip(ids) {
+        let row = RiskRow::default()
+            .mirrored(&market.params, &market.price, &market.book)
+            .unwrap();
+        let (page, _) = risk_location(id).unwrap();
+        let bytes = pages[usize::from(page)].get_or_insert_with(|| {
+            let mut bytes = vec![0; RISK_PAGE_SIZE];
+            init_risk_page(&mut bytes, page).unwrap();
+            bytes
+        });
+        write_risk_row(bytes, id, &row, w.now).unwrap();
+        created |= market_bit(id).unwrap();
+    }
+    let passed: Vec<usize> = (0..RISK_PAGES).filter(|&p| pages[p].is_some()).collect();
+    let named: Vec<usize> = (0..RISK_PAGES)
+        .filter(|&p| risk_pages_of(created) & (1 << p) != 0)
+        .collect();
+    assert_eq!(
+        passed, named,
+        "the pages passed are the pages of the markets"
+    );
+    let slots: Vec<Option<&[u8]>> = pages.iter().map(|page| page.as_deref()).collect();
+    let mut table = RiskTable::EMPTY;
+    read_risk_rows(&slots, created, created, &mut table).unwrap();
+    (0..MARKET_IDS as u8)
+        .map(|id| {
+            table
+                .get(id)
+                .map_or(MarketRisk::NONE, |row| row.market_risk())
+        })
+        .collect()
+}
+
+/// `seat` with each of its slots moved from market `m` to id `ids[m]`.
+fn respread(seat: &Seat, ids: &[u8]) -> Seat {
+    let mut moved = *seat;
+    for tag in moved.slot_markets.iter_mut().filter(|tag| **tag != 0) {
+        *tag = ids[usize::from(*tag) - 1] + 1;
+    }
+    moved
+}
+
 /// `liquidator` liquidates as much of `target` on `market` as the rules allow, at any
 /// price, with every other market valued from `risks`. The outcome and every byte after.
 fn liquidated(
@@ -232,12 +299,36 @@ proptest! {
 
     #[test]
     fn a_seat_is_liquidatable_through_the_rows_exactly_when_it_is_through_the_accounts(
-        (markets, seats) in case()
+        (markets, seats, ids) in case()
     ) {
         let (w, targets, liquidator) = world_of(&markets, &seats);
         let accounts = from_accounts(&w);
         let rows = from_rows(&w);
         prop_assert_eq!(&rows, &accounts);
+        let spread_accounts = spread(&accounts, &ids);
+        let paged = spread_rows(&w, &ids);
+        prop_assert_eq!(&paged, &spread_accounts);
+        for &target in &targets {
+            let seat = w.seat(target);
+            let moved = respread(seat, &ids);
+            let valued = equity(&moved, &paged);
+            prop_assert_eq!(&valued, &equity(&moved, &spread_accounts));
+            prop_assert_eq!(&valued, &equity(seat, &accounts));
+            prop_assert_eq!(
+                initial_margin(&moved, &paged),
+                initial_margin(seat, &accounts)
+            );
+            prop_assert_eq!(
+                maintenance_margin(&moved, &paged),
+                maintenance_margin(seat, &accounts)
+            );
+            for (market, &id) in ids.iter().enumerate() {
+                prop_assert_eq!(
+                    is_liquidatable(&moved, &paged, usize::from(id), w.now),
+                    is_liquidatable(seat, &accounts, market, w.now)
+                );
+            }
+        }
         for &target in &targets {
             let seat = w.seat(target);
             prop_assert_eq!(equity(seat, &rows), equity(seat, &accounts));

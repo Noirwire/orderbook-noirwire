@@ -398,7 +398,7 @@ pub fn cover_shortfall(
     params: &mut MarketParams,
     seat: u32,
 ) -> EngineResult<u64> {
-    params.check()?;
+    params.check_next_layout()?;
     let Some(debtor) = usize::try_from(seat).ok().and_then(|i| ledger.seats.get(i)) else {
         return Ok(0);
     };
@@ -521,7 +521,7 @@ pub fn reconcile_shortfall(
 /// market it names and `reconcile_shortfall` market 0 first, so only their sum is a
 /// fact about what flat seats owe.
 pub fn resume_market(params: &mut MarketParams, markets: &[MarketParams]) -> EngineResult<()> {
-    params.check()?;
+    params.check_next_layout()?;
     let shortfall_recorded = markets.iter().any(|m| m.uncovered_shortfall > 0);
     if params.uncovered_shortfall != 0 || shortfall_recorded {
         return Err(EngineError::ShortfallOutstanding);
@@ -751,7 +751,7 @@ pub fn set_market_access(
     } else {
         0
     });
-    changed.check()?;
+    changed.check_next_layout()?;
     *params = changed;
     Ok(())
 }

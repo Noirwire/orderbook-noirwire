@@ -15,7 +15,7 @@
 use crate::bytes::{get_array, put as put_bytes};
 use crate::error::{EngineError, EngineResult};
 use crate::margin::MarketRisk;
-use crate::state::{BookHeader, MarketParams, Price};
+use crate::state::{BookHeader, MarketParams, Price, MARKET_IDS};
 
 /// Pages that together cover every market id.
 pub const RISK_PAGES: usize = 7;
@@ -59,6 +59,9 @@ const HEALTHY: u8 = 0;
 const _: () = assert!(ROWS_AT + RISK_ROWS_PER_PAGE * RISK_ROW_SIZE == RISK_PAGE_SIZE);
 const _: () = assert!(RISK_ROW_SIZE % 8 == 0 && ROWS_AT % 8 == 0 && RISK_PAGES <= 7);
 const _: () = assert!(RISK_MARKETS <= u64::BITS as usize);
+const _: () = assert!(RISK_MARKETS == MARKET_IDS);
+/// A page holds as many rows as a byte has bits, so page `p` is byte `p` of a mask.
+const _: () = assert!(RISK_ROWS_PER_PAGE == u8::BITS as usize);
 
 /// The risk fields of one market, as a row holds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,6 +154,40 @@ pub const fn risk_location(market_id: u8) -> Option<(u8, u8)> {
     } else {
         None
     }
+}
+
+/// The bit of `market_id` in a mask of market ids; `None` past the last market, so no
+/// shift by an id ever overflows.
+pub const fn market_bit(market_id: u8) -> Option<u64> {
+    if (market_id as usize) < RISK_MARKETS {
+        Some(1u64 << market_id)
+    } else {
+        None
+    }
+}
+
+/// Whether `mask` names `market_id`. An id past the last market is never named, whatever
+/// the mask's high bits hold.
+pub const fn has_market(mask: u64, market_id: u8) -> bool {
+    match market_bit(market_id) {
+        Some(bit) => mask & bit != 0,
+        None => false,
+    }
+}
+
+/// The pages that hold the rows of the markets in `markets`, bit `p` for page `p`. Bits
+/// past the last market name no page.
+pub fn risk_pages_of(markets: u64) -> u8 {
+    let mut pages = 0u8;
+    for (page, rows) in markets.to_le_bytes().iter().take(RISK_PAGES).enumerate() {
+        if *rows != 0 {
+            pages |= u32::try_from(page)
+                .ok()
+                .and_then(|page| 1u8.checked_shl(page))
+                .unwrap_or(0);
+        }
+    }
+    pages
 }
 
 fn corrupt<T>() -> EngineResult<T> {

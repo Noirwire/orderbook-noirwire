@@ -498,6 +498,11 @@ pub mod noirwire_orderbook {
         instructions::dev_activate_v4(ctx)
     }
 
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_create_risk_page_v4(ctx: Context<DevCreateRiskPageV4>, page: u8) -> Result<()> {
+        instructions::dev_create_risk_page_v4(ctx, page)
+    }
+
     pub fn create_market_v4(
         ctx: Context<CreateMarketV4>,
         market_id: u8,
@@ -790,5 +795,14 @@ pub mod noirwire_orderbook {
         takers_listed: bool,
     ) -> Result<()> {
         instructions::set_market_access_v4(ctx, market_id, makers_listed, takers_listed)
+    }
+
+    pub fn set_seat_access_v4(
+        ctx: Context<SetSeatAccessV4>,
+        owner: Pubkey,
+        taker_markets: u64,
+        blocked: bool,
+    ) -> Result<()> {
+        instructions::set_seat_access_v4(ctx, owner, taker_markets, blocked)
     }
 }

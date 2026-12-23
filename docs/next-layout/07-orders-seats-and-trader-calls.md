@@ -42,7 +42,7 @@ In scope: everything listed in the first paragraph. Cut, on purpose, to stay ins
 5. No maker allowlist after activation (file 06 7.5). The seat taker list and the market taker list stay. What protects the pilot instead is listed in 3.10. As built, the maker switch is kept as a market setting, off at launch (3.10, 10.6).
 6. No resting reduce-only order. A reduce-only order behaves as in the live code: it matches and never rests (R1). `Order.flags` bit 3 stays reserved, zero.
 7. Shared-budget orders are accepted only from a house seat (R5).
-8. `set_seat_access_v4` no longer cancels resting orders and carries no maker mask (the live call needs every perp book, `access.rs:100`). As built, it does not exist yet (10.5).
+8. `set_seat_access_v4` no longer cancels resting orders and carries no maker mask (the live call needs every perp book, `access.rs:100`). As built, it cancels nothing and keeps the seat's maker list as it is (10.5).
 9. No separate `kind` byte: a stop entry is `entry_kind` 1 on the ordinary order bytes.
 10. Eviction of a resting order by a full book is done only when the evicted seat's home page is among the pages named (3.8).
 
@@ -281,7 +281,7 @@ The live invite-only market stays invite-only until the gate opens: until `activ
 4. **Book room:** a full side removes dead orders first and only otherwise the worst order, for a strictly better price (3.6), so resting spam cannot pin a side shut while it is out of the money for its owner or dead.
 5. **Heap room for protection (A2).** Every position holds two exit records from its claim, so a market's heap `cap` bounds the number of positions at `cap / 2`: 587 entries at launch (two growth calls over the 195 of creation, file 01 12.8) is **293 positions per market**. A seat that would open the 294th is refused `HeapFull` 184 at P22, with nothing written. The operator grows the heap (`grow_heap_v4`, up to 8,192 entries, 4,096 positions) before the custody cap is raised past what 293 positions can hold. A smaller promise would be a dormant exit that cannot arm; this one is kept at the door.
 6. **Staged opening:** `core4` first with `new_claims` closed (3.3), then bit 1.
-7. **Operator controls that stay:** `set_seat_access_v4` block and taker list, `set_market_access_v4`, the per-market restriction (`restrict_market_v4`), and the gate bits. As built, all but `set_seat_access_v4` (10.5).
+7. **Operator controls that stay:** `set_seat_access_v4` block and taker list, `set_market_access_v4`, the per-market restriction (`restrict_market_v4`), and the gate bits. As built, all of them, with a taker list of ids 0 to 7 (10.5).
 
 ### 3.11 Isolated and shared, summary
 
@@ -450,7 +450,7 @@ Admin. Accounts: admin (s, w), exchange, root4, ledger (w), sidecar (w), **the o
 
 Work: loads the owner's view by its seeds (`view.owner` must equal `owner`, else `NotViewOwner`; an owner without a view cannot be listed). If the view's recorded seat confirms against the ledger, that index is the seat and **the call uses it**: there is no search by owner, so an owner can hold only the seat its view names. Otherwise, if the setting is all clear it returns; if not it takes a seat (`take_seat`, sidecar incarnation + 1, no admission step: a take needs no page and reserves nothing, file 01 3.5) and **writes the index into the view (`record_seat`)**, exactly as the live call. Writes the sidecar `taker_mask` and the seat's block. An identical setting changes nothing, not even the version. Blocking or unlisting cancels no order at call time (live, `seats.rs:690-740`): the matching loop removes a blocked seat's ordinary resting orders when it reaches them (3.6 step 3, reason 14), and its reduce-only orders do not exist. The fee and insurance seats are never found (`SeatNotOpen` 11). Allowed at any status and any market health. A block survives the owner's close and reopening because a blocked seat cannot be closed (10.2). Loaded bytes 14,906,396 (ledger and sidecar 14,900,688 + view 4,856 + exchange 596 + root4 256); compute about 30,000 (estimate).
 
-As built, not yet: the live `set_seat_access` is refused on the next layout (`LayoutAlreadyActive`) and has no next-layout form, so a seat opened there can be neither listed nor blocked. Nothing needs it while the launch market's lists are off.
+As built (`instructions/access.rs`), before the sidecar exists: admin (s), exchange, root4, ledger (w), the owner's view (w), so W 3 and keys 6; arguments `owner Pubkey`, `taker_markets u64`, `blocked bool`, data 49 with the discriminator. It reads `core4` (`FeatureGateClosed`) and refuses a mask that is not a subset of `Root4.perp_mask`, or that names an id past 7, with `InvalidSettings`: the seat's lists are still the live u8 lists, so a market of id 8 or more cannot be listed. It writes the taker list and the block through the live helper, keeps the seat's maker list and cancels nothing, and takes a seat for an unseated owner as the live call does. A blocked seat's new order is refused `SeatBlocked` (90), while its cancel and its withdrawal go through (`tests/v4/many-markets.ts`). The live `set_seat_access` stays refused on the next layout (`LayoutAlreadyActive`).
 
 ### 10.6 `set_market_access_v4`
 

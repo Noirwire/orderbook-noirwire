@@ -96,6 +96,209 @@ fn a_market_is_not_created_while_the_core_switch_is_off() {
     );
 }
 
+fn create_market_id(
+    root4: AccountInfo<'static>,
+    market_id: u8,
+) -> core::result::Result<(), ProgramError> {
+    let admin = Pubkey::new_unique();
+    run(
+        create_market_accounts(admin, root4, market_id),
+        crate::instruction::CreateMarketV4 {
+            market_id,
+            settings: settings(KIND_PERP, 8),
+            decimals: 5,
+        }
+        .data(),
+    )
+}
+
+#[test]
+fn a_market_id_past_55_is_refused_and_an_id_is_created_once() {
+    for market_id in [56, 63, 64, u8::MAX] {
+        assert_eq!(
+            create_market_id(root4(CORE4), market_id),
+            refused_with(OrderbookError::InvalidSettings),
+            "id {market_id}"
+        );
+    }
+    for market_id in [0, 7, 8, 55] {
+        let root = root4(CORE4);
+        load_mut::<Root4Data>(&root, Scope::Global)
+            .unwrap()
+            .created_mask = 1 << market_id;
+        assert_eq!(
+            create_market_id(root, market_id),
+            refused_with(OrderbookError::AccountExists),
+            "id {market_id}"
+        );
+    }
+}
+
+#[test]
+fn the_next_layouts_statistics_have_a_column_for_ids_0_to_55() {
+    use crate::state::Statistics;
+    use crate::v4::Stats4Data;
+    let mut stats: Stats4Data = bytemuck::Zeroable::zeroed();
+    for market_id in [0u8, 7, 8, 55] {
+        assert_eq!(stats.count_fill(usize::from(market_id), 3, 4), Ok(()));
+        assert_eq!(stats.volume[usize::from(market_id)], 12);
+        *stats.open_interest_of(market_id).unwrap() = 5;
+        assert_eq!(stats.open_interest[usize::from(market_id)], 5);
+    }
+    assert_eq!(stats.fills, 4);
+    for market_id in [56u8, 63, 64] {
+        assert_eq!(
+            stats.count_fill(usize::from(market_id), 3, 4),
+            Err(error!(OrderbookError::InvalidMarketParams)),
+            "id {market_id}"
+        );
+        assert!(
+            stats.open_interest_of(market_id).is_none(),
+            "id {market_id}"
+        );
+    }
+    assert_eq!(stats.fills, 4, "a refused fill counts nothing");
+}
+
+/// The risk pages as the calls of the next layout take them.
+mod pages {
+    use super::*;
+    use noirwire_orderbook_engine::{init_risk_page, EngineError};
+
+    use crate::errors::engine;
+    use crate::growth_tests::{account, write};
+    use crate::loader::stated_market_id;
+    use crate::state::{MarketData, RollupAccount};
+    use crate::trigger_tests::market_stamped;
+    use crate::v4::{named_pages, page_of, RiskPageData};
+
+    /// Risk page `page`, ready, with no row present.
+    fn page(page: u8) -> AccountInfo<'static> {
+        let info = market_stamped::<RiskPageData>(page, RiskPageData::LEN);
+        init_risk_page(&mut info.try_borrow_mut_data().unwrap(), page).unwrap();
+        info
+    }
+
+    fn every_page() -> Vec<AccountInfo<'static>> {
+        (0..7).map(page).collect()
+    }
+
+    fn taken(pages: &[AccountInfo<'static>], markets: u64) -> Result<Vec<u8>> {
+        named_pages(pages, markets).map(|held| held.iter().map(|(page, _)| *page).collect())
+    }
+
+    fn mismatch() -> Result<Vec<u8>> {
+        Err(engine(EngineError::RiskPageMismatch))
+    }
+
+    #[test]
+    fn page_of_finds_the_page_of_ids_0_to_55_and_no_page_past_them() {
+        let pages = every_page();
+        for (market_id, expected) in [(0, 0), (7, 0), (8, 1), (55, 6)] {
+            let found = page_of(&pages, market_id).unwrap();
+            assert_eq!(stated_market_id(found), Ok(expected), "id {market_id}");
+        }
+        for market_id in [56, 63, 64] {
+            assert_eq!(
+                page_of(&pages, market_id).map(|found| *found.key),
+                Err(engine(EngineError::RiskRowMissing)),
+                "id {market_id}"
+            );
+        }
+        assert_eq!(
+            page_of(&pages[..6], 55).map(|found| *found.key),
+            Err(engine(EngineError::RiskPageMismatch)),
+            "id 55 with page 6 left out"
+        );
+    }
+
+    #[test]
+    fn a_call_takes_exactly_the_pages_of_its_markets_by_rising_number() {
+        let all = every_page();
+        let pick = |numbers: &[usize]| -> Vec<AccountInfo<'static>> {
+            numbers.iter().map(|number| all[*number].clone()).collect()
+        };
+        let markets: u64 = 1 << 0 | 1 << 8 | 1 << 17 | 1 << 55;
+        assert_eq!(taken(&pick(&[0, 1, 2, 6]), markets), Ok(vec![0, 1, 2, 6]));
+        for left_out in [0, 1, 2, 6] {
+            let short: Vec<usize> = [0, 1, 2, 6]
+                .into_iter()
+                .filter(|number| *number != left_out)
+                .collect();
+            assert_eq!(
+                taken(&pick(&short), markets),
+                mismatch(),
+                "page {left_out} left out"
+            );
+        }
+        assert_eq!(
+            taken(&pick(&[0, 1, 2, 2]), markets),
+            Err(error!(OrderbookError::DuplicateMarket)),
+            "page 2 twice in place of page 6"
+        );
+        assert_eq!(
+            taken(&pick(&[0, 2, 1, 6]), markets),
+            mismatch(),
+            "pages out of order"
+        );
+        assert_eq!(
+            taken(&pick(&[0, 1, 2, 3, 6]), markets),
+            mismatch(),
+            "a page none of the markets is on"
+        );
+        assert_eq!(taken(&[], 0), Ok(vec![]));
+        assert_eq!(taken(&pick(&[0]), 0), mismatch(), "a page for no market");
+    }
+
+    #[test]
+    fn no_account_stands_in_for_a_page() {
+        let markets: u64 = 1 << 0 | 1 << 17;
+        let restated = page(1);
+        write(&restated, 9, &[2]);
+        assert_eq!(
+            taken(&[page(0), restated], markets),
+            Err(error!(OrderbookError::WrongDerivation)),
+            "page 1 stating itself page 2"
+        );
+        let other = Pubkey::new_unique();
+        let elsewhere = account(
+            Pubkey::find_program_address(&[RISK_SEED, &[2]], &other).0,
+            other,
+            RiskPageData::LEN,
+            false,
+            true,
+        );
+        elsewhere
+            .try_borrow_mut_data()
+            .unwrap()
+            .copy_from_slice(&page(2).try_borrow_data().unwrap());
+        assert_eq!(
+            taken(&[page(0), elsewhere], markets),
+            Err(error!(OrderbookError::WrongOwner)),
+            "page 2 of another deployment"
+        );
+        assert_eq!(
+            taken(
+                &[page(0), market_stamped::<MarketData>(2, MarketData::LEN)],
+                markets
+            ),
+            Err(error!(OrderbookError::WrongKind)),
+            "market 2's own account"
+        );
+        assert_eq!(
+            taken(
+                &[
+                    page(0),
+                    market_stamped::<RiskPageData>(7, RiskPageData::LEN)
+                ],
+                markets
+            ),
+            mismatch(),
+            "a page past the last"
+        );
+    }
+}
+
 fn set_features(
     admin: Pubkey,
     signed_by: Pubkey,
@@ -164,7 +367,7 @@ mod test_network {
     use crate::instructions::{MarketSettings, PriceSourceSettings};
     use crate::state::{BookData, MarketData, PriceData, RollupAccount};
     use crate::trigger_tests::{market_stamped, perp_params};
-    use crate::v4::ROOT4_SEED;
+    use crate::v4::{ROOT4_SEED, STATS4_SEED};
 
     /// `settings` of a perp bound to feed number `feed`, zero for none.
     fn perp_bound_to(feed: u32) -> MarketSettings {
@@ -231,6 +434,7 @@ mod test_network {
             }),
             at(address(&[ROOT4_SEED])),
             at(address(&[RISK_SEED, &[0]])),
+            at(address(&[STATS4_SEED])),
             at(EPHEMERAL_VAULT_ID),
             at(MAGIC_PROGRAM_ID),
         ];

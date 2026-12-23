@@ -1,7 +1,7 @@
 //! The next layout's trading instructions.
 
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{EngineError, MinimumNotional, Trader};
+use noirwire_orderbook_engine::{has_market, EngineError, MinimumNotional, Trader};
 
 use crate::errors::engine;
 use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
@@ -10,15 +10,15 @@ use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, exit_env, MarketAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, StatsData, TapeData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED,
-    STATS_SEED, TAPE_SEED,
+    Exchange, TapeData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, TAPE_SEED,
 };
-use crate::v4::{page_of, refresh_row, Root4Data, ROOT4_SEED};
+use crate::v4::{page_of, refresh_row, Root4Data, Stats4Data, ROOT4_SEED, STATS4_SEED};
 use crate::view::seated_index;
 
 /// The accounts of `place_order_v4`, `liquidate_v4` and `liquidate_range_v4`, the same for
 /// each, so that no public account's signature list tells an order from a liquidation
-/// (DESIGN 1). The remaining accounts are risk pages, in any order, each at most once; the
+/// (DESIGN 1). The remaining accounts are risk pages: exactly the pages of every market the
+/// call values and of the market itself, by rising page number (`v4::named_pages`); the
 /// page the market's row is in is writable.
 #[derive(Accounts)]
 #[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
@@ -48,8 +48,8 @@ pub struct PlaceOrderV4<'info> {
     #[account(mut, seeds = [TAPE_SEED, &[market_id]], bump)]
     pub tape: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
-    #[account(mut, seeds = [STATS_SEED], bump)]
-    pub stats: UncheckedAccount<'info>,
+    #[account(mut, seeds = [STATS4_SEED], bump)]
+    pub stats4: UncheckedAccount<'info>,
 }
 
 /// `place_order` on the next layout, through the same matching. An order that opens risk
@@ -101,11 +101,11 @@ pub fn place_order_v4(
         market_id,
     )?;
     let mut tape = load_mut::<TapeData>(&accounts.tape, Scope::Market(market_id))?;
-    let mut stats = load_mut::<StatsData>(&accounts.stats, Scope::Global)?;
+    let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
 
-    let mut risk = RiskTable::new();
+    let mut risk = RiskTable::next_layout();
     risk.set(market_id, loaded.risk())?;
-    if (created_mask >> market_id) & 1 == 0 {
+    if !has_market(created_mask, market_id) {
         return Err(engine(EngineError::RiskRowMissing));
     }
     let needed = if loaded.is_perp() { perp_mask } else { 0 };
@@ -131,7 +131,7 @@ pub fn place_order_v4(
             ledger: &mut ledger_account,
             loaded: &mut loaded,
             tape: &mut tape,
-            stats: &mut stats,
+            stats: &mut *stats,
             view: &mut view,
         };
         matched(&mut placement)?;

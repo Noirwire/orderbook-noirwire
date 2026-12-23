@@ -151,6 +151,49 @@ fn the_market_id_maps_to_a_page_and_a_row_and_back() {
     }
 }
 
+/// A market id, the page and row `risk_location` gives it and the bit `market_bit` gives it.
+type IdCase = (u8, Option<(u8, u8)>, Option<u64>);
+
+#[test]
+fn the_mask_helpers_name_ids_0_to_55_and_nothing_past_them() {
+    let cases: [IdCase; 7] = [
+        (0, Some((0, 0)), Some(1)),
+        (7, Some((0, 7)), Some(1 << 7)),
+        (8, Some((1, 0)), Some(1 << 8)),
+        (55, Some((6, 7)), Some(1 << 55)),
+        (56, None, None),
+        (63, None, None),
+        (64, None, None),
+    ];
+    for (id, location, bit) in cases {
+        assert_eq!(risk_location(id), location, "the page and row of {id}");
+        assert_eq!(market_bit(id), bit, "the bit of {id}");
+        assert_eq!(has_market(u64::MAX, id), bit.is_some(), "{id} in every bit");
+        assert!(!has_market(0, id), "{id} in no bit");
+        if let Some(bit) = bit {
+            assert!(has_market(bit, id), "{id} in its own bit");
+            assert!(!has_market(!bit, id), "{id} in every bit but its own");
+        }
+    }
+    assert_eq!(MARKET_IDS, 56);
+    assert_eq!(risk_pages_of(0), 0);
+    assert_eq!(risk_pages_of(1), 0b1, "id 0 is on page 0");
+    assert_eq!(risk_pages_of(1 << 7), 0b1, "id 7 is on page 0");
+    assert_eq!(risk_pages_of(1 << 8), 0b10, "id 8 is on page 1");
+    assert_eq!(risk_pages_of(1 << 55), 0b100_0000, "id 55 is on page 6");
+    assert_eq!(
+        risk_pages_of((1 << 0) | (1 << 8) | (1 << 9) | (1 << 17) | (1 << 55)),
+        0b100_0111
+    );
+    assert_eq!(
+        risk_pages_of(u64::MAX),
+        0b111_1111,
+        "bits 56 to 63 name no page"
+    );
+    assert_eq!(risk_pages_of(1 << 56), 0);
+    assert_eq!(risk_pages_of(1 << 63), 0);
+}
+
 #[test]
 fn a_row_reads_back_what_was_written() {
     let mut page = empty_page(1);

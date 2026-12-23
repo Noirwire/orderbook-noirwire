@@ -260,8 +260,8 @@ pub fn sync_view_v4(
     push_result(&mut view, result(client_order_id, RESULT_SYNC))
 }
 
-/// The accounts of `transfer_between_balances_v4`. The remaining accounts are risk pages,
-/// in any order, each at most once, together holding the row of every perp market.
+/// The accounts of `transfer_between_balances_v4`. The remaining accounts are exactly the
+/// risk pages that hold the rows of the perp markets, by rising page number.
 #[derive(Accounts)]
 pub struct TransferV4<'info> {
     pub order_key: Signer<'info>,

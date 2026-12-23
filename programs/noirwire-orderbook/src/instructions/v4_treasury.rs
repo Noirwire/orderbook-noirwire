@@ -29,8 +29,8 @@ pub fn move_fees_to_insurance_v4(ctx: Context<MoveFees>, amount: u64) -> Result<
 }
 
 /// The accounts of `collect_fees_v4`: those of `collect_fees` and the root record. The
-/// remaining accounts are risk pages, in any order and each at most once, together holding
-/// the row of every perp market the root record names.
+/// remaining accounts are exactly the risk pages that hold the rows of the perp markets
+/// the root record names, by rising page number.
 #[derive(Accounts)]
 pub struct CollectFeesV4<'info> {
     pub admin: Signer<'info>,
@@ -73,7 +73,7 @@ pub fn collect_fees_v4(ctx: Context<CollectFeesV4>, asset: AssetKind, amount: u6
             to: &accounts.to,
             token_program: &accounts.token_program,
         },
-        || perp_markets_of(&accounts.root4, ctx.remaining_accounts),
+        || perp_markets_of(&accounts.root4, ctx.remaining_accounts, 0),
         load_next_ledger_mut,
         asset,
         amount,

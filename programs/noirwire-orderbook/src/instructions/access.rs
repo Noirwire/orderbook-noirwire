@@ -8,10 +8,13 @@ use noirwire_orderbook_engine::{
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::setup::UpdateMarket;
 use crate::layout::require_gate;
-use crate::loader::{load_ledger_mut, load_market_mut, load_mut, Scope};
+use crate::loader::{
+    load, load_ledger_mut, load_market_mut, load_mut, load_next_ledger_mut, LedgerAccount, Scope,
+};
 use crate::state::{
     BookData, Exchange, MarketData, ViewData, EXCHANGE_SEED, LEDGER_SEED, VIEW_SEED,
 };
+use crate::v4::{Root4Data, ROOT4_SEED};
 use crate::view::{is_seated, record_seat, trader};
 
 /// RULES 3a: switches a perp market's maker list and taker list on or off, at
@@ -145,13 +148,30 @@ pub fn set_seat_access(
     let mut view = load_mut::<ViewData>(&accounts.view, Scope::Owner(&owner))?;
     require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let access = SeatAccess {
-        maker_markets,
+    write_seat_access(
+        &mut ledger,
+        &mut view,
+        &mut perp_books,
+        Some(maker_markets),
         taker_markets,
         blocked,
-    };
-    if !is_seated(&view, &ledger.seats) {
-        if maker_markets == 0 && taker_markets == 0 && !blocked {
+    )
+}
+
+/// What `set_seat_access` and `set_seat_access_v4` write: the access of the seat the
+/// owner's view records, its maker list `maker_markets` or, when that is `None`, the one
+/// it holds. An owner whose view holds no seat gets one from the free list when anything
+/// is set, and nothing happens when nothing is.
+fn write_seat_access(
+    ledger: &mut LedgerAccount<'_>,
+    view: &mut ViewData,
+    perp_books: &mut [PerpBook<'_>],
+    maker_markets: Option<u8>,
+    taker_markets: u8,
+    blocked: bool,
+) -> Result<()> {
+    if !is_seated(view, &ledger.seats) {
+        if maker_markets.unwrap_or(0) == 0 && taker_markets == 0 && !blocked {
             return Ok(());
         }
         let mut seats = ledger.engine();
@@ -160,11 +180,82 @@ pub fn set_seat_access(
             .seats
             .get(index as usize)
             .ok_or(OrderbookError::SeatOutOfRange)?;
-        record_seat(&mut view, index, &seat);
+        record_seat(view, index, &seat);
     }
+    let held = ledger
+        .seats
+        .get(view.seat as usize)
+        .ok_or(OrderbookError::SeatOutOfRange)?
+        .maker_markets;
+    let access = SeatAccess {
+        maker_markets: maker_markets.unwrap_or(held),
+        taker_markets,
+        blocked,
+    };
     let mut seats = ledger.engine();
-    engine_set_seat_access(&mut seats, &mut perp_books, trader(&view), access).map_err(engine)?;
+    engine_set_seat_access(&mut seats, perp_books, trader(view), access).map_err(engine)?;
     Ok(())
+}
+
+/// The accounts of `set_seat_access_v4`: those of `set_seat_access` and the root record,
+/// with no book, since the call keeps the seat's maker list and so cancels no order.
+#[derive(Accounts)]
+#[instruction(owner: Pubkey)]
+pub struct SetSeatAccessV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    /// CHECK: The owner's view, checked by the loader against its seeds, tag, size and
+    /// readiness. It records the seat this call finds or takes.
+    #[account(mut, seeds = [VIEW_SEED, owner.as_ref()], bump)]
+    pub view: UncheckedAccount<'info>,
+}
+
+/// `set_seat_access` on the next layout: sets the taker list and the block flag of the
+/// seat the owner's view records, both at once and absolutely, and keeps its maker list,
+/// so it cancels no order: a blocked seat's orders stay until it cancels them, and its
+/// new orders are reduce-only. The taker list names perp markets of the root record and,
+/// while a seat holds its lists in one byte, ids 0 to 7 only; anything else is
+/// `InvalidSettings`. Refused with `FeatureGateClosed` while the core switch is off. An
+/// owner whose view holds no seat gets one when anything is set, as `set_seat_access`.
+pub fn set_seat_access_v4(
+    ctx: Context<SetSeatAccessV4>,
+    owner: Pubkey,
+    taker_markets: u64,
+    blocked: bool,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "set_seat_access_v4")?;
+    let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+    root.require_core()?;
+    let perp_mask = root.perp_mask;
+    drop(root);
+    require!(
+        taker_markets & !perp_mask == 0,
+        OrderbookError::InvalidSettings
+    );
+    let taker_markets = u8::try_from(taker_markets).map_err(|_| OrderbookError::InvalidSettings)?;
+    let mut view = load_mut::<ViewData>(&accounts.view, Scope::Owner(&owner))?;
+    require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
+    let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    write_seat_access(
+        &mut ledger,
+        &mut view,
+        &mut [],
+        None,
+        taker_markets,
+        blocked,
+    )
 }
 
 #[cfg(test)]

@@ -9,6 +9,12 @@ export const ROOT4_TAG = "nwroot4_";
 /** Bit 0 of the root record's `gates`, the core switch: while it is clear nothing that opens risk runs. */
 export const CORE4 = 1;
 
+/** The next layout's market ids run from 0 to `MARKET_IDS - 1`: one row of a risk page each. */
+export const MARKET_IDS = 56;
+
+/** The address seed of the next layout's statistics, which have a column for every market id. */
+export const STATS4_SEED = "stats4";
+
 /** A risk page's address seed (followed by the page number), its length and its geometry. */
 export const RISK_SEED = "risk";
 export const RISK_PAGE_LEN = 800;
@@ -28,6 +34,14 @@ export class AddressesV4 {
   get root4(): PublicKey {
     return PublicKey.findProgramAddressSync(
       [Buffer.from(encoder.encode(ROOT4_SEED))],
+      this.programId,
+    )[0];
+  }
+
+  /** The next layout's statistics, which its orders and liquidations count in. */
+  get stats4(): PublicKey {
+    return PublicKey.findProgramAddressSync(
+      [Buffer.from(encoder.encode(STATS4_SEED))],
       this.programId,
     )[0];
   }

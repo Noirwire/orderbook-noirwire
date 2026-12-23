@@ -1,5 +1,5 @@
-//! The next layout's accounts: the root record and the risk pages, and the one place the
-//! program reads and writes a page's rows.
+//! The next layout's accounts: the root record, the risk pages and the statistics, and
+//! the one place the program reads and writes a page's rows.
 //!
 //! A risk page is the engine's `risk_page` bytes behind the program's 16-byte account
 //! header; the engine lays out, reads and writes the rows and checks nothing of the
@@ -10,18 +10,22 @@
 
 use anchor_lang::prelude::*;
 use bytemuck::{Pod, Zeroable};
+use core::cell::Ref;
 use noirwire_orderbook_engine::{
-    read_risk_rows, risk_location, risk_row, write_risk_row, EngineError, RiskRow,
-    RiskTable as PageRows, RISK_PAGES, RISK_PAGE_SIZE,
+    read_risk_rows, risk_location, risk_pages_of, risk_row, write_risk_row, EngineError, RiskRow,
+    RiskTable as PageRows, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
 };
 
 use crate::ephemeral;
 use crate::errors::{engine, OrderbookError};
 use crate::loader::{load, ready_data, ready_data_mut, stated_market_id, Scope};
-use crate::state::{BookData, Exchange, MarketData, PriceData, RollupAccount, HEADER_LEN};
+use crate::state::{
+    counted_fill, BookData, Exchange, MarketData, PriceData, RollupAccount, Statistics, HEADER_LEN,
+};
 
 pub const ROOT4_SEED: &[u8] = b"root4";
 pub const RISK_SEED: &[u8] = b"risk";
+pub const STATS4_SEED: &[u8] = b"stats4";
 
 /// The byte of an account's header that names the schema of the layout it was made under.
 const SCHEMA_AT: usize = 11;
@@ -75,6 +79,41 @@ impl RollupAccount for RiskPageData {
 
 const _: () = assert!(RiskPageData::LEN == RISK_PAGE_SIZE);
 
+/// The next layout's public statistics: the current layout's counters with a column for
+/// every market id of the next layout. Trading and liquidation on the next layout move
+/// these and not the current layout's.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Stats4Data {
+    pub orders: u64,
+    pub fills: u64,
+    /// Quote atoms traded, per market.
+    pub volume: [u64; MARKET_IDS],
+    /// Lots held long, per market. Zero on a spot market.
+    pub open_interest: [u64; MARKET_IDS],
+}
+
+impl RollupAccount for Stats4Data {
+    const TAG: [u8; 8] = *b"nwstats4";
+    const SEED: &'static [u8] = STATS4_SEED;
+}
+
+const _: () = assert!(Stats4Data::LEN == 928);
+
+impl Statistics for Stats4Data {
+    fn count_order(&mut self) {
+        self.orders = self.orders.saturating_add(1);
+    }
+
+    fn count_fill(&mut self, market: usize, price: u64, size: u64) -> Result<()> {
+        counted_fill(&mut self.fills, &mut self.volume, market, price, size)
+    }
+
+    fn open_interest_of(&mut self, market: u8) -> Option<&mut u64> {
+        self.open_interest.get_mut(usize::from(market))
+    }
+}
+
 /// Creates an account of the next layout in the rollup, paid by the exchange, with the
 /// schema its header names.
 pub fn create_account<'info, T: RollupAccount>(
@@ -99,22 +138,27 @@ fn empty_rows() -> Box<PageRows> {
     Box::new(PageRows::EMPTY)
 }
 
-/// The rows of the markets in `needed`, read from the risk pages in `pages`, each checked
-/// as an account of this program at its own address, and as a page of the layout by the
-/// engine against `created_mask`. A needed market whose page is missing, and a page
-/// whose markets are not the created ones, are refused.
+/// A risk page checked by `named_pages`: its page number and its bytes.
+pub type NamedPage<'a> = (u8, Ref<'a, &'a mut [u8]>);
+
+/// The risk pages `pages`, each checked as an account of this program at its own address,
+/// which must be exactly the pages that hold the markets of `markets`, by rising page
+/// number. A page named twice is `DuplicateMarket`; a page left out, a page none of
+/// `markets` is on and pages out of order are `RiskPageMismatch`. So no page can stand in
+/// for another, and the pages a call names follow from the markets alone.
 #[inline(never)]
-pub fn read_rows(pages: &[AccountInfo], created_mask: u64, needed: u64) -> Result<Box<PageRows>> {
+pub fn named_pages<'a>(pages: &'a [AccountInfo], markets: u64) -> Result<Vec<NamedPage<'a>>> {
     let mut held = Vec::with_capacity(pages.len());
     let mut seen = 0u8;
     for account in pages {
         let page = stated_market_id(account)?;
-        require!(
-            usize::from(page) < RISK_PAGES,
-            OrderbookError::RiskPageMismatch
-        );
-        require!(seen & (1 << page) == 0, OrderbookError::DuplicateMarket);
-        seen |= 1 << page;
+        let bit = (usize::from(page) < RISK_PAGES)
+            .then(|| 1u8.checked_shl(u32::from(page)))
+            .flatten()
+            .ok_or(OrderbookError::RiskPageMismatch)?;
+        require!(seen & bit == 0, OrderbookError::DuplicateMarket);
+        require!(seen < bit, OrderbookError::RiskPageMismatch);
+        seen |= bit;
         let data = ready_data(
             account,
             Scope::Market(page),
@@ -124,6 +168,25 @@ pub fn read_rows(pages: &[AccountInfo], created_mask: u64, needed: u64) -> Resul
         )?;
         held.push((page, data));
     }
+    require!(
+        seen == risk_pages_of(markets),
+        OrderbookError::RiskPageMismatch
+    );
+    Ok(held)
+}
+
+/// The rows of the markets in `needed`, read from the risk pages in `pages`, which must be
+/// exactly the pages of the markets in `named` (`named_pages`), and checked as pages of
+/// the layout by the engine against `created_mask`. A call names the markets it reads and
+/// the ones whose row it writes, so a page it reads no row from is one it writes.
+#[inline(never)]
+pub fn read_rows(
+    pages: &[AccountInfo],
+    created_mask: u64,
+    needed: u64,
+    named: u64,
+) -> Result<Box<PageRows>> {
+    let held = named_pages(pages, named | needed)?;
     let mut slots: [Option<&[u8]>; RISK_PAGES] = [None; RISK_PAGES];
     for (page, data) in &held {
         let bytes: &[u8] = data;

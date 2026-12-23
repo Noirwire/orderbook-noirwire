@@ -17,11 +17,11 @@ use crate::loader::{
 use crate::market::{env, MarketAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, OrderResult, StatsData, TapeData, TapeFill, ViewData, BOOK_SEED, EXCHANGE_SEED,
-    LEDGER_SEED, MARKET_SEED, MAX_EXPIRY_AHEAD, PRICE_SEED, RESULT_CANCEL, RESULT_CANCEL_ALL,
-    RESULT_LIQUIDATE, RESULT_LIQUIDATE_RANGE, RESULT_SYNC, RESULT_TRANSFER, STATS_SEED,
-    STATUS_DONE, STATUS_LIQUIDATOR_SLOTS_FULL, STATUS_NOTHING_TO_LIQUIDATE, STATUS_REFUSED,
-    TAPE_FILLS, TAPE_SEED, TRIGGER_SEED,
+    Exchange, OrderResult, Statistics, StatsData, TapeData, TapeFill, ViewData, BOOK_SEED,
+    EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, MAX_EXPIRY_AHEAD, PRICE_SEED, RESULT_CANCEL,
+    RESULT_CANCEL_ALL, RESULT_LIQUIDATE, RESULT_LIQUIDATE_RANGE, RESULT_SYNC, RESULT_TRANSFER,
+    STATS_SEED, STATUS_DONE, STATUS_LIQUIDATOR_SLOTS_FULL, STATUS_NOTHING_TO_LIQUIDATE,
+    STATUS_REFUSED, TAPE_FILLS, TAPE_SEED, TRIGGER_SEED,
 };
 use crate::view::{
     is_seated, note_trigger_status, placed, push_result, refresh_seat, refused, seated_index,
@@ -225,7 +225,7 @@ pub fn place_order(
         ledger: &mut ledger_account,
         loaded: &mut loaded,
         tape: &mut tape,
-        stats: &mut stats,
+        stats: &mut *stats,
         view: &mut view,
     };
     matched(&mut placement)
@@ -243,7 +243,7 @@ pub(crate) struct Placement<'a, 'b, 'l> {
     pub ledger: &'a mut LedgerAccount<'l>,
     pub loaded: &'a mut MarketAccounts<'b>,
     pub tape: &'a mut TapeData,
-    pub stats: &'a mut StatsData,
+    pub stats: &'a mut dyn Statistics,
     pub view: &'a mut ViewData,
 }
 
@@ -299,7 +299,7 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_>) -> Result<()> {
 /// Appends each fill to the public tape and moves the public counters.
 pub(crate) fn record_fills(
     tape: &mut TapeData,
-    stats: &mut StatsData,
+    stats: &mut dyn Statistics,
     market_id: u8,
     fills: &[Fill],
     now: i64,
@@ -335,13 +335,12 @@ pub(crate) fn record_fills(
 /// RULES 6: the public open interest of a perp market is the figure its book
 /// keeps, the total long size in lots.
 pub(crate) fn publish_open_interest(
-    stats: &mut StatsData,
+    stats: &mut dyn Statistics,
     market_id: u8,
     open_interest: u64,
 ) -> Result<()> {
     *stats
-        .open_interest
-        .get_mut(usize::from(market_id))
+        .open_interest_of(market_id)
         .ok_or(OrderbookError::InvalidMarketParams)? = open_interest;
     Ok(())
 }
@@ -613,7 +612,7 @@ pub fn liquidate(
             market_id,
             ledger: &mut ledger,
             loaded: &mut loaded,
-            stats: &mut stats,
+            stats: &mut *stats,
             view: &mut view,
         },
         &LiquidationRequest {
@@ -633,7 +632,7 @@ pub(crate) struct Liquidation<'a, 'b, 'l> {
     pub market_id: u8,
     pub ledger: &'a mut LedgerAccount<'l>,
     pub loaded: &'a mut MarketAccounts<'b>,
-    pub stats: &'a mut StatsData,
+    pub stats: &'a mut dyn Statistics,
     pub view: &'a mut ViewData,
 }
 
@@ -836,7 +835,7 @@ pub fn liquidate_range(
             market_id,
             ledger: &mut ledger,
             loaded: &mut loaded,
-            stats: &mut stats,
+            stats: &mut *stats,
             view: &mut view,
         },
         &request.to_engine(),
