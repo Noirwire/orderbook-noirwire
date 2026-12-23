@@ -141,7 +141,7 @@ make check-mainnet DECLARED_ID=$ID
 shasum -a 256 target/mainnet/$ID/noirwire_orderbook.so
 ```
 
-Expect: `The mainnet build for <id> (<bytes> bytes) has sync_price and sync_quote and no instruction that writes a price.` Stop on any other message. Write the sha256 down with the commit. For a second check, build the same commit on another machine and compare the sha256. The build is one file: copy that exact file to every host that needs it, never rebuild it for them.
+Expect: `The mainnet build for <id> (<bytes> bytes) has sync_price and sync_quote and no instruction that writes a price or exists only on a test network.` Stop on any other message. Write the sha256 down with the commit. For a second check, build the same commit on another machine and compare the sha256. The build is one file: copy that exact file to every host that needs it, never rebuild it for them.
 
 If a `noirwire_orderbook-keypair.json` sits beside the program file in `target/mainnet/$ID`, delete it. The deploy below names the program's key explicitly, but nothing should leave a second one lying there.
 
