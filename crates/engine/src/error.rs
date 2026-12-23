@@ -110,6 +110,10 @@ pub enum EngineError {
     RiskPageMismatch = 192,
     /// The market has no row: its bit is not in the created mask.
     RiskRowMissing = 193,
+
+    /// A change of a market's margins while it takes orders that open positions, or a
+    /// rise of its maintenance margin by more than `MAX_MM_RISE_BPS` in one update.
+    LeverageChangeUnsafe = 196,
 }
 
 impl EngineError {

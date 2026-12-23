@@ -318,6 +318,8 @@ pub enum OrderbookError {
     FeatureGateClosed = 194,
     #[msg("A price is stored with 8, 5 or 3 decimals and no other count")]
     DecimalsInvalid = 195,
+    #[msg("A market's margins change only while it is reduce-only or paused, and maintenance rises by at most 100 bps at a time")]
+    LeverageChangeUnsafe = 196,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -410,6 +412,7 @@ engine_errors!(
     RiskPageCorrupt,
     RiskPageMismatch,
     RiskRowMissing,
+    LeverageChangeUnsafe,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -507,6 +510,7 @@ mod tests {
             (OrderbookError::MarketNotRebound, 181),
             (OrderbookError::FeatureGateClosed, 194),
             (OrderbookError::DecimalsInvalid, 195),
+            (OrderbookError::LeverageChangeUnsafe, 196),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

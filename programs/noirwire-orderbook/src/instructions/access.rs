@@ -24,7 +24,22 @@ pub fn set_market_access(
     takers_listed: bool,
 ) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "set_market_access")?;
-    let mut market = load_mut::<MarketData>(&ctx.accounts.market, Scope::Market(market_id))?;
+    switch_access(
+        &ctx.accounts.market,
+        market_id,
+        makers_listed,
+        takers_listed,
+    )
+}
+
+/// What `set_market_access` writes to a market.
+pub(crate) fn switch_access(
+    market: &AccountInfo,
+    market_id: u8,
+    makers_listed: bool,
+    takers_listed: bool,
+) -> Result<()> {
+    let mut market = load_mut::<MarketData>(market, Scope::Market(market_id))?;
     engine_set_market_access(&mut market.params, makers_listed, takers_listed).map_err(engine)
 }
 

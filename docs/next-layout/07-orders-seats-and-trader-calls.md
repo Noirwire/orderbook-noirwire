@@ -39,10 +39,10 @@ In scope: everything listed in the first paragraph. Cut, on purpose, to stay ins
 2. No cancel-by-hint list. `cancel_all_v4` clears a market of the seat in one scan; an individual cancel is by order sequence.
 3. No batch call across markets (section 6), for the house maker or for the vault bot.
 4. No stop entry for the vault seat, no isolated stop entry, no reduce-only stop entry (file 01 6.4 and file 02 cut the first two; the third is cut in 3.4.2).
-5. No maker allowlist after activation (file 06 7.5). The seat taker list and the market taker list stay. What protects the pilot instead is listed in 3.10.
+5. No maker allowlist after activation (file 06 7.5). The seat taker list and the market taker list stay. What protects the pilot instead is listed in 3.10. As built, the maker switch is kept as a market setting, off at launch (3.10, 10.6).
 6. No resting reduce-only order. A reduce-only order behaves as in the live code: it matches and never rests (R1). `Order.flags` bit 3 stays reserved, zero.
 7. Shared-budget orders are accepted only from a house seat (R5).
-8. `set_seat_access_v4` no longer cancels resting orders and carries no maker mask (the live call needs every perp book, `access.rs:100`).
+8. `set_seat_access_v4` no longer cancels resting orders and carries no maker mask (the live call needs every perp book, `access.rs:100`). As built, it does not exist yet (10.5).
 9. No separate `kind` byte: a stop entry is `entry_kind` 1 on the ordinary order bytes.
 10. Eviction of a resting order by a full book is done only when the evicted seat's home page is among the pages named (3.8).
 
@@ -71,7 +71,7 @@ This file is written against these rules of file 01 (6.6 P1, 7.4, 9.1):
 | `OI_CAP_CEILING` | 2^17 = 131,072 lots | file 02 |
 | `CANCEL_ALL_MAX` | 32 (equals `MAX_OPEN_ORDERS`) | (derived) |
 | Result kinds in use | 1 to 6, 9, 10, 11 (code `programs/noirwire-orderbook/src/state.rs:280-288`) | (code) |
-| Effective minimum notional | `max(MarketParams.min_notional, Root4.min_resting_notional)`, 1,000,000 atoms (1 USDC) at launch | (proposed) |
+| Effective minimum notional | `max(MarketParams.min_notional, Root4.min_resting_notional)`, 1,000,000 atoms (1 USDC) at launch; as built `MarketParams.min_notional` alone (R2) | (proposed) |
 | Result byte 60 | `wanted_page` (kind 1) or `destination` (kinds 5, 9) | (proposed) |
 
 ---
@@ -167,7 +167,7 @@ Every check before P25 depends on no book contents and changes nothing when it f
 | P13 | price non-zero, on tick, at most `MAX_PRICE` (every order type, a Market order's bound and a stop entry's `price` and `stop_price` included) | `PriceOffTick` 35 |
 | P14 | the order's `expiry` is zero or not before `now` | `OrderExpired` 46 |
 | P15 | price band against the mark (crossing band, outer band 50 percent, as `orders.rs:906-925`) | `PriceOutsideBand` 37 |
-| P16 | minimum notional (R2): `price * size`, not applied to a reduce-only order | `NotionalTooSmall` 36; `BelowMinResting` 197 |
+| P16 | minimum notional (R2): `price * size`, not applied to a reduce-only order (as built: R2's note) | `NotionalTooSmall` 36; `BelowMinResting` 197 (not built) |
 | P17 | access: a blocked seat is refused unless the order is reduce-only; if the market's takers list is on and the seat's `taker_mask` bit is clear, an order that is neither PostOnly nor reduce-only is refused (3.10) | `SeatBlocked` 90; `TakerNotListed` 92 |
 | P18 | open orders of the seat in this market plus one (when the order may rest) at most `min(Root4.max_resting, MarketParams.max_open_orders)` (the first is 32 and immutable, the second a market setting, at most 32) | `RestingLimit` 198 when `Root4.max_resting` is reached; `TooManyOpenOrders` 40 when `max_open_orders` is |
 | P19 | stop entry validity (3.4.2) or exit validity (file 01 12.2 and the exit rules: count, share sums, sides, 80 percent band, tick, usable mark) | `StopEntryInvalid` 189; `ExitInvalid` 187; `ExitLimit` 186 |
@@ -200,6 +200,8 @@ When the entry fires, `fire_triggers_v4` (file 01 12.4) calls `place_core` with 
 **R1 Reduce-only.** A reduce-only order never grows the absolute position, never flips it and never needs fresh margin for its own sake. It never rests (as live, `orders.rs:1125`): it matches and the remainder is cancelled (status 3). It is not a PostOnly order and carries no exits and no shared flag (33, 187). At placement its size is clipped to the position (P23). At every loop iteration the allowed size is `min(remaining, |position|)`, and the loop ends when it is 0. **It is not exempt from the fill checks:** every fill of a reduce-only taker runs the whole fill check of 3.6 step 6 for the taker (equity never negative, initial margin holds or the account is not riskier), and the counterparty's check is unchanged. A reduce-only order whose fee would take the seat's equity below zero ends with status 7 and no fill; the fee is never a debt that no liquidation records. The size rule (P23) is: a clipped size below `min_size` is allowed only when it closes the whole position (the rule of file 01 12.2 for an exit); a part-close below `min_size` is `SizeTooSmall`.
 
 **R2 Minimum notional.** For an order that is not `reduce_only`, `price * size` (a Market or IOC order uses its worst price) must be at least the effective minimum. A PostOnly or shared order below it is `BelowMinResting` 197 (it can only rest); any other order is `NotionalTooSmall` 36. The same minimum applies to what would rest: the unfilled remainder of an order that falls below it is not rested but cancelled (status 3, not an error), and an ordinary maker order whose remainder falls below the minimum in force after a partial fill is removed at that fill ("maker dust", reason 11). An order placed above a minimum and left resting below a later-raised one stays until it is filled or cancelled; it is removed as dust at its next partial fill (file 06 7.5). The minimum applies to what is placed and rested at that moment; it is not a promise about orders placed earlier.
+
+As built (`MinimumNotional::ClosingExempt`, `crates/engine/src/orders.rs`), before Root4 holds a minimum: the effective minimum is the market's `min_notional` alone, and an order below it is `NotionalTooSmall` 36 whatever its type (no `BelowMinResting`). A Market order is valued at the market's mark, not at its worst price; any other order at its own price. A reduce-only order is held to the minimum too, unless it covers the seat's whole position from the closing side, which passes at any notional, so a position smaller than the minimum can always be closed. No remainder or maker-dust rule exists yet.
 
 **R3 Tick and lot.** `price % tick == 0` for any non-zero price. Size is an integer number of lots by construction; the lot itself is the market's `base_lot` (file 05 3.3).
 
@@ -269,6 +271,8 @@ Gates and checks are the same: `new_claims`, the funding and session refusals do
 
 The maker list is gone: `MarketParams.access` bit 0 is not read and **anyone can rest orders once the core gate opens** (file 06 7.5). The taker list stays: when `access` bit 1 is set on a market, a seat whose sidecar `taker_mask` bit for the market is clear is refused (`TakerNotListed` 92) for every order but PostOnly and reduce-only. The mask is a `u64` at sidecar row offset 104 (56 markets), read at P17; the seat bytes 112 and 120 of NWX3 are not read (file 01).
 
+As built, before the sidecar exists, both switches are read as live (`check_access`, `crates/engine/src/orders.rs`), from the market's `access` and the seat's own maker and taker masks. With `access` bit 0 clear, which is how every market is created and how the launch market runs, any seat may rest orders. With it set, a resting order from an unlisted seat is `MakerNotListed` 91 and an unlisted maker's resting order is dropped when a taker reaches it, as live. `set_market_access_v4` sets both bits (10.6).
+
 The live invite-only market stays invite-only until the gate opens: until `activate_layout_v4` the only order calls are the live ones, which enforce the invite list; after it, every `_v4` order call is refused `FeatureGateClosed` until `set_features_v4` sets `core4`. From then on there is no allowlist. What protects the launch market instead:
 
 1. **The custody cap** (file 02 7): every inflow is metered against `cap`, set at the pilot value, so the money that can sit in any set of seats is bounded.
@@ -277,7 +281,7 @@ The live invite-only market stays invite-only until the gate opens: until `activ
 4. **Book room:** a full side removes dead orders first and only otherwise the worst order, for a strictly better price (3.6), so resting spam cannot pin a side shut while it is out of the money for its owner or dead.
 5. **Heap room for protection (A2).** Every position holds two exit records from its claim, so a market's heap `cap` bounds the number of positions at `cap / 2`: 587 entries at launch (two growth calls over the 195 of creation, file 01 12.8) is **293 positions per market**. A seat that would open the 294th is refused `HeapFull` 184 at P22, with nothing written. The operator grows the heap (`grow_heap_v4`, up to 8,192 entries, 4,096 positions) before the custody cap is raised past what 293 positions can hold. A smaller promise would be a dormant exit that cannot arm; this one is kept at the door.
 6. **Staged opening:** `core4` first with `new_claims` closed (3.3), then bit 1.
-7. **Operator controls that stay:** `set_seat_access_v4` block and taker list, `set_market_access_v4`, the per-market restriction (`restrict_market_v4`), and the gate bits.
+7. **Operator controls that stay:** `set_seat_access_v4` block and taker list, `set_market_access_v4`, the per-market restriction (`restrict_market_v4`), and the gate bits. As built, all but `set_seat_access_v4` (10.5).
 
 ### 3.11 Isolated and shared, summary
 
@@ -446,9 +450,13 @@ Admin. Accounts: admin (s, w), exchange, root4, ledger (w), sidecar (w), **the o
 
 Work: loads the owner's view by its seeds (`view.owner` must equal `owner`, else `NotViewOwner`; an owner without a view cannot be listed). If the view's recorded seat confirms against the ledger, that index is the seat and **the call uses it**: there is no search by owner, so an owner can hold only the seat its view names. Otherwise, if the setting is all clear it returns; if not it takes a seat (`take_seat`, sidecar incarnation + 1, no admission step: a take needs no page and reserves nothing, file 01 3.5) and **writes the index into the view (`record_seat`)**, exactly as the live call. Writes the sidecar `taker_mask` and the seat's block. An identical setting changes nothing, not even the version. Blocking or unlisting cancels no order at call time (live, `seats.rs:690-740`): the matching loop removes a blocked seat's ordinary resting orders when it reaches them (3.6 step 3, reason 14), and its reduce-only orders do not exist. The fee and insurance seats are never found (`SeatNotOpen` 11). Allowed at any status and any market health. A block survives the owner's close and reopening because a blocked seat cannot be closed (10.2). Loaded bytes 14,906,396 (ledger and sidecar 14,900,688 + view 4,856 + exchange 596 + root4 256); compute about 30,000 (estimate).
 
+As built, not yet: the live `set_seat_access` is refused on the next layout (`LayoutAlreadyActive`) and has no next-layout form, so a seat opened there can be neither listed nor blocked. Nothing needs it while the launch market's lists are off.
+
 ### 10.6 `set_market_access_v4`
 
 Admin. Accounts: admin (s, w), exchange, root4, market (w). `W` 2, accounts 4, **keys 5**. Arguments `market_id u8`, `takers_listed u8`: data **10**, discriminator `f04f11aa05d854aa`. Sets `MarketParams.access` bit 1. Bit 0 is not an argument: the maker list is gone (3.10). Loaded bytes under 0.1 MB (market 160, exchange 596, root4 256).
+
+As built (`instructions/v4_settings.rs`): the live call's accounts and arguments, admin (s), exchange, market (w), with no root4, so W 2 and keys 4; arguments `market_id u8`, `makers_listed bool`, `takers_listed bool`, data **11**. It writes both bits through the live path (`switch_access`, `instructions/access.rs`), so the maker switch of 3.10's as-built note stays settable.
 
 ---
 
@@ -467,7 +475,7 @@ Each is checked by a test after every instruction of this file (the engine test 
 - **O9 House delta.** `house_delta` is called once for a fill whose seats include exactly one house seat, with that seat's base change, before the base changes; never for a fill of two house seats.
 - **O10 Bounds.** One call performs at most 32 loop iterations, at most 8 distinct pages, 64 heap operations, 512 list visits, `max_visits` valuation visits, 36 journal entries; `cancel_all_v4` at most 32 cancels.
 - **O11 Fee seats.** Every seat is written at most once per fill, with its final balance; the booked sum of a fill's debits and credits is zero.
-- **O12 Minimum.** No order is placed or rested below the effective minimum notional in force at that moment (a reduce-only order, which never rests, excepted).
+- **O12 Minimum.** No order is placed or rested below the effective minimum notional in force at that moment (a reduce-only order, which never rests, excepted; as built, only one that closes the whole position, R2).
 - **O13 Flags.** An order's `flags` bits 3 to 7, `padding[1]` and `padding[2]` are zero; `padding[0]` equals the number of exits attached at placement.
 - **O14 Result.** Every successful order-key call writes exactly one result of the right `kind`; a refusal that is an outcome (`OrderNotFound`) writes status 100; a successful order-key call always installs a non-zero replacement.
 - **O15 Vault.** A vault call never reads or writes a view, never acts on a seat other than `vault.seat`, and a vault seat never rests a shared-budget order.
@@ -549,7 +557,7 @@ Settings used by all vectors unless a vector says otherwise: SOL-PERP market, lo
 
 **V11 Self-trade, dust and counts.** Seat S rests an ask of 30 at 60,000 and then buys 30 at 60,000: the resting ask is removed (reason 4, one step), no fill, no fee, and the buy rests (1,800,000, status 2). A maker ask of 30 at 60,000 (1,800,000) filled for 20 leaves 10 (600,000, below 1,000,000): the settlement subtracts 20 lots, the finalizer removes the 10 through `release_order` (reason 11), the open order count goes from 1 to 0 once and `open_ask_lots` from 30 to 0; the taker's 20 lots stand. A maker with two asks, one filled in full: the count goes from 2 to 1, the hook is called once, `release_order` is not called for it. A seat with two orders of 30 and 30, the first filled for 30: count 2 to 1, not 0.
 
-**V12 Minimum notional.** SOL with mark 57,560 and tick 10: 17 lots at 57,560 is 978,520 (below 1,000,000), 18 lots is 1,036,080. A Limit buy of 17 at 57,560: `NotionalTooSmall` 36; a PostOnly of 17: `BelowMinResting` 197; 18: accepted. A reduce-only order of 5 lots against a position of 5 is accepted at any notional. A price of 0 on any order type, a Market order included: `PriceOffTick` 35.
+**V12 Minimum notional.** SOL with mark 57,560 and tick 10: 17 lots at 57,560 is 978,520 (below 1,000,000), 18 lots is 1,036,080. A Limit buy of 17 at 57,560: `NotionalTooSmall` 36; a PostOnly of 17: `BelowMinResting` 197 (as built `NotionalTooSmall` 36, R2); 18: accepted. A reduce-only order of 5 lots against a position of 5 is accepted at any notional. A price of 0 on any order type, a Market order included: `PriceOffTick` 35.
 
 **V13 The house maker's refresh without a batch call.** 11 markets, 3 levels per side, 6 resting orders per market, 66 in all: per market 1 `cancel_all_v4` and 6 `place_order_v4`, so 7 transactions per market and 77 per full refresh; with 2 levels per side 4 places + 1 cancel = 5 per market, 55 per full refresh and 44 shared orders under the 56 limit. 66 shared orders would exceed `SHARED_MAX_ORDERS` by 10: the 57th shared order is `SharedBudgetExceeded` 200.
 

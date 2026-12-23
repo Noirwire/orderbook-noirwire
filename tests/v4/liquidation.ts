@@ -86,6 +86,7 @@ import {
   resultOf,
   riskRowOnChain,
   seatOf,
+  walkedTo,
   withdrawing,
   type KeyedBuild,
 } from "./tracer";
@@ -151,26 +152,6 @@ const perpMarketIds = async () => {
   const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
   return [...Array(8).keys()].filter((id) => (perpMask >> BigInt(id)) & 1n);
 };
-
-/** The oracle walks a market's mark to `target`, each publish moving it as far as the market allows. */
-async function walkedTo(marketId: number, target: bigint): Promise<void> {
-  for (;;) {
-    const { price } = decodePriceFeed(
-      await throughThePort(addresses.priceFeed(marketId)),
-    );
-    if (price === target) return;
-    const most = (price * BigInt(limits.maxMoveBps)) / BPS;
-    const step =
-      price > target
-        ? price - target > most
-          ? price - most
-          : target
-        : target - price > most
-          ? price + most
-          : target;
-    await movedTo(marketId, step);
-  }
-}
 
 /** The row of `marketId` holds what its accounts hold. */
 async function rowMatchesMarket(marketId: number): Promise<void> {

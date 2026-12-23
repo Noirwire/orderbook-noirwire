@@ -3,9 +3,9 @@ use bytemuck::Zeroable;
 use core::cell::RefMut;
 use noirwire_orderbook_engine::{
     self as engine_api, Asset, EngineError, Env, Fill, Fills, Journal, JournalEntry,
-    LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind, NewOrder, OrderType,
-    RangeOutcome, RangeRequest, Seat, Side, Trader, LIQUIDATION_JOURNAL_ENTRIES,
-    PLACE_JOURNAL_EXTRA_ENTRIES,
+    LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind, MinimumNotional,
+    NewOrder, OrderType, RangeOutcome, RangeRequest, Seat, Side, Trader,
+    LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -219,6 +219,7 @@ pub fn place_order(
         env: &env,
         trader,
         order: &new_order,
+        minimum: MinimumNotional::EveryOrderAtItsPrice,
         client_order_id,
         market_id,
         ledger: &mut ledger_account,
@@ -236,6 +237,7 @@ pub(crate) struct Placement<'a, 'b, 'l> {
     pub env: &'a Env<'a>,
     pub trader: Trader<'a>,
     pub order: &'a NewOrder,
+    pub minimum: MinimumNotional,
     pub client_order_id: u64,
     pub market_id: u8,
     pub ledger: &'a mut LedgerAccount<'l>,
@@ -261,13 +263,14 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_>) -> Result<()> {
     let ledger = &mut *placement.ledger;
     let outcome = {
         let mut seats = ledger.engine();
-        engine_api::place_order(
+        engine_api::place_order_under(
             &mut seats,
             &mut market,
             &mut journal,
             placement.env,
             placement.trader,
             placement.order,
+            placement.minimum,
             &mut fills,
         )
         .map_err(engine)?

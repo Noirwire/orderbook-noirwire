@@ -49,6 +49,19 @@ impl OrderType {
     }
 }
 
+/// RULES 3.4: how an order is held to its market's `min_notional`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinimumNotional {
+    /// Every order at its own price, a market order at its worst price, a reduce-only
+    /// order included.
+    EveryOrderAtItsPrice,
+    /// The next layout's (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R2):
+    /// a market order at the mark and every other order at its own price, while a
+    /// reduce-only order that closes the seat's whole position on the market passes
+    /// however small it is.
+    ClosingExempt,
+}
+
 /// RULES 2: a market order's price is its worst acceptable price.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NewOrder {
@@ -870,6 +883,42 @@ fn check_access(params: &MarketParams, seat: &Seat, order: &NewOrder) -> EngineR
     Ok(())
 }
 
+/// Whether a reduce-only order covers the seat's whole position on `market`, from the
+/// side that closes it.
+fn closes_position(seat: &Seat, market: usize, order: &NewOrder) -> EngineResult<bool> {
+    if !order.reduce_only {
+        return Ok(false);
+    }
+    let base = seat.slot(market)?.base;
+    let closing_side = match order.side {
+        Side::Bid => base < 0,
+        Side::Ask => base > 0,
+    };
+    Ok(closing_side && order.size >= base.unsigned_abs())
+}
+
+/// RULES 3.4: the price `order`'s notional is judged at under `minimum`, or `None` when
+/// the rule lets it through at any size.
+fn minimum_price(
+    minimum: MinimumNotional,
+    market: &MarketMut<'_>,
+    seat: &Seat,
+    order: &NewOrder,
+) -> EngineResult<Option<u64>> {
+    let market_id = usize::from(market.params.market_id);
+    match minimum {
+        MinimumNotional::EveryOrderAtItsPrice => Ok(Some(order.price)),
+        MinimumNotional::ClosingExempt if closes_position(seat, market_id, order)? => Ok(None),
+        MinimumNotional::ClosingExempt if order.order_type == OrderType::Market => {
+            match market.price.price {
+                0 => Err(EngineError::PriceUnavailable),
+                mark => Ok(Some(mark)),
+            }
+        }
+        MinimumNotional::ClosingExempt => Ok(Some(order.price)),
+    }
+}
+
 /// RULES 3.1 to 3.5, in order.
 fn check_acceptance(
     market: &MarketMut<'_>,
@@ -877,6 +926,7 @@ fn check_acceptance(
     kind: MarketKind,
     seat: &Seat,
     order: &NewOrder,
+    minimum: MinimumNotional,
 ) -> EngineResult<()> {
     let params = &*market.params;
     if env.exchange_paused {
@@ -907,8 +957,10 @@ fn check_acceptance(
     if !on_tick {
         return Err(EngineError::PriceOffTick);
     }
-    if notional(order.price, order.size)? < u128::from(params.min_notional) {
-        return Err(EngineError::NotionalTooSmall);
+    if let Some(price) = minimum_price(minimum, market, seat, order)? {
+        if notional(price, order.size)? < u128::from(params.min_notional) {
+            return Err(EngineError::NotionalTooSmall);
+        }
     }
     let already_expired = order.expiry != 0 && env.now > order.expiry;
     if already_expired {
@@ -941,6 +993,7 @@ fn plan_place(
     env: &Env<'_>,
     trader: Trader<'_>,
     order: &NewOrder,
+    minimum: MinimumNotional,
     fills: &mut Fills,
 ) -> EngineResult<Planned> {
     let kind = market.checked_kind()?;
@@ -965,7 +1018,7 @@ fn plan_place(
     if insurance_takes_fees && tx.seat(INSURANCE_SEAT).is_err() {
         return Err(EngineError::InsuranceSeatNotOpen);
     }
-    check_acceptance(market, env, kind, seat, order)?;
+    check_acceptance(market, env, kind, seat, order, minimum)?;
     let needs_slot =
         kind == MarketKind::Perp && !(order.reduce_only && seat.slot_index(market_index).is_none());
     if needs_slot {
@@ -1246,6 +1299,30 @@ pub fn place_order(
     order: &NewOrder,
     fills: &mut Fills,
 ) -> EngineResult<PlaceOutcome> {
+    place_order_under(
+        ledger,
+        market,
+        journal,
+        env,
+        trader,
+        order,
+        MinimumNotional::EveryOrderAtItsPrice,
+        fills,
+    )
+}
+
+/// `place_order` with the order held to its market's minimum by `minimum`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_order_under(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    minimum: MinimumNotional,
+    fills: &mut Fills,
+) -> EngineResult<PlaceOutcome> {
     fills.clear();
     journal.begin();
     let planned = {
@@ -1253,7 +1330,7 @@ pub fn place_order(
             seats: &mut *ledger.seats,
             journal: &mut *journal,
         };
-        plan_place(&mut tx, market, env, trader, order, fills)
+        plan_place(&mut tx, market, env, trader, order, minimum, fills)
     };
     let accepted = match planned {
         Ok(Planned::Refused(outcome)) => {

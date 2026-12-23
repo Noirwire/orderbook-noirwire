@@ -179,7 +179,7 @@ impl MarketLimits {
     /// that keep a clock-based setting from being set to never or forever.
     /// RULES 9: refused while the market's price source is not healthy, so no
     /// limit an open incident is judged by can change under it.
-    fn apply_to(self, params: &mut MarketParams) -> Result<()> {
+    pub(crate) fn apply_to(self, params: &mut MarketParams) -> Result<()> {
         if params.oracle_health != ORACLE_HEALTHY {
             return Err(engine(EngineError::OracleIncident));
         }

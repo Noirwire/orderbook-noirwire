@@ -14,10 +14,13 @@ import { MAX_MARKETS, PROGRAM_ID } from "../constants.js";
 import {
   assetKind,
   Instructions,
+  marketLimitsData,
   marketSettingsData,
   orderKeyCall,
   type AssetKind,
   type LiquidationRange,
+  type MarketAccess,
+  type MarketLimits,
   type MarketSettings,
   type OrderInput,
   type OrderKeyCall,
@@ -288,18 +291,55 @@ export class InstructionsV4 {
     );
   }
 
+  /** The accounts of an admin call that changes one market and sets its risk row from the market's accounts. */
+  private administerMarket(admin: PublicKey, marketId: number): Meta[] {
+    return [
+      signer(admin),
+      readonly(this.addresses.exchange),
+      writable(this.addresses.market(marketId)),
+      readonly(this.addresses.book(marketId)),
+      readonly(this.addresses.priceFeed(marketId)),
+      writable(this.next.riskPageOf(marketId)),
+    ];
+  }
+
   /** `restrictMarket` on the next layout: pauses a market or leaves it reduce-only, and sets its risk row. */
   restrictMarket(admin: PublicKey, marketId: number, status: number) {
     return this.instruction(
-      [
-        signer(admin),
-        readonly(this.addresses.exchange),
-        writable(this.addresses.market(marketId)),
-        readonly(this.addresses.book(marketId)),
-        readonly(this.addresses.priceFeed(marketId)),
-        writable(this.next.riskPageOf(marketId)),
-      ],
+      this.administerMarket(admin, marketId),
       instructionData("restrict_market_v4").u8(marketId).u8(status).build(),
+    );
+  }
+
+  /**
+   * `updateMarket` on the next layout: the same limits under the same bounds, and the
+   * market's risk row set from them in the same transaction. A change of `imBps` or
+   * `mmBps` is refused unless the market is reduce-only or paused (`restrictMarket`),
+   * and `mmBps` rises by 100 at most in one call.
+   */
+  updateMarket(admin: PublicKey, marketId: number, limits: MarketLimits) {
+    return this.instruction(
+      this.administerMarket(admin, marketId),
+      marketLimitsData(
+        instructionData("update_market_v4").u8(marketId),
+        limits,
+      ).build(),
+    );
+  }
+
+  /**
+   * `setMarketAccess` on the next layout, with its accounts. A market with its maker
+   * list off, as every market is created on the next layout, takes resting orders from
+   * any seat.
+   */
+  setMarketAccess(admin: PublicKey, marketId: number, access: MarketAccess) {
+    return this.instruction(
+      this.current.setMarketAccess(admin, marketId, access).keys,
+      instructionData("set_market_access_v4")
+        .u8(marketId)
+        .bool(access.makersListed)
+        .bool(access.takersListed)
+        .build(),
     );
   }
 

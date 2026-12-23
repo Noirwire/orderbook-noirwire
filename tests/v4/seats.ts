@@ -158,7 +158,7 @@ const opening = (owner: Keypair, keys: PublicKey[]) =>
  * transaction or, with `signed`, on a message the gate relays. It holds the four order
  * keys of a fresh manager and no seat.
  */
-async function openedOnNext(
+export async function openedOnNext(
   signed = false,
 ): Promise<{ trader: Trader; signature: string }> {
   const owner = Keypair.generate();
@@ -207,7 +207,7 @@ const depositing = (trader: Trader, amount: bigint) =>
   );
 
 /** Funds the trader with `amount` of nUSD and deposits it all, which takes its seat. */
-async function seated(trader: Trader, amount: bigint): Promise<string> {
+export async function seated(trader: Trader, amount: bigint): Promise<string> {
   await fundedWith(trader, mints.nUSD, amount);
   const signature = await depositing(trader, amount);
   trader.seat = (await viewThroughThePort(trader.owner.publicKey)).seat;

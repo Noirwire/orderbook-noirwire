@@ -323,6 +323,8 @@ pub struct World {
     /// False only in the fuzz tests, where amounts are too large for the harness to
     /// redo the engine's arithmetic exactly.
     pub sane_numbers: bool,
+    /// How every order is held to its market's minimum notional.
+    pub minimum: MinimumNotional,
     next_key: u8,
 }
 
@@ -343,6 +345,7 @@ impl World {
             custody_collateral: 0,
             custody_spot: [0; SPOT_TOKENS],
             sane_numbers: true,
+            minimum: MinimumNotional::EveryOrderAtItsPrice,
             next_key: 1,
         };
         for reserved in [FEE_SEAT, INSURANCE_SEAT] {
@@ -549,13 +552,14 @@ impl World {
             let mut view = state.as_mut();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let mut journal = Journal::new(&mut w.journal);
-            place_order(
+            place_order_under(
                 &mut ledger,
                 &mut view,
                 &mut journal,
                 &env,
                 Trader { seat, owner: &key },
                 &new_order,
+                w.minimum,
                 &mut w.fills,
             )
         });

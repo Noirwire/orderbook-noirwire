@@ -208,6 +208,30 @@ export async function movedTo(marketId: number, price: bigint): Promise<void> {
   );
 }
 
+/** The oracle walks a market's mark to `target`, each publish moving it as far as the market allows. */
+export async function walkedTo(
+  marketId: number,
+  target: bigint,
+): Promise<void> {
+  const { maxMoveBps } = perpMarket().limits;
+  for (;;) {
+    const { price } = decodePriceFeed(
+      await throughThePort(addresses.priceFeed(marketId)),
+    );
+    if (price === target) return;
+    const most = (price * BigInt(maxMoveBps)) / 10_000n;
+    const step =
+      price > target
+        ? price - target > most
+          ? price - most
+          : target
+        : target - price > most
+          ? price + most
+          : target;
+    await movedTo(marketId, step);
+  }
+}
+
 export const riskRowOnChain = async (marketId: number) =>
   riskRowOf(
     decodeRiskPage(await throughThePort(nextAddresses.riskPageOf(marketId))),

@@ -1,7 +1,7 @@
 //! The next layout's trading instructions.
 
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{EngineError, Trader};
+use noirwire_orderbook_engine::{EngineError, MinimumNotional, Trader};
 
 use crate::errors::engine;
 use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
@@ -61,7 +61,9 @@ pub struct PlaceOrderV4<'info> {
 /// market's order is valued against every perp market the root record names, each from
 /// its risk row in a page the transaction passes, and the traded market from its own
 /// accounts. The traded market's row is then rewritten from its accounts, in the same
-/// instruction.
+/// instruction. An order below the market's `min_notional` is refused with
+/// `NotionalTooSmall`, a market order valued at the mark and any other at its own price;
+/// a reduce-only order that closes the seat's whole position passes at any size.
 pub fn place_order_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -123,6 +125,7 @@ pub fn place_order_v4(
             env: &env,
             trader,
             order: &new_order,
+            minimum: MinimumNotional::ClosingExempt,
             client_order_id,
             market_id,
             ledger: &mut ledger_account,

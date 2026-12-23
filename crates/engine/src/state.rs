@@ -68,6 +68,9 @@ const MAX_BPS: u16 = 10_000;
 pub const MAX_TAKER_FEE_BPS: u16 = 100;
 /// RULES 3.3: the outer band. No order may be further from the mark in either direction.
 pub const OUTER_BAND_BPS: u16 = 5_000;
+/// The most one update may raise a market's maintenance margin, in bps
+/// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 5.3).
+pub const MAX_MM_RISE_BPS: u16 = 100;
 
 /// RULES 12: the most a seat may hold of one token, and the most deposits, fees,
 /// penalties and insurance may take its collateral in either direction. 2^62 atoms is 4.6 trillion nUSD at 6 decimals, far above any
@@ -703,6 +706,22 @@ impl MarketParams {
             Ok(kind)
         } else {
             Err(EngineError::InvalidMarketParams)
+        }
+    }
+
+    /// Whether the margins may move from what the market holds to `im_bps` and `mm_bps`
+    /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 5.3): only while the
+    /// market is reduce-only or paused, so no order opens at a ratio that is about to
+    /// change, and maintenance rises by `MAX_MM_RISE_BPS` at most, so the seats one
+    /// update makes liquidatable are bounded. A fall is not limited.
+    pub fn check_leverage_change(&self, im_bps: u16, mm_bps: u16) -> EngineResult<()> {
+        let changed = im_bps != self.im_bps || mm_bps != self.mm_bps;
+        let restricted = self.status == STATUS_REDUCE_ONLY || self.status == STATUS_PAUSED;
+        let rise_fits = mm_bps <= self.mm_bps.saturating_add(MAX_MM_RISE_BPS);
+        if !changed || (restricted && rise_fits) {
+            Ok(())
+        } else {
+            Err(EngineError::LeverageChangeUnsafe)
         }
     }
 

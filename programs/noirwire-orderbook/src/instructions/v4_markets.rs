@@ -144,9 +144,11 @@ pub fn dev_activate_v4(mut ctx: Context<DevActivateV4>) -> Result<()> {
     Ok(())
 }
 
+/// The admin's accounts for a call that changes one market's record and sets its risk
+/// row from the market's own accounts.
 #[derive(Accounts)]
 #[instruction(market_id: u8)]
-pub struct RestrictMarketV4<'info> {
+pub struct AdministerMarketV4<'info> {
     pub admin: Signer<'info>,
     #[account(
         seeds = [EXCHANGE_SEED],
@@ -171,7 +173,11 @@ pub struct RestrictMarketV4<'info> {
 
 /// `restrict_market` on the next layout: the same status change, and the status is set in
 /// the market's risk row in the same instruction.
-pub fn restrict_market_v4(ctx: Context<RestrictMarketV4>, market_id: u8, status: u8) -> Result<()> {
+pub fn restrict_market_v4(
+    ctx: Context<AdministerMarketV4>,
+    market_id: u8,
+    status: u8,
+) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "restrict_market_v4")?;
     restrict(&accounts.market, market_id, status)?;

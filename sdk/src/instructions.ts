@@ -267,7 +267,8 @@ function exchangeUpdate(writer: Writer, settings: ExchangeUpdate): Writer {
     .u64(settings.minSeatDeposit ?? 0n);
 }
 
-function marketLimits(writer: Writer, limits: MarketLimits): Writer {
+/** A market's limits, as `update_market_v2` and `update_market_v4` read them. */
+export function marketLimitsData(writer: Writer, limits: MarketLimits): Writer {
   if ((limits.status ?? MARKET_STATUS.active) !== MARKET_STATUS.active) {
     throw new Error(
       "a market's status is not a limit: use restrictMarket and resumeMarket",
@@ -308,7 +309,7 @@ export function marketSettingsData(
   settings: MarketSettings,
 ): Writer {
   return priceSource(
-    marketLimits(
+    marketLimitsData(
       writer
         .u8(settings.kind)
         .fixed(settings.baseSymbol, SYMBOL_LEN)
@@ -736,7 +737,7 @@ export class Instructions {
   updateMarket(admin: PublicKey, marketId: number, limits: MarketLimits) {
     return this.instruction(
       this.administerMarket(admin, marketId),
-      marketLimits(
+      marketLimitsData(
         instructionData("update_market_v2").u8(marketId),
         limits,
       ).build(),

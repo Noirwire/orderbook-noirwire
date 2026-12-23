@@ -197,6 +197,11 @@ export function builtInstructions(
       1n,
     ),
     close_trader_v4: next.closeTrader(admin),
+    update_market_v4: next.updateMarket(admin, 7, limits),
+    set_market_access_v4: next.setMarketAccess(admin, 7, {
+      makersListed: true,
+      takersListed: false,
+    }),
     reset_price: instructions.resetPrice(admin, 1, 1n, 1n),
     sync_price: instructions.syncPrice(1, other),
     sync_quote: instructions.syncQuote(other),

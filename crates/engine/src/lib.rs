@@ -59,8 +59,8 @@ pub use liquidation::{
 };
 pub use margin::{equity, initial_margin, is_liquidatable, maintenance_margin, MarketRisk};
 pub use orders::{
-    cancel_all, cancel_order, place_order, receipt, Fill, Fills, NewOrder, OrderType, PlaceOutcome,
-    PlaceStatus, ROLE_MAKER, ROLE_TAKER,
+    cancel_all, cancel_order, place_order, place_order_under, receipt, Fill, Fills,
+    MinimumNotional, NewOrder, OrderType, PlaceOutcome, PlaceStatus, ROLE_MAKER, ROLE_TAKER,
 };
 pub use pool::{
     ExitHandle, ExitKind, Handle, Pool, PoolHeader, PoolKind, PoolSlot, PositionHandle,

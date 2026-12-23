@@ -544,7 +544,7 @@ pub mod noirwire_orderbook {
     }
 
     pub fn restrict_market_v4(
-        ctx: Context<RestrictMarketV4>,
+        ctx: Context<AdministerMarketV4>,
         market_id: u8,
         status: u8,
     ) -> Result<()> {
@@ -773,5 +773,22 @@ pub mod noirwire_orderbook {
 
     pub fn close_trader_v4(ctx: Context<CloseTrader>) -> Result<()> {
         instructions::close_trader_v4(ctx)
+    }
+
+    pub fn update_market_v4(
+        ctx: Context<AdministerMarketV4>,
+        market_id: u8,
+        limits: MarketLimits,
+    ) -> Result<()> {
+        instructions::update_market_v4(ctx, market_id, limits)
+    }
+
+    pub fn set_market_access_v4(
+        ctx: Context<UpdateMarket>,
+        market_id: u8,
+        makers_listed: bool,
+        takers_listed: bool,
+    ) -> Result<()> {
+        instructions::set_market_access_v4(ctx, market_id, makers_listed, takers_listed)
     }
 }

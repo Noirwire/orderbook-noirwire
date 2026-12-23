@@ -172,13 +172,15 @@ export const NEXT_FEEDS = {
   farFiveDecimals: 106,
   healedFiveDecimals: 107,
   usdc: 108,
+  laterFiveDecimals: 109,
 };
 
 /**
  * Prices as the oracle stores them, with the decimals each account's exponent names:
  * $150.000 in three decimals and in five, which are the same price, and in five again
- * $180.00000, a fifth above that, past any market's move limit, and once more $150.00000
- * in five. USDC is $0.99990000 in eight decimals, the decimals the USDC guard reads.
+ * $180.00000, a fifth above that, past any market's move limit, and twice more
+ * $150.00000 in five. USDC is $0.99990000 in eight decimals, the decimals the USDC guard
+ * reads.
  */
 export const NEXT_PRICES = {
   threeDecimals: 150_000n,
@@ -186,13 +188,19 @@ export const NEXT_PRICES = {
   farFiveDecimals: 18_000_000n,
   healedFiveDecimals: 15_000_000n,
   usdc: 99_990_000n,
+  laterFiveDecimals: 15_000_000n,
 };
+
+/** How long after the other accounts the later five-decimal price is stamped: when the files are written. */
+export const LATER_STAMP_SECONDS = 60;
 
 /**
  * The next layout's price accounts, in the 144-byte layout the oracle stores them in
  * now: the price at offset 73, the exponent at 89 and the publish time in whole seconds
  * at 93, and in milliseconds at 133. The far price is stamped two seconds after the
- * others and the healed price four, as later observations of a rebound market.
+ * others and the healed price four, as later observations of a rebound market. The
+ * later price is stamped `LATER_STAMP_SECONDS` after the others, the one observation a
+ * market can take once the rest are too old for a short max price age.
  */
 export function nextLayoutFixtures(publishedAt: number) {
   const stored = (
@@ -242,6 +250,12 @@ export function nextLayoutFixtures(publishedAt: number) {
       publishedAt + 4,
     ),
     usdc: stored(NEXT_FEEDS.usdc, NEXT_PRICES.usdc, 8, publishedAt),
+    laterFiveDecimals: stored(
+      NEXT_FEEDS.laterFiveDecimals,
+      NEXT_PRICES.laterFiveDecimals,
+      5,
+      publishedAt + LATER_STAMP_SECONDS,
+    ),
   };
 }
 

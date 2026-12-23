@@ -196,7 +196,7 @@ A row is written in the same instruction that changes any field it mirrors, from
 | Instruction | Fields it can change |
 | --- | --- |
 | `create_market_v4`, `attach_market_ext_v4` | the whole row, and the `present` bit |
-| `update_market_v4` | max_price_age, im_bps, mm_bps, close_guard_bps, status |
+| `update_market_v4` | max_price_age, im_bps, mm_bps, close_guard_bps, status (as built: max_price_age, im_bps and mm_bps; the status moves only through the restriction and the resume, and `close_guard_bps` waits for the extension) |
 | `resume_market_v4`, `restrict_market_v4` | status, oracle_health |
 | `set_price_source_v4`, `reset_price_v4`, `publish_price_v4` | mark, publish_time, status, oracle_health, incident_open, funding_index (not changed, but the funding window resets) |
 | `sync_price_v4` | mark, publish_time, **status**, oracle_health, incident_open (every branch of the sync mirrors status as well as health: the first mark and a settling gap turn the market reduce-only) |
@@ -284,6 +284,8 @@ Leverage is `im_bps` and `mm_bps` of the market's `MarketParams`; 5x is `im_bps`
 3. The result must pass `MarketParams::check` and `funding_fits` (3.5); `funding_cap_bps` must remain `<= im_bps - mm_bps`.
 4. The row of 4.2 is rewritten in the same instruction, so every margin check on any market reads the new `im_bps` / `mm_bps` of this one immediately.
 5. Existing positions are not touched. A seat below the new maintenance is liquidatable by the ordinary path. Resting orders and attached exits are rechecked by the admission rule of the orders file when they next fill or fire (open point 7).
+
+As built (`MarketParams::check_leverage_change` and `MAX_MM_RISE_BPS`, `crates/engine/src/state.rs`): items 1 and 2 are one check with one error, `LeverageChangeUnsafe` 196 (file 06 12.3), and the rise limit is 100 bps. It runs before `MarketLimits::apply_to`, so a call that changes neither margin passes it at any status.
 
 ### 5.4 The house skew bookkeeping
 
@@ -538,7 +540,7 @@ Per-instruction rules.
 
 - `create_market_v4`: id must be the lowest clear bit of `created_mask` unless the admin names a free id; id `< 56` (`MarketIdOutOfRange`); bit clear (`MarketAlreadyCreated`); `decimals` in 3, 5, 8 (`DecimalsInvalid`); `MarketSettings` pass `check` (3.5); extension settings pass 5.2; sets `created_mask` bit (and `perp_mask` for a perp); status starts REDUCE_ONLY and the first mark leaves it reduce-only until `resume_market_v4` (existing rule); window start per 6.4; writes the row with `present` bit set.
 - `attach_market_ext_v4`: the market exists, has no extension, status REDUCE_ONLY or PAUSED, and no recorded shortfall; zeroes `traded_premium` and `traded_size`; keeps `funding_index` and `funding_carry`; window start per 6.4.
-- `update_market_v4`: leverage rule of 5.3; no change to kind, tokens, tick, lot or capacity (`MarketLimits::apply_to` bounds list, `setup.rs`); rewrites the row.
+- `update_market_v4`: leverage rule of 5.3; no change to kind, tokens, tick, lot or capacity (`MarketLimits::apply_to` bounds list, `setup.rs`); rewrites the row. As built (`instructions/v4_settings.rs`), before root4 and the extension are listed: admin (s), exchange, market (w), book, price feed, risk_page (w), so W 3 and keys 7; arguments `market_id u8` and the `MarketLimits` of `update_market_v2` (89 bytes with the discriminator), under the same bounds and refusals; like `update_market_v2` it reads no feature bit and runs while the exchange is paused.
 - `resume_market_v4`: as `resume_market` (`treasury.rs`); requires health not DISLOCATED, **the market heap ready** (file 01 12.8) and **all seven risk pages** (no recorded shortfall anywhere, file 02 10.7); resets the funding window (6.4) only on an actual transition from restricted to active; the session is untouched; rewrites status and health in the row.
 - `restrict_market_v4`: a guardian may only restrict (REDUCE_ONLY or PAUSED), never loosen; rewrites the row; writes nothing in the extension (6.5).
 - `set_price_source_v4`: market PAUSED (as `set_price_source_v2`); lists the **actual bound oracle account** and verifies its exponent equals `-decimals`; **decimals are those the market was created with and never change** (3.2): a rebind keeps unit decimals (code `price_source.rs:186-208` `kept_decimals`) and **keeps a populated market's mark** (re-bound: the next sync follows the ordinary move rules, and the market enters `ORACLE_SETTLING` and REDUCE_ONLY), so no text says the mark resets to 0; a rebind of a closed market is refused except in recovery (health not HEALTHY); `quote_decimals` is 6; window start per 6.4; row rewritten with status, health and incident.
@@ -591,7 +593,7 @@ Worst case per instruction (derived):
 - N7: a stored session of 1 or 2 implies `asset_class != 0`.
 - N8: no price decimals other than 3, 5 or 8 is reachable from `set_price_source_v4`.
 
-Error names used by this file, with the numbers of file 06 12.3: 195 `FeatureGateClosed`, 213 `DecimalsInvalid` (a decimals value other than 3, 5 or 8), 214 `RiskPageMismatch`, 212 `FundingParamsInvalid`, 192 `SessionClosed`, and in this file's range 271 `MarketIdOutOfRange`, 272 `MarketAlreadyCreated`, 273 `RiskRowMissing`, 274 `SessionParamsInvalid`, 275 `FundingNotDue`, 276 `FundingStale`, 277 `FundingOverflow`, 278 `SessionNotAllowed`, 279 `SessionTransitionInvalid`, 280 `ReopenRefused`, 281 `ReopenNeedsFreshPrice`, 282 `LeverageChangeUnsafe`; 283 to 295 are spare. The funding error `IndexLimitReached` is 237 of file 02 13.
+Error names used by this file, with the numbers of file 06 12.3: 195 `FeatureGateClosed`, 213 `DecimalsInvalid` (a decimals value other than 3, 5 or 8), 214 `RiskPageMismatch`, 212 `FundingParamsInvalid`, 192 `SessionClosed`, and in this file's range 271 `MarketIdOutOfRange`, 272 `MarketAlreadyCreated`, 273 `RiskRowMissing`, 274 `SessionParamsInvalid`, 275 `FundingNotDue`, 276 `FundingStale`, 277 `FundingOverflow`, 278 `SessionNotAllowed`, 279 `SessionTransitionInvalid`, 280 `ReopenRefused`, 281 `ReopenNeedsFreshPrice`, 282 `LeverageChangeUnsafe` (as built 196, file 06 12.3); 283 to 295 are spare. The funding error `IndexLimitReached` is 237 of file 02 13.
 
 ## 11. Failure and refusal behaviour
 

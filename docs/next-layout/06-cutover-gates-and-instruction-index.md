@@ -804,7 +804,7 @@ The engine's error macro asserts engine and program codes are equal (code `progr
 
 ### 12.3 Ranges, by owner (proposed; section 13 explains)
 
-As built, codes are assigned in build order after the last code in use, never renumbered, and `programs/noirwire-orderbook/src/errors.rs` wins where it differs from the tables below: 182 `VaultTableFull`, 183 `VaultOutOfBounds`, 188 `HeapFull`, 189 `HeapCorrupt`, 190 `HeapCapacity`, 191 `RiskPageCorrupt`, 192 `RiskPageMismatch`, 193 `RiskRowMissing`, 194 `FeatureGateClosed`, 195 `DecimalsInvalid`. An undefined feature bit is refused with `InvalidSettings`, not `SettingOutOfRange`.
+As built, codes are assigned in build order after the last code in use, never renumbered, and `programs/noirwire-orderbook/src/errors.rs` wins where it differs from the tables below: 182 `VaultTableFull`, 183 `VaultOutOfBounds`, 188 `HeapFull`, 189 `HeapCorrupt`, 190 `HeapCapacity`, 191 `RiskPageCorrupt`, 192 `RiskPageMismatch`, 193 `RiskRowMissing`, 194 `FeatureGateClosed`, 195 `DecimalsInvalid`, 196 `LeverageChangeUnsafe`. An undefined feature bit is refused with `InvalidSettings`, not `SettingOutOfRange`.
 
 | Range | Owner | Contents |
 | --- | --- | --- |
