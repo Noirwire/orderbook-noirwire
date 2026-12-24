@@ -9,6 +9,8 @@ use crate::instructions::trader::{
     keyed_owner, withdraw_core, AssetKind, SeatPool, WithdrawAccounts,
 };
 use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
+use crate::instructions::v4_inbox::CURSOR_SEED;
+use crate::instructions::v4_reconcile::{book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
 use crate::market::MarketAccounts;
@@ -190,11 +192,20 @@ pub struct WithdrawV4<'info> {
     pub to: UncheckedAccount<'info>,
     /// CHECK: Must be the SPL Token program.
     pub token_program: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: a collateral outflow.
+    #[account(mut, seeds = [METER_SEED], bump)]
+    pub meter: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; read for
+    /// the unswept credit that covers the meter beside custody.
+    #[account(seeds = [CURSOR_SEED], bump)]
+    pub cursor: UncheckedAccount<'info>,
 }
 
 /// `withdraw` on the next layout: the same rules, with every perp market valued from its
 /// risk row, as `place_order_v4` values them. A withdrawal that would leave the seat
-/// under initial margin is refused.
+/// under initial margin is refused. A collateral withdrawal is booked out of the custody
+/// meter, and refused with `CustodyShort` while custody and the cursor's unswept credit
+/// hold less than the meter books.
 pub fn withdraw_v4<'info>(
     ctx: Context<'info, WithdrawV4<'info>>,
     asset: AssetKind,
@@ -203,6 +214,13 @@ pub fn withdraw_v4<'info>(
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "withdraw_v4")?;
     let owner = accounts.owner.key();
+    let (token_index, _) = asset.resolve(&accounts.exchange);
+    let covered = coverage(
+        &accounts.exchange,
+        &accounts.custody,
+        &accounts.cursor,
+        token_index,
+    )?;
     withdraw_next(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
@@ -220,7 +238,8 @@ pub fn withdraw_v4<'info>(
         false,
         asset,
         amount,
-    )
+    )?;
+    book_outflow(&accounts.meter, amount, covered)
 }
 
 /// RULES 6, 9 and 11 on the next layout, for both withdrawals: every perp market valued
@@ -300,6 +319,13 @@ pub struct WithdrawByKeyV4<'info> {
     pub to: UncheckedAccount<'info>,
     /// CHECK: Checked by custody_leg.
     pub token_program: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: a collateral outflow.
+    #[account(mut, seeds = [METER_SEED], bump)]
+    pub meter: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; read for
+    /// the unswept credit that covers the meter beside custody.
+    #[account(seeds = [CURSOR_SEED], bump)]
+    pub cursor: UncheckedAccount<'info>,
 }
 
 /// `withdraw_by_key` on the next layout: the expiry is accepted and the key consumed,
@@ -319,6 +345,13 @@ pub fn withdraw_by_key_v4<'info>(
         expires_at,
         &replacement,
     )?;
+    let (token_index, _) = asset.resolve(&accounts.exchange);
+    let covered = coverage(
+        &accounts.exchange,
+        &accounts.custody,
+        &accounts.cursor,
+        token_index,
+    )?;
     withdraw_next(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
@@ -336,5 +369,6 @@ pub fn withdraw_by_key_v4<'info>(
         true,
         asset,
         amount,
-    )
+    )?;
+    book_outflow(&accounts.meter, amount, covered)
 }

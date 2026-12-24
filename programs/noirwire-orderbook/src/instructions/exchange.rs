@@ -14,6 +14,7 @@ use crate::state::{
     CustodyVisibility, Exchange, ExchangeSettings, ExchangeUpdate, QuoteGuard, TokenInfo,
     CUSTODY_SEED, EXCHANGE_SEED, LAYOUT_V3, TOKENS,
 };
+use crate::v4::clocks_saw_pause;
 
 #[derive(Accounts)]
 pub struct InitializeExchange<'info> {
@@ -60,7 +61,9 @@ pub fn initialize_exchange(
     exchange.quote = QuoteGuard::unbound();
     exchange.seat_capacity = 0;
     exchange.layout = LAYOUT_V3;
-    exchange._reserved = [0; 16];
+    exchange.pause_changes = 0;
+    exchange.pause_gap = 0;
+    exchange.pause_changed_at = 0;
     settings.apply_to(exchange)
 }
 
@@ -87,11 +90,24 @@ pub fn update_exchange(ctx: Context<AdministerExchange>, settings: ExchangeUpdat
 /// cancels and withdrawals stay open. On the current layout no liquidation runs
 /// either. On the next layout everything that only lowers risk still runs:
 /// liquidations, shortfall covers and reconciles, and reduce-only orders
-/// (docs/next-layout/02-money-margin-and-liquidation.md, M18).
+/// (docs/next-layout/02-money-margin-and-liquidation.md, M18). On the next layout each
+/// change is recorded with its time, so no funding clock charges a paused second, and a
+/// resume names the root record and every market extension after the two accounts and
+/// waits for each running clock to have settled in the pause (`clocks_saw_pause`), so
+/// what a clock charges never depends on when anyone settled it
+/// (docs/next-layout/05-markets-risk-funding-and-sessions.md, 6.9).
 pub fn set_paused(ctx: Context<AdministerExchange>, paused: bool) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "set_paused")?;
-    ctx.accounts.exchange.paused = paused;
-    Ok(())
+    let exchange = &mut ctx.accounts.exchange;
+    if exchange.records_pause(paused) && !paused {
+        clocks_saw_pause(exchange, ctx.remaining_accounts)?;
+    }
+    let now = if exchange.records_pause(paused) {
+        Clock::get()?.unix_timestamp
+    } else {
+        exchange.pause_changed_at
+    };
+    exchange.set_paused_at(paused, now)
 }
 
 /// Offers the admin role to `nominee`, replacing any earlier offer. `None`

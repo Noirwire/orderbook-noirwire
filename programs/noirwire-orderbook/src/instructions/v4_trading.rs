@@ -1,10 +1,19 @@
 //! The next layout's trading instructions.
 
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{has_market, EngineError, MinimumNotional, Trader, Trading};
+use noirwire_orderbook_engine::{
+    has_market, order_may_claim, order_needs_isolated_margin, session_trading, EngineError,
+    MinimumNotional, Trader, Trading,
+};
 
 use crate::errors::engine;
 use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
+use crate::instructions::v4_attached_exits::{
+    exits_after, exits_before, order_exits, split_heap, ExitsBefore, ExitsCall,
+};
+use crate::instructions::v4_funding::{move_house, settle_market, HouseCount};
+use crate::instructions::v4_sessions::stored_session;
+use crate::instructions::v4_triggers::ExitSpecInput;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, exit_env, MarketAccounts};
@@ -13,7 +22,10 @@ use crate::risk::RiskTable;
 use crate::state::{
     Exchange, TapeData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, TAPE_SEED,
 };
-use crate::v4::{page_of, refresh_row, Root4Data, Stats4Data, CORE4, ROOT4_SEED, STATS4_SEED};
+use crate::v4::{
+    page_of, refresh_row, Root4Data, Stats4Data, ATTACHED_EXITS, CORE4, ISOLATED_MARGIN,
+    NEW_CLAIMS, ROOT4_SEED, STATS4_SEED,
+};
 use crate::view::seated_index;
 
 /// The accounts of `place_order_v4`, `liquidate_v4` and `liquidate_range_v4`, the same for
@@ -53,6 +65,9 @@ pub struct PlaceOrderV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [STATS4_SEED], bump)]
     pub stats4: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, read only while the root record lists one for the
+    /// market, and then checked and settled by `v4_funding::settle_market`.
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// `place_order` on the next layout, through the same matching. An order that opens risk
@@ -70,7 +85,14 @@ pub struct PlaceOrderV4<'info> {
 /// accounts. The traded market's row is then rewritten from its accounts, in the same
 /// instruction. An order below the market's `min_notional` is refused with
 /// `NotionalTooSmall`, a market order valued at the mark and any other at its own price;
-/// a reduce-only order that closes the seat's whole position passes at any size.
+/// a reduce-only order that closes the seat's whole position passes at any size. An order
+/// that would claim a position slot on a perp market, one that is not reduce-only from a
+/// seat holding no slot of the market, is refused with `FeatureGateClosed` while gate bit
+/// 1, `new_claims`, is off (docs/next-layout/06-cutover-gates-and-instruction-index.md, 3.2).
+/// An order that opens or adds to a position may carry up to eight exits, `exits`, while
+/// gate bit 2, `attached_exits`, is on; it then names the market's heap after the pool
+/// accounts, and its exits are judged before it runs and given to what it did, each
+/// sized to the lots it opens (`v4_attached_exits`).
 pub fn place_order_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -78,13 +100,18 @@ pub fn place_order_v4(
     client_order_id: u64,
     market_id: u8,
     order: OrderInput,
+    exits: Vec<ExitSpecInput>,
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_order_v4")?;
+    let specs = order_exits(exits, order.reduce_only)?;
     let (created_mask, perp_mask, trading, home_pages) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !order.reduce_only {
             root.require_core()?;
+        }
+        if !specs.is_empty() {
+            root.require_open(ATTACHED_EXITS)?;
         }
         let stopped = accounts.exchange.paused || root.gates & CORE4 == 0;
         let trading = if stopped {
@@ -113,6 +140,15 @@ pub fn place_order_v4(
         &accounts.price_feed,
         market_id,
     )?;
+    settle_market(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.book,
+        market_id,
+        &mut loaded,
+        now,
+    )?;
     let mut tape = load_mut::<TapeData>(&accounts.tape, Scope::Market(market_id))?;
     let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
 
@@ -122,17 +158,77 @@ pub fn place_order_v4(
         return Err(engine(EngineError::RiskRowMissing));
     }
     let needed = if loaded.is_perp() { perp_mask } else { 0 };
-    let (pages, pool_accounts) = split_remaining(ctx.remaining_accounts, home_pages);
+    let (remaining, heap) = split_heap(ctx.remaining_accounts, &specs)?;
+    let (pages, pool_accounts) = split_remaining(remaining, home_pages);
     risk.add_pages(pages, created_mask, needed, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger_account.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    crate::instructions::v4_triggers::open_places(&accounts.root4, market_id, overflow.as_mut())?;
+    if order_may_claim(
+        &ledger_account.seats,
+        overflow.as_ref(),
+        trader.seat,
+        loaded.as_engine().params,
+        new_order.reduce_only,
+    )
+    .map_err(engine)?
+    {
+        load::<Root4Data>(&accounts.root4, Scope::Global)?.require_open(NEW_CLAIMS)?;
+    }
+    if order_needs_isolated_margin(
+        &ledger_account.seats,
+        overflow.as_ref(),
+        trader.seat,
+        loaded.as_engine().params,
+        new_order.reduce_only,
+    )
+    .map_err(engine)?
+    {
+        load::<Root4Data>(&accounts.root4, Scope::Global)?.require_open(ISOLATED_MARGIN)?;
+    }
+    let exits_call = ExitsCall {
+        seats: &mut ledger_account.seats,
+        overflow: overflow.as_mut(),
+        loaded: &mut loaded,
+        view: &mut view,
+        trader,
+        now,
+        market_id,
+        client_order_id,
+    };
+    let attached = match exits_before(
+        heap,
+        specs,
+        accounts.exchange.seat_capacity,
+        &new_order,
+        exits_call,
+    )? {
+        ExitsBefore::Refused => {
+            return refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+                loaded.mirror(row)
+            });
+        }
+        ExitsBefore::None => None,
+        ExitsBefore::Planned(exits) => Some(exits),
+    };
     {
         let env = if new_order.reduce_only {
             exit_env(&accounts.exchange, now, &risk.markets)
         } else {
             env(&accounts.exchange, now, &risk.markets)
         };
-        let trading = loaded.trading(trading);
+        let trading = session_trading(
+            stored_session(pages, market_id)?,
+            new_order.reduce_only,
+            loaded.trading(trading),
+        )
+        .map_err(engine)?;
+        let house = HouseCount::before(
+            &accounts.root4,
+            &ledger_account.seats,
+            overflow.as_ref(),
+            market_id,
+        )?;
         let mut placement = Placement {
             env: &env,
             trader,
@@ -149,6 +245,29 @@ pub fn place_order_v4(
             overflow: overflow.as_mut(),
         };
         matched(&mut placement)?;
+        let house_lots = house.moved(&ledger_account.seats, overflow.as_ref())?;
+        move_house(
+            &accounts.root4,
+            &accounts.market_ext,
+            &accounts.exchange,
+            market_id,
+            &mut loaded,
+            now,
+            house_lots,
+        )?;
+    }
+    if let Some(exits) = attached {
+        let exits_call = ExitsCall {
+            seats: &mut ledger_account.seats,
+            overflow: overflow.as_mut(),
+            loaded: &mut loaded,
+            view: &mut view,
+            trader,
+            now,
+            market_id,
+            client_order_id,
+        };
+        exits_after(exits, exits_call)?;
     }
     refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
         loaded.mirror(row)

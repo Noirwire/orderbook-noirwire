@@ -1,0 +1,1389 @@
+//! The move to the next layout through the program's entrypoint: who may run each step,
+//! under which layout, in which order, what the census and the switch refuse, and that a
+//! frozen exchange runs nothing else.
+
+use anchor_lang::prelude::*;
+use anchor_lang::{Bumps, InstructionData};
+use bytemuck::Zeroable;
+use noirwire_orderbook_engine::{
+    init_risk_page, risk_row, Census, Cursor, Inbox, Kind, Meter, Migration, PerpSlot, Seat,
+    Trader, TriggerInput, TriggerSize, CLEAR_SEATS_PER_CALL, COUNT_SEATS_PER_CALL, INBOX_LEN,
+    POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_ROOT4,
+};
+
+use crate::custody::TOKEN_PROGRAM_ID;
+use crate::errors::OrderbookError;
+use crate::growth_tests::{
+    account, at, bytes_of, exchange_account, ledger_of, live_exchange, run, signer, write,
+};
+use crate::instructions::v4_inbox::{INBOX_SEED, INBOX_TAG};
+use crate::instructions::v4_triggers::HEAP_SEED;
+use crate::layout::{gate_of, Gate, INSTRUCTION_GATES};
+use crate::loader::active::load_ledger_mut;
+use crate::loader::{load, load_mut, load_triggers_mut, open_book, Scope};
+use crate::state::{
+    BookData, Exchange, MarketData, PriceData, RollupAccount, StatsData, TokenInfo, CUSTODY_SEED,
+    LAYOUT_M4, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4, MARKET_SEED, MIN_SEATS, PERMISSION_SEED, TOKENS,
+    TRIGGER_SEED,
+};
+use crate::trigger_tests::{book_account, global, market_stamped, perp_params, stamped};
+use crate::v4::{RiskPageData, Root4Data, Stats4Data, CORE4};
+use ephemeral_rollups_sdk::consts::PERMISSION_PROGRAM_ID;
+
+const SEATS: u32 = MIN_SEATS as u32;
+const LOTS: i64 = 5;
+const BOOKED: u64 = 3_000_000;
+
+fn key_of(seeds: &[&[u8]]) -> Pubkey {
+    Pubkey::find_program_address(seeds, &crate::ID).0
+}
+
+fn rollup_programs() -> Vec<AccountInfo<'static>> {
+    vec![
+        at(ephemeral_rollups_sdk::consts::EPHEMERAL_VAULT_ID),
+        account(
+            ephemeral_rollups_sdk::consts::MAGIC_PROGRAM_ID,
+            Pubkey::default(),
+            0,
+            false,
+            false,
+        ),
+    ]
+}
+
+fn custody_authority() -> Pubkey {
+    key_of(&[CUSTODY_SEED, &0u64.to_le_bytes()])
+}
+
+/// An exchange of the current layout in the rollup, paused, with one perp market, SOL at
+/// id 0, and a collateral token whose custody is `custody`.
+struct Frozen {
+    admin: Pubkey,
+    mint: Pubkey,
+    custody: Pubkey,
+    exchange: AccountInfo<'static>,
+    migration: AccountInfo<'static>,
+    census: AccountInfo<'static>,
+    ledger: AccountInfo<'static>,
+    book: AccountInfo<'static>,
+}
+
+fn permission_of(account: &AccountInfo) -> AccountInfo<'static> {
+    let (key, _) = Pubkey::find_program_address(
+        &[PERMISSION_SEED, account.key.as_ref()],
+        &PERMISSION_PROGRAM_ID,
+    );
+    at(key)
+}
+
+fn permission_program() -> AccountInfo<'static> {
+    account(PERMISSION_PROGRAM_ID, Pubkey::default(), 0, false, false)
+}
+
+/// The inbox at its address as the rollup reads it, made under schema 1 for `mint`,
+/// with nothing deposited.
+fn inbox_of(mint: &Pubkey) -> AccountInfo<'static> {
+    let info = stamped(INBOX_TAG, INBOX_SEED, &[], 0, INBOX_LEN);
+    {
+        let mut data = info.try_borrow_mut_data().unwrap();
+        data[11] = 1;
+        data[160..192].copy_from_slice(mint.as_ref());
+        Inbox::init(&mut data, 1).unwrap();
+    }
+    info
+}
+
+fn no_inbox() -> AccountInfo<'static> {
+    at(key_of(&[INBOX_SEED]))
+}
+
+fn cursor_of(account: &AccountInfo) -> Cursor {
+    Cursor::read(&bytes_of(account)).unwrap()
+}
+
+impl Frozen {
+    fn exchange_with(admin: Pubkey, mint: Pubkey, custody: Pubkey, layout: u32) -> Exchange {
+        let (_, bump) =
+            Pubkey::find_program_address(&[CUSTODY_SEED, &0u64.to_le_bytes()], &crate::ID);
+        let mut tokens = [TokenInfo::default(); TOKENS];
+        tokens[0] = TokenInfo {
+            mint,
+            custody,
+            custody_nonce: 0,
+            custody_bump: bump,
+        };
+        Exchange {
+            layout,
+            paused: true,
+            perp_markets: 1,
+            tokens,
+            ..live_exchange(admin)
+        }
+    }
+
+    /// The exchange under `layout`, its record frozen at the ledger's seats, a long and a
+    /// short of `LOTS` lots on SOL at seats 2 and 3 with funding still owed both ways, and
+    /// the book's open interest at `LOTS`.
+    fn at(layout: u32) -> Frozen {
+        let admin = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let custody = Pubkey::new_unique();
+        let exchange = exchange_account(Frozen::exchange_with(admin, mint, custody, layout));
+        let migration = global::<Migration>();
+        {
+            let mut record = load_mut::<Migration>(&migration, Scope::Global).unwrap();
+            *record = Migration::zeroed().freeze(SEATS, 1).unwrap();
+        }
+        let census = global::<Census>();
+        *load_mut::<Census>(&census, Scope::Global).unwrap() = Census::new(SEATS);
+        let ledger = ledger_of(MIN_SEATS);
+        {
+            let mut ledger = load_ledger_mut(&ledger).unwrap();
+            ledger.seats[0].collateral = 1_000;
+            ledger.seats[1].collateral = 500_000;
+            for (seat, base, quote, collateral) in
+                [(2, LOTS, -1_000_000, 1_500_000), (3, -LOTS, 1_000_000, 0)]
+            {
+                let held: &mut Seat = &mut ledger.seats[seat];
+                held.owner = [seat as u8; 32];
+                held.status = noirwire_orderbook_engine::SEAT_OPEN;
+                held.collateral = collateral;
+                held.slot_markets[0] = 1;
+                held.perp[0] = PerpSlot {
+                    base,
+                    quote,
+                    funding_checkpoint: 90,
+                    ..PerpSlot::default()
+                };
+            }
+        }
+        let book = market_stamped::<BookData>(0, BookData::LEN);
+        {
+            let mut data = load_mut::<BookData>(&book, Scope::Market(0)).unwrap();
+            data.book.header.market_id = 0;
+            data.book.header.open_interest = LOTS as u64;
+            data.book.header.funding_index = 100;
+        }
+        Frozen {
+            admin,
+            mint,
+            custody,
+            exchange,
+            migration,
+            census,
+            ledger,
+            book,
+        }
+    }
+
+    /// Frozen, with SOL's trigger book cleared: it has none, so one call clears it.
+    fn cleared() -> Frozen {
+        let frozen = Frozen::uncleared();
+        frozen.clear(frozen.admin, &Frozen::no_triggers()).unwrap();
+        frozen
+    }
+
+    fn uncleared() -> Frozen {
+        Frozen::at(LAYOUT_M4)
+    }
+
+    fn clear(
+        &self,
+        signer_key: Pubkey,
+        triggers: &AccountInfo<'static>,
+    ) -> core::result::Result<(), ProgramError> {
+        run(
+            vec![
+                signer(signer_key),
+                self.exchange.clone(),
+                self.migration.clone(),
+                triggers.clone(),
+            ],
+            crate::instruction::ClearTriggersV4 { market_id: 0 }.data(),
+        )
+    }
+
+    fn census(&self) -> Census {
+        *load::<Census>(&self.census, Scope::Global).unwrap()
+    }
+
+    fn layout(&self) -> u32 {
+        let data = self.exchange.try_borrow_data().unwrap();
+        Exchange::try_deserialize(&mut &data[..]).unwrap().layout
+    }
+
+    fn record(&self) -> Migration {
+        *load::<Migration>(&self.migration, Scope::Global).unwrap()
+    }
+
+    fn set_record(&self, record: Migration) {
+        *load_mut::<Migration>(&self.migration, Scope::Global).unwrap() = record;
+    }
+
+    fn no_triggers() -> AccountInfo<'static> {
+        at(key_of(&[TRIGGER_SEED, &[0]]))
+    }
+
+    fn count(&self, signer_key: Pubkey, count: u16) -> core::result::Result<(), ProgramError> {
+        self.count_with(signer_key, &Frozen::no_triggers(), count)
+    }
+
+    fn count_with(
+        &self,
+        signer_key: Pubkey,
+        triggers: &AccountInfo<'static>,
+        count: u16,
+    ) -> core::result::Result<(), ProgramError> {
+        run(
+            vec![
+                signer(signer_key),
+                self.exchange.clone(),
+                self.migration.clone(),
+                self.census.clone(),
+                self.ledger.clone(),
+                self.book.clone(),
+                triggers.clone(),
+            ],
+            crate::instruction::CountSeatsV4 { count }.data(),
+        )
+    }
+
+    fn count_all(&self) -> core::result::Result<(), ProgramError> {
+        let calls = SEATS.div_ceil(u32::from(COUNT_SEATS_PER_CALL));
+        for _ in 0..calls {
+            self.count(self.admin, COUNT_SEATS_PER_CALL)?;
+        }
+        Ok(())
+    }
+
+    fn token(&self, amount: u64) -> AccountInfo<'static> {
+        let info = account(self.custody, TOKEN_PROGRAM_ID, 165, false, false);
+        write(&info, 0, self.mint.as_ref());
+        write(&info, 32, custody_authority().as_ref());
+        write(&info, 64, &amount.to_le_bytes());
+        write(&info, 108, &[1]);
+        info
+    }
+
+    fn meter_call(
+        &self,
+        meter: &AccountInfo<'static>,
+        cursor: &AccountInfo<'static>,
+        custody: u64,
+        cap: u64,
+    ) -> core::result::Result<(), ProgramError> {
+        self.meter_with(meter, cursor, &no_inbox(), custody, cap)
+    }
+
+    fn meter_with(
+        &self,
+        meter: &AccountInfo<'static>,
+        cursor: &AccountInfo<'static>,
+        inbox: &AccountInfo<'static>,
+        custody: u64,
+        cap: u64,
+    ) -> core::result::Result<(), ProgramError> {
+        let mut accounts = vec![
+            signer(self.admin),
+            self.exchange.clone(),
+            self.migration.clone(),
+            meter.clone(),
+            cursor.clone(),
+            inbox.clone(),
+            self.token(custody),
+        ];
+        accounts.extend(rollup_programs());
+        run(accounts, crate::instruction::MigrateMeterV4 { cap }.data())
+    }
+
+    fn abort(&self, signer_key: Pubkey) -> core::result::Result<(), ProgramError> {
+        run(
+            vec![signer(signer_key), self.exchange.clone()],
+            crate::instruction::AbortMigrationV4 {}.data(),
+        )
+    }
+
+    fn freeze(&self, signer_key: Pubkey) -> core::result::Result<(), ProgramError> {
+        let mut accounts = vec![
+            signer(signer_key),
+            self.exchange.clone(),
+            self.migration.clone(),
+            self.ledger.clone(),
+            self.census.clone(),
+            permission_of(&self.census),
+            permission_program(),
+        ];
+        accounts.extend(rollup_programs());
+        run(accounts, crate::instruction::FreezeV4 {}.data())
+    }
+}
+
+fn refused(error: OrderbookError) -> core::result::Result<(), ProgramError> {
+    crate::growth_tests::refused_with(error)
+}
+
+fn cursor_account() -> AccountInfo<'static> {
+    global::<crate::instructions::v4_inbox::CursorData>()
+}
+
+#[test]
+fn a_frozen_exchange_runs_the_moves_own_steps_and_nothing_else() {
+    let frozen = crate::state::test_exchange(LAYOUT_M4);
+    let steps: Vec<&str> = INSTRUCTION_GATES
+        .iter()
+        .filter(|(_, gate)| {
+            [false, true]
+                .iter()
+                .any(|trigger_book| frozen.require_layout(*gate, *trigger_book).is_ok())
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "abort_migration_v4",
+            "migrate_root_v4",
+            "migrate_risk_page_v4",
+            "migrate_pool_page_v4",
+            "migrate_sidecar_v4",
+            "migrate_heap_v4",
+            "migrate_market_ext_v4",
+            "count_seats_v4",
+            "migrate_meter_v4",
+            "activate_layout_v4",
+            "clear_triggers_v4",
+        ]
+    );
+    for (name, gate) in INSTRUCTION_GATES {
+        if *gate != Gate::Frozen {
+            assert!(
+                frozen.require_layout(*gate, true).is_err()
+                    && frozen.require_layout(*gate, false).is_err(),
+                "{name} runs while frozen"
+            );
+        }
+    }
+    for name in [
+        "set_trigger",
+        "cancel_trigger",
+        "sweep_triggers",
+        "fire_triggers",
+        "set_trigger_v4",
+        "place_order",
+        "set_paused",
+        "delegate_exchange",
+        "undelegate_exchange",
+        "propose_admin",
+        "accept_admin",
+    ] {
+        assert_eq!(
+            frozen.require_layout(gate_of(name), true).unwrap_err(),
+            error!(OrderbookError::LayoutNotActive),
+            "{name}"
+        );
+    }
+    for layout in [LAYOUT_V2, LAYOUT_V3, LAYOUT_V4, 0] {
+        let exchange = crate::state::test_exchange(layout);
+        assert_eq!(
+            exchange.require_layout(Gate::Frozen, false).unwrap_err(),
+            error!(OrderbookError::LayoutNotActive),
+            "{layout:x}"
+        );
+    }
+    assert_eq!(
+        frozen.require_layout(Gate::ActiveOnly, false).unwrap_err(),
+        error!(OrderbookError::LayoutNotActive)
+    );
+}
+
+#[test]
+fn every_step_of_the_move_is_the_admins_alone() {
+    let source = include_str!("instructions/v4_migration.rs");
+    let structs: Vec<&str> = source
+        .split("#[derive(Accounts)]")
+        .skip(1)
+        .map(|rest| rest.split("\n}\n").next().unwrap_or_default())
+        .collect();
+    assert_eq!(structs.len(), 12);
+    for block in structs {
+        assert!(
+            block.contains("pub admin: Signer<'info>,")
+                && block.contains("has_one = admin @ OrderbookError::NotAdmin"),
+            "{block}"
+        );
+    }
+    let frozen = Frozen::cleared();
+    let stranger = Pubkey::new_unique();
+    assert_eq!(frozen.count(stranger, 1), refused(OrderbookError::NotAdmin));
+    assert_eq!(frozen.abort(stranger), refused(OrderbookError::NotAdmin));
+    assert_eq!(
+        Frozen::uncleared().clear(stranger, &Frozen::no_triggers()),
+        refused(OrderbookError::NotAdmin)
+    );
+    let live = Frozen::at(LAYOUT_V3);
+    assert_eq!(live.freeze(stranger), refused(OrderbookError::NotAdmin));
+    assert_eq!(live.layout(), LAYOUT_V3);
+}
+
+#[test]
+fn the_freeze_needs_the_current_layout_a_pause_and_no_sweep_under_way() {
+    let live = Frozen::at(LAYOUT_V3);
+    let before = bytes_of(&live.ledger);
+    let unpaused = {
+        let base = Frozen::at(LAYOUT_V3);
+        let mut exchange = Frozen::exchange_with(base.admin, base.mint, base.custody, LAYOUT_V3);
+        exchange.paused = false;
+        Frozen {
+            exchange: exchange_account(exchange),
+            ..base
+        }
+    };
+    assert_eq!(
+        unpaused.freeze(unpaused.admin),
+        refused(OrderbookError::MigrationNotPaused)
+    );
+    load_ledger_mut(&live.ledger)
+        .unwrap()
+        .header
+        .reconcile_cursor = 7;
+    assert_eq!(
+        live.freeze(live.admin),
+        refused(OrderbookError::MigrationLedgerBusy)
+    );
+    load_ledger_mut(&live.ledger)
+        .unwrap()
+        .header
+        .reconcile_cursor = 0;
+    assert_eq!(bytes_of(&live.ledger), before);
+    live.set_record(Migration::zeroed());
+    load_mut::<Census>(&live.census, Scope::Global)
+        .unwrap()
+        .cursor = 9;
+    live.freeze(live.admin).unwrap();
+    assert_eq!(live.layout(), LAYOUT_M4);
+    let record = live.record();
+    assert_eq!((record.freezes, record.seats, record.perps), (1, SEATS, 1));
+    assert_eq!(live.census(), Census::new(SEATS), "the census starts again");
+    assert_eq!(bytes_of(&live.ledger), before, "the freeze writes no seat");
+    assert_eq!(
+        live.freeze(live.admin),
+        refused(OrderbookError::LayoutNotActive),
+        "frozen twice"
+    );
+    for layout in [LAYOUT_V2, LAYOUT_V4] {
+        let other = Frozen::at(layout);
+        assert!(other.freeze(other.admin).is_err());
+        assert_eq!(other.layout(), layout);
+    }
+}
+
+#[test]
+fn no_step_runs_before_the_freeze_or_after_the_switch() {
+    for layout in [LAYOUT_V2, LAYOUT_V3, LAYOUT_V4] {
+        let other = Frozen::at(layout);
+        assert_eq!(
+            other.count(other.admin, 1),
+            refused(OrderbookError::LayoutNotActive)
+        );
+        assert_eq!(
+            other.abort(other.admin),
+            refused(OrderbookError::LayoutNotActive)
+        );
+        assert_eq!(other.layout(), layout);
+    }
+}
+
+#[test]
+fn the_census_reads_every_seat_once_and_ends_against_the_book() {
+    let frozen = Frozen::cleared();
+    let ledger = bytes_of(&frozen.ledger);
+    for count in [0, COUNT_SEATS_PER_CALL + 1] {
+        assert_eq!(
+            frozen.count(frozen.admin, count),
+            refused(OrderbookError::MigrationCountRange)
+        );
+    }
+    frozen.count(frozen.admin, 3).unwrap();
+    assert_eq!(frozen.record().counted, 3);
+    assert_eq!(frozen.census().cursor, 3);
+    frozen.count_all().unwrap();
+    let record = frozen.record();
+    assert!(record.is_counted());
+    // 1,000 + 500,000 + 1,500,000 + (-1,000,000 - 5 * 10) + (1,000,000 + 5 * 10)
+    assert_eq!(record.booked, 2_001_000);
+    let census = frozen.census();
+    assert_eq!((census.long[0], census.short[0]), (5, 5));
+    // The seats' collateral alone: 1,000 + 500,000 + 1,500,000 + 0.
+    assert_eq!(census.collateral(), 2_001_000);
+    assert_eq!(
+        frozen.count(frozen.admin, 1),
+        refused(OrderbookError::MigrationStepOrder),
+        "a count after the end"
+    );
+    assert_eq!(
+        bytes_of(&frozen.ledger),
+        ledger,
+        "the census writes no seat"
+    );
+}
+
+#[test]
+fn the_census_end_refuses_lots_off_the_book_by_one() {
+    let frozen = Frozen::cleared();
+    load_mut::<BookData>(&frozen.book, Scope::Market(0))
+        .unwrap()
+        .book
+        .header
+        .open_interest = LOTS as u64 + 1;
+    frozen.count(frozen.admin, COUNT_SEATS_PER_CALL).unwrap();
+    assert_eq!(
+        frozen.count(frozen.admin, COUNT_SEATS_PER_CALL),
+        refused(OrderbookError::MigrationSumMismatch)
+    );
+    assert!(!frozen.record().is_counted());
+    assert_eq!(frozen.record().counted, u32::from(COUNT_SEATS_PER_CALL));
+}
+
+#[test]
+fn a_seat_the_next_layout_reads_differently_stops_the_census_on_it() {
+    let frozen = Frozen::cleared();
+    load_ledger_mut(&frozen.ledger).unwrap().seats[3].overflow_count = 1;
+    frozen.count(frozen.admin, 3).unwrap();
+    assert_eq!(
+        frozen.count(frozen.admin, 1),
+        refused(OrderbookError::MigrationSeatUnconvertible)
+    );
+    assert_eq!(
+        frozen.record().counted,
+        3,
+        "the refused seat is the next one"
+    );
+}
+
+#[test]
+fn the_count_names_each_perp_market_book_and_trigger_book_at_their_addresses() {
+    let frozen = Frozen::cleared();
+    let call = |book: AccountInfo<'static>, triggers: AccountInfo<'static>| {
+        run(
+            vec![
+                signer(frozen.admin),
+                frozen.exchange.clone(),
+                frozen.migration.clone(),
+                frozen.census.clone(),
+                frozen.ledger.clone(),
+                book,
+                triggers,
+            ],
+            crate::instruction::CountSeatsV4 { count: 1 }.data(),
+        )
+    };
+    assert_eq!(
+        call(frozen.book.clone(), at(Pubkey::new_unique())),
+        refused(OrderbookError::WrongDerivation)
+    );
+    assert!(call(
+        market_stamped::<BookData>(1, BookData::LEN),
+        Frozen::no_triggers()
+    )
+    .is_err());
+    let short = run(
+        vec![
+            signer(frozen.admin),
+            frozen.exchange.clone(),
+            frozen.migration.clone(),
+            frozen.census.clone(),
+            frozen.ledger.clone(),
+        ],
+        crate::instruction::CountSeatsV4 { count: 1 }.data(),
+    );
+    assert_eq!(short, refused(OrderbookError::MigrationMarketMismatch));
+    assert_eq!(frozen.record().counted, 0);
+}
+
+#[test]
+fn the_meter_waits_for_the_census_and_needs_custody_and_its_cap_to_cover_it() {
+    let frozen = Frozen::cleared();
+    let meter = global::<Meter>();
+    let cursor = cursor_account();
+    assert_eq!(
+        frozen.meter_call(&meter, &cursor, u64::MAX, u64::MAX),
+        refused(OrderbookError::MigrationStepOrder)
+    );
+    frozen.count_all().unwrap();
+    let booked = frozen.record().booked;
+    assert_eq!(
+        frozen.meter_call(&meter, &cursor, booked - 1, u64::MAX),
+        refused(OrderbookError::MigrationCustodyShort)
+    );
+    assert_eq!(
+        frozen.meter_call(&meter, &cursor, booked, booked - 1),
+        refused(OrderbookError::MigrationCapBelowBooked)
+    );
+    frozen.meter_call(&meter, &cursor, booked, BOOKED).unwrap();
+    assert_eq!(cursor_of(&cursor), Cursor::new(), "no inbox yet");
+    let written = *load::<Meter>(&meter, Scope::Global).unwrap();
+    assert_eq!(
+        (
+            written.booked,
+            written.baseline,
+            written.high_water,
+            written.cap
+        ),
+        (booked, booked, booked, BOOKED)
+    );
+    assert_eq!(
+        frozen.record().steps & STEPS_ALL,
+        noirwire_orderbook_engine::STEP_METER | noirwire_orderbook_engine::STEP_CURSOR
+    );
+    frozen.meter_call(&meter, &cursor, booked, BOOKED).unwrap();
+    assert_eq!(
+        *load::<Meter>(&meter, Scope::Global).unwrap(),
+        written,
+        "a repeat"
+    );
+}
+
+#[test]
+fn an_abort_gives_back_the_current_layout_paused_with_the_seats_as_they_were() {
+    let frozen = Frozen::cleared();
+    let ledger = bytes_of(&frozen.ledger);
+    let book = bytes_of(&frozen.book);
+    frozen.count(frozen.admin, 10).unwrap();
+    let record = frozen.record();
+    frozen.abort(frozen.admin).unwrap();
+    assert_eq!(frozen.layout(), LAYOUT_V3);
+    let data = frozen.exchange.try_borrow_data().unwrap().to_vec();
+    assert!(Exchange::try_deserialize(&mut &data[..]).unwrap().paused);
+    assert_eq!(frozen.record(), record, "the abort reads no record");
+    assert_eq!(bytes_of(&frozen.ledger), ledger);
+    assert_eq!(bytes_of(&frozen.book), book);
+    assert_eq!(
+        frozen.abort(frozen.admin),
+        refused(OrderbookError::LayoutNotActive)
+    );
+    frozen.freeze(frozen.admin).unwrap();
+    let refrozen = frozen.record();
+    assert_eq!(refrozen.freezes, 2);
+    assert_eq!(
+        (refrozen.counted, refrozen.cleared, refrozen.steps),
+        (0, 0, 0),
+        "every step starts again"
+    );
+    assert_eq!(frozen.census(), Census::new(SEATS));
+    assert_eq!(
+        frozen.count(frozen.admin, 1),
+        refused(OrderbookError::MigrationStepOrder),
+        "the census waits for the clearing step again"
+    );
+}
+
+/// An abort gives back every account of the current layout as the freeze found it, byte
+/// for byte, the pause included and its layout the current one again, but for the trigger
+/// books: every record one holds after the abort it held at the freeze, unchanged, and a
+/// take profit or stop loss the clearing step dropped before the abort stays dropped, for
+/// its owner to set again.
+#[test]
+fn an_abort_gives_back_every_account_as_frozen_but_the_trigger_records_already_dropped() {
+    let frozen = Frozen::uncleared();
+    let triggers = armed_book(&frozen);
+    let exchange = bytes_of(&frozen.exchange);
+    let ledger = bytes_of(&frozen.ledger);
+    let book = bytes_of(&frozen.book);
+    let at_freeze = book_account(0);
+    at_freeze
+        .try_borrow_mut_data()
+        .unwrap()
+        .copy_from_slice(&bytes_of(&triggers));
+    frozen.clear(frozen.admin, &triggers).unwrap();
+    frozen.abort(frozen.admin).unwrap();
+
+    let frozen_layout = LAYOUT_M4.to_le_bytes();
+    let found: Vec<usize> = exchange
+        .windows(4)
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == frozen_layout)
+        .map(|(offset, _)| offset)
+        .collect();
+    let [offset] = found[..] else {
+        panic!("the frozen layout is written once in the exchange")
+    };
+    let mut current = exchange;
+    current[offset..offset + 4].copy_from_slice(&LAYOUT_V3.to_le_bytes());
+    assert_eq!(bytes_of(&frozen.exchange), current, "all but the layout");
+    let data = frozen.exchange.try_borrow_data().unwrap().to_vec();
+    assert!(Exchange::try_deserialize(&mut &data[..]).unwrap().paused);
+    assert_eq!(bytes_of(&frozen.ledger), ledger);
+    assert_eq!(bytes_of(&frozen.book), book);
+
+    let mut before = load_triggers_mut(&at_freeze, 0).unwrap();
+    let before = open_book(&mut before).unwrap();
+    let mut after = load_triggers_mut(&triggers, 0).unwrap();
+    let after = open_book(&mut after).unwrap();
+    for seat in 0..SEATS {
+        for kind in [Kind::TakeProfit, Kind::StopLoss] {
+            if let Some(record) = after.record(seat, kind) {
+                assert_eq!(before.record(seat, kind), Some(record));
+            }
+        }
+    }
+    assert!(before.record(2, Kind::StopLoss).is_some());
+    assert_eq!(
+        after.record(2, Kind::StopLoss),
+        None,
+        "a stop loss dropped before the abort stays dropped"
+    );
+}
+
+/// A redeploy that changed the record's length leaves a frozen exchange whose record no
+/// step can read; the abort reads none, so the exchange still goes back to the current
+/// layout.
+#[test]
+fn the_abort_runs_whatever_the_record_holds() {
+    let frozen = Frozen {
+        migration: stamped(Migration::TAG, Migration::SEED, &[], 0, Migration::LEN - 8),
+        ..Frozen::cleared()
+    };
+    assert!(frozen.count(frozen.admin, 1).is_err());
+    frozen.abort(frozen.admin).unwrap();
+    assert_eq!(frozen.layout(), LAYOUT_V3);
+}
+
+/// The accounts the switch reads, as the steps leave them for the frozen exchange.
+struct Switched {
+    root4: AccountInfo<'static>,
+    meter: AccountInfo<'static>,
+    stats: AccountInfo<'static>,
+    stats4: AccountInfo<'static>,
+    cursor: AccountInfo<'static>,
+    inbox: AccountInfo<'static>,
+}
+
+fn steps_done(frozen: &Frozen) -> Switched {
+    frozen.count_all().unwrap();
+    let booked = frozen.record().booked;
+    let mut record = frozen.record();
+    record.markets = 1;
+    record.steps = STEPS_ALL;
+    record.risk_pages = RISK_PAGES_ALL;
+    record.exts = 1;
+    record.sidecar_rows = SEATS;
+    record.record_heap(0, 4_115).unwrap();
+    for page in 1..=8 {
+        record
+            .record_page(
+                page,
+                4_400,
+                noirwire_orderbook_engine::homed_seats(page, SEATS).unwrap(),
+            )
+            .unwrap();
+    }
+    assert_eq!(record.pool_pages, POOL_PAGES_ALL);
+    frozen.set_record(record);
+    let root4 = global::<Root4Data>();
+    {
+        let mut root = load_mut::<Root4Data>(&root4, Scope::Global).unwrap();
+        root.created_mask = 1;
+        root.perp_mask = 1;
+        root.market_ext_mask = 1;
+        root.home_pages = crate::pool::HOME_PAGES_ON;
+        root.heap_steps[0] = 21;
+    }
+    let meter = global::<Meter>();
+    *load_mut::<Meter>(&meter, Scope::Global).unwrap() =
+        noirwire_orderbook_engine::meter_at_switch(booked, BOOKED).unwrap();
+    let stats = global::<StatsData>();
+    let stats4 = global::<Stats4Data>();
+    {
+        let mut old = load_mut::<StatsData>(&stats, Scope::Global).unwrap();
+        old.orders = 40;
+        old.fills = 12;
+        old.volume[0] = 9_000;
+        old.open_interest[0] = LOTS as u64;
+        let mut new = load_mut::<Stats4Data>(&stats4, Scope::Global).unwrap();
+        new.orders = 40;
+        new.fills = 12;
+        new.volume[0] = 9_000;
+        new.open_interest[0] = LOTS as u64;
+    }
+    let cursor = cursor_account();
+    Cursor::new()
+        .write(&mut cursor.try_borrow_mut_data().unwrap())
+        .unwrap();
+    Switched {
+        root4,
+        meter,
+        stats,
+        stats4,
+        cursor,
+        inbox: no_inbox(),
+    }
+}
+
+impl Frozen {
+    fn activate(
+        &self,
+        accounts: &Switched,
+        custody: u64,
+    ) -> core::result::Result<(), ProgramError> {
+        run(
+            vec![
+                signer(self.admin),
+                self.exchange.clone(),
+                self.migration.clone(),
+                accounts.root4.clone(),
+                accounts.meter.clone(),
+                accounts.stats.clone(),
+                accounts.stats4.clone(),
+                self.token(custody),
+                accounts.cursor.clone(),
+                accounts.inbox.clone(),
+            ],
+            crate::instruction::ActivateLayoutV4 {}.data(),
+        )
+    }
+}
+
+#[test]
+fn the_switch_refuses_until_every_step_is_done_and_then_cannot_be_undone() {
+    let frozen = Frozen::cleared();
+    let switched = steps_done(&frozen);
+    let booked = frozen.record().booked;
+    let good = frozen.record();
+
+    frozen.set_record(Migration {
+        sidecar_rows: SEATS - 1,
+        ..good
+    });
+    assert_eq!(
+        frozen.activate(&switched, booked),
+        refused(OrderbookError::MigrationIncomplete)
+    );
+    let mut short = good;
+    short.record_heap(0, 3_919).unwrap();
+    frozen.set_record(short);
+    load_mut::<Root4Data>(&switched.root4, Scope::Global)
+        .unwrap()
+        .heap_steps[0] = 20;
+    assert_eq!(
+        frozen.activate(&switched, booked),
+        refused(OrderbookError::MigrationHeapShort),
+        "a heap one step short"
+    );
+    load_mut::<Root4Data>(&switched.root4, Scope::Global)
+        .unwrap()
+        .heap_steps[0] = 21;
+    frozen.set_record(good);
+
+    load_mut::<Stats4Data>(&switched.stats4, Scope::Global)
+        .unwrap()
+        .open_interest[0] += 1;
+    assert_eq!(
+        frozen.activate(&switched, booked),
+        refused(OrderbookError::MigrationSumMismatch)
+    );
+    load_mut::<Stats4Data>(&switched.stats4, Scope::Global)
+        .unwrap()
+        .open_interest[0] -= 1;
+
+    load_mut::<Meter>(&switched.meter, Scope::Global)
+        .unwrap()
+        .booked += 1;
+    assert_eq!(
+        frozen.activate(&switched, booked + 1),
+        refused(OrderbookError::MigrationSumMismatch)
+    );
+    load_mut::<Meter>(&switched.meter, Scope::Global)
+        .unwrap()
+        .booked -= 1;
+
+    assert_eq!(
+        frozen.activate(&switched, booked - 1),
+        refused(OrderbookError::MigrationCustodyShort)
+    );
+    load_mut::<Root4Data>(&switched.root4, Scope::Global)
+        .unwrap()
+        .gates = CORE4;
+    assert_eq!(
+        frozen.activate(&switched, booked),
+        refused(OrderbookError::MigrationIncomplete)
+    );
+    load_mut::<Root4Data>(&switched.root4, Scope::Global)
+        .unwrap()
+        .gates = 0;
+    assert_eq!(frozen.layout(), LAYOUT_M4);
+
+    frozen.activate(&switched, booked).unwrap();
+    assert_eq!(frozen.layout(), LAYOUT_V4);
+    assert_eq!(
+        frozen.abort(frozen.admin),
+        refused(OrderbookError::LayoutNotActive)
+    );
+    assert_eq!(
+        frozen.activate(&switched, booked),
+        refused(OrderbookError::LayoutNotActive)
+    );
+}
+
+#[test]
+fn the_switch_refuses_an_exchange_that_is_not_paused() {
+    let frozen = Frozen::cleared();
+    let switched = steps_done(&frozen);
+    let booked = frozen.record().booked;
+    let mut exchange = Frozen::exchange_with(frozen.admin, frozen.mint, frozen.custody, LAYOUT_M4);
+    exchange.paused = false;
+    let unpaused = Frozen {
+        exchange: exchange_account(exchange),
+        ..frozen
+    };
+    assert_eq!(
+        unpaused.activate(&switched, booked),
+        refused(OrderbookError::MigrationNotPaused)
+    );
+    assert_eq!(unpaused.layout(), LAYOUT_M4);
+}
+
+const NOW: i64 = 1_000;
+
+/// The accounts of `T` from `accounts`, checked as the entrypoint checks them, and the
+/// accounts after them as the remaining accounts.
+fn context_of<T>(accounts: Vec<AccountInfo<'static>>, args: Vec<u8>) -> Context<'static, T>
+where
+    T: Bumps + Accounts<'static, T::Bumps> + 'static,
+    T::Bumps: Default,
+{
+    let infos: &'static [AccountInfo<'static>] = Box::leak(accounts.into_boxed_slice());
+    let mut rest = infos;
+    let mut bumps = T::Bumps::default();
+    let built = T::try_accounts(
+        &crate::ID,
+        &mut rest,
+        &args,
+        &mut bumps,
+        &mut std::collections::BTreeSet::new(),
+    )
+    .unwrap();
+    Context::new(&crate::ID, Box::leak(Box::new(built)), rest, bumps)
+}
+
+/// The root record step and an extension step on accounts the rollup already holds, which
+/// they write without creating any: the market list names SOL at id 0 and every other id
+/// by its address.
+#[test]
+fn the_root_step_writes_the_masks_the_statistics_and_the_rows_from_the_markets() {
+    use crate::instructions::v4_funding::{MarketExtData, MarketExtSettings};
+    use crate::instructions::v4_migration::{
+        migrate_market_ext, migrate_root, MigrateMarketExtV4, MigrateRootV4,
+    };
+    let frozen = Frozen::cleared();
+    let market = market_stamped::<MarketData>(0, MarketData::LEN);
+    load_mut::<MarketData>(&market, Scope::Market(0))
+        .unwrap()
+        .params = perp_params(0);
+    let price = market_stamped::<PriceData>(0, PriceData::LEN);
+    let stats = global::<StatsData>();
+    {
+        let mut old = load_mut::<StatsData>(&stats, Scope::Global).unwrap();
+        old.orders = 40;
+        old.fills = 12;
+        old.volume[0] = 9_000;
+        old.open_interest[0] = LOTS as u64;
+    }
+    let root4 = global::<Root4Data>();
+    let stats4 = global::<Stats4Data>();
+    let page = stamped(
+        RiskPageData::TAG,
+        RiskPageData::SEED,
+        &[0],
+        0,
+        RiskPageData::LEN,
+    );
+    init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 0).unwrap();
+    let call = |stats: &AccountInfo<'static>, markets: Vec<AccountInfo<'static>>| {
+        let mut accounts = vec![
+            signer(frozen.admin),
+            frozen.exchange.clone(),
+            frozen.migration.clone(),
+            stats.clone(),
+            root4.clone(),
+            stats4.clone(),
+            page.clone(),
+        ];
+        accounts.extend(rollup_programs());
+        accounts.extend(markets);
+        migrate_root(&context_of::<MigrateRootV4>(accounts, vec![]), NOW)
+            .map_err(ProgramError::from)
+    };
+    let markets = || {
+        let mut list = vec![market.clone(), frozen.book.clone(), price.clone()];
+        list.extend((1u8..8).map(|id| at(key_of(&[MARKET_SEED, &[id]]))));
+        list
+    };
+    let mut missing = markets();
+    missing.pop();
+    assert_eq!(
+        call(&stats, missing),
+        refused(OrderbookError::MarketDataMissing)
+    );
+    load_mut::<StatsData>(&stats, Scope::Global)
+        .unwrap()
+        .open_interest[0] = LOTS as u64 - 1;
+    assert_eq!(
+        call(&stats, markets()),
+        refused(OrderbookError::MigrationSumMismatch)
+    );
+    load_mut::<StatsData>(&stats, Scope::Global)
+        .unwrap()
+        .open_interest[0] = LOTS as u64;
+    call(&stats, markets()).unwrap();
+    let root = *load::<Root4Data>(&root4, Scope::Global).unwrap();
+    assert_eq!((root.created_mask, root.perp_mask, root.gates), (1, 1, 0));
+    let new = *load::<Stats4Data>(&stats4, Scope::Global).unwrap();
+    assert_eq!(
+        (new.orders, new.fills, new.volume[0], new.open_interest[0]),
+        (40, 12, 9_000, 5)
+    );
+    let row = risk_row(&bytes_of(&page), 0).unwrap();
+    assert_eq!(row.funding_index, 100);
+    let record = frozen.record();
+    assert_eq!((record.markets, record.risk_pages & 1), (1, 1));
+    assert_eq!(
+        record.steps,
+        noirwire_orderbook_engine::STEP_ROOT4 | noirwire_orderbook_engine::STEP_STATS4
+    );
+    call(&stats, markets()).unwrap();
+    assert_eq!(risk_row(&bytes_of(&page), 0).unwrap(), row, "a repeat");
+
+    load_mut::<MarketData>(&market, Scope::Market(0))
+        .unwrap()
+        .params
+        .funding_cap_bps = 50;
+    let ext = market_stamped::<MarketExtData>(0, MarketExtData::LEN);
+    let settings = MarketExtSettings {
+        asset_class: 0,
+        base_micro_bp: 1_000_000,
+        skew_max_micro_bp: 10_000_000,
+        scale_atoms: 10_000_000_000,
+        mult_ppm: 1_000_000,
+    };
+    let extend = |market_id: u8, settings: MarketExtSettings| {
+        let mut accounts = vec![
+            signer(frozen.admin),
+            frozen.exchange.clone(),
+            frozen.migration.clone(),
+            root4.clone(),
+            market.clone(),
+            frozen.book.clone(),
+            ext.clone(),
+            page.clone(),
+        ];
+        accounts.extend(rollup_programs());
+        migrate_market_ext(
+            &context_of::<MigrateMarketExtV4>(accounts, vec![market_id]),
+            market_id,
+            settings,
+            NOW,
+        )
+        .map_err(ProgramError::from)
+    };
+    assert_eq!(
+        extend(
+            0,
+            MarketExtSettings {
+                scale_atoms: 0,
+                ..settings
+            }
+        ),
+        refused(OrderbookError::FundingSettingsInvalid)
+    );
+    assert_eq!(
+        extend(
+            0,
+            MarketExtSettings {
+                base_micro_bp: 50_000_001,
+                ..settings
+            }
+        ),
+        refused(OrderbookError::FundingSettingsInvalid),
+        "a base rate above the market's cap"
+    );
+    extend(0, settings).unwrap();
+    let written = *load::<MarketExtData>(&ext, Scope::Market(0)).unwrap();
+    assert_eq!(
+        (written.funding_index, written.scale_atoms, written.mult_ppm),
+        (100, 10_000_000_000, 1_000_000)
+    );
+    assert_eq!(
+        written.clock,
+        noirwire_orderbook_engine::FundingClock::zeroed()
+    );
+    let migrated = risk_row(&bytes_of(&page), 0).unwrap();
+    assert_eq!(
+        (migrated.session, migrated.asset_class),
+        (written.clock.session, written.asset_class),
+        "the row and the extension agree on the session and the class"
+    );
+    let root = *load::<Root4Data>(&root4, Scope::Global).unwrap();
+    assert_eq!((root.market_ext_mask, root.gates), (1, 0));
+    assert_eq!(frozen.record().exts, 1);
+}
+
+/// SOL's trigger book with a stop loss set on seat 2's long, as the owner set it before
+/// the pause.
+fn armed_book(frozen: &Frozen) -> AccountInfo<'static> {
+    let book = book_account(0);
+    let seat = load_ledger_mut(&frozen.ledger).unwrap().seats[2];
+    {
+        let mut data = load_triggers_mut(&book, 0).unwrap();
+        let mut triggers = open_book(&mut data).unwrap();
+        triggers
+            .set_trigger(
+                Trader {
+                    seat: 2,
+                    owner: &seat.owner,
+                },
+                &seat,
+                &perp_params(0),
+                Some(1_000),
+                NOW,
+                &TriggerInput {
+                    kind: Kind::StopLoss,
+                    trigger_price: 900,
+                    worst_price: 800,
+                    size: TriggerSize::WholePosition,
+                    expiry: 0,
+                    secret: [3; 16],
+                },
+            )
+            .unwrap();
+        assert!(triggers.record(2, Kind::StopLoss).is_some());
+    }
+    book
+}
+
+#[test]
+fn every_stop_loss_and_take_profit_is_dropped_before_the_census_and_a_repeat_changes_nothing() {
+    let frozen = Frozen::uncleared();
+    let triggers = armed_book(&frozen);
+    let ledger = bytes_of(&frozen.ledger);
+    assert_eq!(
+        frozen.count_with(frozen.admin, &triggers, 1),
+        refused(OrderbookError::MigrationStepOrder),
+        "no census before every trigger book is cleared"
+    );
+    assert!(
+        frozen
+            .clear(frozen.admin, &at(Pubkey::new_unique()))
+            .is_err(),
+        "a trigger book away from its address"
+    );
+    let calls = SEATS.div_ceil(CLEAR_SEATS_PER_CALL);
+    for call in 1..=calls {
+        frozen.clear(frozen.admin, &triggers).unwrap();
+        let record = frozen.record();
+        assert_eq!(
+            record.cleared_to[0],
+            (call * CLEAR_SEATS_PER_CALL).min(SEATS)
+        );
+        assert_eq!(record.cleared, u8::from(call == calls));
+    }
+    {
+        let mut data = load_triggers_mut(&triggers, 0).unwrap();
+        let book = open_book(&mut data).unwrap();
+        assert_eq!(book.active_records(), 0);
+        assert_eq!(book.check_invariants(), Ok(()));
+    }
+    let after = bytes_of(&triggers);
+    let record = frozen.record();
+    frozen.clear(frozen.admin, &triggers).unwrap();
+    assert_eq!(bytes_of(&triggers), after, "sent again");
+    assert_eq!(frozen.record(), record);
+    assert_eq!(bytes_of(&frozen.ledger), ledger, "no seat is written");
+    for _ in 0..SEATS.div_ceil(u32::from(COUNT_SEATS_PER_CALL)) {
+        frozen
+            .count_with(frozen.admin, &triggers, COUNT_SEATS_PER_CALL)
+            .unwrap();
+    }
+    assert!(frozen.record().is_counted());
+    assert_eq!(frozen.record().booked, 2_001_000);
+}
+
+#[test]
+fn a_ledger_past_4017_seats_is_refused_at_the_freeze_and_at_the_heap_step_before_anything_is_created(
+) {
+    const PAST: u32 = 4_018;
+    let base = Frozen::at(LAYOUT_V3);
+    let mut exchange = Frozen::exchange_with(base.admin, base.mint, base.custody, LAYOUT_V3);
+    exchange.seat_capacity = PAST;
+    let big = Frozen {
+        exchange: exchange_account(exchange),
+        ledger: ledger_of(PAST as usize),
+        ..base
+    };
+    assert_eq!(
+        big.freeze(big.admin),
+        refused(OrderbookError::MigrationHeapShort)
+    );
+    assert_eq!(big.layout(), LAYOUT_V3);
+
+    let frozen = Frozen::cleared();
+    let mut record = Migration::zeroed().freeze(PAST, 1).unwrap();
+    record.steps = STEP_ROOT4;
+    frozen.set_record(record);
+    let heap = at(key_of(&[HEAP_SEED, &[0]]));
+    let mut accounts = vec![
+        signer(frozen.admin),
+        frozen.exchange.clone(),
+        frozen.migration.clone(),
+        global::<Root4Data>(),
+        heap.clone(),
+        permission_of(&heap),
+        permission_program(),
+    ];
+    accounts.extend(rollup_programs());
+    assert_eq!(
+        run(
+            accounts,
+            crate::instruction::MigrateHeapV4 { market_id: 0 }.data()
+        ),
+        refused(OrderbookError::MigrationHeapShort)
+    );
+    assert!(heap.data_is_empty());
+}
+
+#[test]
+fn the_cursor_decides_every_record_the_inbox_still_holds_and_the_switch_refuses_once_one_is_released(
+) {
+    let frozen = Frozen::cleared();
+    let switched = steps_done(&frozen);
+    let booked = frozen.record().booked;
+    let inbox = inbox_of(&frozen.mint);
+    for (at, value) in [(16, 6u64), (32, 3), (56, 700)] {
+        write(&inbox, at, &value.to_le_bytes());
+    }
+    let switched = Switched {
+        inbox: inbox.clone(),
+        ..switched
+    };
+    frozen
+        .meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED)
+        .unwrap();
+    assert_eq!(
+        cursor_of(&switched.cursor),
+        Cursor::new(),
+        "records 1 to 3 were marked before the cursor existed, and it still decides them"
+    );
+    for (at, value) in [(24, 1u64), (40, 1), (72, 300)] {
+        write(&inbox, at, &value.to_le_bytes());
+    }
+    assert_eq!(
+        frozen.activate(&switched, booked),
+        refused(OrderbookError::InboxGap),
+        "record 1 was released after the meter step, and its slot may hold a later record"
+    );
+    assert_eq!(
+        frozen.meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED),
+        refused(OrderbookError::InboxGap),
+        "no cursor starts past a record it never decided"
+    );
+    for at in [24, 40] {
+        write(&inbox, at, &0u64.to_le_bytes());
+    }
+    frozen
+        .meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED)
+        .unwrap();
+    assert_eq!(
+        frozen.meter_with(
+            &switched.meter,
+            &switched.cursor,
+            &inbox_of(&Pubkey::new_unique()),
+            booked,
+            BOOKED
+        ),
+        refused(OrderbookError::InboxWrongAccount),
+        "the inbox of another token"
+    );
+    frozen.activate(&switched, booked).unwrap();
+    assert_eq!(frozen.layout(), LAYOUT_V4);
+}
+
+/// The current layout's instruction files: every one but the next layout's `v4_` files.
+const CURRENT_LAYOUT_FILES: [(&str, &str); 11] = [
+    ("access.rs", include_str!("instructions/access.rs")),
+    ("exchange.rs", include_str!("instructions/exchange.rs")),
+    ("funding.rs", include_str!("instructions/funding.rs")),
+    ("migration.rs", include_str!("instructions/migration.rs")),
+    ("oracle.rs", include_str!("instructions/oracle.rs")),
+    (
+        "price_source.rs",
+        include_str!("instructions/price_source.rs"),
+    ),
+    ("setup.rs", include_str!("instructions/setup.rs")),
+    ("trader.rs", include_str!("instructions/trader.rs")),
+    ("trading.rs", include_str!("instructions/trading.rs")),
+    ("treasury.rs", include_str!("instructions/treasury.rs")),
+    ("triggers.rs", include_str!("instructions/triggers.rs")),
+];
+
+/// What reaches a seat's overflow positions or its isolated bytes: the pool accounts that
+/// give an overflow store, the store's one constructor, and the margin mode.
+const OVERFLOW_REACHES: [&str; 8] = [
+    "named_pool(",
+    "every_seat_pool(",
+    "PoolAccounts::store",
+    ".store()",
+    "OverflowStore::new(",
+    "set_margin_mode",
+    "move_isolated",
+    "Wide",
+];
+
+fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source.find(name).unwrap();
+    let rest = &source[start..];
+    &rest[..rest.find("\n}\n").unwrap()]
+}
+
+/// The census stops on a seat whose overflow count or isolated bytes are set. Those bytes
+/// are written only through an overflow store or the margin mode, and both are reached
+/// only from instructions of the next layout, so a ledger the current layout's
+/// instructions wrote never holds one: the refusal cannot occur on it.
+#[test]
+fn only_the_next_layouts_instructions_reach_a_seats_overflow_or_isolated_bytes() {
+    let pool = include_str!("pool.rs");
+    assert_eq!(pool.matches("OverflowStore::new(").count(), 1);
+    for (name, source) in CURRENT_LAYOUT_FILES {
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        for reach in OVERFLOW_REACHES {
+            let expected = usize::from(
+                name == "access.rs" && ["named_pool(", "PoolAccounts::store"].contains(&reach),
+            );
+            assert_eq!(code.matches(reach).count(), expected, "{name}: {reach}");
+        }
+        for import in [
+            "use crate::instructions::v4_",
+            "use super::v4_",
+            "crate::pool::",
+        ] {
+            let allowed = name == "access.rs" && import == "crate::pool::";
+            assert_eq!(code.contains(import), allowed, "{name}: {import}");
+        }
+    }
+    let (_, access) = CURRENT_LAYOUT_FILES[0];
+    let handler = body_of(access, "pub fn set_seat_access_v4(");
+    assert!(handler.contains("named_pool(") && handler.contains("PoolAccounts::store"));
+    let v4 = include_str!("v4.rs");
+    for reach in OVERFLOW_REACHES {
+        assert!(!v4.contains(reach), "v4.rs: {reach}");
+    }
+    for name in [
+        "set_seat_access_v4",
+        "set_margin_mode_v4",
+        "move_isolated_v4",
+    ] {
+        assert_eq!(gate_of(name), Gate::NextOnly, "{name}");
+    }
+    let margin = include_str!("instructions/v4_margin.rs");
+    for call in ["engine_api::set_margin_mode(", "engine_api::move_isolated("] {
+        assert_eq!(margin.matches(call).count(), 1, "{call}");
+    }
+}

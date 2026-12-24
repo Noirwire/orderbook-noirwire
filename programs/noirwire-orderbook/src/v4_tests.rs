@@ -15,7 +15,8 @@ use crate::instructions::v4_liquidation::ids_between;
 use crate::layout_tests::settings;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
-    Exchange, BOOK_SEED, LAYOUT_V4, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
+    Exchange, BOOK_SEED, LAYOUT_V4, MARKET_SEED, MAX_STEPS_LIMIT, NEXT_LAYOUT_MAX_STEPS,
+    PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
 };
 use crate::trigger_tests::global;
 use crate::v4::{Root4Data, ATTACHED_EXITS, CORE4, NEW_CLAIMS, RISK_SEED};
@@ -500,15 +501,15 @@ fn the_core_switch_is_bit_zero_of_the_gates() {
     );
 }
 
-/// Whether the admin may go from `stored` to `gates`, stated case by case: bits 0 to 2
+/// Whether the admin may go from `stored` to `gates`, stated case by case: bits 0 to 3
 /// only, and at most one newly set bit, which is bit 0, or bit 1 beside bit 0, or bit 2
-/// beside bits 0 and 1.
+/// beside bits 0 and 1, or bit 3, which needs no other.
 fn may_set(stored: u32, gates: u32) -> bool {
     let has = |bit: u32| gates & (1 << bit) != 0;
     let added = gates & !stored;
-    gates < 8
+    gates < 16
         && match added {
-            0 | 1 => true,
+            0 | 1 | 8 => true,
             2 => has(0),
             4 => has(0) && has(1),
             _ => false,
@@ -894,4 +895,278 @@ mod test_network {
             refused_with(OrderbookError::WrongDerivation)
         );
     }
+}
+
+mod heap_room {
+    use super::*;
+
+    use crate::instructions::v4_triggers::{
+        heap_capacity_of, require_heap_room, require_heaps_hold, HEAP_CREATE_ENTRIES,
+        HEAP_GROW_ENTRIES, HEAP_MAX_ENTRIES,
+    };
+    use crate::layout::gate_of;
+    use crate::state::MIN_SEATS;
+    use noirwire_orderbook_engine::MARKET_IDS;
+
+    const SEATS: u32 = MIN_SEATS as u32;
+
+    /// The fewest growth steps of a heap of two entries a seat of the test ledger.
+    fn steps_for_the_ledger() -> u8 {
+        (1..=u8::MAX)
+            .find(|steps| heap_capacity_of(*steps) >= 2 * SEATS)
+            .unwrap()
+    }
+
+    /// A root record with attached exits' prerequisites set, markets `perps` created as
+    /// perps and `spots` as spot markets, each perp's heap at the steps given.
+    fn root_with(perps: &[(u8, u8)], spots: &[u8]) -> AccountInfo<'static> {
+        let info = root4(CORE4 | NEW_CLAIMS);
+        {
+            let mut root = load_mut::<Root4Data>(&info, Scope::Global).unwrap();
+            for (id, steps) in perps {
+                root.created_mask |= 1 << id;
+                root.perp_mask |= 1 << id;
+                root.heap_steps[usize::from(*id)] = *steps;
+            }
+            for id in spots {
+                root.created_mask |= 1 << id;
+            }
+        }
+        info
+    }
+
+    fn gates_of(root: &AccountInfo) -> u32 {
+        load::<Root4Data>(root, Scope::Global).unwrap().gates
+    }
+
+    #[test]
+    fn attached_exits_are_refused_while_one_perp_market_has_a_heap_short_of_two_entries_a_seat() {
+        let admin = Pubkey::new_unique();
+        let full = steps_for_the_ledger();
+        let all = CORE4 | NEW_CLAIMS | ATTACHED_EXITS;
+        for (perps, what) in [
+            (vec![(1, full), (9, full - 1)], "one heap a step short"),
+            (vec![(1, full), (9, 0)], "one perp market with no heap"),
+            (vec![(55, 1)], "a heap as it is created"),
+        ] {
+            let root = root_with(&perps, &[]);
+            assert_eq!(
+                set_features(admin, admin, root.clone(), all),
+                refused_with(OrderbookError::HeapShort),
+                "{what}"
+            );
+            assert_eq!(
+                gates_of(&root),
+                CORE4 | NEW_CLAIMS,
+                "{what}: nothing written"
+            );
+        }
+        let root = root_with(&[(1, full), (9, full)], &[3]);
+        assert_eq!(
+            set_features(admin, admin, root.clone(), all),
+            Ok(()),
+            "every perp heap full size, and a spot market needs none"
+        );
+        assert_eq!(gates_of(&root), all);
+        assert_eq!(
+            set_features(admin, admin, root_with(&[], &[]), all),
+            Ok(()),
+            "no perp market, nothing to hold"
+        );
+    }
+
+    #[test]
+    fn a_short_heap_never_stops_a_bit_from_clearing_or_a_set_bit_from_staying() {
+        let admin = Pubkey::new_unique();
+        let short = root_with(&[(1, 1)], &[]);
+        let all = CORE4 | NEW_CLAIMS | ATTACHED_EXITS;
+        load_mut::<Root4Data>(&short, Scope::Global).unwrap().gates = all;
+        assert_eq!(
+            set_features(admin, admin, short.clone(), all & !CORE4),
+            Ok(()),
+            "clearing the core switch with attached exits stored"
+        );
+        assert_eq!(
+            set_features(admin, admin, short.clone(), all),
+            Ok(()),
+            "setting the core switch again, attached exits already stored"
+        );
+        assert_eq!(
+            set_features(admin, admin, short.clone(), CORE4 | NEW_CLAIMS),
+            Ok(()),
+            "clearing attached exits"
+        );
+        assert_eq!(
+            set_features(admin, admin, short.clone(), all),
+            refused_with(OrderbookError::HeapShort),
+            "setting it again"
+        );
+    }
+
+    #[test]
+    fn the_rule_is_two_entries_a_seat_on_the_heaps_own_capacity() {
+        for seats in [1, 2, 2_048, 4_017, 34_492] {
+            assert_eq!(require_heap_room(2 * seats, seats), Ok(()), "{seats} seats");
+            assert_eq!(
+                require_heap_room(2 * seats - 1, seats),
+                Err(error!(OrderbookError::HeapShort)),
+                "{seats} seats"
+            );
+        }
+        assert_eq!(require_heap_room(0, 0), Ok(()));
+        let root = Root4Data {
+            created_mask: u64::MAX,
+            perp_mask: 1 << 4,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert_eq!(
+            require_heaps_hold(&root, 1),
+            Err(error!(OrderbookError::HeapShort)),
+            "a perp market with no heap holds nothing"
+        );
+        let source = include_str!("instructions/v4_triggers.rs");
+        assert!(body_of(source, "pub fn set_trigger_v4(")
+            .contains("require_heap_room(heap.capacity(), accounts.exchange.seat_capacity)?;"));
+        let features = include_str!("instructions/v4_features.rs");
+        assert!(body_of(features, "pub fn set_features_v4(")
+            .contains("require_heaps_hold(&root, accounts.exchange.seat_capacity)?;"));
+    }
+
+    #[test]
+    fn the_published_steps_are_the_capacity_add_and_grow_write_and_nothing_else_writes_them() {
+        assert_eq!(heap_capacity_of(0), 0);
+        assert_eq!(heap_capacity_of(1), HEAP_CREATE_ENTRIES);
+        let mut steps = 1u8;
+        while heap_capacity_of(steps) + HEAP_GROW_ENTRIES <= HEAP_MAX_ENTRIES {
+            assert_eq!(
+                heap_capacity_of(steps + 1),
+                heap_capacity_of(steps) + HEAP_GROW_ENTRIES
+            );
+            steps += 1;
+        }
+        assert_eq!(
+            (steps, heap_capacity_of(steps)),
+            (41, 8_035),
+            "the largest heap a growth can reach"
+        );
+        assert!(heap_capacity_of(steps) / 2 >= 4_017);
+        assert_eq!(MARKET_IDS, 56, "one byte a market id at 192 to 247");
+
+        let source = include_str!("instructions/v4_triggers.rs");
+        let uses: Vec<_> = source.match_indices(".heap_steps").collect();
+        assert_eq!(
+            uses.len(),
+            3,
+            "two reads, by require_heaps_hold and open_places, and one write"
+        );
+        assert_eq!(source.matches(".heap_steps\n        .get_mut(").count(), 1);
+        let publish = body_of(source, "fn publish_heap_capacity(");
+        assert!(publish.contains("heap_steps_of(capacity).ok_or(OrderbookError::InvalidGrowth)?"));
+        assert!(publish.contains(".heap_steps\n        .get_mut("));
+        assert!(body_of(source, "pub fn add_heap_v4(")
+            .contains("publish_heap_capacity(&accounts.root4, market_id, HEAP_CREATE_ENTRIES)"));
+        let grow = body_of(source, "pub fn grow_heap_v4(");
+        assert!(grow.contains(
+            "let capacity = TriggerHeap::open(&mut data).map_err(engine)?.capacity();\n    publish_heap_capacity(&accounts.root4, market_id, capacity)"
+        ));
+        assert_eq!(source.matches("publish_heap_capacity(&").count(), 2);
+        let migration = include_str!("instructions/v4_migration.rs");
+        assert!(body_of(migration, "pub fn migrate_heap_v4(")
+            .contains("publish_heap_capacity(&accounts.root4, market_id, capacity)?;"));
+        for file in [
+            include_str!("instructions/v4_features.rs"),
+            include_str!("instructions/v4_markets.rs"),
+            include_str!("instructions/v4_settings.rs"),
+            migration,
+            include_str!("v4.rs"),
+        ] {
+            let code: String = file.split_whitespace().collect();
+            for write in ["heap_steps[", "heap_steps.get_mut", "heap_steps.iter_mut"] {
+                assert!(!code.contains(write), "nothing else writes it: {write}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_instruction_grows_the_ledger_under_the_next_layout() {
+        let next = next_exchange(Pubkey::new_unique());
+        for name in ["extend_ledger", "create_ledger", "finalize_ledger"] {
+            assert_eq!(
+                next.require_layout(gate_of(name), false),
+                Err(error!(OrderbookError::LayoutAlreadyActive)),
+                "{name}"
+            );
+        }
+        let assignments: Vec<&str> = [
+            include_str!("instructions/setup.rs"),
+            include_str!("instructions/exchange.rs"),
+        ]
+        .into_iter()
+        .flat_map(|file| file.lines())
+        .filter(|line| line.contains("seat_capacity = "))
+        .collect();
+        assert_eq!(assignments.len(), 3, "{assignments:?}");
+        for (file, name) in [
+            (
+                include_str!("instructions/setup.rs"),
+                "pub fn finalize_ledger(",
+            ),
+            (
+                include_str!("instructions/setup.rs"),
+                "pub fn extend_ledger(",
+            ),
+        ] {
+            assert!(body_of(file, name).contains("require_gate!"), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_order_and_a_liquidation_open_places_only_on_their_own_market_while_it_has_a_heap() {
+        let triggers = include_str!("instructions/v4_triggers.rs");
+        let opening = body_of(triggers, "pub fn open_places(");
+        for read in [
+            "require_open(ATTACHED_EXITS).is_ok()",
+            ".heap_steps",
+            "*steps != 0",
+        ] {
+            assert!(opening.contains(read), "{read}");
+        }
+        let call = "open_places(&accounts.root4, market_id, overflow.as_mut())?;";
+        for (file, name) in [
+            (
+                include_str!("instructions/v4_trading.rs"),
+                "pub fn place_order_v4(",
+            ),
+            (
+                include_str!("instructions/v4_liquidation.rs"),
+                "fn liquidated_v4(",
+            ),
+        ] {
+            assert!(body_of(file, name).contains(call), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_next_layout_call_fills_at_most_sixteen_makers_whatever_the_exchange_allows() {
+    let admin = Pubkey::new_unique();
+    for (exchange, most) in [
+        (next_exchange(admin), NEXT_LAYOUT_MAX_STEPS),
+        (live_exchange(admin), MAX_STEPS_LIMIT),
+    ] {
+        let exchange = Exchange {
+            max_steps: MAX_STEPS_LIMIT,
+            ..exchange
+        };
+        assert_eq!(
+            crate::market::env(&exchange, 0, &[]).max_steps,
+            u32::from(most)
+        );
+        let lower = Exchange {
+            max_steps: 3,
+            ..exchange
+        };
+        assert_eq!(crate::market::env(&lower, 0, &[]).max_steps, 3);
+    }
+    assert_eq!(NEXT_LAYOUT_MAX_STEPS, 16);
 }

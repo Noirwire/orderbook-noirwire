@@ -14,7 +14,7 @@
 use anchor_lang::prelude::*;
 
 use crate::errors::OrderbookError;
-use crate::state::{Exchange, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4};
+use crate::state::{Exchange, LAYOUT_M4, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4};
 
 /// The layouts an instruction may run under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +37,9 @@ pub enum Gate {
     /// runs before activation. The handler says which case it is: `require_gate!` takes a
     /// third argument for it, and every other call site counts as not a trigger book.
     ActiveOrTriggerBook,
+    /// While the exchange is frozen for its move to the next layout only: the move's own
+    /// steps.
+    Frozen,
 }
 
 /// Every instruction of the program and the layouts it runs under.
@@ -88,7 +91,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("cover_shortfall_range", Gate::ActiveOnly),
     ("reconcile_shortfall", Gate::ActiveOnly),
     ("transfer_between_balances", Gate::ActiveOnly),
-    ("extend_compute", Gate::Both),
+    ("extend_compute", Gate::Always),
     ("resume_market", Gate::Both),
     ("move_fees_to_insurance", Gate::ActiveOnly),
     ("collect_fees", Gate::ActiveOnly),
@@ -149,6 +152,56 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("fire_triggers_v4", Gate::NextOnly),
     ("cancel_trigger_v4", Gate::NextOnly),
     ("reap_exits_v4", Gate::NextOnly),
+    ("audit_heap_v4", Gate::NextOnly),
+    ("attach_market_ext_v4", Gate::NextOnly),
+    ("set_session_v4", Gate::NextOnly),
+    ("set_session_authority_v4", Gate::NextOnly),
+    ("set_margin_mode_v4", Gate::NextOnly),
+    ("move_isolated_v4", Gate::NextOnly),
+    ("vault_init_v4", Gate::NextOnly),
+    ("vault_bootstrap_v4", Gate::NextOnly),
+    ("vault_set_mode_v4", Gate::NextOnly),
+    ("vault_allow_v4", Gate::NextOnly),
+    ("vault_set_bot_v4", Gate::NextOnly),
+    ("vault_set_limits_v4", Gate::NextOnly),
+    ("vault_request_deposit_v4", Gate::NextOnly),
+    ("vault_cancel_deposit_v4", Gate::NextOnly),
+    ("vault_request_withdraw_v4", Gate::NextOnly),
+    ("vault_close_epoch_v4", Gate::NextOnly),
+    ("vault_claim_v4", Gate::NextOnly),
+    ("enable_shared_budget_v4", Gate::NextOnly),
+    ("close_budget_v4", Gate::NextOnly),
+    ("place_shared_order_v4", Gate::NextOnly),
+    ("vault_place_v4", Gate::NextOnly),
+    ("vault_cancel_v4", Gate::NextOnly),
+    ("reconcile_scan_v4", Gate::NextOnly),
+    ("reconcile_apply_v4", Gate::NextOnly),
+    ("dev_meter_v4", Gate::NextOnly),
+    ("set_custody_cap_v4", Gate::NextOnly),
+    ("init_inbox", Gate::Always),
+    ("configure_inbox", Gate::Always),
+    ("base_deposit", Gate::Always),
+    ("ack_inbox", Gate::Always),
+    ("sweep_inbox", Gate::Always),
+    ("refund_deposit", Gate::Always),
+    ("inbox_credit_v4", Gate::NextOnly),
+    ("acknowledge_sweep_v4", Gate::NextOnly),
+    ("set_inbox_mode_v4", Gate::NextOnly),
+    ("dev_cursor_v4", Gate::NextOnly),
+    ("inbox_skip_v4", Gate::NextOnly),
+    ("update_market_ext_v4", Gate::NextOnly),
+    ("freeze_v4", Gate::ActiveOnly),
+    ("abort_migration_v4", Gate::Frozen),
+    ("migrate_root_v4", Gate::Frozen),
+    ("migrate_risk_page_v4", Gate::Frozen),
+    ("migrate_pool_page_v4", Gate::Frozen),
+    ("migrate_sidecar_v4", Gate::Frozen),
+    ("migrate_heap_v4", Gate::Frozen),
+    ("migrate_market_ext_v4", Gate::Frozen),
+    ("count_seats_v4", Gate::Frozen),
+    ("migrate_meter_v4", Gate::Frozen),
+    ("activate_layout_v4", Gate::Frozen),
+    ("clear_triggers_v4", Gate::Frozen),
 ];
 
 const fn same(a: &str, b: &str) -> bool {
@@ -208,6 +261,11 @@ impl Exchange {
         self.layout == LAYOUT_V4
     }
 
+    /// Whether the exchange is frozen for its move to the next layout.
+    pub fn is_frozen(&self) -> bool {
+        self.layout == LAYOUT_M4
+    }
+
     /// Refuses with `LayoutNotActive` when `gate` needs a layout the exchange does not
     /// have, and with `LayoutAlreadyActive` when `gate` is for the current layout or the
     /// migration and the exchange has moved on. A layout that is none of them refuses
@@ -235,6 +293,7 @@ impl Exchange {
                 );
                 self.is_pre_activation()
             }
+            Gate::Frozen => self.is_frozen(),
         };
         require!(allowed, OrderbookError::LayoutNotActive);
         Ok(())
@@ -270,10 +329,19 @@ mod tests {
         include_str!("instructions/v4_trading.rs"),
         include_str!("instructions/v4_treasury.rs"),
         include_str!("instructions/v4_triggers.rs"),
+        include_str!("instructions/v4_shared.rs"),
+        include_str!("instructions/v4_vault.rs"),
+        include_str!("instructions/v4_inbox.rs"),
+        include_str!("instructions/v4_reconcile.rs"),
+        include_str!("instructions/v4_sessions.rs"),
+        include_str!("instructions/v4_migration.rs"),
+        include_str!("instructions/v4_attached_exits.rs"),
+        include_str!("instructions/v4_margin.rs"),
     ];
 
-    /// `text` after the first `{ ... }` block it opens, nested braces included. An item
-    /// that ends in `;` before any `{` is skipped to its end. Empty when a block never closes.
+    /// `text` after the first `{ ... }` block it opens, nested braces included and braces
+    /// inside string literals not counted. An item that ends in `;` before any `{` is
+    /// skipped to its end. Empty when a block never closes.
     fn after_block(text: &str) -> &str {
         let open = match (text.find('{'), text.find(';')) {
             (Some(open), Some(end)) if end > open => open,
@@ -282,8 +350,19 @@ mod tests {
             (None, None) => return "",
         };
         let mut depth = 0usize;
+        let (mut quoted, mut escaped) = (false, false);
         for (at, ch) in text.char_indices().skip_while(|(at, _)| *at < open) {
+            if quoted {
+                match (escaped, ch) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => quoted = false,
+                    _ => {}
+                }
+                continue;
+            }
             match ch {
+                '"' => quoted = true,
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
@@ -337,7 +416,12 @@ mod tests {
     /// The body of the free function `handler`, braces excluded, in the production code of
     /// the instruction modules.
     fn handler_body(handler: &str) -> Option<String> {
-        let markers = [format!("pub fn {handler}("), format!("pub fn {handler}<")];
+        body_of_first(&[format!("pub fn {handler}("), format!("pub fn {handler}<")])
+    }
+
+    /// The body of the first function of the production sources that opens with one of
+    /// `markers`.
+    fn body_of_first(markers: &[String]) -> Option<String> {
         SOURCES.iter().find_map(|source| {
             let code = production(source);
             let at = markers.iter().find_map(|marker| code.find(marker))?;
@@ -347,6 +431,17 @@ mod tests {
             let end = rest.len() - tail.len() - 1;
             Some(rest.get(open + 1..end)?.to_owned())
         })
+    }
+
+    /// The body of the function a handler hands the time to, named as the handler without
+    /// its `_v4` (`update_market_ext_v4` runs `update_market_ext` at `now`), when `body`
+    /// calls it.
+    fn timed_body(handler: &str, body: &str) -> Option<String> {
+        let stem = handler.strip_suffix("_v4")?;
+        if !body.contains(&format!("{stem}(")) {
+            return None;
+        }
+        body_of_first(&[format!("pub(crate) fn {stem}(")])
     }
 
     /// The statements a handler may run before its gate: they bind the accounts, take its
@@ -425,9 +520,19 @@ mod tests {
         }
     }
 
-    /// The two instructions with no exchange account to read the layout from: one creates
-    /// the exchange, and the other takes no account at all and writes nothing.
-    const WITHOUT_AN_EXCHANGE: [&str; 2] = ["initialize_exchange", "extend_compute"];
+    /// The instructions with no exchange account to read the layout from: one creates the
+    /// exchange, one takes no account at all and writes nothing, and the deposit inbox's
+    /// calls run on Solana while the exchange lives in the rollup.
+    const WITHOUT_AN_EXCHANGE: [&str; 8] = [
+        "initialize_exchange",
+        "extend_compute",
+        "init_inbox",
+        "configure_inbox",
+        "base_deposit",
+        "ack_inbox",
+        "sweep_inbox",
+        "refund_deposit",
+    ];
 
     #[test]
     fn every_handler_with_an_exchange_opens_with_the_gate_of_its_own_row() {
@@ -578,6 +683,12 @@ mod tests {
                 "restrict_market",
                 "scan_seat_layout",
                 "activate_layout",
+                "init_inbox",
+                "configure_inbox",
+                "base_deposit",
+                "ack_inbox",
+                "sweep_inbox",
+                "refund_deposit",
             ]
         );
     }
@@ -733,7 +844,7 @@ mod tests {
 
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
-    const REWRITES_THE_ROW: [&str; 17] = [
+    const REWRITES_THE_ROW: [&str; 23] = [
         "create_market_v4",
         "publish_price_v4",
         "place_order_v4",
@@ -751,12 +862,18 @@ mod tests {
         "update_funding_v4",
         "update_market_v4",
         "fire_triggers_v4",
+        "place_shared_order_v4",
+        "attach_market_ext_v4",
+        "set_session_v4",
+        "reconcile_apply_v4",
+        "vault_place_v4",
+        "update_market_ext_v4",
     ];
 
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 41] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 74] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -770,7 +887,7 @@ mod tests {
         ),
         (
             "set_paused",
-            "it writes the exchange's pause flag, which no row holds",
+            "it writes the exchange's pause flag and its record of changes, which no row holds",
         ),
         (
             "propose_admin",
@@ -926,11 +1043,13 @@ mod tests {
         ),
         (
             "add_heap_v4",
-            "it creates an empty trigger heap; no market account is read or written",
+            "it creates an empty trigger heap and publishes its capacity in the root record; \
+             no market account is read or written",
         ),
         (
             "grow_heap_v4",
-            "it adds free entries to a trigger heap; no market account is read or written",
+            "it adds free entries to a trigger heap and publishes its capacity in the root \
+             record; no market account is read or written",
         ),
         (
             "set_trigger_v4",
@@ -945,7 +1064,151 @@ mod tests {
         (
             "reap_exits_v4",
             "it releases exit records, their places on the seat's sidecar row and their heap \
-             entries; no market account is read or written",
+             entries; it reads the book for the orders exits ride on and writes no market \
+             account",
+        ),
+        (
+            "audit_heap_v4",
+            "it reads a trigger heap and pool pages and writes nothing",
+        ),
+        (
+            "set_margin_mode_v4",
+            "it writes one seat's margin mode and its sidecar row's bucket; no market account \
+             is read or written",
+        ),
+        (
+            "move_isolated_v4",
+            "it moves money between one seat's collateral and its sidecar row's bucket; it \
+             reads the risk pages to value the seat and writes none of them",
+        ),
+        (
+            "vault_init_v4",
+            "it creates the vault account and takes two ledger seats; no market account is \
+             read or written",
+        ),
+        (
+            "vault_bootstrap_v4",
+            "it moves the operator's money to the vault seat; it reads the risk pages to \
+             value the seat and writes none of them",
+        ),
+        (
+            "vault_set_mode_v4",
+            "it writes the vault's door, which no row holds",
+        ),
+        (
+            "vault_allow_v4",
+            "it writes one vault holder entry, which no row holds",
+        ),
+        (
+            "vault_set_bot_v4",
+            "it writes the vault's trading key, which no row holds",
+        ),
+        (
+            "vault_set_limits_v4",
+            "it writes the vault's limits, which no row holds",
+        ),
+        (
+            "vault_request_deposit_v4",
+            "it moves a holder's money to the vault's escrow seat; it reads the risk pages \
+             to value the seat and writes none of them",
+        ),
+        (
+            "vault_cancel_deposit_v4",
+            "it writes one vault holder entry; no market account is read or written",
+        ),
+        (
+            "vault_request_withdraw_v4",
+            "it writes one vault holder entry; no market account is read or written",
+        ),
+        (
+            "vault_close_epoch_v4",
+            "it prices the vault's requests and moves money between its two seats; it reads \
+             the risk pages to value the vault seat and writes none of them",
+        ),
+        (
+            "vault_claim_v4",
+            "it moves what a holder is owed from the escrow seat to its seat; no market \
+             account is read or written",
+        ),
+        (
+            "enable_shared_budget_v4",
+            "it creates one seat's budget account; no market account is read or written",
+        ),
+        (
+            "close_budget_v4",
+            "it removes one seat's budget account; no market account is read or written",
+        ),
+        (
+            "vault_cancel_v4",
+            "it removes the vault seat's orders from a book's sides and frees the seat's \
+             locked balance; a row mirrors none of the book's orders or counts",
+        ),
+        (
+            "set_session_authority_v4",
+            "it writes the root record's session authority, which no row holds",
+        ),
+        ("extend_compute", "it takes no account and writes nothing"),
+        (
+            "reconcile_scan_v4",
+            "it reads the rows and the seats and writes the meter's sweep and the ledger \
+             header's sweep fields; no market account is written",
+        ),
+        (
+            "dev_meter_v4",
+            "it creates the custody meter; no market account is read or written",
+        ),
+        (
+            "init_inbox",
+            "it creates the deposit inbox on Solana; no market account is read or written",
+        ),
+        (
+            "configure_inbox",
+            "it writes the inbox's switch and minimum; no market account is read or written",
+        ),
+        (
+            "base_deposit",
+            "it records a deposit in the inbox and moves tokens into its vault; no market \
+             account is read or written",
+        ),
+        (
+            "ack_inbox",
+            "it writes the inbox's record states; no market account is read or written",
+        ),
+        (
+            "sweep_inbox",
+            "it moves the vault's credited tokens to the inbox's sweep account; no market \
+             account is read or written",
+        ),
+        (
+            "refund_deposit",
+            "it pays one parked record back to its depositor; no market account is read or \
+             written",
+        ),
+        (
+            "inbox_credit_v4",
+            "it credits seats from the inbox and books the meter; no market account is read \
+             or written",
+        ),
+        (
+            "acknowledge_sweep_v4",
+            "it writes the cursor's swept credit; no market account is read or written",
+        ),
+        (
+            "set_inbox_mode_v4",
+            "it writes the cursor's mode; no market account is read or written",
+        ),
+        (
+            "dev_cursor_v4",
+            "it creates the inbox cursor; no market account is read or written",
+        ),
+        (
+            "set_custody_cap_v4",
+            "it writes the meter's cap and stage; no market account is read or written",
+        ),
+        (
+            "inbox_skip_v4",
+            "it moves the inbox cursor past one record or to the ring's window; no market \
+             account is read or written",
         ),
     ];
 
@@ -983,8 +1246,11 @@ mod tests {
                 .find(|(declared, _)| declared == name)
                 .unwrap_or_else(|| panic!("{name} is not declared"));
             let body = handler_body(handler).unwrap_or_else(|| panic!("no handler for {name}"));
+            let timed = timed_body(handler, &body).unwrap_or_default();
             assert!(
-                ROW_WRITES.iter().any(|call| body.contains(call)),
+                ROW_WRITES
+                    .iter()
+                    .any(|call| body.contains(call) || timed.contains(call)),
                 "{name} is listed as setting the risk row but its handler never writes one"
             );
         }
@@ -1047,11 +1313,46 @@ mod tests {
                 "fire_triggers_v4",
                 "cancel_trigger_v4",
                 "reap_exits_v4",
+                "audit_heap_v4",
+                "attach_market_ext_v4",
+                "set_session_v4",
+                "set_session_authority_v4",
+                "set_margin_mode_v4",
+                "move_isolated_v4",
+                "vault_init_v4",
+                "vault_bootstrap_v4",
+                "vault_set_mode_v4",
+                "vault_allow_v4",
+                "vault_set_bot_v4",
+                "vault_set_limits_v4",
+                "vault_request_deposit_v4",
+                "vault_cancel_deposit_v4",
+                "vault_request_withdraw_v4",
+                "vault_close_epoch_v4",
+                "vault_claim_v4",
+                "enable_shared_budget_v4",
+                "close_budget_v4",
+                "place_shared_order_v4",
+                "vault_place_v4",
+                "vault_cancel_v4",
+                "reconcile_scan_v4",
+                "reconcile_apply_v4",
+                "dev_meter_v4",
+                "set_custody_cap_v4",
+                "inbox_credit_v4",
+                "acknowledge_sweep_v4",
+                "set_inbox_mode_v4",
+                "dev_cursor_v4",
+                "inbox_skip_v4",
+                "update_market_ext_v4",
             ]
         );
         assert!(INSTRUCTION_GATES
             .iter()
             .filter(|(name, _)| name.ends_with("_v4"))
-            .all(|(name, gate)| *gate == Gate::NextOnly || *name == "dev_activate_v4"));
+            .all(|(name, gate)| *gate == Gate::NextOnly
+                || *gate == Gate::Frozen
+                || *name == "dev_activate_v4"
+                || *name == "freeze_v4"));
     }
 }

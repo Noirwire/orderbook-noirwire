@@ -6,12 +6,13 @@ use anchor_lang::prelude::*;
 
 use crate::errors::OrderbookError;
 use crate::instructions::price_source::{rebind_to_feed, sync_observed};
+use crate::instructions::v4_funding::{named_ext, settle_ext, settle_named, ClockCall};
 use crate::layout::require_gate;
-use crate::loader::{load_mut, Scope};
+use crate::loader::{load, load_mut, Scope};
 use crate::state::{
     BookData, Exchange, MarketData, PriceData, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PRICE_SEED,
 };
-use crate::v4::{mirror_market, RISK_SEED};
+use crate::v4::{mirror_market, Root4Data, RISK_SEED, ROOT4_SEED};
 
 #[cfg(feature = "test-oracle")]
 use crate::instructions::oracle::reset;
@@ -37,19 +38,42 @@ pub struct SyncPriceV4<'info> {
     /// the market's row is in.
     #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
     pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
 }
 
 /// `sync_price` on the next layout: the same reading of the bound price account and the
 /// same price rules, and whatever the sync changed of the market's mark, health or status
-/// is set in the market's risk row in the same instruction. A refusal writes nothing.
+/// is set in the market's risk row in the same instruction. A refusal writes nothing. A
+/// market with an extension is named with it after these accounts, and with its book
+/// writable: its funding clock is settled with the mark before the sync, so each step is
+/// charged at the mark in force when it ended (`v4_funding`).
 pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "sync_price_v4")?;
     let now = Clock::get()?.unix_timestamp;
     {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        let ext = named_ext(&root, ctx.remaining_accounts.first(), market_id)?;
         let scope = Scope::Market(market_id);
         let mut market = load_mut::<MarketData>(&accounts.market, scope)?;
         let mut feed = load_mut::<PriceData>(&accounts.price_feed, scope)?;
+        if let Some(ext) = ext {
+            require!(
+                accounts.book.is_writable,
+                anchor_lang::error::ErrorCode::ConstraintMut
+            );
+            let mut book = load_mut::<BookData>(&accounts.book, scope)?;
+            settle_ext(
+                ext,
+                ClockCall::of(&root, &accounts.exchange, now),
+                market_id,
+                &market.params,
+                &feed.price,
+                &mut book.book.header,
+            )?;
+        }
         sync_observed(&accounts.oracle_price, &mut feed, &mut market.params, now)?;
     }
     mirror_market(
@@ -85,14 +109,30 @@ pub struct SetPriceSourceV4<'info> {
     /// the market's row is in.
     #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
     pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Read only while the root record lists an extension for the market, and then
+    /// checked by the loader against its seeds, tag, size, readiness and market id and
+    /// required writable (`settle_market`).
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// `set_price_source_v2` on the next layout: the same rebind of a paused market, and its
-/// health and mark are set in the market's risk row in the same instruction.
+/// health and mark are set in the market's risk row in the same instruction. A market with
+/// an extension names it writable, and its funding clock is settled before the rebind.
 pub fn set_price_source_v4(ctx: Context<SetPriceSourceV4>, market_id: u8, feed: u32) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "set_price_source_v4")?;
-    let now = Clock::get()?.unix_timestamp;
+    let now = settle_named(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
     {
         let scope = Scope::Market(market_id);
         let mut market = load_mut::<MarketData>(&accounts.market, scope)?;
@@ -140,11 +180,19 @@ pub struct ResetPriceV4<'info> {
     /// the market's row is in.
     #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
     pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Read only while the root record lists an extension for the market, and then
+    /// checked by the loader against its seeds, tag, size, readiness and market id and
+    /// required writable (`settle_market`).
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// `reset_price` on the next layout, a test network's build only: the same reset of a
 /// market bound to no source, and the new mark and status are set in the market's risk
-/// row in the same instruction.
+/// row in the same instruction. A market with an extension names it writable, with its
+/// book writable, and its funding clock is settled before the reset.
 #[cfg(feature = "test-oracle")]
 pub fn reset_price_v4(
     ctx: Context<ResetPriceV4>,
@@ -154,7 +202,15 @@ pub fn reset_price_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reset_price_v4")?;
-    let now = Clock::get()?.unix_timestamp;
+    let now = settle_named(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
     {
         let scope = Scope::Market(market_id);
         let mut market = load_mut::<MarketData>(&accounts.market, scope)?;

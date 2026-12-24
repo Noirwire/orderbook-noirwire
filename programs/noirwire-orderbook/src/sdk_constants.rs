@@ -4,8 +4,8 @@
 
 use core::mem::size_of;
 use noirwire_orderbook_engine::{
-    LiquidationStatus, Seat, SeatSnapshot, FIRED_ORDER_SKIPS, FIRED_ORDER_STEPS, MAX_FILLS,
-    MAX_OPEN_ORDERS, MAX_SKIPS, ORDERS_PER_SIDE, SEAT_SLOTS,
+    LiquidationStatus, Seat, SeatSnapshot, FIRED_ORDER_STEPS, MAX_FILLS, MAX_OPEN_ORDERS,
+    MAX_SKIPS, ORDERS_PER_SIDE, SEAT_SLOTS,
 };
 
 use crate::state::*;
@@ -147,9 +147,9 @@ fn the_sdk_capacities_and_sizes_are_the_programs() {
         ("TOKENS", wide(TOKENS)),
         ("MAX_OPEN_ORDERS", wide(MAX_OPEN_ORDERS)),
         ("MAX_FILLS", wide(MAX_FILLS)),
+        ("NEXT_LAYOUT_MAX_STEPS", u64::from(NEXT_LAYOUT_MAX_STEPS)),
         ("MAX_SKIPS", wide(MAX_SKIPS)),
         ("FIRED_ORDER_STEPS", u64::from(FIRED_ORDER_STEPS)),
-        ("FIRED_ORDER_SKIPS", wide(FIRED_ORDER_SKIPS)),
         ("TAPE_FILLS", wide(TAPE_FILLS)),
         ("RESULTS", wide(RESULTS)),
         ("ORDER_KEYS", wide(ORDER_KEYS)),

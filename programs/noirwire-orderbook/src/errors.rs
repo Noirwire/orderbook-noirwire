@@ -340,6 +340,148 @@ pub enum OrderbookError {
     ExitNotFound = 205,
     #[msg("A trigger pass is sent by the transaction itself, beside no instruction but this program's price sync and a compute budget")]
     FireNotAlone = 206,
+    #[msg("A perp market's trigger heap holds fewer than two entries a ledger seat")]
+    HeapShort = 207,
+    #[msg("The heap holds as many exits beyond each position's two places as its capacity allows")]
+    HeapBestEffortFull = 208,
+    #[msg("Exits ride only on an order that opens or adds to a position")]
+    ExitOnClosingOrder = 209,
+    #[msg("A heap audit range names no region, no entry or more than 256 of them")]
+    HeapAuditRange = 210,
+    #[msg("The market's session is closed: only reduce-only orders run")]
+    SessionClosed = 220,
+    #[msg("A crypto or index market is always open")]
+    SessionNotAllowed = 221,
+    #[msg("A session changes only between open and closed, to the one the market does not have")]
+    SessionTransitionInvalid = 222,
+    #[msg("A market extension needs a known asset class and a funding scale above zero")]
+    FundingSettingsInvalid = 223,
+    #[msg("A session is set by the admin or the session authority the root record names")]
+    SessionSignerInvalid = 224,
+    #[msg("The market has an extension, and the call does not name it, writable, after its own accounts")]
+    MarketExtMissing = 225,
+    #[msg("An extension is attached only to a created perp market")]
+    MarketExtRefused = 226,
+    #[msg("The margin mode of a market where the seat holds a position, an order, an exit, or a pool slot")]
+    MarginModeLocked = 235,
+    #[msg("Isolated margin needs an inline slot, and all four hold something")]
+    IsolatedNeedsInlineSlot = 236,
+    #[msg("More taken from the bucket than its cash, or below its initial margin")]
+    IsolatedBucketShort = 237,
+    #[msg("The bucket is in debt and cannot return to cross margin until it is repaid")]
+    IsolatedDebtOutstanding = 238,
+    #[msg("The market is not held in isolated margin")]
+    NotIsolated = 239,
+    #[msg("Isolated margin is switched off: money goes into a bucket only to repay its debt")]
+    IsolatedInflowClosed = 240,
+    #[msg("A shared-budget order cannot be placed on a market held in isolated margin")]
+    SharedBudgetIsolated = 241,
+    #[msg("The vault is not bootstrapped")]
+    VaultNotBootstrapped = 250,
+    #[msg("The vault is already bootstrapped")]
+    VaultAlreadyBootstrapped = 251,
+    #[msg("A bootstrap needs shares, equity at or above the floor, and shares within the ceiling")]
+    VaultBadBootstrap = 252,
+    #[msg("The vault's door is closed to deposits")]
+    VaultClosed = 253,
+    #[msg("The vault takes deposits only from owners the admin allowed")]
+    VaultNotAllowed = 254,
+    #[msg("The deposit is below the vault's minimum")]
+    VaultBelowMin = 255,
+    #[msg("The deposit would take the vault past its total cap")]
+    VaultCapTotal = 256,
+    #[msg("The deposit would take the holder past its cap")]
+    VaultCapHolder = 257,
+    #[msg("The holder has no pending deposit to cancel, or nothing to claim")]
+    VaultNothingPending = 258,
+    #[msg("The holder holds fewer free shares than asked")]
+    VaultInsufficientShares = 259,
+    #[msg("A vault seat cannot be named here")]
+    VaultSeat = 260,
+    #[msg("Requests are taken before the cutoff and the close runs at or after it")]
+    VaultCutoff = 261,
+    #[msg("An owner of all zeros marks a free holder entry")]
+    VaultOwnerInvalid = 262,
+    #[msg("A shared-budget order comes from the owner the admin gave the budget to, and is post-only, not reduce-only and within the budget's largest notional")]
+    SharedOrderInvalid = 263,
+    #[msg("The deposit would leave the seat with no collateral")]
+    VaultSeatWouldEmpty = 264,
+    #[msg("A shortfall scan reads 1 to 4,096 seats a call")]
+    ScanRange = 265,
+    #[msg("A shortfall sweep is still being applied; no scan runs until it ends")]
+    SweepPending = 266,
+    #[msg("The apply names a risk page other than the one the pending sweep goes to next, or no sweep is pending")]
+    ApplyOutOfOrder = 267,
+    #[msg("The deposit inbox takes no new deposits")]
+    InboxClosed = 268,
+    #[msg("The deposit is below the inbox minimum")]
+    DepositTooSmall = 269,
+    #[msg("Every slot of the deposit inbox holds a record not yet resolved")]
+    InboxFull = 270,
+    #[msg("An inbox account, its vault, a token account or the token program is not the one the inbox names")]
+    InboxWrongAccount = 271,
+    #[msg("The acknowledged range is not the records after the last acknowledgment")]
+    AckRange = 272,
+    #[msg("A disposition is not credited or parked, is packed wrong, or names a record already decided")]
+    DispositionInvalid = 273,
+    #[msg("The sweep range is not the acknowledged records after the last sweep")]
+    SweepRange = 274,
+    #[msg("The record is outside the ring or not parked for a refund")]
+    RefundNotDue = 275,
+    #[msg("The inbox cursor is behind the base chain's acknowledgment or its ring")]
+    InboxGap = 276,
+    #[msg("A view is not at the address of its record's depositor")]
+    InboxViewMismatch = 277,
+    #[msg("The sweep acknowledgment does not match the base chain, falls, exceeds the credit, or custody does not cover it")]
+    SweepMismatch = 278,
+    #[msg("The inbox cursor's mode is 0 or 1, and crediting needs 1")]
+    InboxModeInvalid = 279,
+    #[msg("The exchange must stay paused from the freeze for the next layout to the switch")]
+    MigrationNotPaused = 280,
+    #[msg("A step of the move to the next layout ran before a step it needs, or after the one that ends it")]
+    MigrationStepOrder = 281,
+    #[msg("The switch to the next layout is missing an account, or one is not ready or not checked since the freeze")]
+    MigrationIncomplete = 282,
+    #[msg("A seat holds a byte or a position the next layout would read differently")]
+    MigrationSeatUnconvertible = 283,
+    #[msg("A take profit or stop loss of the current layout is still set; none is carried to the next")]
+    MigrationTriggersLive = 284,
+    #[msg("The seats' sums disagree with a market's open interest, the statistics or the meter")]
+    MigrationSumMismatch = 285,
+    #[msg("Custody holds less than what the seats are owed")]
+    MigrationCustodyShort = 286,
+    #[msg("A perp market's heap holds, or can grow to, fewer than two entries a ledger seat")]
+    MigrationHeapShort = 287,
+    #[msg("A pool page's reserve is not one slot for each seat it is home to, or its capacity is below it")]
+    MigrationReserveShort = 288,
+    #[msg("A shortfall sweep of the current layout is under way")]
+    MigrationLedgerBusy = 289,
+    #[msg("The markets or seats named disagree with the exchange, the root record or the freeze")]
+    MigrationMarketMismatch = 290,
+    #[msg("The meter's cap is below what the seats are owed")]
+    MigrationCapBelowBooked = 291,
+    #[msg("A count call reads 1 to 1,024 seats")]
+    MigrationCountRange = 292,
+    #[msg("The deposit inbox has moved since the meter step wrote the cursor: run the meter step again")]
+    MigrationInboxMoved = 293,
+    #[msg("Only the vault's bot key trades the vault seat, and only while the vault has one")]
+    VaultBotKey = 295,
+    #[msg("The vault's door is closed or an allowlist; it never opens to everyone")]
+    VaultModeRefused = 296,
+    #[msg("The custody cap is below what the meter books")]
+    CustodyCapBelowBooked = 300,
+    #[msg("The custody cap is above the largest, or the stage is not the meter's or the next one")]
+    CustodyCapInvalid = 301,
+    #[msg("Custody and the unswept inbox credit hold less than the meter books")]
+    CustodyShort = 302,
+    #[msg("The cursor is in the window and its next record is not one bound for credit that cannot be credited now")]
+    InboxNotStuck = 303,
+    #[msg("Another open seat holds the shared budget")]
+    HouseSeatBusy = 304,
+    #[msg("The house seat holds a position the funding clocks count")]
+    HouseSeatNotFlat = 305,
+    #[msg("A running funding clock has not settled since the exchange paused")]
+    PauseNotSettled = 306,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -439,6 +581,57 @@ engine_errors!(
     ExitInvalid,
     ExitLimit,
     ExitNotFound,
+    HeapBestEffortFull,
+    ExitOnClosingOrder,
+    HeapAuditRange,
+    SessionClosed,
+    SessionNotAllowed,
+    SessionTransitionInvalid,
+    FundingSettingsInvalid,
+    MarginModeLocked,
+    IsolatedNeedsInlineSlot,
+    IsolatedBucketShort,
+    IsolatedDebtOutstanding,
+    NotIsolated,
+    IsolatedInflowClosed,
+    SharedBudgetIsolated,
+    VaultNotBootstrapped,
+    VaultAlreadyBootstrapped,
+    VaultBadBootstrap,
+    VaultClosed,
+    VaultNotAllowed,
+    VaultBelowMin,
+    VaultCapTotal,
+    VaultCapHolder,
+    VaultNothingPending,
+    VaultInsufficientShares,
+    VaultSeat,
+    VaultCutoff,
+    VaultOwnerInvalid,
+    SharedOrderInvalid,
+    VaultSeatWouldEmpty,
+    ScanRange,
+    SweepPending,
+    ApplyOutOfOrder,
+    MigrationNotPaused,
+    MigrationStepOrder,
+    MigrationIncomplete,
+    MigrationSeatUnconvertible,
+    MigrationTriggersLive,
+    MigrationSumMismatch,
+    MigrationCustodyShort,
+    MigrationHeapShort,
+    MigrationReserveShort,
+    MigrationLedgerBusy,
+    MigrationMarketMismatch,
+    MigrationCapBelowBooked,
+    MigrationCountRange,
+    VaultBotKey,
+    VaultModeRefused,
+    CustodyCapReached,
+    CustodyCapBelowBooked,
+    CustodyCapInvalid,
+    CustodyShort,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -547,6 +740,47 @@ mod tests {
             (OrderbookError::ExitLimit, 204),
             (OrderbookError::ExitNotFound, 205),
             (OrderbookError::FireNotAlone, 206),
+            (OrderbookError::HeapShort, 207),
+            (OrderbookError::HeapBestEffortFull, 208),
+            (OrderbookError::ExitOnClosingOrder, 209),
+            (OrderbookError::HeapAuditRange, 210),
+            (OrderbookError::SessionClosed, 220),
+            (OrderbookError::SessionNotAllowed, 221),
+            (OrderbookError::SessionTransitionInvalid, 222),
+            (OrderbookError::FundingSettingsInvalid, 223),
+            (OrderbookError::SessionSignerInvalid, 224),
+            (OrderbookError::MarketExtMissing, 225),
+            (OrderbookError::MarketExtRefused, 226),
+            (OrderbookError::MarginModeLocked, 235),
+            (OrderbookError::IsolatedNeedsInlineSlot, 236),
+            (OrderbookError::IsolatedBucketShort, 237),
+            (OrderbookError::IsolatedDebtOutstanding, 238),
+            (OrderbookError::NotIsolated, 239),
+            (OrderbookError::IsolatedInflowClosed, 240),
+            (OrderbookError::SharedBudgetIsolated, 241),
+            (OrderbookError::VaultNotBootstrapped, 250),
+            (OrderbookError::VaultAlreadyBootstrapped, 251),
+            (OrderbookError::VaultBadBootstrap, 252),
+            (OrderbookError::VaultClosed, 253),
+            (OrderbookError::VaultNotAllowed, 254),
+            (OrderbookError::VaultBelowMin, 255),
+            (OrderbookError::VaultCapTotal, 256),
+            (OrderbookError::VaultCapHolder, 257),
+            (OrderbookError::VaultNothingPending, 258),
+            (OrderbookError::VaultInsufficientShares, 259),
+            (OrderbookError::VaultSeat, 260),
+            (OrderbookError::VaultCutoff, 261),
+            (OrderbookError::VaultOwnerInvalid, 262),
+            (OrderbookError::SharedOrderInvalid, 263),
+            (OrderbookError::VaultSeatWouldEmpty, 264),
+            (OrderbookError::VaultBotKey, 295),
+            (OrderbookError::VaultModeRefused, 296),
+            (OrderbookError::CustodyCapBelowBooked, 300),
+            (OrderbookError::CustodyCapInvalid, 301),
+            (OrderbookError::CustodyShort, 302),
+            (OrderbookError::InboxNotStuck, 303),
+            (OrderbookError::HouseSeatBusy, 304),
+            (OrderbookError::HouseSeatNotFlat, 305),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

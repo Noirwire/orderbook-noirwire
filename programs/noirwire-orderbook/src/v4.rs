@@ -12,12 +12,14 @@ use anchor_lang::prelude::*;
 use bytemuck::{Pod, Zeroable};
 use core::cell::Ref;
 use noirwire_orderbook_engine::{
-    read_risk_rows, risk_location, risk_pages_of, risk_row, write_risk_row, EngineError, RiskRow,
-    RiskTable as PageRows, HOME_PAGES, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
+    each_risk_row, has_market, read_risk_rows, risk_location, risk_pages_of, risk_row,
+    saw_last_pause_change, write_risk_row, EngineError, HouseSeat, RiskRow, RiskTable as PageRows,
+    HOME_PAGES, HOUSE_OWNER_PREFIX, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
 };
 
 use crate::ephemeral;
 use crate::errors::{engine, OrderbookError};
+use crate::instructions::v4_funding::MarketExtData;
 use crate::loader::{load, ready_data, ready_data_mut, stated_market_id, Scope};
 use crate::state::{
     counted_fill, BookData, Exchange, MarketData, PriceData, RollupAccount, Statistics, ViewData,
@@ -52,12 +54,29 @@ pub struct Root4Data {
     /// is not, every call that reads seats other than the caller's names the sidecar and
     /// every page.
     pub home_pages: u8,
-    pub reserved: [u8; 91],
+    pub reserved: [u8; 3],
+    /// Byte 40: the seat that holds the shared budget, its index plus one, zero for none
+    /// (`HouseSeat`). Written by `enable_shared_budget_v4` and `close_budget_v4` only.
+    pub house_seat: u32,
+    /// Byte 44: the first bytes of the owner the house seat's budget was given to.
+    pub house_owner: [u8; HOUSE_OWNER_PREFIX],
+    /// Byte 64: bit `m` is set when market `m` has an extension (`attach_market_ext_v4`),
+    /// which every call that moves its funding or its mark then names.
+    pub market_ext_mask: u64,
+    pub reserved_mid: [u8; 24],
+    /// Byte 96: the key that may set a market's session besides the admin
+    /// (`set_session_v4`); all zero for none. Set by `set_session_authority_v4`.
+    pub session_authority: [u8; 32],
     /// Byte 128: each pool page's supply as of the last `publish_pool_supply_v4`, page `p`
     /// at index `p - 1`, all zero until the first. The one field anyone but the admin
     /// writes.
     pub pool_supply: [PageSupply; HOME_PAGES],
-    pub reserved_tail: [u8; 64],
+    /// Byte 192: market `m`'s trigger heap at index `m`, in growth steps: zero while it has
+    /// none, one for the step it is created with and one more a growth
+    /// (`v4_triggers::heap_capacity_of`). Written by `add_heap_v4` and `grow_heap_v4` only,
+    /// from the heap each has just written.
+    pub heap_steps: [u8; MARKET_IDS],
+    pub reserved_tail: [u8; 8],
 }
 
 /// One pool page's supply, public in the root record: its capacity and the free slots
@@ -77,7 +96,10 @@ impl RollupAccount for Root4Data {
 
 const _: () = assert!(Root4Data::LEN == 256);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, home_pages) == 36);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, market_ext_mask) == 64);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, session_authority) == 96);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, pool_supply) == 128);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, heap_steps) == 192);
 
 /// Bit 0 of `Root4Data::gates`, the core switch: while it is clear the next layout admits
 /// nothing that opens risk, and every exit still runs.
@@ -86,19 +108,65 @@ pub const CORE4: u32 = 1;
 pub const NEW_CLAIMS: u32 = 1 << 1;
 /// Bit 2, `attached_exits`: a take profit or stop loss may be set. It needs `NEW_CLAIMS`.
 pub const ATTACHED_EXITS: u32 = 1 << 2;
+/// Bit 4, `isolated_margin`: a market may be put in isolated margin and money moved into
+/// a bucket other than to repay its debt. It needs `CORE4`: a bucket lives in an inline
+/// slot and claims nothing from the pool. While it is clear every market is cross, and a
+/// bucket that exists can still be emptied, repaid and returned to cross.
+pub const ISOLATED_MARGIN: u32 = 1 << 4;
+/// Bit 8, `inbox_credit`: `inbox_credit_v4` may credit seats from the deposit inbox. It
+/// needs `CORE4`. Winding the route down never reads it.
+pub const INBOX_CREDIT: u32 = 1 << 8;
+/// Bit 6, `vault`: the vault may be created and may take deposit requests. It needs
+/// `NEW_CLAIMS`. Clearing it never stops a cancel, a withdrawal request, a close or a claim.
+pub const VAULT: u32 = 1 << 6;
+/// Bit 7, `shared_budget`: a seat with a shared budget may place shared-budget orders. It
+/// needs `NEW_CLAIMS`. Clearing it never stops a cancel or a fill of one already resting.
+pub const SHARED_BUDGET: u32 = 1 << 7;
+/// Bit 3, `new_funding`: a perp market with an extension is charged by the funding clock
+/// (`v4_funding`); while it is clear every market keeps the current rule and each
+/// extension's clock is idle. It needs no other bit.
+pub const NEW_FUNDING: u32 = 1 << 3;
+/// Bit 9, `sessions`: a stock or metal market may be closed (`set_session_v4`). It needs
+/// no other bit. Opening is never gated, so clearing it never strands a closed market.
+pub const SESSIONS: u32 = 1 << 9;
 /// Every bit of `Root4Data::gates` this build defines.
-pub const FEATURES: u32 = CORE4 | NEW_CLAIMS | ATTACHED_EXITS;
+pub const FEATURES: u32 = CORE4
+    | NEW_CLAIMS
+    | ATTACHED_EXITS
+    | ISOLATED_MARGIN
+    | INBOX_CREDIT
+    | VAULT
+    | SHARED_BUDGET
+    | NEW_FUNDING
+    | SESSIONS;
 
 /// `bit` with every bit it depends on, directly or through another.
 pub const fn with_prerequisites(bit: u32) -> u32 {
     match bit {
         NEW_CLAIMS => NEW_CLAIMS | CORE4,
         ATTACHED_EXITS => ATTACHED_EXITS | NEW_CLAIMS | CORE4,
+        ISOLATED_MARGIN => ISOLATED_MARGIN | CORE4,
+        INBOX_CREDIT => INBOX_CREDIT | CORE4,
+        VAULT => VAULT | NEW_CLAIMS | CORE4,
+        SHARED_BUDGET => SHARED_BUDGET | NEW_CLAIMS | CORE4,
         other => other,
     }
 }
 
 impl Root4Data {
+    /// The seat the funding clocks count as the house's.
+    pub fn house(&self) -> HouseSeat {
+        HouseSeat {
+            seat_plus_one: self.house_seat,
+            owner_prefix: self.house_owner,
+        }
+    }
+
+    pub fn set_house(&mut self, house: HouseSeat) {
+        self.house_seat = house.seat_plus_one;
+        self.house_owner = house.owner_prefix;
+    }
+
     /// Refuses with `FeatureGateClosed` unless the core switch is on.
     pub fn require_core(&self) -> Result<()> {
         self.require_open(CORE4)
@@ -114,6 +182,30 @@ impl Root4Data {
         );
         Ok(())
     }
+}
+
+/// On the next layout the exchange resumes only while every funding clock saw its pause
+/// (`saw_last_pause_change`), so no clock finds more changes since its last settle than
+/// its record places exactly. `named` holds the root record, then, read only and in market
+/// order, the extension of every market the record lists with one (`MarketExtMissing` when
+/// one is left out). A running clock that no call settled since the pause is
+/// `PauseNotSettled`: `update_funding_v4` for its market, sent first, settles it.
+pub fn clocks_saw_pause(exchange: &Exchange, named: &[AccountInfo]) -> Result<()> {
+    let (root4, mut exts) = named
+        .split_first()
+        .map(|(root4, exts)| (root4, exts.iter()))
+        .ok_or(ErrorCode::AccountNotEnoughKeys)?;
+    let mask = load::<Root4Data>(root4, Scope::Global)?.market_ext_mask;
+    let pauses = exchange.pause_record();
+    for market_id in (0..=u8::MAX).filter(|id| has_market(mask, *id)) {
+        let ext = exts.next().ok_or(OrderbookError::MarketExtMissing)?;
+        let ext = load::<MarketExtData>(ext, Scope::Market(market_id))?;
+        require!(
+            saw_last_pause_change(&ext.clock, &pauses),
+            OrderbookError::PauseNotSettled
+        );
+    }
+    Ok(())
 }
 
 /// Whether the admin may change the gates from `stored` to `gates`: only defined bits, at
@@ -294,15 +386,42 @@ pub fn read_rows(
     needed: u64,
     named: u64,
 ) -> Result<Box<PageRows>> {
+    let mut rows = empty_rows();
+    with_page_slots(pages, needed, named, |slots| {
+        read_risk_rows(slots, created_mask, needed, &mut rows)
+    })?;
+    Ok(rows)
+}
+
+/// `read_rows` with no table on the heap: each row of a market in `needed` is handed to
+/// `take` as it is read (`each_risk_row`). For a call that keeps only the rows it values,
+/// within the default heap.
+pub fn each_row(
+    pages: &[AccountInfo],
+    created_mask: u64,
+    needed: u64,
+    named: u64,
+    take: impl FnMut(u8, RiskRow) -> noirwire_orderbook_engine::EngineResult<()>,
+) -> Result<()> {
+    with_page_slots(pages, needed, named, |slots| {
+        each_risk_row(slots, created_mask, needed, take)
+    })
+}
+
+/// The pages of `needed` and `named` (`named_pages`) by page number, handed to `read`.
+fn with_page_slots(
+    pages: &[AccountInfo],
+    needed: u64,
+    named: u64,
+    read: impl FnOnce(&[Option<&[u8]>]) -> noirwire_orderbook_engine::EngineResult<()>,
+) -> Result<()> {
     let held = named_pages(pages, named | needed)?;
     let mut slots: [Option<&[u8]>; RISK_PAGES] = [None; RISK_PAGES];
     for (page, data) in &held {
         let bytes: &[u8] = data;
         slots[usize::from(*page)] = Some(bytes);
     }
-    let mut rows = empty_rows();
-    read_risk_rows(&slots, created_mask, needed, &mut rows).map_err(engine)?;
-    Ok(rows)
+    read(&slots).map_err(engine)
 }
 
 /// The account among `pages` that holds `market_id`'s row.

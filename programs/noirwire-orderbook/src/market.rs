@@ -21,7 +21,7 @@ pub(crate) fn env<'a>(exchange: &Exchange, now: i64, markets: &'a [MarketRisk]) 
         now,
         exchange_paused: exchange.paused,
         quote_ok: exchange.quote.passes(now),
-        max_steps: u32::from(exchange.max_steps),
+        max_steps: u32::from(exchange.steps_per_call()),
         markets,
         hash: sha256,
     }

@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 use bytemuck::{Pod, Zeroable};
 use core::mem::{offset_of, size_of};
 use noirwire_orderbook_engine::{
-    Book, LedgerHeader, LiquidationStatus, MarketParams, PlaceStatus, PriceFeed, Seat,
+    Book, LedgerHeader, LiquidationStatus, MarketParams, PauseRecord, PlaceStatus, PriceFeed, Seat,
     SeatSnapshot, MARKETS, MAX_FILLS, SPOT_TOKENS,
 };
 
@@ -51,6 +51,10 @@ pub const TOKENS: usize = SPOT_TOKENS;
 /// The current layout's market ids, 0 to 7; the next layout's bound is `MARKET_IDS`.
 pub const MAX_MARKETS: usize = MARKETS;
 pub const MAX_STEPS_LIMIT: u8 = MAX_FILLS as u8;
+/// The most fills one call makes on the next layout, whatever `max_steps` allows: sixteen
+/// makers at twelve positions each fit one transaction's compute, and thirty-two do not
+/// (docs/next-layout/README.md, 5.1).
+pub const NEXT_LAYOUT_MAX_STEPS: u8 = 16;
 
 /// The most an ephemeral account grows in one instruction.
 pub const GROWTH_STEP: u32 = 10_240;
@@ -550,7 +554,14 @@ pub struct Exchange {
     /// RULES 11: the collateral atoms a deposit must bring to take a seat. Zero is no
     /// minimum: any positive collateral deposit takes one.
     pub min_seat_deposit: u64,
-    pub _reserved: [u8; 16],
+    /// How many times `set_paused` changed `paused` on the next layout, so a funding clock
+    /// places every pause between two of its settles (`PauseRecord`). Zero on the current
+    /// layout.
+    pub pause_changes: u32,
+    /// The seconds from the change before the last to the last, at most `u32::MAX`.
+    pub pause_gap: u32,
+    /// When the last of those changes was, in rollup seconds.
+    pub pause_changed_at: i64,
 }
 
 /// `Exchange::layout` of an exchange the earlier build made, whose seats have not been
@@ -561,6 +572,9 @@ pub const LAYOUT_V3: u32 = u32::from_le_bytes(*b"NWX3");
 /// `Exchange::layout` of an exchange that keeps the next layout: its markets' risk is read
 /// from risk pages. Only the `_v4` instructions run on it.
 pub const LAYOUT_V4: u32 = u32::from_le_bytes(*b"NWX4");
+/// `Exchange::layout` of an exchange of the current layout frozen for its move to the next:
+/// only the move's own steps run on it (`instructions::v4_migration`).
+pub const LAYOUT_M4: u32 = u32::from_le_bytes(*b"NWM4");
 
 /// The most perpetual markets an exchange may finalise, so the accounts one liquidation or
 /// withdrawal names stay within a transaction's limits.
@@ -616,6 +630,50 @@ impl QuoteGuard {
 }
 
 impl Exchange {
+    /// Sets the pause flag at `now`. On the next layout a change of it is recorded, for the
+    /// funding clocks; on any other layout, and when the flag does not change, only the flag
+    /// is written.
+    pub fn set_paused_at(&mut self, paused: bool, now: i64) -> Result<()> {
+        if self.records_pause(paused) {
+            self.pause_changes = self
+                .pause_changes
+                .checked_add(1)
+                .ok_or(OrderbookError::MathOverflow)?;
+            let gap = now.saturating_sub(self.pause_changed_at).max(0);
+            self.pause_gap = u32::try_from(gap).unwrap_or(u32::MAX);
+            self.pause_changed_at = now;
+        }
+        self.paused = paused;
+        Ok(())
+    }
+
+    /// Whether setting the pause flag to `paused` is a change `set_paused_at` records:
+    /// only on the next layout, so no other layout reads the clock to pause.
+    pub fn records_pause(&self, paused: bool) -> bool {
+        self.layout == LAYOUT_V4 && self.paused != paused
+    }
+
+    /// The fills one call may make: `max_steps`, and on the next layout at most
+    /// `NEXT_LAYOUT_MAX_STEPS`.
+    pub fn steps_per_call(&self) -> u8 {
+        if self.layout == LAYOUT_V4 {
+            self.max_steps.min(NEXT_LAYOUT_MAX_STEPS)
+        } else {
+            self.max_steps
+        }
+    }
+
+    /// The pause changes as a funding clock reads them.
+    pub fn pause_record(&self) -> PauseRecord {
+        PauseRecord {
+            changes: self.pause_changes,
+            last_change: self.pause_changed_at,
+            previous_change: self
+                .pause_changed_at
+                .saturating_sub(i64::from(self.pause_gap)),
+        }
+    }
+
     pub fn custody_visibility(&self, index: u8) -> CustodyVisibility {
         if self.public_custody & (1 << index) == 0 {
             CustodyVisibility::Sealed
@@ -713,7 +771,9 @@ pub(crate) fn test_exchange(layout: u32) -> Exchange {
         seat_capacity: 0,
         layout,
         min_seat_deposit: 0,
-        _reserved: [0; 16],
+        pause_changes: 0,
+        pause_gap: 0,
+        pause_changed_at: 0,
     }
 }
 
@@ -796,7 +856,9 @@ mod tests {
             seat_capacity: 0,
             layout: 0,
             min_seat_deposit: 0,
-            _reserved: [0; 16],
+            pause_changes: 0,
+            pause_gap: 0,
+            pause_changed_at: 0,
         }
     }
 

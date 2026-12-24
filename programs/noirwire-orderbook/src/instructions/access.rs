@@ -375,7 +375,9 @@ mod tests {
             seat_capacity: 0,
             layout: 0,
             min_seat_deposit: 0,
-            _reserved: [0; 16],
+            pause_changes: 0,
+            pause_gap: 0,
+            pause_changed_at: 0,
         }
     }
 

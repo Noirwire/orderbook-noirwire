@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{has_market, market_bit, MarketRisk, MARKET_IDS};
+use noirwire_orderbook_engine::{market_bit, MarketRisk, MARKET_IDS};
 
-use crate::errors::{engine, OrderbookError};
+use crate::errors::OrderbookError;
 use crate::loader::{load, load_market_ref, Scope};
 use crate::state::{BookData, MarketData, PriceData, MAX_MARKETS};
 use crate::v4;
@@ -75,13 +75,21 @@ impl RiskTable {
         traded: Option<u8>,
     ) -> Result<()> {
         let written = traded.and_then(market_bit).unwrap_or(0);
-        let rows = v4::read_rows(pages, created_mask, needed, written)?;
-        for market_id in 0..MARKET_IDS as u8 {
-            if traded != Some(market_id) && has_market(needed, market_id) {
-                let row = rows.get(market_id).map_err(engine)?;
-                self.set(market_id, row.market_risk())?;
+        let mut duplicate = false;
+        let mut outside = false;
+        v4::each_row(pages, created_mask, needed, written, |market_id, row| {
+            if traded == Some(market_id) {
+                return Ok(());
             }
-        }
+            match self.markets.get_mut(usize::from(market_id)) {
+                Some(slot) if *slot == MarketRisk::NONE => *slot = row.market_risk(),
+                Some(_) => duplicate = true,
+                None => outside = true,
+            }
+            Ok(())
+        })?;
+        require!(!outside, OrderbookError::InvalidMarketParams);
+        require!(!duplicate, OrderbookError::DuplicateMarket);
         Ok(())
     }
 

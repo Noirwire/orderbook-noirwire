@@ -19,7 +19,10 @@ use crate::v4::mirror_market;
 /// rising by at most `MAX_MM_RISE_BPS`, once until the market is resumed
 /// (`LeverageChangeUnsafe`). The price age, the
 /// margins and the status the row mirrors are set in the market's risk row in the same
-/// instruction, so the next order on any market is margined with them.
+/// instruction, so the next order on any market is margined with them. A market with an
+/// extension names it writable, with its book writable, and its funding clock is settled
+/// before the change, so a step that ended is charged with the interval, the price age and
+/// the cap it ended under.
 pub fn update_market_v4(
     ctx: Context<AdministerMarketV4>,
     market_id: u8,
@@ -27,6 +30,15 @@ pub fn update_market_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "update_market_v4")?;
+    let now = crate::instructions::v4_funding::settle_named(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
     {
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         market
@@ -41,7 +53,7 @@ pub fn update_market_v4(
         &accounts.book,
         &accounts.price_feed,
         market_id,
-        Clock::get()?.unix_timestamp,
+        now,
     )
 }
 

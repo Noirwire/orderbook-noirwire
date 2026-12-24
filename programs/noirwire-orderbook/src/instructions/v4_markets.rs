@@ -14,6 +14,7 @@ use crate::instructions::setup::{
     NewMarketAccounts,
 };
 use crate::instructions::treasury::resume;
+use crate::instructions::v4_funding::settle_named;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
@@ -237,10 +238,17 @@ pub struct AdministerMarketV4<'info> {
     /// the market's row is in.
     #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
     pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, read only while the root record lists one for the
+    /// market, and then checked and settled by `v4_funding::settle_market`.
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// `restrict_market` on the next layout: the same status change, and the status is set in
-/// the market's risk row in the same instruction.
+/// the market's risk row in the same instruction. A market with an extension names it
+/// writable, with its book writable, and its funding clock is settled before the change.
 pub fn restrict_market_v4(
     ctx: Context<AdministerMarketV4>,
     market_id: u8,
@@ -248,6 +256,15 @@ pub fn restrict_market_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "restrict_market_v4")?;
+    let now = settle_named(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
     restrict(&accounts.market, market_id, status)?;
     mirror_market(
         &accounts.risk_page,
@@ -255,7 +272,7 @@ pub fn restrict_market_v4(
         &accounts.book,
         &accounts.price_feed,
         market_id,
-        Clock::get()?.unix_timestamp,
+        now,
     )
 }
 
@@ -281,6 +298,9 @@ pub struct ResumeMarketV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
     #[account(seeds = [PRICE_SEED, &[market_id]], bump)]
     pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, read only while the root record lists one for the
+    /// market, and then checked and settled by `v4_funding::settle_market`.
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// The parameters of every perp market the root record names, as far as `resume_market`
@@ -313,12 +333,23 @@ pub(crate) fn perp_markets_of(
 /// read from the risk rows of every perp market the root record names, in the pages
 /// passed as the remaining accounts: exactly the pages of those markets and of the market
 /// resumed, by rising page number; the page the market's own row is in is writable. The
-/// market's status and health are set in its risk row in the same instruction.
+/// market's status and health are set in its risk row in the same instruction. A market
+/// with an extension names it writable, with its book writable, and its funding clock is
+/// settled before the resume, so the paused span charges nothing.
 pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "resume_market_v4")?;
     let resumed = market_bit(market_id).ok_or(engine(EngineError::RiskRowMissing))?;
     let markets = perp_markets_of(&accounts.root4, ctx.remaining_accounts, resumed)?;
+    let now = settle_named(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
     {
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         resume(&mut market, &markets)?;
@@ -329,7 +360,7 @@ pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<(
         &accounts.book,
         &accounts.price_feed,
         market_id,
-        Clock::get()?.unix_timestamp,
+        now,
     )
 }
 
@@ -470,10 +501,15 @@ pub struct PublishPriceV4<'info> {
     /// the market's row is in.
     #[account(mut, seeds = [RISK_SEED, &[market_id / 8]], bump)]
     pub risk_page: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, read only while the root record lists one for the
+    /// market, and then checked and settled by `v4_funding::settle_market`.
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// `publish_price` on the next layout: the same price rules, and the new mark is written
-/// to the market's risk row in the same instruction.
+/// to the market's risk row in the same instruction. A market with an extension names it
+/// writable, with its book writable, and its funding clock is settled before the mark
+/// moves.
 #[cfg(feature = "test-oracle")]
 pub fn publish_price_v4(
     ctx: Context<PublishPriceV4>,
@@ -483,7 +519,15 @@ pub fn publish_price_v4(
 ) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "publish_price_v4")?;
     let accounts = &ctx.accounts;
-    let now = Clock::get()?.unix_timestamp;
+    let now = settle_named(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
     let scope = Scope::Market(market_id);
     let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
     require!(

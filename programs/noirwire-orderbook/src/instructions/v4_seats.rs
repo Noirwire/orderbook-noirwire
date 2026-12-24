@@ -21,6 +21,7 @@ use crate::instructions::trading::{
     key_call_of, move_between_balances, result, snapshot_view, TransferInput,
 };
 use crate::instructions::v4_exits::{own_seat_accounts, perp_rows, CancelV4};
+use crate::instructions::v4_reconcile::{book_inflow, METER_SEED};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
 use crate::pool::{named_pool, read_sidecar, PoolAccounts, SidecarData, SIDECAR_SEED};
@@ -187,11 +188,15 @@ pub struct DepositV4<'info> {
     pub from: UncheckedAccount<'info>,
     /// CHECK: Must be the SPL Token program.
     pub token_program: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: a collateral inflow.
+    #[account(mut, seeds = [METER_SEED], bump)]
+    pub meter: UncheckedAccount<'info>,
 }
 
 /// `deposit` on the next layout, by the same route and rules: anyone credits any view's
 /// seat from a token account of their own, and a view that holds no seat takes one with
-/// a collateral deposit of at least the exchange's seat minimum.
+/// a collateral deposit of at least the exchange's seat minimum. A collateral deposit is
+/// booked into the custody meter, and one past its cap is `CustodyCapReached`.
 pub fn deposit_v4(ctx: Context<DepositV4>, asset: AssetKind, amount: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "deposit_v4")?;
@@ -210,7 +215,9 @@ pub fn deposit_v4(ctx: Context<DepositV4>, asset: AssetKind, amount: u64) -> Res
         load_next_ledger_mut,
         asset,
         amount,
-    )
+    )?;
+    let (token_index, _) = asset.resolve(&accounts.exchange);
+    book_inflow(&accounts.exchange, &accounts.meter, token_index, amount)
 }
 
 /// `set_order_keys` on the next layout, with its accounts: replaces all four order keys

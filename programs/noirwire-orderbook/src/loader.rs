@@ -280,6 +280,16 @@ pub fn load_scan_ledger<'a>(
     read_ledger(account)
 }
 
+/// The ledger, for reading, while the exchange is frozen for its move to the next layout:
+/// the move's census. Refuses with `LayoutNotActive` under any other layout.
+pub fn load_frozen_ledger<'a>(
+    exchange: &Exchange,
+    account: &'a AccountInfo<'_>,
+) -> Result<LedgerRef<'a>> {
+    exchange.require_layout(Gate::Frozen, false)?;
+    read_ledger(account)
+}
+
 #[inline(never)]
 fn read_ledger<'a>(account: &'a AccountInfo<'_>) -> Result<LedgerRef<'a>> {
     let data = ready_ledger_data(account)?;

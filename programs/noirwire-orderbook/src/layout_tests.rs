@@ -1364,7 +1364,7 @@ fn every_instruction_that_runs_before_activation_leaves_the_ledger_byte_identica
     covered.push("resume_market");
 
     let key = Pubkey::new_unique;
-    let ledger_free: [(&str, usize); 5] = [
+    let ledger_free: [(&str, usize); 11] = [
         (
             "initialize_exchange",
             crate::accounts::InitializeExchange {
@@ -1429,6 +1429,77 @@ fn every_instruction_that_runs_before_activation_leaves_the_ledger_byte_identica
             .to_account_metas(None)
             .len(),
         ),
+        (
+            "init_inbox",
+            crate::accounts::InitInbox {
+                authority: key(),
+                program: key(),
+                program_data: key(),
+                inbox: key(),
+                mint: key(),
+                deposit_authority: key(),
+                vault: key(),
+                sweep_to: key(),
+                system_program: key(),
+            }
+            .to_account_metas(None)
+            .len(),
+        ),
+        (
+            "configure_inbox",
+            crate::accounts::AdministerInbox {
+                admin: key(),
+                inbox: key(),
+            }
+            .to_account_metas(None)
+            .len(),
+        ),
+        (
+            "base_deposit",
+            crate::accounts::BaseDeposit {
+                depositor: key(),
+                inbox: key(),
+                vault: key(),
+                from: key(),
+                token_program: key(),
+            }
+            .to_account_metas(None)
+            .len(),
+        ),
+        (
+            "ack_inbox",
+            crate::accounts::AdministerInbox {
+                admin: key(),
+                inbox: key(),
+            }
+            .to_account_metas(None)
+            .len(),
+        ),
+        (
+            "sweep_inbox",
+            crate::accounts::SweepInbox {
+                admin: key(),
+                inbox: key(),
+                vault: key(),
+                deposit_authority: key(),
+                destination: key(),
+                token_program: key(),
+            }
+            .to_account_metas(None)
+            .len(),
+        ),
+        (
+            "refund_deposit",
+            crate::accounts::PayFromVault {
+                inbox: key(),
+                vault: key(),
+                deposit_authority: key(),
+                destination: key(),
+                token_program: key(),
+            }
+            .to_account_metas(None)
+            .len(),
+        ),
     ];
     assert_eq!(
         ledger_free,
@@ -1438,6 +1509,12 @@ fn every_instruction_that_runs_before_activation_leaves_the_ledger_byte_identica
             ("finalize_trigger_book", 4),
             ("delegate_exchange", 8),
             ("undelegate_exchange", 4),
+            ("init_inbox", 9),
+            ("configure_inbox", 2),
+            ("base_deposit", 5),
+            ("ack_inbox", 2),
+            ("sweep_inbox", 6),
+            ("refund_deposit", 5),
         ],
         "a ledger-free instruction gained an account: decide whether it is the ledger"
     );

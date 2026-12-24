@@ -1,6 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
-use anchor_lang::solana_program::program::{invoke, invoke_signed};
+#[cfg(not(test))]
+use anchor_lang::solana_program::program::invoke_signed;
 
 use ephemeral_rollups_sdk::access_control::structs::{
     ACCOUNT_SIGNATURES_FLAG, TX_BALANCES_FLAG, TX_LOGS_FLAG, TX_MESSAGE_FLAG,
@@ -21,6 +22,7 @@ const TOKEN_ACCOUNT_LEN: usize = 165;
 const MINT_OFFSET: usize = 0;
 const OWNER_OFFSET: usize = 32;
 const AMOUNT_OFFSET: usize = 64;
+const DELEGATE_OFFSET: usize = 72;
 const STATE_OFFSET: usize = 108;
 const STATE_INITIALIZED: u8 = 1;
 const TRANSFER_INSTRUCTION: u8 = 3;
@@ -224,6 +226,19 @@ pub fn checked_holding(
     Ok(parsed)
 }
 
+/// A `checked_holding` account with no delegate, so only `owner` can move what a payout
+/// leaves in it. Its close authority may be anyone: the token program lets it close the
+/// account only once the account is empty, and never move its tokens.
+pub fn checked_payee(account: &AccountInfo, mint: &Pubkey, owner: &Pubkey) -> Result<()> {
+    checked_holding(account, mint, owner)?;
+    let data = account.try_borrow_data()?;
+    require!(
+        data.get(DELEGATE_OFFSET..DELEGATE_OFFSET + 4) == Some(&[0u8; 4][..]),
+        OrderbookError::WrongTokenAccountOwner
+    );
+    Ok(())
+}
+
 pub fn require_token_program(program: &AccountInfo) -> Result<()> {
     require_keys_eq!(
         *program.key,
@@ -260,11 +275,7 @@ pub fn transfer_in<'info>(
     depositor: &AccountInfo<'info>,
     amount: u64,
 ) -> Result<()> {
-    invoke(
-        &transfer_instruction(from.key, to.key, depositor.key, amount),
-        &[from.clone(), to.clone(), depositor.clone()],
-    )?;
-    Ok(())
+    send_transfer(from, to, depositor, amount, &[])
 }
 
 /// Pays tokens of `token` out of its custody. Only the custody authority's
@@ -280,11 +291,41 @@ pub fn transfer_out<'info>(
 ) -> Result<()> {
     let nonce = token.custody_nonce.to_le_bytes();
     let bump = [token.custody_bump];
-    invoke_signed(
-        &transfer_instruction(from.key, to.key, custody_authority.key, amount),
-        &[from.clone(), to.clone(), custody_authority.clone()],
+    send_transfer(
+        from,
+        to,
+        custody_authority,
+        amount,
         &[&[CUSTODY_SEED, &nonce, &bump]],
-    )?;
+    )
+}
+
+/// Moves tokens out of an account `authority` owns, signed with the authority's own seeds.
+pub(crate) fn transfer_signed<'info>(
+    from: &AccountInfo<'info>,
+    to: &AccountInfo<'info>,
+    authority: &AccountInfo<'info>,
+    seeds: &[&[u8]],
+    amount: u64,
+) -> Result<()> {
+    send_transfer(from, to, authority, amount, &[seeds])
+}
+
+/// Sends the token program's transfer of `amount` from `from` to `to`, signed by
+/// `authority` or, for a program address, by `seeds`.
+fn send_transfer<'info>(
+    from: &AccountInfo<'info>,
+    to: &AccountInfo<'info>,
+    authority: &AccountInfo<'info>,
+    amount: u64,
+    seeds: &[&[&[u8]]],
+) -> Result<()> {
+    let transfer = transfer_instruction(from.key, to.key, authority.key, amount);
+    let accounts = [from.clone(), to.clone(), authority.clone()];
+    #[cfg(not(test))]
+    invoke_signed(&transfer, &accounts, seeds)?;
+    #[cfg(test)]
+    tests::transferred_in_place(&transfer, &accounts, seeds)?;
     Ok(())
 }
 
@@ -294,6 +335,35 @@ mod tests {
     use crate::state::{QuoteGuard, TOKENS};
 
     const TOKEN_2022_PROGRAM_ID: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+
+    /// What the token program does with `transfer` in a unit test, which has no runtime to
+    /// send it to: the amount leaves `accounts[0]` and reaches `accounts[1]`, and a holding
+    /// short of it fails the call as the token program's insufficient funds (1) would.
+    pub(super) fn transferred_in_place(
+        transfer: &Instruction,
+        accounts: &[AccountInfo],
+        _seeds: &[&[&[u8]]],
+    ) -> Result<()> {
+        let mut amount = [0u8; 8];
+        amount.copy_from_slice(&transfer.data[1..9]);
+        let amount = u64::from_le_bytes(amount);
+        let held = |account: &AccountInfo| {
+            let data = account.try_borrow_data().unwrap();
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&data[AMOUNT_OFFSET..AMOUNT_OFFSET + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        let set = |account: &AccountInfo, value: u64| {
+            account.try_borrow_mut_data().unwrap()[AMOUNT_OFFSET..AMOUNT_OFFSET + 8]
+                .copy_from_slice(&value.to_le_bytes());
+        };
+        let left = held(&accounts[0])
+            .checked_sub(amount)
+            .ok_or(ProgramError::Custom(1))?;
+        set(&accounts[0], left);
+        set(&accounts[1], held(&accounts[1]) + amount);
+        Ok(())
+    }
 
     #[test]
     fn custody_beyond_the_balance_limit_is_refused_and_a_large_holding_is_not() {
@@ -384,7 +454,9 @@ mod tests {
             seat_capacity: 0,
             layout: 0,
             min_seat_deposit: 0,
-            _reserved: [0; 16],
+            pause_changes: 0,
+            pause_gap: 0,
+            pause_changed_at: 0,
         }
     }
 

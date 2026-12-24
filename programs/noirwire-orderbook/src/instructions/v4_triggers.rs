@@ -16,13 +16,14 @@ use core::cell::RefMut;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     self as engine_api, has_market, EngineError, ExitPass, ExitSpec, Fills, FireRules, Journal,
-    JournalEntry, Trader, TriggerHeap, HEAP_BYTES_PER_CAP, HEAP_HEADER_SIZE, MAX_FIRES_PER_PASS,
-    PLACE_JOURNAL_EXTRA_ENTRIES,
+    JournalEntry, OverflowStore, Trader, TriggerHeap, EXITS_PER_POSITION, HEAP_BYTES_PER_CAP,
+    HEAP_HEADER_SIZE, MARKET_IDS, MAX_FIRES_PER_PASS, PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 use solana_instructions_sysvar as instructions_sysvar;
 
 use super::trading::{key_call_of, publish_open_interest, record_fills, result};
 use super::triggers::firing_env;
+use super::v4_funding::{move_house, HouseCount};
 use crate::ephemeral::{self, PermissionAccounts};
 use crate::errors::{engine, OrderbookError};
 use crate::instruction::SyncPriceV4;
@@ -35,7 +36,7 @@ use crate::market::MarketAccounts;
 use crate::pool::{every_seat_pool, named_pool, split_remaining, PoolAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, OrderResult, RollupAccount, Statistics, TapeData, BOOK_SEED, EXCHANGE_SEED,
+    BookData, Exchange, OrderResult, RollupAccount, Statistics, TapeData, BOOK_SEED, EXCHANGE_SEED,
     GROWTH_STEP, LEDGER_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, RESULT_CANCEL_TRIGGER,
     RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED, TRIGGER_RETRY_SECONDS,
 };
@@ -81,8 +82,90 @@ pub fn heap_len(entries: u32) -> Option<usize> {
     TriggerHeap::byte_len(entries).ok()?.checked_add(HEAP_TAIL)
 }
 
+/// The capacity of a heap of `steps` growth steps, as `Root4Data::heap_steps` records it:
+/// none for zero.
+pub fn heap_capacity_of(steps: u8) -> u32 {
+    match steps.checked_sub(1) {
+        None => 0,
+        Some(grown) => HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES * u32::from(grown),
+    }
+}
+
+/// The growth steps of a heap of `capacity` entries: `None` for a capacity no heap of
+/// this build has, which `heap_capacity_of` would not give back.
+fn heap_steps_of(capacity: u32) -> Option<u8> {
+    let grown = capacity.checked_sub(HEAP_CREATE_ENTRIES)?;
+    let steps = u8::try_from(grown / HEAP_GROW_ENTRIES)
+        .ok()?
+        .checked_add(1)?;
+    (heap_capacity_of(steps) == capacity).then_some(steps)
+}
+
+/// Refuses with `HeapShort` a heap of `capacity` entries that holds fewer than
+/// `EXITS_PER_POSITION` entries a seat of a ledger of `seats` seats: a seat holds at most
+/// one take profit and one stop loss on a market, so such a heap never refuses a pair.
+pub fn require_heap_room(capacity: u32, seats: u32) -> Result<()> {
+    let needed = u64::from(seats) * u64::from(EXITS_PER_POSITION);
+    require!(u64::from(capacity) >= needed, OrderbookError::HeapShort);
+    Ok(())
+}
+
+/// Refuses with `HeapShort` unless every perp market the root record names has a heap of
+/// room for `seats` seats (`require_heap_room`), by the capacity it publishes.
+pub fn require_heaps_hold(root: &Root4Data, seats: u32) -> Result<()> {
+    (0..MARKET_IDS).try_for_each(|id| {
+        let market = u8::try_from(id).map_err(|_| OrderbookError::MathOverflow)?;
+        if !has_market(root.created_mask & root.perp_mask, market) {
+            return Ok(());
+        }
+        let steps = root.heap_steps.get(id).copied().unwrap_or(0);
+        require_heap_room(heap_capacity_of(steps), seats)
+    })
+}
+
+/// While attached exits are open, their prerequisites with them (`Root4Data::require_open`),
+/// and market `market_id` has a heap, a slot of that market this call claims whose list
+/// holds nothing claims its two places on its seat's home page when the page has the room
+/// (`OverflowStore::open_places`); a page without it gives none and refuses nothing. An
+/// order or a liquidation calls this once it holds the pool; without the pool there is
+/// nothing to claim on.
+pub fn open_places(
+    root4: &AccountInfo,
+    market_id: u8,
+    overflow: Option<&mut OverflowStore<'_>>,
+) -> Result<()> {
+    let Some(store) = overflow else {
+        return Ok(());
+    };
+    let root = load::<Root4Data>(root4, Scope::Global)?;
+    let heaped = root
+        .heap_steps
+        .get(usize::from(market_id))
+        .is_some_and(|steps| *steps != 0);
+    if root.require_open(ATTACHED_EXITS).is_ok() && heaped {
+        store.open_places();
+    }
+    Ok(())
+}
+
+/// Records in the root record the capacity market `market_id`'s heap has just been
+/// written with (`Root4Data::heap_steps`).
+pub(crate) fn publish_heap_capacity(
+    root4: &AccountInfo,
+    market_id: u8,
+    capacity: u32,
+) -> Result<()> {
+    let steps = heap_steps_of(capacity).ok_or(OrderbookError::InvalidGrowth)?;
+    let mut root = load_mut::<Root4Data>(root4, Scope::Global)?;
+    *root
+        .heap_steps
+        .get_mut(usize::from(market_id))
+        .ok_or(engine(EngineError::RiskRowMissing))? = steps;
+    Ok(())
+}
+
 /// Market `market_id`'s ready heap, for writing.
-fn ready_heap<'a, 'info>(
+pub(crate) fn ready_heap<'a, 'info>(
     account: &'a AccountInfo<'info>,
     market_id: u8,
 ) -> Result<RefMut<'a, &'info mut [u8]>> {
@@ -107,7 +190,7 @@ pub struct AddHeapV4<'info> {
     )]
     pub exchange: Account<'info, Exchange>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
-    #[account(seeds = [ROOT4_SEED], bump)]
+    #[account(mut, seeds = [ROOT4_SEED], bump)]
     pub root4: UncheckedAccount<'info>,
     /// CHECK: Created here, inside the rollup.
     #[account(mut, seeds = [HEAP_SEED, &[market_id]], bump)]
@@ -132,10 +215,10 @@ pub struct AddHeapV4<'info> {
 }
 
 /// Admin only, on the next layout: creates the trigger heap of perp market `market_id`
-/// with `HEAP_CREATE_ENTRIES` entries, one growth step, empty and ready. The heap is
-/// sealed, so only the program reads it. A market the root record does not name is
-/// `RiskRowMissing`, a spot market `NotPerpMarket`, and a heap that exists
-/// `AccountExists`.
+/// with `HEAP_CREATE_ENTRIES` entries, one growth step, empty and ready, and publishes
+/// that capacity in the root record. The heap is sealed, so only the program reads it. A
+/// market the root record does not name is `RiskRowMissing`, a spot market
+/// `NotPerpMarket`, and a heap that exists `AccountExists`.
 pub fn add_heap_v4(ctx: Context<AddHeapV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "add_heap_v4")?;
@@ -175,7 +258,8 @@ pub fn add_heap_v4(ctx: Context<AddHeapV4>, market_id: u8) -> Result<()> {
         TriggerHeap::init(data, HEAP_CREATE_ENTRIES)
             .map(|_| ())
             .map_err(engine)
-    })
+    })?;
+    publish_heap_capacity(&accounts.root4, market_id, HEAP_CREATE_ENTRIES)
 }
 
 /// The accounts of `grow_heap_v4`.
@@ -190,6 +274,9 @@ pub struct GrowHeapV4<'info> {
         has_one = admin @ OrderbookError::NotAdmin
     )]
     pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag and readiness, and by the engine
     /// against its length.
     #[account(mut, seeds = [HEAP_SEED, &[market_id]], bump)]
@@ -204,7 +291,8 @@ pub struct GrowHeapV4<'info> {
 
 /// Admin only, on the next layout: adds `HEAP_GROW_ENTRIES` entries to market
 /// `market_id`'s ready heap, one growth step, and raises its capacity in the same
-/// instruction. Every armed entry keeps its id and place. Past `HEAP_MAX_ENTRIES` it is
+/// instruction, and in the root record (`Root4Data::heap_steps`) from the capacity the
+/// heap then holds. Every armed entry keeps its id and place. Past `HEAP_MAX_ENTRIES` it is
 /// `InvalidGrowth`.
 pub fn grow_heap_v4(ctx: Context<GrowHeapV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
@@ -234,7 +322,9 @@ pub fn grow_heap_v4(ctx: Context<GrowHeapV4>, market_id: u8) -> Result<()> {
     data.get_mut(old_len..)
         .ok_or(OrderbookError::InvalidGrowth)?
         .fill(0);
-    TriggerHeap::grow(&mut data, grown).map_err(engine)
+    TriggerHeap::grow(&mut data, grown).map_err(engine)?;
+    let capacity = TriggerHeap::open(&mut data).map_err(engine)?.capacity();
+    publish_heap_capacity(&accounts.root4, market_id, capacity)
 }
 
 /// One exit as a trader sends it (section 12.2), 48 bytes.
@@ -256,7 +346,7 @@ pub struct ExitSpecInput {
 }
 
 impl ExitSpecInput {
-    fn to_engine(self) -> ExitSpec {
+    pub(crate) fn to_engine(self) -> ExitSpec {
         ExitSpec {
             kind: self.kind,
             flags: self.flags,
@@ -359,14 +449,18 @@ fn exit_call_accounts<'a, 'info>(
     Ok(ExitCallAccounts { risk, pages, pool })
 }
 
-/// Sets one exit, or a take profit and a stop loss together, all or none, on the caller's
-/// position on perp market `market_id`, inline or in the pool, through the engine's
-/// `set_exits`. Runs while the
+/// Sets up to `EXITS_PER_CALL` exits, all or none, on the caller's position on perp market
+/// `market_id`, inline or in the pool, through the engine's `set_exits`: the position's
+/// first take profit and first stop loss take its places, and the others are best effort.
+/// Runs while the
 /// exchange is paused; refused with `FeatureGateClosed` unless attached exits, and so new
-/// claims and the core switch, are open. A list of no spec or of more than two, or a spec
+/// claims and the core switch, are open, and with `HeapShort` on a heap of fewer than two
+/// entries a ledger seat (`require_heap_room`), as a market created after the bit was set
+/// has until the admin grows it. A list of no spec or of more than eight, or a spec
 /// that contradicts itself, fails with `ExitInvalid`; a missing pool fails with
 /// `ChainIncomplete`. Every refusal that depends on the seat (`ExitInvalid`, `ExitLimit`,
-/// `PoolFull`, `PoolReserveOnly`, `PoolKindLimit`, `HeapFull`) is written to the view as
+/// `PoolFull`, `PoolReserveOnly`, `PoolKindLimit`, `HeapBestEffortFull`, `HeapFull`) is
+/// written to the view as
 /// one outcome; `ExitInvalid` and `ExitLimit` change nothing else, and a refusal for room
 /// keeps only the release of the seat's own stale exits on the market that came before
 /// it. On success the view gets one result a spec, in
@@ -418,17 +512,20 @@ pub fn set_trigger_v4(
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
+    require_heap_room(heap.capacity(), accounts.exchange.seat_capacity)?;
     let mark = loaded.risk().usable_mark(now);
     let market = loaded.as_engine();
+    let parents = engine_api::Parents::of(&market, now);
     let set = engine_api::set_exits(
         &mut ledger_account.seats,
         &mut store,
         &mut heap,
-        market.params,
+        &*market.params,
         mark,
         now,
         trader,
         &specs,
+        Some(&parents),
     )
     .map_err(engine)?;
     match set {
@@ -547,11 +644,16 @@ pub struct ReapExitsV4<'info> {
     /// the engine against its length.
     #[account(mut, seeds = [HEAP_SEED, &[market_id]], bump)]
     pub heap: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
+    /// Read only: it says whether the order an exit rides on still rests.
+    #[account(seeds = [BOOK_SEED, &[market_id]], bump)]
+    pub book: UncheckedAccount<'info>,
 }
 
 /// Anyone releases up to `max`, 1 to `REAP_MAX` (`InvalidSettings` otherwise), of seat
 /// `seat`'s exits on market `market_id` that no longer protect a position: expired, set
-/// under an earlier epoch, or whose position ended, flipped or left its slot. A record
+/// under an earlier epoch, whose position ended, flipped or left its slot, or that rode on
+/// an order that has left the book (`book`) with nothing left to cover. A record
 /// that still protects one is left as it is, and nothing is reported. An overflow position
 /// whose last exit goes gives its pool slot back once it is no longer in use. Reads no feature bit
 /// and runs while the exchange is paused. The remaining accounts are the sidecar and the
@@ -577,6 +679,8 @@ pub fn reap_exits_v4(ctx: Context<ReapExitsV4>, seat: u32, market_id: u8, max: u
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
+    let book = load::<BookData>(&accounts.book, Scope::Market(market_id))?;
+    let parents = engine_api::Parents::of_book(&book.book, now);
     engine_api::reap_exits(
         &mut ledger.seats,
         &mut store,
@@ -585,6 +689,7 @@ pub fn reap_exits_v4(ctx: Context<ReapExitsV4>, seat: u32, market_id: u8, max: u
         market_id,
         now,
         usize::from(max),
+        Some(&parents),
     )
     .map_err(engine)?;
     Ok(())
@@ -626,6 +731,9 @@ pub struct FireTriggersV4<'info> {
     /// CHECK: The instructions sysvar, by its address; read by `fire_alone`.
     #[account(address = solana_instructions_sysvar::ID)]
     pub instructions: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, read only while the root record lists one for the
+    /// market, and then checked and settled by `v4_funding::settle_market`.
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 /// Refuses with `FireNotAlone` a pass that is not the transaction's own instruction, or
@@ -731,7 +839,9 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
 /// call: the caller chooses only `max` and when to call, never a seat, a size or a price,
 /// and sends the pass beside no other instruction of this program but `sync_price_v4`
 /// (`fire_alone`). A paused exchange or market, a mark that is not usable and nothing due
-/// all succeed and change nothing. An exit whose position ended,
+/// all succeed and change nothing: while paused nothing fires (`firing_env` carries the
+/// pause), and with the core switch off, a reduce-only market or a closed session the
+/// fired orders match under a stop (`Trading::Stopped`). An exit whose position ended,
 /// flipped or was opened again since, whose seat moved to a new epoch, or that expired is
 /// released with no order, and so are the other exits of a position a pass ends. A missing
 /// pool fails with `ChainIncomplete`, a heap entry that disagrees with its record with
@@ -758,6 +868,15 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
         &accounts.price_feed,
         market_id,
     )?;
+    crate::instructions::v4_funding::settle_market(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.book,
+        market_id,
+        &mut loaded,
+        now,
+    )?;
     let mut tape = load_mut::<TapeData>(&accounts.tape, Scope::Market(market_id))?;
     let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
     let ExitCallAccounts {
@@ -774,14 +893,20 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
-    let stopped = accounts.exchange.paused || gates & CORE4 == 0;
-    let trading = loaded.trading(if stopped {
+    let trading = loaded.trading(if gates & CORE4 == 0 {
         engine_api::Trading::Stopped
     } else {
         engine_api::Trading::Open
     });
+    let trading = engine_api::session_trading(
+        crate::instructions::v4_sessions::stored_session(pages, market_id)?,
+        true,
+        trading,
+    )
+    .map_err(engine)?;
     let env = firing_env(&accounts.exchange, now, &risk.markets);
-    fired_exits(&mut ExitFiring {
+    let house = HouseCount::before(&accounts.root4, &ledger.seats, Some(&store), market_id)?;
+    let pass = fired_exits(&mut ExitFiring {
         env: &env,
         market_id,
         max: usize::from(max),
@@ -793,9 +918,42 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
         heap: &mut heap,
         store: &mut store,
     })?;
+    let house_lots = house.moved(&ledger.seats, Some(&store))?;
+    move_house(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        market_id,
+        &mut loaded,
+        now,
+        house_lots,
+    )?;
+    drop(stats);
+    if pass.saturated {
+        count_saturated_pass(&accounts.stats4)?;
+    }
     refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
         loaded.mirror(row)
     })
+}
+
+/// Stats4's header bytes 12..16, a u32 little endian: the passes of `fire_triggers_v4`
+/// that may have left work (`ExitPass::saturated`), counted on every market, wrapping.
+/// A crank that reads it around its pass knows whether to send another.
+pub(crate) const SATURATED_PASSES_AT: usize = 12;
+
+/// Counts one pass that may have left work in Stats4's header (`SATURATED_PASSES_AT`).
+/// The caller has loaded the account, so its checks have passed.
+fn count_saturated_pass(stats4: &AccountInfo) -> Result<()> {
+    let mut data = stats4.try_borrow_mut_data()?;
+    let word = data
+        .get_mut(SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4)
+        .ok_or(OrderbookError::AccountMissing)?;
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(word);
+    let counted = u32::from_le_bytes(bytes).wrapping_add(1);
+    word.copy_from_slice(&counted.to_le_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -825,5 +983,37 @@ mod tests {
         let mut bytes = Vec::new();
         spec.serialize(&mut bytes).unwrap();
         assert_eq!(bytes.len(), noirwire_orderbook_engine::EXIT_SPEC_LEN);
+    }
+
+    #[test]
+    fn a_saturated_pass_counts_in_the_stats_header_alone_and_wraps() {
+        let key = Pubkey::new_unique();
+        let mut lamports = 0u64;
+        let mut data = vec![0u8; Stats4Data::LEN];
+        data[SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let before = data.clone();
+        {
+            let stats4 = AccountInfo::new(
+                &key,
+                false,
+                true,
+                &mut lamports,
+                &mut data,
+                &crate::ID,
+                false,
+            );
+            count_saturated_pass(&stats4).unwrap();
+            count_saturated_pass(&stats4).unwrap();
+        }
+        assert_eq!(
+            data[SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4],
+            1u32.to_le_bytes()
+        );
+        let untouched = |bytes: &[u8]| {
+            let mut kept = bytes.to_vec();
+            kept.drain(SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4);
+            kept
+        };
+        assert_eq!(untouched(&data), untouched(&before));
     }
 }

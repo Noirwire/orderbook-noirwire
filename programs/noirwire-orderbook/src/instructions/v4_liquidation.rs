@@ -15,6 +15,7 @@ use crate::instructions::trading::{
     key_call_of, liquidated_once, swept_range, Liquidation, LiquidationInput, RangeInput,
 };
 use crate::instructions::treasury::{every_perp_market, reconcile};
+use crate::instructions::v4_funding::{move_house, HouseCount};
 use crate::instructions::v4_trading::PlaceOrderV4;
 use crate::layout::require_gate;
 use crate::loader::{
@@ -150,6 +151,15 @@ fn liquidated_v4(
         &accounts.price_feed,
         market_id,
     )?;
+    crate::instructions::v4_funding::settle_market(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.book,
+        market_id,
+        &mut loaded,
+        now,
+    )?;
     let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
     let mut risk = RiskTable::next_layout();
     risk.set(market_id, loaded.risk())?;
@@ -159,7 +169,9 @@ fn liquidated_v4(
     risk.add_pages(pages, created_mask, perp_mask, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    crate::instructions::v4_triggers::open_places(&accounts.root4, market_id, overflow.as_mut())?;
     let env = exit_env(&accounts.exchange, now, &risk.markets);
+    let house = HouseCount::before(&accounts.root4, &ledger.seats, overflow.as_ref(), market_id)?;
     liquidate(&mut Liquidation {
         env: &env,
         liquidator,
@@ -171,6 +183,16 @@ fn liquidated_v4(
         view: &mut view,
         overflow: overflow.as_mut(),
     })?;
+    let house_lots = house.moved(&ledger.seats, overflow.as_ref())?;
+    move_house(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        market_id,
+        &mut loaded,
+        now,
+        house_lots,
+    )?;
     Ok(now)
 }
 
@@ -193,11 +215,11 @@ pub struct CoverShortfallV4<'info> {
 }
 
 /// `cover_shortfall` on the next layout: the insurance seat, then the fee seat, pays a flat
-/// seat's negative collateral down to what the market records, and the market's row takes
-/// the lowered record in the same instruction. A seat that does not qualify changes
-/// nothing, so the call says nothing about it. The remaining accounts, if any, are the
-/// sidecar and all eight pool pages; without them a seat that holds a position in the
-/// pool is not read as flat, so it does not qualify.
+/// seat's negative collateral, or a flat isolated slot's bucket debt, down to what the
+/// market records, and the market's row takes the lowered record in the same instruction.
+/// A seat that does not qualify changes nothing, so the call says nothing about it. The
+/// remaining accounts, if any, are the sidecar and all eight pool pages; without them a
+/// seat that holds a position in the pool or an isolated slot does not qualify.
 pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u32) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "cover_shortfall_v4")?;
@@ -205,11 +227,11 @@ pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
-        let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+        let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
         engine_cover(
             &mut ledger.engine(),
             &mut market.params,
-            overflow.as_ref(),
+            overflow.as_mut(),
             seat,
         )
         .map_err(engine)?;
@@ -238,11 +260,11 @@ pub fn cover_shortfall_range_v4(
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
-        let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+        let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
         engine_cover_range(
             &mut ledger.engine(),
             &mut market.params,
-            overflow.as_ref(),
+            overflow.as_mut(),
             start,
             count,
         )

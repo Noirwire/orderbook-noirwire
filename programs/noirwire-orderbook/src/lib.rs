@@ -7,7 +7,11 @@ pub mod custody;
 pub mod ephemeral;
 pub mod errors;
 #[cfg(test)]
+mod funding_tests;
+#[cfg(test)]
 mod growth_tests;
+#[cfg(test)]
+mod inbox_tests;
 pub mod instructions;
 pub mod layout;
 #[cfg(test)]
@@ -15,6 +19,8 @@ mod layout_tests;
 pub mod loader;
 pub mod magicblock_oracle;
 pub mod market;
+#[cfg(test)]
+mod migration_v4_tests;
 pub mod owner_auth;
 pub mod pool;
 pub mod program_data;
@@ -564,6 +570,7 @@ pub mod noirwire_orderbook {
         client_order_id: u64,
         market_id: u8,
         order: OrderInput,
+        exits: Vec<ExitSpecInput>,
     ) -> Result<()> {
         instructions::place_order_v4(
             ctx,
@@ -572,6 +579,7 @@ pub mod noirwire_orderbook {
             client_order_id,
             market_id,
             order,
+            exits,
         )
     }
 
@@ -699,7 +707,7 @@ pub mod noirwire_orderbook {
         instructions::reconcile_shortfall_range_v4(ctx, first, last, count)
     }
 
-    pub fn fund_insurance_v4(ctx: Context<FundInsurance>, amount: u64) -> Result<()> {
+    pub fn fund_insurance_v4(ctx: Context<FundInsuranceV4>, amount: u64) -> Result<()> {
         instructions::fund_insurance_v4(ctx, amount)
     }
 
@@ -719,14 +727,33 @@ pub mod noirwire_orderbook {
         instructions::update_funding_v4(ctx, market_id)
     }
 
-    pub fn schedule_funding_v4(
-        ctx: Context<ScheduleFundingV4>,
+    pub fn schedule_funding_v4<'info>(
+        ctx: Context<'info, ScheduleFundingV4<'info>>,
         market_id: u8,
         task_id: i64,
         interval_ms: i64,
         iterations: i64,
     ) -> Result<()> {
         instructions::schedule_funding_v4(ctx, market_id, task_id, interval_ms, iterations)
+    }
+
+    pub fn attach_market_ext_v4(
+        ctx: Context<AttachMarketExtV4>,
+        market_id: u8,
+        settings: MarketExtSettings,
+    ) -> Result<()> {
+        instructions::attach_market_ext_v4(ctx, market_id, settings)
+    }
+
+    pub fn set_session_v4(ctx: Context<SetSessionV4>, market_id: u8, session: u8) -> Result<()> {
+        instructions::set_session_v4(ctx, market_id, session)
+    }
+
+    pub fn set_session_authority_v4(
+        ctx: Context<SetSessionAuthorityV4>,
+        authority: Pubkey,
+    ) -> Result<()> {
+        instructions::set_session_authority_v4(ctx, authority)
     }
 
     pub fn open_trader_v4(
@@ -792,6 +819,42 @@ pub mod noirwire_orderbook {
 
     pub fn close_trader_v4(ctx: Context<CloseTraderV4>) -> Result<()> {
         instructions::close_trader_v4(ctx)
+    }
+
+    pub fn set_margin_mode_v4(
+        ctx: Context<MarginV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        isolated: bool,
+    ) -> Result<()> {
+        instructions::set_margin_mode_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            isolated,
+        )
+    }
+
+    pub fn move_isolated_v4(
+        ctx: Context<MarginV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        amount: i64,
+    ) -> Result<()> {
+        instructions::move_isolated_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            amount,
+        )
     }
 
     pub fn update_market_v4(
@@ -901,5 +964,256 @@ pub mod noirwire_orderbook {
         max: u8,
     ) -> Result<()> {
         instructions::reap_exits_v4(ctx, seat, market_id, max)
+    }
+
+    pub fn audit_heap_v4(
+        ctx: Context<AuditHeapV4>,
+        market_id: u8,
+        region: u8,
+        cursor: u32,
+        count: u16,
+    ) -> Result<()> {
+        instructions::audit_heap_v4(ctx, market_id, region, cursor, count)
+    }
+
+    pub fn vault_init_v4(ctx: Context<VaultInitV4>, limits: VaultLimitsInput) -> Result<()> {
+        instructions::vault_init_v4(ctx, limits)
+    }
+
+    pub fn vault_bootstrap_v4<'info>(
+        ctx: Context<'info, VaultBootstrapV4<'info>>,
+        funder_seat: u32,
+        boot_equity: u64,
+        boot_locked: u64,
+    ) -> Result<()> {
+        instructions::vault_bootstrap_v4(ctx, funder_seat, boot_equity, boot_locked)
+    }
+
+    pub fn vault_set_mode_v4(ctx: Context<VaultAdminV4>, mode: u8) -> Result<()> {
+        instructions::vault_set_mode_v4(ctx, mode)
+    }
+
+    pub fn vault_allow_v4(ctx: Context<VaultAdminV4>, owner: Pubkey, allowed: u8) -> Result<()> {
+        instructions::vault_allow_v4(ctx, owner, allowed)
+    }
+
+    pub fn vault_set_bot_v4(ctx: Context<VaultAdminV4>, key: Pubkey) -> Result<()> {
+        instructions::vault_set_bot_v4(ctx, key)
+    }
+
+    pub fn vault_set_limits_v4(ctx: Context<VaultAdminV4>, limits: VaultLimitsInput) -> Result<()> {
+        instructions::vault_set_limits_v4(ctx, limits)
+    }
+
+    pub fn vault_request_deposit_v4<'info>(
+        ctx: Context<'info, VaultValuedV4<'info>>,
+        amount: u64,
+        seat: u32,
+    ) -> Result<()> {
+        instructions::vault_request_deposit_v4(ctx, amount, seat)
+    }
+
+    pub fn vault_cancel_deposit_v4(ctx: Context<VaultHolderV4>) -> Result<()> {
+        instructions::vault_cancel_deposit_v4(ctx)
+    }
+
+    pub fn vault_request_withdraw_v4(ctx: Context<VaultHolderV4>, shares: u64) -> Result<()> {
+        instructions::vault_request_withdraw_v4(ctx, shares)
+    }
+
+    pub fn vault_close_epoch_v4<'info>(ctx: Context<'info, VaultValuedV4<'info>>) -> Result<()> {
+        instructions::vault_close_epoch_v4(ctx)
+    }
+
+    pub fn vault_claim_v4(ctx: Context<VaultClaimV4>, seat: u32) -> Result<()> {
+        instructions::vault_claim_v4(ctx, seat)
+    }
+
+    pub fn enable_shared_budget_v4(
+        ctx: Context<EnableSharedBudgetV4>,
+        seat: u32,
+        show_cap: u64,
+    ) -> Result<()> {
+        instructions::enable_shared_budget_v4(ctx, seat, show_cap)
+    }
+
+    pub fn close_budget_v4(ctx: Context<CloseBudgetV4>, seat: u32) -> Result<()> {
+        instructions::close_budget_v4(ctx, seat)
+    }
+
+    pub fn place_shared_order_v4(
+        ctx: Context<PlaceSharedOrderV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        order: OrderInput,
+    ) -> Result<()> {
+        instructions::place_shared_order_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            order,
+        )
+    }
+
+    pub fn vault_place_v4(
+        ctx: Context<VaultPlaceV4>,
+        expires_at: i64,
+        client_order_id: u64,
+        market_id: u8,
+        order: OrderInput,
+    ) -> Result<()> {
+        instructions::vault_place_v4(ctx, expires_at, client_order_id, market_id, order)
+    }
+
+    pub fn vault_cancel_v4(
+        ctx: Context<VaultCancelV4>,
+        expires_at: i64,
+        client_order_id: u64,
+        market_id: u8,
+        cancel_all: u8,
+        order_seq: u64,
+    ) -> Result<()> {
+        instructions::vault_cancel_v4(
+            ctx,
+            expires_at,
+            client_order_id,
+            market_id,
+            cancel_all,
+            order_seq,
+        )
+    }
+
+    pub fn reconcile_scan_v4(ctx: Context<ReconcileScanV4>, count: u16) -> Result<()> {
+        instructions::reconcile_scan_v4(ctx, count)
+    }
+
+    pub fn reconcile_apply_v4(ctx: Context<ReconcileApplyV4>, page: u8) -> Result<()> {
+        instructions::reconcile_apply_v4(ctx, page)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_meter_v4(ctx: Context<DevMeterV4>, cap: u64) -> Result<()> {
+        instructions::dev_meter_v4(ctx, cap)
+    }
+
+    pub fn set_custody_cap_v4(ctx: Context<SetCustodyCapV4>, cap: u64, stage: u8) -> Result<()> {
+        instructions::set_custody_cap_v4(ctx, cap, stage)
+    }
+
+    pub fn init_inbox(ctx: Context<InitInbox>, sweep_to: Pubkey, min_deposit: u64) -> Result<()> {
+        instructions::init_inbox(ctx, sweep_to, min_deposit)
+    }
+
+    pub fn configure_inbox(
+        ctx: Context<AdministerInbox>,
+        open: bool,
+        min_deposit: u64,
+    ) -> Result<()> {
+        instructions::configure_inbox(ctx, open, min_deposit)
+    }
+
+    pub fn base_deposit(ctx: Context<BaseDeposit>, amount: u64) -> Result<()> {
+        instructions::base_deposit(ctx, amount)
+    }
+
+    pub fn ack_inbox(
+        ctx: Context<AdministerInbox>,
+        to_seq: u64,
+        dispositions: Vec<u8>,
+    ) -> Result<()> {
+        instructions::ack_inbox(ctx, to_seq, dispositions)
+    }
+
+    pub fn sweep_inbox(ctx: Context<SweepInbox>, upto_seq: u64) -> Result<()> {
+        instructions::sweep_inbox(ctx, upto_seq)
+    }
+
+    pub fn refund_deposit(ctx: Context<PayFromVault>, seq: u64) -> Result<()> {
+        instructions::refund_deposit(ctx, seq)
+    }
+
+    pub fn inbox_credit_v4(ctx: Context<InboxCreditV4>) -> Result<()> {
+        instructions::inbox_credit_v4(ctx)
+    }
+
+    pub fn acknowledge_sweep_v4(ctx: Context<AcknowledgeSweepV4>, swept_total: u64) -> Result<()> {
+        instructions::acknowledge_sweep_v4(ctx, swept_total)
+    }
+
+    pub fn set_inbox_mode_v4(ctx: Context<SetInboxModeV4>, mode: u8) -> Result<()> {
+        instructions::set_inbox_mode_v4(ctx, mode)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_cursor_v4(ctx: Context<DevCursorV4>) -> Result<()> {
+        instructions::dev_cursor_v4(ctx)
+    }
+
+    pub fn inbox_skip_v4(ctx: Context<InboxSkipV4>) -> Result<()> {
+        instructions::inbox_skip_v4(ctx)
+    }
+
+    pub fn freeze_v4(ctx: Context<FreezeV4>) -> Result<()> {
+        instructions::freeze_v4(ctx)
+    }
+
+    pub fn abort_migration_v4(ctx: Context<AbortMigrationV4>) -> Result<()> {
+        instructions::abort_migration_v4(ctx)
+    }
+
+    pub fn migrate_root_v4(ctx: Context<MigrateRootV4>) -> Result<()> {
+        instructions::migrate_root_v4(ctx)
+    }
+
+    pub fn migrate_risk_page_v4(ctx: Context<MigrateRiskPageV4>, page: u8) -> Result<()> {
+        instructions::migrate_risk_page_v4(ctx, page)
+    }
+
+    pub fn migrate_pool_page_v4(ctx: Context<MigratePoolPageV4>, page: u32) -> Result<()> {
+        instructions::migrate_pool_page_v4(ctx, page)
+    }
+
+    pub fn migrate_sidecar_v4(ctx: Context<MigrateSidecarV4>) -> Result<()> {
+        instructions::migrate_sidecar_v4(ctx)
+    }
+
+    pub fn migrate_heap_v4(ctx: Context<MigrateHeapV4>, market_id: u8) -> Result<()> {
+        instructions::migrate_heap_v4(ctx, market_id)
+    }
+
+    pub fn migrate_market_ext_v4(
+        ctx: Context<MigrateMarketExtV4>,
+        market_id: u8,
+        settings: MarketExtSettings,
+    ) -> Result<()> {
+        instructions::migrate_market_ext_v4(ctx, market_id, settings)
+    }
+
+    pub fn count_seats_v4(ctx: Context<CountSeatsV4>, count: u16) -> Result<()> {
+        instructions::count_seats_v4(ctx, count)
+    }
+
+    pub fn migrate_meter_v4(ctx: Context<MigrateMeterV4>, cap: u64) -> Result<()> {
+        instructions::migrate_meter_v4(ctx, cap)
+    }
+
+    pub fn activate_layout_v4(ctx: Context<ActivateLayoutV4>) -> Result<()> {
+        instructions::activate_layout_v4(ctx)
+    }
+
+    pub fn clear_triggers_v4(ctx: Context<ClearTriggersV4>, market_id: u8) -> Result<()> {
+        instructions::clear_triggers_v4(ctx, market_id)
+    }
+
+    pub fn update_market_ext_v4(
+        ctx: Context<UpdateMarketExtV4>,
+        market_id: u8,
+        settings: MarketExtSettings,
+    ) -> Result<()> {
+        instructions::update_market_ext_v4(ctx, market_id, settings)
     }
 }
