@@ -609,15 +609,16 @@ export class InstructionsV4 {
   }
 
   /**
-   * Sets one take profit or stop loss on the caller's position on `call.marketId`, with
-   * the accounts of `placeOrder` and the market's heap; once the pool is on it names all
-   * eight pool pages. A refusal that depends on the seat is a result in the view; the
-   * result of a set carries the record's handle in `orderSeq` (`exitHandleOf`).
+   * Sets one take profit or stop loss, or one of each together, all or none, on the
+   * caller's position on `call.marketId`, with the accounts of `placeOrder` and the
+   * market's heap; once the pool is on it names all eight pool pages. A refusal that
+   * depends on the seat is one result in the view; a set writes one result a spec, in the
+   * order given, each carrying its record's handle in `orderSeq` (`exitHandleOf`).
    */
-  setTrigger(call: PlaceOrderV4Call, spec: ExitSpec) {
+  setTrigger(call: PlaceOrderV4Call, ...specs: ExitSpec[]) {
     return this.instruction(
       this.exitMetas(call),
-      exitSpecs(this.keyedData("set_trigger_v4", call), [spec]).build(),
+      exitSpecs(this.keyedData("set_trigger_v4", call), specs).build(),
     );
   }
 
@@ -635,15 +636,16 @@ export class InstructionsV4 {
 
   /**
    * Anyone: releases up to `max`, 1 to `REAP_MAX`, of seat `seat`'s exits on `marketId`
-   * that no longer protect a position. Names the sidecar and `poolPages`, the seat's home
-   * page; without them the call fails with `ChainIncomplete`.
+   * that no longer protect a position, and the pool slot of a position in the pool whose
+   * last exit that was once it is no longer in use. Names the sidecar and `poolPages`, the
+   * seat's home page; without them the call fails with `ChainIncomplete`.
    */
   reapExits(seat: number, marketId: number, max: number, poolPages?: number[]) {
     return this.instruction(
       [
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
-        readonly(this.addresses.ledger),
+        writable(this.addresses.ledger),
         writable(this.next.heap(marketId)),
         ...this.poolMetas(poolPages),
       ],
@@ -683,8 +685,9 @@ export class InstructionsV4 {
    * Anyone: fires up to `max`, 1 to `MAX_FIRES_PER_PASS`, of `marketId`'s exits the mark
    * has crossed, each as its owner's reduce-only order. Names the instructions sysvar, the
    * risk pages of every perp market by rising page number, the market's own writable, then
-   * the pool, all eight pages once it is on. Send it beside no other instruction of the
-   * program but `syncPrice`, or it fails with `FireNotAlone`.
+   * the pool, all eight pages once it is on. Send it as its own instruction, beside none
+   * but the program's `syncPrice` and the compute budget program's, or it fails with
+   * `FireNotAlone`.
    */
   fireTriggers(
     marketId: number,

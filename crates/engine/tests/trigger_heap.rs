@@ -439,27 +439,6 @@ fn peek_leaves_the_heap_alone_and_pop_returns_what_peek_showed() {
 }
 
 #[test]
-fn moving_to_retry_keeps_the_id_and_the_tie_and_changes_the_key() {
-    let mut bytes = bytes_for(6);
-    let mut heap = heap_over(&mut bytes, 6);
-    let ids = fill(&mut heap, HeapRegion::ExitBelow, &[10, 20, 30]);
-    let root = heap.peek(HeapRegion::ExitBelow).unwrap().unwrap();
-    assert_eq!(root.id, ids[2]);
-    heap.move_to_retry(HeapRegion::ExitBelow, root.id, root.owner, 5_000)
-        .unwrap();
-    heap.audit().unwrap();
-    assert_eq!(heap.len(HeapRegion::ExitBelow).unwrap(), 2);
-    let moved = heap.peek(HeapRegion::Retry).unwrap().unwrap();
-    assert_eq!(moved.id, root.id);
-    assert_eq!(moved.tie, root.tie);
-    assert_eq!(moved.key, 5_000);
-    assert_eq!(moved.owner, root.owner);
-    heap.remove(HeapRegion::Retry, moved.id, moved.owner)
-        .unwrap();
-    heap.audit().unwrap();
-}
-
-#[test]
 fn an_entry_moves_back_out_of_retry_or_to_a_later_attempt_keeping_its_id_and_tie() {
     let mut bytes = bytes_for(6);
     let mut heap = heap_over(&mut bytes, 6);
@@ -517,8 +496,9 @@ fn retry_serves_the_earliest_attempt_first_and_breaks_a_tie_by_tie() {
     let mut heap = heap_over(&mut bytes, 6);
     let ids = fill(&mut heap, HeapRegion::StopAbove, &[1, 2, 3]);
     for (n, id) in ids.iter().enumerate() {
-        heap.move_to_retry(
+        heap.move_entry(
             HeapRegion::StopAbove,
+            HeapRegion::Retry,
             *id,
             owner(n as u32),
             100 - (n as u64 % 2) * 50,
@@ -534,22 +514,30 @@ fn retry_serves_the_earliest_attempt_first_and_breaks_a_tie_by_tie() {
 }
 
 #[test]
-fn moving_out_of_retry_or_with_a_wrong_handle_is_refused_and_changes_nothing() {
+fn moving_with_a_wrong_handle_is_refused_and_changes_nothing() {
     let mut bytes = bytes_for(4);
     let mut heap = heap_over(&mut bytes, 4);
     let ids = fill(&mut heap, HeapRegion::ExitAbove, &[1, 2]);
     let before = bytes.clone();
     let mut heap = TriggerHeap::open(&mut bytes).unwrap();
     assert_eq!(
-        heap.move_to_retry(HeapRegion::Retry, ids[0], owner(0), 1),
-        Err(E::InvariantBroken)
-    );
-    assert_eq!(
-        heap.move_to_retry(HeapRegion::ExitAbove, ids[0], owner(7), 1),
+        heap.move_entry(
+            HeapRegion::ExitAbove,
+            HeapRegion::Retry,
+            ids[0],
+            owner(7),
+            1
+        ),
         Err(E::HeapCorrupt)
     );
     assert_eq!(
-        heap.move_to_retry(HeapRegion::StopBelow, ids[0], owner(0), 1),
+        heap.move_entry(
+            HeapRegion::StopBelow,
+            HeapRegion::Retry,
+            ids[0],
+            owner(0),
+            1
+        ),
         Err(E::HeapCorrupt)
     );
     assert_eq!(bytes, before);
@@ -736,7 +724,7 @@ fn every_operation_on_a_corrupt_heap_returns_an_error_or_a_value_and_stays_insid
         let _ = heap.pop(region);
         let _ = heap.insert(region, 1, 1, owner(1));
         let _ = heap.remove(region, 0, owner(0));
-        let _ = heap.move_to_retry(region, 0, owner(0), 1);
+        let _ = heap.move_entry(region, HeapRegion::Retry, 0, owner(0), 1);
     }
     assert_eq!(bytes.len(), length);
 }
@@ -900,25 +888,16 @@ fn run_history(cap: u32, ops: Vec<Op>) -> Result<(), TestCaseError> {
             Op::Retry { pick, value } => {
                 if !live.is_empty() {
                     let at = pick % live.len();
-                    if live[at].region == 4 {
-                        let got = heap.move_to_retry(
-                            HeapRegion::Retry,
-                            live[at].id,
-                            live[at].owner,
-                            u64::from(value),
-                        );
-                        prop_assert_eq!(got, Err(E::InvariantBroken));
-                    } else {
-                        let got = heap.move_to_retry(
-                            HeapRegion::ALL[live[at].region],
-                            live[at].id,
-                            live[at].owner,
-                            u64::from(value),
-                        );
-                        prop_assert_eq!(got, Ok(()));
-                        live[at].region = 4;
-                        live[at].key = u64::from(value);
-                    }
+                    let got = heap.move_entry(
+                        HeapRegion::ALL[live[at].region],
+                        HeapRegion::Retry,
+                        live[at].id,
+                        live[at].owner,
+                        u64::from(value),
+                    );
+                    prop_assert_eq!(got, Ok(()));
+                    live[at].region = 4;
+                    live[at].key = u64::from(value);
                 }
             }
             Op::Reserve { places } => {
@@ -989,7 +968,7 @@ fn poke_everything(bytes: &mut [u8]) {
             let _ = heap.insert(region, u64::MAX, 0, owner(1));
             let _ = heap.remove(region, 0, owner(0));
             let _ = heap.remove(region, u32::MAX, top);
-            let _ = heap.move_to_retry(region, 0, owner(0), 3);
+            let _ = heap.move_entry(region, HeapRegion::Retry, 0, owner(0), 3);
             let _ = heap.pop(region);
             let _ = heap.pop(region);
             let _ = heap.audit();

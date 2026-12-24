@@ -6,8 +6,8 @@
 //! the record takes a slot of kind exit on the seat's home page and one heap entry, and
 //! no byte of the seat changes. Anyone may run the pass that fires the exits the mark has
 //! crossed: it chooses only how many, and each fired order is the owner's own reduce-only
-//! order of the position's whole live size at the record's worst price clipped into the
-//! bands, with the record's secret.
+//! order of the lots the exit closes, never more than the live position, at the record's
+//! worst price clipped into the bands, with the record's secret.
 
 use anchor_lang::prelude::*;
 use anchor_lang::Discriminator;
@@ -28,8 +28,8 @@ use crate::errors::{engine, OrderbookError};
 use crate::instruction::SyncPriceV4;
 use crate::layout::require_gate;
 use crate::loader::{
-    finalize_sized, load, load_mut, load_next_ledger, load_next_ledger_mut, ready_sized_data_mut,
-    LedgerAccount, Scope,
+    finalize_sized, load, load_mut, load_next_ledger_mut, ready_sized_data_mut, LedgerAccount,
+    Scope,
 };
 use crate::market::MarketAccounts;
 use crate::pool::{every_seat_pool, named_pool, split_remaining, PoolAccounts};
@@ -359,15 +359,17 @@ fn exit_call_accounts<'a, 'info>(
     Ok(ExitCallAccounts { risk, pages, pool })
 }
 
-/// Sets one exit, `specs` holding exactly one, on the caller's position on perp market
-/// `market_id`, through the engine's `set_exit`. Runs while the exchange is paused;
-/// refused with `FeatureGateClosed` unless attached exits, and so new claims and the core
-/// switch, are open. A spec list of any other length, or a spec that contradicts itself,
-/// fails with `ExitInvalid`; a missing pool fails with `ChainIncomplete`. Every refusal
-/// that depends on the seat (`ExitInvalid`, `ExitLimit`, `PoolFull`, `PoolReserveOnly`,
-/// `PoolKindLimit`, `HeapFull`) is written to the view as an outcome and changes nothing
-/// else. On success the result's `order_seq` is the record's stored handle,
-/// `slot | generation << 32`.
+/// Sets one exit, or a take profit and a stop loss together, all or none, on the caller's
+/// position on perp market `market_id`, inline or in the pool, through the engine's
+/// `set_exits`. Runs while the
+/// exchange is paused; refused with `FeatureGateClosed` unless attached exits, and so new
+/// claims and the core switch, are open. A list of no spec or of more than two, or a spec
+/// that contradicts itself, fails with `ExitInvalid`; a missing pool fails with
+/// `ChainIncomplete`. Every refusal that depends on the seat (`ExitInvalid`, `ExitLimit`,
+/// `PoolFull`, `PoolReserveOnly`, `PoolKindLimit`, `HeapFull`) is written to the view as
+/// one outcome and changes nothing else. On success the view gets one result a spec, in
+/// the order of `specs`, each with the record's stored handle, `slot | generation << 32`,
+/// as its `order_seq`.
 #[allow(clippy::too_many_arguments)]
 pub fn set_trigger_v4(
     ctx: Context<ExitCallV4>,
@@ -379,11 +381,8 @@ pub fn set_trigger_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "set_trigger_v4")?;
-    let spec = match specs.as_slice() {
-        [one] => one.to_engine(),
-        _ => return Err(engine(EngineError::ExitInvalid)),
-    };
-    spec.check_form().map_err(engine)?;
+    let specs: Vec<ExitSpec> = specs.into_iter().map(ExitSpecInput::to_engine).collect();
+    engine_api::check_specs(&specs).map_err(engine)?;
     let root = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         root.require_open(ATTACHED_EXITS)?;
@@ -395,7 +394,7 @@ pub fn set_trigger_v4(
         expires_at,
         &replacement,
     )?;
-    let ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let mut ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     let trader = Trader {
         seat: seated_index(&view, &ledger_account.seats)?,
         owner: &owner,
@@ -419,31 +418,36 @@ pub fn set_trigger_v4(
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
     let mark = loaded.risk().usable_mark(now);
     let market = loaded.as_engine();
-    let set = engine_api::set_exit(
-        &ledger_account.seats,
+    let set = engine_api::set_exits(
+        &mut ledger_account.seats,
         &mut store,
         &mut heap,
         market.params,
         mark,
         now,
         trader,
-        &spec,
+        &specs,
     )
     .map_err(engine)?;
-    let outcome = match set {
-        Ok(handle) => OrderResult {
-            order_seq: engine_api::stored_handle(handle).map_err(engine)?,
-            ..result(client_order_id, RESULT_SET_TRIGGER)
-        },
-        Err(refusal) => refused(
-            client_order_id,
-            RESULT_SET_TRIGGER,
-            STATUS_REFUSED,
-            refusal.code() as u16,
-            0,
+    match set {
+        Ok(handles) => handles.into_iter().flatten().try_for_each(|handle| {
+            let outcome = OrderResult {
+                order_seq: engine_api::stored_handle(handle).map_err(engine)?,
+                ..result(client_order_id, RESULT_SET_TRIGGER)
+            };
+            push_result(&mut view, outcome)
+        }),
+        Err(refusal) => push_result(
+            &mut view,
+            refused(
+                client_order_id,
+                RESULT_SET_TRIGGER,
+                STATUS_REFUSED,
+                refusal.code() as u16,
+                0,
+            ),
         ),
-    };
-    push_result(&mut view, outcome)
+    }
 }
 
 /// Cancels the caller's exit on market `market_id` named by `handle`, the `order_seq` its
@@ -469,7 +473,7 @@ pub fn cancel_trigger_v4(
         expires_at,
         &replacement,
     )?;
-    let ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let mut ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     let trader = Trader {
         seat: seated_index(&view, &ledger_account.seats)?,
         owner: &owner,
@@ -493,7 +497,7 @@ pub fn cancel_trigger_v4(
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
     let cancelled = match engine_api::handle_from_stored(handle) {
         Some(handle) => engine_api::cancel_exit(
-            &ledger_account.seats,
+            &mut ledger_account.seats,
             &mut store,
             &mut heap,
             market_id,
@@ -523,7 +527,9 @@ pub fn cancel_trigger_v4(
 pub const REAP_MAX: u8 = 32;
 
 /// The accounts of `reap_exits_v4`. The remaining accounts are the sidecar and the seat's
-/// home page, both writable.
+/// home page, both writable. The ledger is writable because a reap that releases the last
+/// exit of an overflow position no longer in use gives the position's pool slot back and
+/// lowers the seat's count of pool positions.
 #[derive(Accounts)]
 #[instruction(seat: u32, market_id: u8)]
 pub struct ReapExitsV4<'info> {
@@ -533,7 +539,7 @@ pub struct ReapExitsV4<'info> {
     #[account(seeds = [ROOT4_SEED], bump)]
     pub root4: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
-    #[account(seeds = [LEDGER_SEED], bump)]
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, readiness and market id, and by
     /// the engine against its length.
@@ -544,7 +550,8 @@ pub struct ReapExitsV4<'info> {
 /// Anyone releases up to `max`, 1 to `REAP_MAX` (`InvalidSettings` otherwise), of seat
 /// `seat`'s exits on market `market_id` that no longer protect a position: expired, set
 /// under an earlier epoch, or whose position ended, flipped or left its slot. A record
-/// that still protects one is left as it is, and nothing is reported. Reads no feature bit
+/// that still protects one is left as it is, and nothing is reported. An overflow position
+/// whose last exit goes gives its pool slot back once it is no longer in use. Reads no feature bit
 /// and runs while the exchange is paused. The remaining accounts are the sidecar and the
 /// seat's home page (`pool::named_pool`); without them the call fails with
 /// `ChainIncomplete` before any record is read, so alike for a seat with exits and one
@@ -558,7 +565,7 @@ pub fn reap_exits_v4(ctx: Context<ReapExitsV4>, seat: u32, market_id: u8, max: u
     );
     let now = Clock::get()?.unix_timestamp;
     let home_pages = load::<Root4Data>(&accounts.root4, Scope::Global)?.home_pages;
-    let ledger = load_next_ledger(&accounts.exchange, &accounts.ledger)?;
+    let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     let mut pool = match home_pages {
         0 => None,
         _ => named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?,
@@ -569,7 +576,7 @@ pub fn reap_exits_v4(ctx: Context<ReapExitsV4>, seat: u32, market_id: u8, max: u
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
     engine_api::reap_exits(
-        &ledger.seats,
+        &mut ledger.seats,
         &mut store,
         &mut heap,
         seat,
@@ -619,10 +626,13 @@ pub struct FireTriggersV4<'info> {
     pub instructions: UncheckedAccount<'info>,
 }
 
-/// Refuses with `FireNotAlone` a pass that another program calls, or whose transaction
-/// carries an instruction of this program other than itself and `sync_price_v4`: a
-/// caller who could trade in the transaction of a pass could arrange the book a fired
-/// close fills into. Instructions of other programs, a compute budget among them, pass.
+/// Refuses with `FireNotAlone` a pass that is not the transaction's own instruction, or
+/// whose transaction carries any instruction but `sync_price_v4` of this program and the
+/// compute budget program's. A caller who could trade in the transaction of a pass, by
+/// an order of this program or by another program calling it, could arrange the book a
+/// fired close fills into. The running instruction must be this program's pass itself:
+/// one reached through another program, or through another instruction of this one, is
+/// refused.
 pub(crate) fn fire_alone(sysvar: &AccountInfo) -> Result<()> {
     let current = usize::from(instructions_sysvar::load_current_index_checked(sysvar)?);
     let mut at = 0usize;
@@ -634,9 +644,12 @@ pub(crate) fn fire_alone(sysvar: &AccountInfo) -> Result<()> {
         };
         let ours = instruction.program_id == crate::ID;
         let allowed = if at == current {
-            ours
+            ours && instruction
+                .data
+                .starts_with(crate::instruction::FireTriggersV4::DISCRIMINATOR)
         } else {
-            !ours || instruction.data.starts_with(SyncPriceV4::DISCRIMINATOR)
+            (ours && instruction.data.starts_with(SyncPriceV4::DISCRIMINATOR))
+                || instruction.program_id == solana_sdk_ids::compute_budget::ID
         };
         require!(allowed, OrderbookError::FireNotAlone);
         at = at.checked_add(1).ok_or(OrderbookError::MathOverflow)?;

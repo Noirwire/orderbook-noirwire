@@ -71,7 +71,9 @@ const ROW_COUNT_AT = 120;
 const SLOT_BODY_AT = 16;
 const SLOT_FROM_RESERVE = 1;
 const BODY_NEXT_AT = 48;
+const BODY_EXIT_HEAD_AT = 56;
 const BODY_GENERATION_AT = 64;
+const BODY_EXIT_COUNT_AT = 72;
 const BODY_ORDERS_AT = 73;
 const BODY_MARKET_AT = 74;
 
@@ -104,9 +106,15 @@ export const HEAP_REGION = {
 export const EXIT_KIND = { takeProfit: 1, stopLoss: 2 } as const;
 /** `ExitSpec.flags` bit 0: the exit closes the whole position. */
 export const EXIT_WHOLE = 1;
-/** A record's flag bits: it closes the whole position; it fires when the mark falls to its trigger. */
+/**
+ * A record's flag bits: it closes the whole position; it fires when the mark falls to its
+ * trigger; its last attempt placed nothing for want of size; its last attempt was refused
+ * for want of margin.
+ */
 export const EXIT_RECORD_WHOLE = 1;
 export const EXIT_RECORD_BELOW = 2;
+export const EXIT_RECORD_UNFILLABLE = 64;
+export const EXIT_RECORD_BLOCKED = 128;
 const SLOT_KIND_EXIT = 2;
 const BUCKET_LEN = 24;
 const BUCKET_EXIT_HEAD_AT = 8;
@@ -421,6 +429,8 @@ export type PoolPosition = {
   next: PoolHandle | null;
   /** Rises by one whenever a nonzero position ends or flips, as an inline slot's does. */
   generation: number;
+  /** The position's list of exits, kept in its body as an inline slot's bucket keeps it. */
+  exits: ExitBucket;
 };
 
 export type PoolSlot = {
@@ -493,6 +503,11 @@ function poolSlot(data: Uint8Array, index: number): PoolSlot {
       openAskLots,
       next: handleAt(data, body + BODY_NEXT_AT),
       generation: new Reader(data).seek(body + BODY_GENERATION_AT).u32(),
+      exits: exitListAt(
+        data,
+        body + BODY_EXIT_HEAD_AT,
+        body + BODY_EXIT_COUNT_AT,
+      ),
     },
     bytes: data.slice(at, at + POOL_SLOT_LEN),
   };
@@ -607,7 +622,7 @@ export function decodeHeap(data: Uint8Array): Heap {
   };
 }
 
-/** The list of exits an inline slot of a seat heads in the sidecar: its first record and how many it holds. */
+/** A position's list of exits, as an inline slot's sidecar bucket or an overflow position's body heads it: its first record and how many it holds. */
 export type ExitBucket = { head: PoolHandle | null; count: number };
 
 /** Seat `seat`'s bucket for its inline slot `slot`, 0 to 3, in the sidecar bytes `data`. */
@@ -620,10 +635,16 @@ export function exitBucketOf(
   if (data.length < at + BUCKET_LEN) {
     throw new Error(`the sidecar holds no row for seat ${seat}`);
   }
-  return {
-    head: handleAt(data, at + BUCKET_EXIT_HEAD_AT),
-    count: data[at + BUCKET_EXIT_COUNT_AT],
-  };
+  return exitListAt(data, at + BUCKET_EXIT_HEAD_AT, at + BUCKET_EXIT_COUNT_AT);
+}
+
+/** The list of exits whose first record's handle is at `headAt` in `data` and whose count is the byte at `countAt`. */
+function exitListAt(
+  data: Uint8Array,
+  headAt: number,
+  countAt: number,
+): ExitBucket {
+  return { head: handleAt(data, headAt), count: data[countAt] };
 }
 
 /** A take profit or stop loss as its pool slot stores it. */

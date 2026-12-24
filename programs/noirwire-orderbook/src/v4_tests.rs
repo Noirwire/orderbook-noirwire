@@ -622,7 +622,7 @@ fn transaction_of(programs: &[(Pubkey, Vec<u8>)], current: u16) -> AccountInfo<'
 }
 
 #[test]
-fn a_pass_runs_beside_the_price_sync_and_other_programs_and_beside_no_other_call_of_the_program() {
+fn a_pass_runs_beside_the_price_sync_and_a_compute_budget_alone_and_only_as_itself() {
     use crate::instructions::v4_triggers::fire_alone;
 
     let fire = (
@@ -643,6 +643,7 @@ fn a_pass_runs_beside_the_price_sync_and_other_programs_and_beside_no_other_call
     );
     let budget = (solana_sdk_ids::compute_budget::ID, vec![2, 0, 0, 0, 0]);
     let other = (Pubkey::new_unique(), fire.1.clone());
+    let unknown = (Pubkey::new_unique(), vec![1, 2, 3]);
 
     for (programs, current) in [
         (vec![fire.clone()], 0),
@@ -656,10 +657,18 @@ fn a_pass_runs_beside_the_price_sync_and_other_programs_and_beside_no_other_call
         (vec![fire.clone(), funding.clone()], 0),
         (vec![fire.clone(), fire.clone()], 1),
         (vec![other.clone()], 0),
+        (vec![sync.clone(), unknown.clone(), fire.clone()], 2),
+        (vec![budget.clone(), other.clone(), fire.clone()], 2),
+        (vec![fire.clone(), unknown.clone()], 0),
+        (vec![unknown.clone(), fire.clone()], 0),
+        (vec![sync.clone()], 0),
+        (vec![fire.clone(), sync.clone()], 1),
     ] {
         assert_eq!(
             fire_alone(&transaction_of(&programs, current)),
-            Err(error!(OrderbookError::FireNotAlone))
+            Err(error!(OrderbookError::FireNotAlone)),
+            "{current} of {}",
+            programs.len()
         );
     }
 }

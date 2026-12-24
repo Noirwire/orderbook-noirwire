@@ -43,8 +43,12 @@ const ROW_HEAD: usize = 96;
 const ROW_INCARNATION: usize = 112;
 const ROW_COUNT: usize = 120;
 const BODY_NEXT: usize = 48;
+/// Where an overflow position's list of exits starts in its body, and how many exits it
+/// holds, as an inline slot's bucket keeps them.
+const BODY_EXIT_HEAD: usize = 56;
 const BODY_GENERATION: usize = 64;
 const BODY_INCARNATION: usize = 68;
+const BODY_EXIT_COUNT: usize = 72;
 const BODY_ORDERS: usize = 73;
 const BODY_MARKET: usize = 74;
 
@@ -53,7 +57,8 @@ const NO_HANDLE: PositionHandle = Handle::new(0, 0);
 /// A seat's overflow positions as one call sees them. Entry `k` belongs to the market
 /// `markets[k] - 1`; zero means the entry is free. Bit `k` of `stored` is set when the
 /// entry is held in the pool slot `handles[k]`; an entry without it is opened by this
-/// call and gets its slot when the call succeeds.
+/// call and gets its slot when the call succeeds. Bit `k` of `listing` is set when the
+/// entry's body lists an exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overflow {
     pub markets: [u8; OVERFLOW_SLOTS],
@@ -61,6 +66,7 @@ pub struct Overflow {
     /// Rises by one whenever a nonzero position of the entry ends or flips.
     pub generations: [u32; OVERFLOW_SLOTS],
     pub stored: u32,
+    pub listing: u32,
     pub handles: [PositionHandle; OVERFLOW_SLOTS],
     pub perp: [PerpSlot; OVERFLOW_SLOTS],
 }
@@ -70,24 +76,32 @@ pub const NO_OVERFLOW: Overflow = Overflow {
     orders: [0; OVERFLOW_SLOTS],
     generations: [0; OVERFLOW_SLOTS],
     stored: 0,
+    listing: 0,
     handles: [NO_HANDLE; OVERFLOW_SLOTS],
     perp: [EMPTY_SLOT; OVERFLOW_SLOTS],
 };
 
+fn has_bit(bits: u32, entry: usize) -> bool {
+    u32::try_from(entry)
+        .ok()
+        .and_then(|bit| 1u32.checked_shl(bit))
+        .is_some_and(|bit| bits & bit != 0)
+}
+
 impl Overflow {
-    fn is_stored(&self, entry: usize) -> bool {
-        u32::try_from(entry)
-            .ok()
-            .and_then(|bit| 1u32.checked_shl(bit))
-            .is_some_and(|bit| self.stored & bit != 0)
+    pub(crate) fn is_stored(&self, entry: usize) -> bool {
+        has_bit(self.stored, entry)
     }
 
-    /// RULES 6: no position, no open lots and no resting orders, as for an inline slot.
+    /// RULES 6: no position, no open lots and no resting orders, as for an inline slot,
+    /// and no exit on its list: a position that lists one keeps its slot (section 3.6).
     fn entry_is_empty(&self, entry: usize) -> bool {
         let orders = self.orders.get(entry).copied().unwrap_or(0);
-        self.perp
+        let idle = self
+            .perp
             .get(entry)
-            .is_none_or(|slot| slot_is_flat_and_idle(slot) && orders == 0)
+            .is_none_or(|slot| slot_is_flat_and_idle(slot) && orders == 0);
+        idle && !has_bit(self.listing, entry)
     }
 
     /// The entries that hold a market and are not empty: the positions that keep or get
@@ -112,6 +126,14 @@ fn slot_is_flat_and_idle(slot: &PerpSlot) -> bool {
 pub(crate) enum At {
     Inline(usize),
     Overflow(usize),
+}
+
+/// Where a position keeps its list of exits: the bucket of its inline slot in the seat's
+/// row, or the body of its overflow position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitList {
+    Inline(usize),
+    Pool(PositionHandle),
 }
 
 /// A seat with its overflow positions: every walk of a seat's markets goes through this,
@@ -552,18 +574,33 @@ impl<'a> OverflowStore<'a> {
         read_byte(self.row(seat)?, ROW_COUNT)
     }
 
-    /// The first exit on inline slot `slot`'s list and how many exits the list holds, as
-    /// the slot's bucket in the seat's row records them. Needs no page.
-    pub(crate) fn exit_bucket(
+    /// The first exit on the seat's list `list` and how many exits the list holds. An
+    /// inline slot's bucket needs no page; a body that names no live position of the seat
+    /// is `ChainIncomplete`.
+    pub(crate) fn exit_list(
         &self,
         seat: u32,
-        slot: usize,
+        list: ExitList,
     ) -> EngineResult<(Option<ExitHandle>, u8)> {
-        let at = bucket_at(slot)?;
-        let row = self.row(seat)?;
-        let head = read_handle(row, plus(at, BUCKET_EXIT_HEAD)?)?;
-        let count = read_byte(row, plus(at, BUCKET_EXIT_COUNT)?)?;
-        Ok((head, count))
+        let (bytes, head, count) = match list {
+            ExitList::Inline(slot) => {
+                let at = bucket_at(slot)?;
+                let row = self.row(seat)?;
+                (
+                    row,
+                    plus(at, BUCKET_EXIT_HEAD)?,
+                    plus(at, BUCKET_EXIT_COUNT)?,
+                )
+            }
+            ExitList::Pool(handle) => {
+                let body = self
+                    .page(seat)?
+                    .resolve_owned(handle, seat)
+                    .ok_or(EngineError::ChainIncomplete)?;
+                (body.as_slice(), BODY_EXIT_HEAD, BODY_EXIT_COUNT)
+            }
+        };
+        Ok((read_handle(bytes, head)?, read_byte(bytes, count)?))
     }
 
     /// `exit_slots_of` on this store's rows.
@@ -571,17 +608,59 @@ impl<'a> OverflowStore<'a> {
         exit_slots_of(self.rows, seat)
     }
 
-    pub(crate) fn set_exit_bucket(
+    pub(crate) fn set_exit_list(
         &mut self,
         seat: u32,
-        slot: usize,
+        list: ExitList,
         head: Option<ExitHandle>,
         count: u8,
     ) -> EngineResult<()> {
-        let at = bucket_at(slot)?;
-        let row = self.row_mut(seat)?;
-        write_handle(row, plus(at, BUCKET_EXIT_HEAD)?, head)?;
-        write_byte(row, plus(at, BUCKET_EXIT_COUNT)?, count)
+        let (bytes, head_at, count_at) = match list {
+            ExitList::Inline(slot) => {
+                let at = bucket_at(slot)?;
+                let row = self.row_mut(seat)?;
+                (
+                    row,
+                    plus(at, BUCKET_EXIT_HEAD)?,
+                    plus(at, BUCKET_EXIT_COUNT)?,
+                )
+            }
+            ExitList::Pool(handle) => {
+                let body = self
+                    .page_mut(seat)?
+                    .resolve_owned_mut(handle, seat)
+                    .ok_or(EngineError::ChainIncomplete)?;
+                (body.as_mut_slice(), BODY_EXIT_HEAD, BODY_EXIT_COUNT)
+            }
+        };
+        write_handle(bytes, head_at, head)?;
+        write_byte(bytes, count_at, count)
+    }
+
+    /// Where each of the seat's lists of exits is kept: the buckets of its inline slots,
+    /// then the bodies of its overflow positions in chain order.
+    pub(crate) fn exit_lists(&self, seat: u32) -> EngineResult<[Option<ExitList>; MAX_POSITIONS]> {
+        let (chain, _) = self.chain(seat)?;
+        let inline = (0..SEAT_SLOTS).map(ExitList::Inline);
+        let pooled = chain.into_iter().flatten().map(ExitList::Pool);
+        let mut lists = [None; MAX_POSITIONS];
+        for (list, at) in lists.iter_mut().zip(inline.chain(pooled)) {
+            *list = Some(at);
+        }
+        Ok(lists)
+    }
+
+    /// Gives back the slot of every overflow position of the seat that is no longer in use
+    /// (no position, no open lots, no resting order and no exit listed), links its chain
+    /// again, and returns how many positions it keeps. Only between calls: a call's own
+    /// positions are settled when it ends (`commit`), and one still open is
+    /// `InvariantBroken`.
+    pub(crate) fn release_unused(&mut self, seat: u32) -> EngineResult<u8> {
+        if self.undone != 0 || self.pending.iter().any(|p| p.seat.is_some()) {
+            return Err(EngineError::InvariantBroken);
+        }
+        self.relink(seat)?;
+        self.count(seat)
     }
 
     /// The seat's home page, which holds every pool slot the seat owns.
@@ -669,6 +748,9 @@ impl<'a> OverflowStore<'a> {
                 .get_mut(entry)
                 .ok_or(EngineError::InvariantBroken)? = read_perp(body)?;
             overflow.stored |= bit;
+            if read_byte(body, BODY_EXIT_COUNT)? != 0 {
+                overflow.listing |= bit;
+            }
         }
         for pending in self.pending.iter().filter(|p| p.seat == Some(seat_index)) {
             let entry = overflow
@@ -960,8 +1042,9 @@ impl<'a> OverflowStore<'a> {
                 .page(seat)?
                 .resolve_owned(handle, seat)
                 .ok_or(EngineError::PoolStaleHandle)?;
-            let idle =
-                slot_is_flat_and_idle(&read_perp(body)?) && read_byte(body, BODY_ORDERS)? == 0;
+            let idle = slot_is_flat_and_idle(&read_perp(body)?)
+                && read_byte(body, BODY_ORDERS)? == 0
+                && read_byte(body, BODY_EXIT_COUNT)? == 0;
             if idle {
                 self.page_mut(seat)?.release(handle)?;
             } else {

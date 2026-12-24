@@ -412,22 +412,6 @@ impl<'a> TriggerHeap<'a> {
         Ok(Some(root))
     }
 
-    /// Moves the entry `id` out of `from` into the retry region with the retry time
-    /// `next_attempt` as its key. The id and the tie stay. A `from` of `Retry` is an
-    /// `InvariantBroken`, and a corrupt entry is `HeapCorrupt`.
-    pub fn move_to_retry(
-        &mut self,
-        from: HeapRegion,
-        id: u32,
-        owner: HeapOwner,
-        next_attempt: u64,
-    ) -> EngineResult<()> {
-        if from == HeapRegion::Retry {
-            return Err(EngineError::InvariantBroken);
-        }
-        self.move_entry(from, HeapRegion::Retry, id, owner, next_attempt)
-    }
-
     /// Moves the entry `id` out of `from` into `to` with `value` as its key there: a
     /// trigger price, or the retry time for `Retry`. The id and the tie stay. `from` and
     /// `to` may be the same region, which only changes the key. A corrupt entry is

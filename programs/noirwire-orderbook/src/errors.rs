@@ -338,7 +338,7 @@ pub enum OrderbookError {
     ExitLimit = 204,
     #[msg("No exit of the seat on the market answers to the handle")]
     ExitNotFound = 205,
-    #[msg("A trigger pass is sent by the transaction itself, beside no instruction of this program but the price sync")]
+    #[msg("A trigger pass is sent by the transaction itself, beside no instruction but this program's price sync and a compute budget")]
     FireNotAlone = 206,
 }
 
