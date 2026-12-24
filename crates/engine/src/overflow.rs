@@ -429,6 +429,18 @@ fn bucket_at(slot: usize) -> EngineResult<usize> {
         .ok_or(EngineError::MathOverflow)
 }
 
+/// Where a list of exits keeps its head and count: in the seat's row, in the bucket of an
+/// inline slot, or in an overflow position's body.
+fn list_fields(list: ExitList) -> EngineResult<(usize, usize)> {
+    match list {
+        ExitList::Inline(slot) => {
+            let at = bucket_at(slot)?;
+            Ok((plus(at, BUCKET_EXIT_HEAD)?, plus(at, BUCKET_EXIT_COUNT)?))
+        }
+        ExitList::Pool(_) => Ok((BODY_EXIT_HEAD, BODY_EXIT_COUNT)),
+    }
+}
+
 fn read_u32(bytes: &[u8], at: usize) -> EngineResult<u32> {
     get_array(bytes, at)
         .map(u32::from_le_bytes)
@@ -582,23 +594,14 @@ impl<'a> OverflowStore<'a> {
         seat: u32,
         list: ExitList,
     ) -> EngineResult<(Option<ExitHandle>, u8)> {
-        let (bytes, head, count) = match list {
-            ExitList::Inline(slot) => {
-                let at = bucket_at(slot)?;
-                let row = self.row(seat)?;
-                (
-                    row,
-                    plus(at, BUCKET_EXIT_HEAD)?,
-                    plus(at, BUCKET_EXIT_COUNT)?,
-                )
-            }
-            ExitList::Pool(handle) => {
-                let body = self
-                    .page(seat)?
-                    .resolve_owned(handle, seat)
-                    .ok_or(EngineError::ChainIncomplete)?;
-                (body.as_slice(), BODY_EXIT_HEAD, BODY_EXIT_COUNT)
-            }
+        let (head, count) = list_fields(list)?;
+        let bytes = match list {
+            ExitList::Inline(_) => self.row(seat)?,
+            ExitList::Pool(handle) => self
+                .page(seat)?
+                .resolve_owned(handle, seat)
+                .ok_or(EngineError::ChainIncomplete)?
+                .as_slice(),
         };
         Ok((read_handle(bytes, head)?, read_byte(bytes, count)?))
     }
@@ -615,23 +618,14 @@ impl<'a> OverflowStore<'a> {
         head: Option<ExitHandle>,
         count: u8,
     ) -> EngineResult<()> {
-        let (bytes, head_at, count_at) = match list {
-            ExitList::Inline(slot) => {
-                let at = bucket_at(slot)?;
-                let row = self.row_mut(seat)?;
-                (
-                    row,
-                    plus(at, BUCKET_EXIT_HEAD)?,
-                    plus(at, BUCKET_EXIT_COUNT)?,
-                )
-            }
-            ExitList::Pool(handle) => {
-                let body = self
-                    .page_mut(seat)?
-                    .resolve_owned_mut(handle, seat)
-                    .ok_or(EngineError::ChainIncomplete)?;
-                (body.as_mut_slice(), BODY_EXIT_HEAD, BODY_EXIT_COUNT)
-            }
+        let (head_at, count_at) = list_fields(list)?;
+        let bytes = match list {
+            ExitList::Inline(_) => self.row_mut(seat)?,
+            ExitList::Pool(handle) => self
+                .page_mut(seat)?
+                .resolve_owned_mut(handle, seat)
+                .ok_or(EngineError::ChainIncomplete)?
+                .as_mut_slice(),
         };
         write_handle(bytes, head_at, head)?;
         write_byte(bytes, count_at, count)

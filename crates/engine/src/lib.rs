@@ -45,8 +45,9 @@ pub use error::{EngineError, EngineResult};
 pub use exits::{
     audit_exits, cancel_exit, check_specs, fire_exits, handle_from_stored, reap_exits, set_exits,
     stored_handle, ExitIdle, ExitPass, ExitRecord, ExitSpec, EXITS_PER_CALL, EXITS_PER_POSITION,
-    EXIT_SPEC_LEN, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, MAX_LIST, PROMOTE_PER_PASS, RECORD_BELOW,
-    RECORD_BLOCKED, RECORD_UNFILLABLE, RECORD_WHOLE, SPEC_WHOLE, STALE_POPS_PER_PASS, SUBTYPE_EXIT,
+    EXIT_SPEC_LEN, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, FIRED_ORDER_SKIPS, FIRED_ORDER_STEPS,
+    MAX_LIST, PROMOTE_PER_PASS, RECORD_BELOW, RECORD_BLOCKED, RECORD_UNFILLABLE, RECORD_WHOLE,
+    SPEC_WHOLE, STALE_POPS_PER_PASS, SUBTYPE_EXIT,
 };
 pub use funding::update_funding;
 pub use funding_rate::{

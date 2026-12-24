@@ -106,8 +106,13 @@ fn sized(spec: ExitSpec, size: u32) -> ExitSpec {
 
 impl Rig {
     fn new(markets: u8, page_slots: u32, heap_cap: u32) -> Rig {
+        Rig::with_book(markets, page_slots, heap_cap, 8)
+    }
+
+    /// A rig whose books hold `book` orders a side.
+    fn with_book(markets: u8, page_slots: u32, heap_cap: u32, book: usize) -> Rig {
         let seats = 24;
-        let mut w = World::new(seats, 8);
+        let mut w = World::new(seats, book);
         for id in 0..markets {
             w.add_market(perp(id));
         }
@@ -153,6 +158,16 @@ impl Rig {
     }
 
     fn place(&mut self, m: usize, seat: u32, order: NewOrder) -> EngineResult<PlaceOutcome> {
+        self.place_under(m, seat, order, Trading::Open)
+    }
+
+    fn place_under(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: NewOrder,
+        trading: Trading,
+    ) -> EngineResult<PlaceOutcome> {
         let key = self.w.key(seat);
         let w = &mut self.w;
         let risks = risks_of(w);
@@ -170,7 +185,7 @@ impl Rig {
             Trader { seat, owner: &key },
             &order,
             MinimumNotional::EveryOrderAtItsPrice,
-            Trading::Open,
+            trading,
             &mut w.fills,
         );
         self.check();
@@ -414,7 +429,7 @@ impl Rig {
             &mut journal,
             &mut store,
             &env,
-            Trading::Open,
+            call.trading,
             &mut w.fills,
             &FireRules {
                 max,
@@ -568,12 +583,14 @@ impl Rig {
 }
 
 /// How the program calls a pass: the step limit it gives, the journal entries it sizes
-/// (all of the world's when `None`), and a market whose risk row it leaves out.
+/// (all of the world's when `None`), a market whose risk row it leaves out, and whether
+/// the exchange takes new risk.
 #[derive(Clone, Copy)]
 struct Call {
     max_steps: u32,
     journal: Option<usize>,
     without_market: Option<usize>,
+    trading: Trading,
 }
 
 impl Default for Call {
@@ -582,6 +599,7 @@ impl Default for Call {
             max_steps: 8,
             journal: None,
             without_market: None,
+            trading: Trading::Open,
         }
     }
 }
@@ -2176,6 +2194,22 @@ fn an_order_that_fails_for_the_call_and_not_the_record_fails_the_pass() {
 }
 
 #[test]
+fn an_error_as_the_fired_order_is_concluded_fails_the_pass() {
+    for pooled in [false, true] {
+        let (mut r, a, _, c) = long_held(pooled);
+        r.set(0, a, stop(950)).unwrap().unwrap();
+        crossed_with_bids(&mut r, c, LOTS);
+        r.w.seats[a as usize].version = u64::MAX;
+        let mut fills = Vec::new();
+        assert_eq!(
+            r.fire_as(4, Call::default(), &mut fills),
+            Err(EngineError::MathOverflow),
+            "the owner's seat version cannot move once the order is planned, pooled {pooled}"
+        );
+    }
+}
+
+#[test]
 fn an_order_refused_for_a_reason_that_may_pass_is_retried_with_no_mark_and_fires_once_it_has() {
     let (mut r, a, b, c) = long_on_one_market();
     r.trade(1, a, b, MARK, 1);
@@ -2233,6 +2267,108 @@ fn passes_of_one_step_serve_retried_and_fresh_stops_in_turn_in_either_window() {
         );
         assert!(fresh.iter().all(|v| r.base(*v, 0) == 0));
     }
+}
+
+/// The step limit the program gives a pass, as it gives the current layout's.
+const PROGRAM_STEPS: u32 = 16;
+const FIRED_SKIPS: usize = FIRED_ORDER_SKIPS;
+const FIRED_STEPS: usize = FIRED_ORDER_STEPS as usize;
+
+/// Seat `a` long `lots` on market 0 from the seat `short`, with a whole stop at 950 and
+/// the mark at 940 below it; ahead in the book `flat` one-lot bids at 950 from seats that
+/// hold nothing on the market, which a fill could only grow, and behind them `behind`
+/// one-lot bids of `short` at 940, which every fill shrinks.
+fn walled_stop(lots: u64, flat: usize, behind: usize) -> (Rig, u32, u32) {
+    let mut r = Rig::with_book(1, 64, HEAP_CAP, 128);
+    r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
+    let a = r.funded(10_000);
+    let short = r.funded(COUNTERPARTY);
+    r.trade(0, a, short, MARK, lots);
+    r.set(0, a, stop(950)).unwrap().unwrap();
+    let walls: Vec<u32> = (0..flat.div_ceil(MAX_OPEN_ORDERS))
+        .map(|_| r.funded(COUNTERPARTY))
+        .collect();
+    for bid in 0..flat {
+        r.place(0, walls[bid / MAX_OPEN_ORDERS], limit(Side::Bid, 950, 1))
+            .unwrap();
+    }
+    for _ in 0..behind {
+        r.place(0, short, limit(Side::Bid, 940, 1)).unwrap();
+    }
+    r.set_mark(0, 940);
+    (r, a, short)
+}
+
+#[test]
+fn a_fired_order_under_a_stop_walks_past_its_own_budget_of_bids_and_no_further() {
+    let stopped = Call {
+        max_steps: PROGRAM_STEPS,
+        trading: Trading::Stopped,
+        ..Call::default()
+    };
+    for (flat, fills) in [(FIRED_SKIPS, true), (FIRED_SKIPS + 1, false)] {
+        let (mut r, a, short) = walled_stop(LOTS, flat, 1);
+        let mut made = Vec::new();
+        let pass = r.fire_as(1, stopped, &mut made).unwrap();
+        r.check();
+        let filled = u64::from(fills);
+        assert_eq!(
+            (pass.placed, pass.filled_lots, made.len() as u64),
+            (1, filled, filled),
+            "{flat} bids ahead"
+        );
+        assert_eq!(r.base(a, 0), (LOTS - filled) as i64);
+        assert_eq!(r.base(short, 0), -((LOTS - filled) as i64));
+        assert_eq!(
+            (r.exits_of(a), r.lengths()),
+            (1, [0, 0, 0, 0, 1]),
+            "a stop that stopped on its budget is retried, {flat} bids ahead"
+        );
+    }
+
+    let (mut r, a, _) = walled_stop(LOTS, FIRED_SKIPS + 1, 1);
+    let sold = r
+        .place_under(
+            0,
+            a,
+            reduce_only(ioc(Side::Ask, 940, LOTS)),
+            Trading::Stopped,
+        )
+        .unwrap();
+    assert_eq!(
+        sold.filled, 1,
+        "the owner's own order walks its larger budget past the same bids"
+    );
+}
+
+#[test]
+fn a_fired_order_fills_at_most_its_own_step_budget_and_its_record_is_retried() {
+    let lots = 2 * FIRED_STEPS as u64;
+    let (mut r, a, _) = walled_stop(lots, 0, lots as usize);
+    let mut made = Vec::new();
+    let call = Call {
+        max_steps: PROGRAM_STEPS,
+        ..Call::default()
+    };
+    let pass = r.fire_as(1, call, &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.placed, pass.filled_lots, made.len()),
+        (1, FIRED_STEPS as u64, FIRED_STEPS)
+    );
+    assert_eq!(r.base(a, 0), (lots - FIRED_STEPS as u64) as i64);
+    assert_eq!((r.exits_of(a), r.lengths()), (1, [0, 0, 0, 0, 1]));
+
+    r.later(RETRY, 940);
+    made.clear();
+    let again = r.fire_as(1, call, &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (again.filled_lots, made.len()),
+        (FIRED_STEPS as u64, FIRED_STEPS),
+        "the rest at its retry"
+    );
+    assert_eq!((r.base(a, 0), r.exits_of(a), r.records()), (0, 0, 0));
 }
 
 #[test]

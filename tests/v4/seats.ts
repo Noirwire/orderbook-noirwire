@@ -238,8 +238,8 @@ const depositing = (trader: Trader, amount: bigint) =>
     trader.owner,
   );
 
-/** Funds the trader with `amount` of nUSD and deposits it all, which takes its seat. */
-async function seated(trader: Trader, amount: bigint): Promise<string> {
+/** Funds the trader with `amount` of nUSD and deposits it all, which takes its seat if it has none. */
+export async function seated(trader: Trader, amount: bigint): Promise<string> {
   await fundedWith(trader, mints.nUSD, amount);
   const signature = await depositing(trader, amount);
   trader.seat = (await viewThroughThePort(trader.owner.publicKey)).seat;

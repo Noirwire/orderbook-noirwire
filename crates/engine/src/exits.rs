@@ -29,8 +29,8 @@ use crate::overflow::{
 use crate::pool::{ExitHandle, ExitKind, Handle, POOL_BODY_SIZE};
 use crate::seats::{owned_seat, Env};
 use crate::state::{
-    LedgerMut, MarketKind, MarketMut, MarketParams, Seat, Side, Trader, MAX_PRICE, SEAT_SLOTS,
-    STATUS_PAUSED,
+    LedgerMut, MarketKind, MarketMut, MarketParams, Seat, Side, Trader, MAX_FILLS, MAX_PRICE,
+    SEAT_SLOTS, STATUS_PAUSED,
 };
 use crate::trigger_heap::{HeapEntry, HeapOwner, HeapRegion, TriggerHeap};
 use crate::triggers::fire::{
@@ -56,6 +56,13 @@ pub const STALE_POPS_PER_PASS: usize = 8;
 /// Retried records a pass moves back to their exit region at most, on top of the ones it
 /// fires: those whose trigger the mark no longer crosses once their retry time comes.
 pub const PROMOTE_PER_PASS: usize = 4;
+/// The most fills and removals an order a fire places may take, below the step limit the
+/// caller gives, and under a stop the most resting orders it may walk past (its walk
+/// budget, below an order's `MAX_SKIPS`): so the costliest single fire, every step a fill
+/// against a maker at twelve positions behind a whole walk of such makers, fits one
+/// transaction with room to spare. A fire that stops on either is a partial fill.
+pub const FIRED_ORDER_STEPS: u32 = 10;
+pub const FIRED_ORDER_SKIPS: usize = 32;
 
 /// The record's subtype at body byte 111, and its flag bits at byte 108.
 pub const SUBTYPE_EXIT: u8 = 1;
@@ -1271,7 +1278,8 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// market order of the lots the record closes (`ExitRecord::armed`: the whole live
 /// position, or what is left of a fixed size, never more than the position) at the
 /// record's worst price clipped into the bands around the mark, with the record's secret,
-/// through `place_order_under` with the pool.
+/// through `place_order_under` with the pool, at most `FIRED_ORDER_STEPS` fills and
+/// removals and under a stop at most `FIRED_ORDER_SKIPS` resting orders walked past.
 ///
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
 /// region's root once its retry time has come, first in first out, and the depth lane,
@@ -1329,6 +1337,10 @@ where
         .now
         .checked_add(rules.retry_delay.max(1))
         .ok_or(EngineError::MathOverflow)?;
+    let env = &Env {
+        max_steps: fired_order_steps(env.max_steps),
+        ..*env
+    };
     let at = FireAt {
         market: market.params.market_id,
         mark,
@@ -1369,6 +1381,7 @@ where
             &order,
             MinimumNotional::ClosingExempt,
             trading,
+            FIRED_ORDER_SKIPS,
             fills,
         )?;
         let after = match placed {
@@ -1392,6 +1405,17 @@ where
         }
     }
     Ok(pass)
+}
+
+/// The step limit of an order a fire places: the caller's, at most `FIRED_ORDER_STEPS`. A
+/// caller's limit beyond the engine's is left as it is, so the order refuses it
+/// (`StepLimitTooLarge`) and the pass fails, as for any order.
+fn fired_order_steps(steps: u32) -> u32 {
+    if usize::try_from(steps).is_ok_and(|steps| steps <= MAX_FILLS) {
+        steps.min(FIRED_ORDER_STEPS)
+    } else {
+        steps
+    }
 }
 
 /// What a fired order's refusal does to its record: `Some` of the mark it is retried with

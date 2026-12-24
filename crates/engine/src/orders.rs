@@ -193,8 +193,9 @@ pub enum PlaceStatus {
     /// RULES 4 and 6: the next fill would have left the taker with negative equity or,
     /// growing its position, below initial margin. Matching stopped there.
     RemainderCancelledFillCheck = 7,
-    /// Under a stop, the order had walked past `MAX_SKIPS` resting orders it could not
-    /// fill without growing their makers, and the next crossing order was one more.
+    /// Under a stop, the order had walked past its walk budget of resting orders it could
+    /// not fill without growing their makers (`MAX_SKIPS`, or `FIRED_ORDER_SKIPS` for an
+    /// order a fire places), and the next crossing order was one more.
     RemainderCancelledWalkLimit = 9,
 }
 
@@ -1167,13 +1168,14 @@ fn plan_place(
     order: &NewOrder,
     minimum: MinimumNotional,
     trading: Trading,
+    max_skips: usize,
     fills: &mut Fills,
 ) -> EngineResult<Planned> {
     let kind = market.checked_kind()?;
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let max_steps = index(env.max_steps)?;
-    if max_steps > MAX_FILLS {
+    if max_steps > MAX_FILLS || max_skips > MAX_SKIPS {
         return Err(EngineError::StepLimitTooLarge);
     }
     refuse_reserved_seat(trader.seat)?;
@@ -1302,7 +1304,7 @@ fn plan_place(
             None
         };
         if room == Some(0) {
-            if skips >= MAX_SKIPS {
+            if skips >= max_skips {
                 truncated = true;
                 walk_spent = true;
                 break;
@@ -1564,15 +1566,16 @@ pub fn place_order_under(
     fills: &mut Fills,
 ) -> EngineResult<PlaceOutcome> {
     attempt_place(
-        ledger, market, journal, overflow, env, trader, order, minimum, trading, fills,
+        ledger, market, journal, overflow, env, trader, order, minimum, trading, MAX_SKIPS, fills,
     )?
 }
 
-/// `place_order_under`, with its two kinds of failure apart. The inner `Err` is an order
-/// refused before the journal concluded, every seat and overflow position put back as it
-/// was and the book untouched; the outer one came once the journal concluded, from the
-/// commit of the seats and the pool or from writing the book, which may have left either
-/// part way and must fail the transaction.
+/// `place_order_under`, with its two kinds of failure apart and a walk budget of
+/// `max_skips`, at most `MAX_SKIPS` (`StepLimitTooLarge` otherwise). The inner `Err` is an
+/// order refused before the journal concluded, every seat and overflow position put back
+/// as it was and the book untouched; the outer one came once the journal concluded, from
+/// the commit of the seats and the pool or from writing the book, which may have left
+/// either part way and must fail the transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attempt_place(
     ledger: &mut LedgerMut<'_>,
@@ -1584,6 +1587,7 @@ pub(crate) fn attempt_place(
     order: &NewOrder,
     minimum: MinimumNotional,
     trading: Trading,
+    max_skips: usize,
     fills: &mut Fills,
 ) -> EngineResult<EngineResult<PlaceOutcome>> {
     fills.clear();
@@ -1594,7 +1598,9 @@ pub(crate) fn attempt_place(
             journal: &mut *journal,
             overflow: overflow.as_deref_mut(),
         };
-        plan_place(&mut tx, market, env, trader, order, minimum, trading, fills)
+        plan_place(
+            &mut tx, market, env, trader, order, minimum, trading, max_skips, fills,
+        )
     };
     let accepted = match planned {
         Ok(Planned::Refused(outcome)) => {
