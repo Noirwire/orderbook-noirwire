@@ -74,9 +74,14 @@
  * is `fire_triggers_v4`, only on a market whose trigger heap exists with the
  * pool on, and the round sends such a market's sync in one transaction with a
  * pass (`syncedWithPass`), so nobody acts between the mark the sync sets and
- * the pass that fires on it; when that pass fails, the sync goes alone and the
- * pass counts as failed. A pass there that runs out of compute is sent again
- * with half its fires, down to one (`passHalving`). The book is sealed, but each
+ * the pass that fires on it, unless the market still has a pass in flight.
+ * That transaction is sent once: if it lands it was the market's pass for the
+ * round, and no other is sent; on any failure (the program refusing the pass,
+ * the pass running out of compute, a send with no answer) the sync is sent
+ * alone at once, so a price never waits on a pass, and the market's pass is
+ * then started on its own with the round's other passes, after every sync. A
+ * pass on its own that runs out of compute is sent again with half its fires,
+ * down to one (`passHalving`). The book is sealed, but each
  * order a pass places counts in the public stats account, so the crank reads
  * that counter around a pass: a pass that used every fire slot is followed at
  * once by another, up to four in a round, and a round whose fourth pass is
@@ -186,8 +191,6 @@ import {
 import { AccountWatch, RollupClock, Wakeup } from "./watching";
 
 const ROLLUP_READ = "Rollup read";
-/** Where a sync stands in the transaction that carries it with a trigger pass (`firePass`): after the compute request. */
-const SYNC_BESIDE_PASS_AT = 1;
 const SOCKET = "Rollup websocket";
 /** A good round pings the dead-man's switch at most this often, since rounds come as fast as accounts change. */
 const PING_EVERY_MS = 5_000;
@@ -389,8 +392,8 @@ type Round = {
   errored: boolean;
   ageSeconds: number | null;
   moved: boolean;
-  /** Whether the trigger pass sent with the sync failed, the sync then sent alone. */
-  passFailed?: boolean;
+  /** Whether a trigger pass landed in the sync's transaction, the market's pass for the round. */
+  passed?: boolean;
 };
 
 /** What the crank remembers of a source between rounds. */
@@ -409,8 +412,16 @@ const memoryOf = (name: string): Memory => {
   return held;
 };
 
-/** One sync of one source, and the line that logs it. */
-async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
+/**
+ * One sync of one source, and the line that logs it; with a trigger pass in its
+ * transaction when `besidePass` and the source has one (`withPass`).
+ */
+async function synced(
+  rig: Rig,
+  source: Source,
+  clock: number,
+  besidePass: boolean,
+): Promise<Round> {
   const { on, key: crank } = rig;
   const account = await rig.watch.get(source.account);
   const observation = account ? observationIn(account.data, source.expo) : null;
@@ -427,7 +438,7 @@ async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
   let errored = false;
   let sent = false;
   let moved = false;
-  let passFailed = false;
+  let passed = false;
   if (decision === "send" && observation) {
     const { refused } = memory;
     if (
@@ -454,20 +465,20 @@ async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
           };
         }
       };
-      const { withPass } = source;
-      if (withPass) {
+      const bundle = besidePass ? source.withPass?.(MAX_FIRES_PER_PASS) : null;
+      if (bundle) {
         await syncedWithPass(
           (instructions) => send(connection, instructions, crank),
           source.sync,
-          withPass,
-          SYNC_BESIDE_PASS_AT,
-          MAX_FIRES_PER_PASS,
-        ).then((passError) => {
+          bundle,
+        ).then((bundleError) => {
           landed();
-          if (passError === null) return;
-          passFailed = true;
+          if (bundleError === null) {
+            passed = true;
+            return;
+          }
           console.log(
-            `${at()} ${source.name.padEnd(11)} trigger pass with the sync failed, the sync sent alone: ${errorLine(passError)}`,
+            `${at()} ${source.name.padEnd(11)} trigger pass with the sync failed, the sync sent alone and the pass to follow on its own: ${errorLine(bundleError)}`,
           );
         }, refused);
       } else {
@@ -493,7 +504,7 @@ async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
         : futurePrintAlert(source.name, ageSeconds);
     if (alert) console.log(`${at()} ${alert}`);
   }
-  return { outcome: result, errored, ageSeconds, moved, passFailed };
+  return { outcome: result, errored, ageSeconds, moved, passed };
 }
 
 /**
@@ -504,9 +515,10 @@ async function syncedOrFailed(
   rig: Rig,
   source: Source,
   clock: number,
+  besidePass: boolean,
 ): Promise<Round> {
   try {
-    return await synced(rig, source, clock);
+    return await synced(rig, source, clock, besidePass);
   } catch (error) {
     if (roundErrorKind(error) === "fatal") throw error;
     console.log(
@@ -629,10 +641,13 @@ type RoundResult = {
 
 /**
  * One round: every bound source read from what is held, a sync sent for each
- * newer observation, and then a trigger pass started, not awaited, for each
- * perp market whose sync landed or whose last pass was `FIRE_EVERY_MS` ago
- * and that has no pass in flight. `firedAtMs` holds when each market's last
- * pass started, and the round records the passes it starts in it.
+ * newer observation, with a trigger pass in its transaction on a market whose
+ * heap exists and that has no pass in flight, and then a trigger pass started,
+ * not awaited, for each perp market whose sync landed or whose last pass was
+ * `FIRE_EVERY_MS` ago, that has no pass in flight and whose pass did not go
+ * with its sync. `firedAtMs` holds when each market's last pass started, and
+ * the round records in it the passes that went with a sync and those it
+ * starts; a pass that went with a sync is a pass that succeeded.
  */
 async function round(
   rig: Rig,
@@ -681,11 +696,17 @@ async function round(
   }
   const results: SyncedSource[] = [];
   for (const source of found) {
-    const result = await syncedOrFailed(rig, source, clock);
-    results.push({ marketId: source.marketId, moved: result.moved });
-    if (result.passFailed && source.marketId !== null) {
-      fires.failing = afterFire(fires.failing, source.marketId, true);
-    }
+    const result = await syncedOrFailed(
+      rig,
+      source,
+      clock,
+      source.marketId !== null && !fires.inFlight.has(source.marketId),
+    );
+    results.push({
+      marketId: source.marketId,
+      moved: result.moved,
+      passed: result.passed,
+    });
     silent.set(
       source.name,
       result.outcome === "silent"
@@ -697,6 +718,11 @@ async function round(
   }
   const now = Date.now();
   if (layout === null) return { streaks, silent, errored };
+  for (const { marketId, passed } of results) {
+    if (!passed || marketId === null) continue;
+    firedAtMs.set(marketId, now);
+    fires.failing = afterFire(fires.failing, marketId, false);
+  }
   const toFire = firesToStart(
     layout,
     results,

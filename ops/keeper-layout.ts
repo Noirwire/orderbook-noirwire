@@ -321,9 +321,9 @@ export function nextReaps(
 
 /**
  * The compute a trigger pass on the next layout asks for: the whole budget. A pass
- * of four fires whose orders each take sixteen fills against makers at twelve
- * positions needs more than a transaction may have, so the pass is sent again with
- * fewer fires until it fits (`passHalving`).
+ * of four fires whose orders each take their ten fills (`FIRED_ORDER_STEPS`) against
+ * makers at twelve positions needs more than a transaction may have, so the pass is
+ * sent again with fewer fires until it fits (`passHalving`).
  */
 export const FIRE_COMPUTE_UNITS = MAX_COMPUTE_UNITS;
 

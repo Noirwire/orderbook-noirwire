@@ -21,7 +21,7 @@ import {
   PublicKey,
   SystemProgram,
   Transaction,
-  type TransactionInstruction,
+  TransactionInstruction,
 } from "@solana/web3.js";
 import {
   ACCOUNT_LEN,
@@ -353,7 +353,8 @@ import {
   rowRefreshes,
 } from "../ops/keeper-layout";
 import {
-  failedInstruction,
+  isComputeFailure,
+  oneAtATime,
   passHalving,
   startReaps,
   syncedWithPass,
@@ -386,7 +387,13 @@ import {
   type Silent,
   type Standing,
 } from "../ops/upkeep";
-import { base58Of, sendOnSolana, SettledOnSolana, sleep } from "../ops/sending";
+import {
+  base58Of,
+  send,
+  sendOnSolana,
+  SettledOnSolana,
+  sleep,
+} from "../ops/sending";
 import {
   exitOperation,
   readExit,
@@ -3186,6 +3193,57 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.be.above(reaping);
     });
 
+    it("keeps one batch of its own reaps in flight: a sweep while one hangs sends none of its own, and the first after it settles, landed or failed, sends again", async () => {
+      const ownReaps = oneAtATime();
+      const sent: string[] = [];
+      let answered: () => void = () => {};
+      const hanging = ownReaps(
+        () =>
+          new Promise<void>((resolve) => {
+            sent.push("first batch");
+            answered = resolve;
+          }),
+      );
+      for (const sweep of ["second sweep", "third sweep"]) {
+        await ownReaps(async () => {
+          sent.push(sweep);
+        });
+      }
+      expect(sent, "nothing stacked behind the hanging send").to.deep.equal([
+        "first batch",
+      ]);
+      answered();
+      await hanging;
+      const refused = await ownReaps(async () => {
+        sent.push("refused batch");
+        throw new Error("custom program error: 0x1772");
+      }).then(
+        () => null,
+        (error: Error) => error.message,
+      );
+      expect(refused, "the failure reaches the caller").to.equal(
+        "custom program error: 0x1772",
+      );
+      await ownReaps(async () => {
+        sent.push("after the refusal");
+      });
+      expect(sent).to.deep.equal([
+        "first batch",
+        "refused batch",
+        "after the refusal",
+      ]);
+
+      const keeper = readFileSync("ops/keeper.ts", "utf8");
+      const own = keeper.slice(
+        keeper.indexOf("async function reapedOwn("),
+        keeper.indexOf("async function reapedOthers("),
+      );
+      expect(own, "the keeper's own reaps go through the gate").to.match(
+        /await ownReapsInFlight\(async \(\) => \{\s+await reapsSent\(/,
+      );
+      expect(keeper).to.include("const ownReapsInFlight = oneAtATime();");
+    });
+
     it("builds a trigger pass of the next layout with the whole compute budget first, then the market's sync when given, right before fire_triggers_v4 naming every perp's risk page and the pool", () => {
       const sync = next.syncPrice(5, Keypair.generate().publicKey);
       const budget = flat(
@@ -3859,77 +3917,203 @@ describe("what the ops scripts decide and report, without a network", () => {
       outOfCompute,
       [4, 2, 1],
     ]);
-    expect(failedInstruction(refused.message)).to.equal(1);
-    expect(failedInstruction("fetch failed")).to.equal(null);
   });
 
-  it("sends a market's sync and its pass in one transaction, the sync alone when the pass fails or one fire runs out of compute, and throws when the sync itself is refused", async () => {
-    const SYNC = "sync";
-    const build = (max: number) => ["budget", SYNC, `pass ${max}`];
-    const run = async (fail: (instructions: string[]) => Error | null) => {
-      const sent: string[][] = [];
-      let thrown: unknown = null;
-      const passError = await syncedWithPass(
-        async (instructions: string[]) => {
-          sent.push(instructions);
-          const failure = fail(instructions);
-          if (failure) throw failure;
-        },
-        SYNC,
-        build,
-        1,
-        4,
-      ).catch((error) => {
-        thrown = error;
-        return "thrown";
+  describe("a price sync beside a trigger pass, through the sender the crank uses", () => {
+    const payer = Keypair.generate();
+    const FIRE_NOT_ALONE = 6206;
+    const instruction = (tag: number) =>
+      new TransactionInstruction({
+        programId: PublicKey.unique(),
+        keys: [],
+        data: Buffer.from([tag]),
       });
-      return { passError, sent, thrown };
+    const budget = ComputeBudgetProgram.setComputeUnitLimit({
+      units: FIRE_COMPUTE_UNITS,
+    });
+    /** A market's sync, its pass, and the transaction that carries both, as `firePass` builds it. */
+    const marketOf = (id: number) => {
+      const sync = instruction(id);
+      const pass = instruction(100 + id);
+      return { sync, pass, bundle: [budget, sync, pass] };
     };
-    expect(await run(() => null)).to.deep.equal({
-      passError: null,
-      sent: [build(4)],
-      thrown: null,
+    /**
+     * A rollup that records each transaction it is sent and answers it with the next of
+     * `verdicts`: null lands it, anything else is the error it records, as a confirmed
+     * status, with `logs` as the transaction's logs.
+     */
+    const rollupAnswering = (verdicts: (object | null)[], logs: string[]) => {
+      const outcomes = new Map<string, object | null>();
+      return {
+        getLatestBlockhash: async () => ({
+          blockhash: Keypair.generate().publicKey.toBase58(),
+          lastValidBlockHeight: 1_000,
+        }),
+        sendRawTransaction: async () => {
+          const signature = `sig${outcomes.size}`;
+          outcomes.set(signature, verdicts[outcomes.size] ?? null);
+          return signature;
+        },
+        getSignatureStatus: async (signature: string) => ({
+          value: {
+            err: outcomes.get(signature) ?? null,
+            confirmationStatus: "confirmed",
+          },
+        }),
+        getTransaction: async () => ({ meta: { logMessages: logs } }),
+      } as never;
+    };
+    const refusedPass = { InstructionError: [2, { Custom: FIRE_NOT_ALONE }] };
+    const refusalLogs = [
+      "Program log: AnchorError occurred. Error Code: FireNotAlone. Error Number: 6206. Error Message: FireNotAlone.",
+    ];
+    const outOfCompute = {
+      InstructionError: [2, "ComputationalBudgetExceeded"],
+    };
+    const computeLogs = [
+      "Program noir consumed 1400000 of 1400000 compute units",
+      "Program noir failed: exceeded CUs meter at BPF instruction",
+    ];
+    /** Sends through `send` of `ops/sending`, as the crank does, and records what went. */
+    const sendingTo = (rollup: never, sent: TransactionInstruction[][]) => {
+      return (instructions: TransactionInstruction[]) => {
+        sent.push(instructions);
+        return send(rollup, instructions, payer);
+      };
+    };
+
+    it("sends the sync alone when the pass beside it is refused with the error text sendAndConfirm throws", async () => {
+      const { sync, bundle } = marketOf(1);
+      const sent: TransactionInstruction[][] = [];
+      const bundleError = await syncedWithPass(
+        sendingTo(rollupAnswering([refusedPass, null], refusalLogs), sent),
+        sync,
+        bundle,
+      );
+      expect(sent, "the pair once, then the sync alone").to.deep.equal([
+        bundle,
+        [sync],
+      ]);
+      expect(String(bundleError)).to.include(
+        `${JSON.stringify(refusedPass)}\n${refusalLogs[0]}`,
+      );
     });
-    const passRefused = new Error(
-      "Error processing Instruction 2: custom program error: 0xbc",
-    );
-    expect(
-      await run((instructions) =>
-        instructions.length > 1 ? passRefused : null,
-      ),
-      "the pass refused: the sync goes alone",
-    ).to.deep.equal({
-      passError: passRefused.message,
-      sent: [build(4), [SYNC]],
-      thrown: null,
+
+    it("sends the sync alone at once when the pass beside it runs out of compute, with no pass of fewer fires before it", async () => {
+      const { sync, bundle } = marketOf(1);
+      const sent: TransactionInstruction[][] = [];
+      const bundleError = await syncedWithPass(
+        sendingTo(rollupAnswering([outOfCompute, null], computeLogs), sent),
+        sync,
+        bundle,
+      );
+      expect(sent, "no pass of fewer fires before the sync").to.deep.equal([
+        bundle,
+        [sync],
+      ]);
+      expect(isComputeFailure(String(bundleError))).to.equal(true);
     });
-    const outOfCompute = new Error(
-      "Error processing Instruction 2: exceeded CUs meter at BPF instruction",
-    );
-    expect(
-      await run((instructions) =>
-        instructions.length > 1 ? outOfCompute : null,
-      ),
-      "one fire still out of compute: the sync goes alone",
-    ).to.deep.equal({
-      passError: outOfCompute.message,
-      sent: [build(4), build(2), build(1), [SYNC]],
-      thrown: null,
+
+    it("sends the sync alone when the pair is not sent at all, and throws only when the sync alone fails", async () => {
+      const { sync, bundle } = marketOf(1);
+      const sent: TransactionInstruction[][] = [];
+      let failures = 1;
+      const bundleError = await syncedWithPass(
+        async (instructions: TransactionInstruction[]) => {
+          sent.push(instructions);
+          if (failures > 0) {
+            failures -= 1;
+            throw new Error("fetch failed");
+          }
+        },
+        sync,
+        bundle,
+      );
+      expect([sent, String(bundleError)]).to.deep.equal([
+        [bundle, [sync]],
+        "fetch failed",
+      ]);
+      const refusedSync = {
+        InstructionError: [1, { Custom: 6038 }],
+      };
+      const again: TransactionInstruction[][] = [];
+      const thrown = await syncedWithPass(
+        sendingTo(rollupAnswering([refusedSync, refusedSync], []), again),
+        sync,
+        bundle,
+      ).then(
+        () => null,
+        (error: Error) => error.message,
+      );
+      expect(again, "the sync's own refusal, alone").to.deep.equal([
+        bundle,
+        [sync],
+      ]);
+      expect(thrown).to.include(JSON.stringify(refusedSync));
     });
-    const syncRefused = new Error(
-      "Error processing Instruction 1: custom program error: 0x1791",
-    );
-    expect(
-      await run(() => syncRefused),
-      "the sync refused: thrown as a sync alone would be, and nothing sent after",
-    ).to.deep.equal({
-      passError: "thrown",
-      sent: [build(4)],
-      thrown: syncRefused,
+
+    it("sends each later market's sync while an earlier market's refused pass is still being sent on its own, and a market whose pass went with its sync gets no second pass that round", async () => {
+      const first = marketOf(1);
+      const second = marketOf(2);
+      const sent: TransactionInstruction[][] = [];
+      const rollup = rollupAnswering([refusedPass, null, null], refusalLogs);
+      const results: SyncedSource[] = [];
+      for (const [id, { sync, bundle }] of [
+        [1, first],
+        [2, second],
+      ] as const) {
+        const bundleError = await syncedWithPass(
+          sendingTo(rollup, sent),
+          sync,
+          bundle,
+        );
+        results.push({
+          marketId: id,
+          moved: true,
+          passed: bundleError === null,
+        });
+      }
+      expect(sent, "both syncs before any pass on its own").to.deep.equal([
+        first.bundle,
+        [first.sync],
+        second.bundle,
+      ]);
+      const passes = firesToStart(
+        EXCHANGE_LAYOUT_NEXT,
+        results,
+        new Map(),
+        0,
+        new Set(),
+        [1, 2],
+      );
+      expect(
+        passes,
+        "a pass on its own for market 1 only: market 2's went with its sync",
+      ).to.deep.equal([1]);
+      let answered = false;
+      const hanging = passHalving(
+        () => new Promise<never>(() => {}),
+        () => [first.pass],
+        MAX_FIRES_PER_PASS,
+      ).finally(() => (answered = true));
+      void hanging;
+      await sleep(0);
+      expect(answered, "market 1's pass still unanswered").to.equal(false);
+      const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+      const syncs = crank.indexOf(
+        "for (const source of found) { const result = await syncedOrFailed(",
+      );
+      const started = crank.indexOf(
+        "startFire(rig, fires, marketId, perp, layout, deadlineSeconds);",
+      );
+      expect(
+        [syncs > 0, started > syncs],
+        "the crank starts its passes after every sync of the round",
+      ).to.deep.equal([true, true]);
+      expect(crank).to.not.include("await startFire(");
+      expect(crank).to.include("passed: result.passed");
+      expect(crank).to.include("passHalving(sent, build, MAX_FIRES_PER_PASS)");
     });
-    const crank = readFileSync("ops/crank.ts", "utf8");
-    expect(crank).to.include("syncedWithPass(");
-    expect(crank).to.include("passHalving(sent, build, MAX_FIRES_PER_PASS)");
   });
 
   it("holds a failed trigger pass against the ping in every later round until that market's next pass succeeds", () => {

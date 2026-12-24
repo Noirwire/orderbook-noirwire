@@ -354,7 +354,7 @@ export function errorCode(message: string): number | null {
 export const RISK_PAGE_MISMATCH = 6192;
 
 /** `NoShortfallRecorded`: no market a next-layout reconcile call names records a shortfall now. */
-export const NO_SHORTFALL_RECORDED = 6202;
+const NO_SHORTFALL_RECORDED = 6202;
 
 /**
  * Whether a refused reconcile call says its range has nothing left to lower: no
@@ -440,7 +440,7 @@ export function failingSince(
 }
 
 /** The fewest failed rounds in a row the crank gives up after, however short its pace makes the time. */
-export const GIVE_UP_MIN_ROUNDS = 3;
+const GIVE_UP_MIN_ROUNDS = 3;
 
 /**
  * The first source that has failed for at least `budgetMs` and `minRounds`
@@ -482,7 +482,7 @@ export const roundWasGood = (
  * oracle prints about ten times a second, so a quiet socket is noticed within
  * a fraction of a second.
  */
-export const CRANK_TICK_MS = 200;
+const CRANK_TICK_MS = 200;
 /** The least a tick may be, so a setting cannot turn the crank into a busy loop. */
 const CRANK_LEAST_EVERY_MS = 50;
 
@@ -536,7 +536,7 @@ export function crankPhaseMs(
 }
 
 /** How long the crank waits before sending a sync for an observation the program already refused. */
-export const RESEND_AFTER_MS = 1_000;
+const RESEND_AFTER_MS = 1_000;
 
 /** Whether a sync for an observation refused at `refusedAtMs` may be sent again: the same observation is not hammered at the round rate. */
 export const resendDue = (refusedAtMs: number, now: number) =>
@@ -562,7 +562,7 @@ export const roundLineDue = (
   now - last.atMs >= SAME_LINE_EVERY_MS;
 
 /** How often a condition that lasts is said again. */
-export const NOTICE_REPEAT_MS = 180_000;
+const NOTICE_REPEAT_MS = 180_000;
 
 /** A condition that has begun: when, and when it was last said. */
 export type Standing<T> = { since: number; saidAt: number; detail: T };
@@ -602,7 +602,7 @@ export type Silent = {
  * The alert for a source whose oracle is silent. The crank is healthy and
  * restarting it cannot bring a price, so the line says to look at the oracle.
  */
-export const oracleSilentAlert = (
+const oracleSilentAlert = (
   source: string,
   { oracle, seconds }: Silent,
   again: boolean,
@@ -611,11 +611,7 @@ export const oracleSilentAlert = (
   "The crank is running and syncs the moment the oracle publishes again; until then nothing that needs a fresh price can go ahead, and restarting the crank does not help";
 
 /** The line for a source whose oracle is back. */
-export const oracleBackLine = (
-  source: string,
-  { oracle }: Silent,
-  silentMs: number,
-) =>
+const oracleBackLine = (source: string, { oracle }: Silent, silentMs: number) =>
   `RECOVERED ${source}: ${oracle} is accepted again after about ${Math.round(silentMs / 1_000)} s`;
 
 /**
@@ -972,7 +968,16 @@ export function marketsOwed(
  * A source a crank round synced: the perp market it feeds, or null for the
  * USDC guard, and whether the round's sync landed, which moved the mark.
  */
-export type SyncedSource = { marketId: number | null; moved: boolean };
+/**
+ * A source after a round's sync: its market, whether its sync landed, which
+ * moved the mark, and whether a trigger pass went in the sync's transaction,
+ * which is then the market's pass for the round.
+ */
+export type SyncedSource = {
+  marketId: number | null;
+  moved: boolean;
+  passed?: boolean;
+};
 
 /**
  * The least time between two trigger passes on a perp market whose mark did
@@ -986,8 +991,8 @@ export const FIRE_EVERY_MS = 1_000;
  * The perp markets that get one trigger pass this round: those whose sync
  * landed, which moved the mark, and those whose last pass was at least
  * `FIRE_EVERY_MS` ago (`firedAtMs` holds the start of each market's last pass;
- * a market with none is due). The guard has no triggers. Each market appears
- * once.
+ * a market with none is due), except a market whose pass went in its sync's
+ * transaction this round. The guard has no triggers. Each market appears once.
  */
 export function marketsToFire(
   sources: SyncedSource[],
@@ -995,8 +1000,8 @@ export function marketsToFire(
   nowMs: number,
 ): number[] {
   const due = new Set<number>();
-  for (const { marketId, moved } of sources) {
-    if (marketId === null) continue;
+  for (const { marketId, moved, passed } of sources) {
+    if (marketId === null || passed) continue;
     const last = firedAtMs.get(marketId);
     if (moved || last === undefined || nowMs - last >= FIRE_EVERY_MS) {
       due.add(marketId);
@@ -1027,12 +1032,6 @@ export function firesToStart(
   );
 }
 
-/** The instruction a failed transaction's `message` says failed, by its index, or null. */
-export function failedInstruction(message: string): number | null {
-  const named = /Error processing Instruction (\d+)/.exec(message);
-  return named ? Number(named[1]) : null;
-}
-
 const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
@@ -1060,32 +1059,26 @@ export async function passHalving<T>(
 
 /**
  * The price sync of a perp market and a trigger pass on it, in one transaction
- * (`build(max)`, the sync at `syncAt` and the pass after it), so that nobody acts
- * between the mark the sync sets and the pass that fires on it. A pass that runs
- * out of compute is sent again with fewer fires (`passHalving`). When the pass
- * fails (the error names an instruction after the sync, or one fire runs out of
- * compute), `sync` is sent alone, so a price never waits on a pass, and the
- * pass's error is returned; null when the pass went through. A failure of the
- * sync itself throws, as the sync sent alone would.
+ * (`bundle`), so that nobody acts between the mark the sync sets and the pass
+ * that fires on it. The transaction is sent once. On any failure of it, the
+ * program's refusal of the pass, the pass running out of compute or a send that
+ * never got an answer, `sync` is sent alone at once, so a price never waits on
+ * a pass, and the transaction's error is returned: the pass is then the
+ * caller's to send on its own, after the round's syncs (`passHalving`). Null
+ * when the transaction landed, which was the market's pass. A failure of the
+ * sync sent alone throws, as the sync's own outcome.
  */
 export async function syncedWithPass<T>(
   send: (instructions: T[]) => Promise<unknown>,
   sync: T,
-  build: (max: number) => T[],
-  syncAt: number,
-  max: number,
+  bundle: T[],
 ): Promise<string | null> {
   try {
-    await passHalving(send, build, max);
+    await send(bundle);
     return null;
   } catch (error) {
-    const message = messageOf(error);
-    const failed = failedInstruction(message);
-    const ofThePass =
-      isComputeFailure(message) || (failed !== null && failed > syncAt);
-    if (!ofThePass) throw error;
     await send([sync]);
-    return message;
+    return messageOf(error);
   }
 }
 
@@ -1099,6 +1092,25 @@ export function startReaps(
   failed: (error: unknown) => void,
 ): void {
   void Promise.resolve().then(reaps).catch(failed);
+}
+
+/**
+ * A gate for sends that must not stack up while one hangs: the function it returns
+ * runs `send` unless an earlier one is still in flight, and otherwise returns at once
+ * and sends nothing. A send that fails frees the gate as one that lands does, and its
+ * failure goes to the caller.
+ */
+export function oneAtATime(): (send: () => Promise<void>) => Promise<void> {
+  let inFlight = false;
+  return async (send) => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      await send();
+    } finally {
+      inFlight = false;
+    }
+  };
 }
 
 /**
@@ -1296,7 +1308,7 @@ export async function sweepOnce(call: {
 }
 
 /** The line for a sweep call that stopped before its window, or null when it did not. */
-export function earlySweepLine(
+function earlySweepLine(
   marketId: number,
   progress: ReturnType<typeof sweepProgress>,
   asked: number,

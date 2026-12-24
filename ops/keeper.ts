@@ -216,6 +216,7 @@ import {
   staleSince,
   staleTooLong,
   MAX_DEADLINE_SECONDS,
+  oneAtATime,
   passDeadlineSeconds,
   passIsSlow,
   startReaps,
@@ -809,7 +810,8 @@ async function refreshed(
  * uses such a slot. Started beside the liquidation sweep and not waited for
  * (`startReaps`), so a reap that fails or hangs neither stops nor delays a
  * liquidation; a takeover that finds no slot meanwhile ends that market's sweep
- * at "slots full", which the keeper already alerts on.
+ * at "slots full", which the keeper already alerts on. One batch is in flight at
+ * a time (`ownReapsInFlight`): a sweep while one hangs sends none of its own.
  */
 async function reapedOwn(
   on: Target,
@@ -820,15 +822,19 @@ async function reapedOwn(
 ): Promise<void> {
   const reaps = calls.ownReaps(seat, seatIndex);
   if (reaps.length === 0) return;
-  await reapsSent(
-    on,
-    owner,
-    reaps.map(({ reap }) => reap),
-  );
-  console.log(
-    `${at()} own stale exits reaped on markets ${reaps.map(({ marketId }) => marketId).join(", ")}`,
-  );
+  await ownReapsInFlight(async () => {
+    await reapsSent(
+      on,
+      owner,
+      reaps.map(({ reap }) => reap),
+    );
+    console.log(
+      `${at()} own stale exits reaped on markets ${reaps.map(({ marketId }) => marketId).join(", ")}`,
+    );
+  });
 }
+
+const ownReapsInFlight = oneAtATime();
 
 /** Where the keeper's pass over other seats' exits goes on from, and whether one is in flight. */
 const otherReapsAt: { cursor: ReapCursor; inFlight: boolean } = {
