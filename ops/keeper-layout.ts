@@ -21,15 +21,22 @@
  * and all eight pool pages, and so do its covers, without which a seat with a
  * position in the pool is not covered, and the sync of its own view, which may
  * hold a position it took over in the pool. Then, with all four of its inline
- * slots tagged, the keeper also reaps before a sweep its own exits on each
- * market whose slot it holds flat with no order (`ownReaps`), so a slot that
- * still lists an exit that protects nothing is free again for a takeover.
+ * slots tagged, the keeper also reaps beside a sweep its own exits on each
+ * market whose slot it holds flat with no order, and on each market where it
+ * may hold a position in the pool (`ownReaps`), so a slot that still lists an
+ * exit that protects nothing is free again for a takeover; and it reaps other
+ * seats' exits a few at a time (`otherReaps`).
  */
-import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  PublicKey,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT_NEXT,
   Instructions,
   InstructionsV4,
+  MAX_COMPUTE_UNITS,
   POOL_PAGE_NUMBERS,
   REAP_MAX,
   RISK_ROWS_PER_PAGE,
@@ -192,49 +199,173 @@ export type KeeperCalls = {
   repage(perpIds: number[], poolOn: boolean): void;
   /**
    * The reaps the keeper sends for its own seat `seatIndex`, as `seat` reads,
-   * before a sweep (`ownReaps`); none but on the next layout with the pool on.
+   * beside a sweep (`ownReaps`); none but on the next layout with the pool on.
    */
-  ownReaps(seat: Seat, seatIndex: number): OwnReap[];
+  ownReaps(seat: KeeperSeat, seatIndex: number): OwnReap[];
+  /**
+   * The reaps of other seats' exits for `pairs` (`nextReaps`); none but on the
+   * next layout with the pool on.
+   */
+  otherReaps(pairs: ReapPair[]): TransactionInstruction[];
+  /** The perp markets whose trigger heap exists, which every reap names. */
+  heaped: number[];
 };
+
+/** The keeper's seat as its view reads, with how many positions the seat keeps in the pool, which the view's snapshot counts. */
+export type KeeperSeat = Seat & { overflowCount?: number };
 
 /** One `reap_exits_v4` of the keeper's own seat, and the market it reaps. */
 export type OwnReap = { marketId: number; reap: TransactionInstruction };
 
 /**
- * One `reap_exits_v4` of seat `seatIndex` for each market whose inline slot it
- * holds flat with no resting order, when none of its `SEAT_SLOTS` slots is
- * free. Such a slot may still list an exit that protects nothing, and a takeover
- * never uses a slot that lists one, so a takeover on another market would need
- * the pool or be `LiquidatorSlotsFull`. The reap releases those exits; one that
- * finds none changes nothing.
+ * The `reap_exits_v4` calls of seat `seatIndex` that may free a slot of its own,
+ * when none of its `SEAT_SLOTS` inline slots is free, on the markets `heaped`
+ * whose heap exists: one for each market whose inline slot it holds flat with no
+ * resting order, and, while it keeps a position in the pool, one for each market
+ * it holds no inline slot for, since the view does not say which markets its pool
+ * positions are on. Such a slot may still list an exit that protects nothing, and
+ * a takeover never uses a slot that lists one, so a takeover on another market
+ * would need the pool or be `LiquidatorSlotsFull`. The reap releases those exits;
+ * one that finds none changes nothing. None when no slot can list such an exit.
  */
 export function ownReaps(
   next: InstructionsV4,
-  seat: Seat,
+  seat: KeeperSeat,
   seatIndex: number,
+  heaped: number[],
 ): OwnReap[] {
   const tagged = seat.positions.filter(({ slot }) => slot !== null);
   if (tagged.length < SEAT_SLOTS) return [];
-  return tagged
+  const inline = new Set(tagged.map(({ marketId }) => marketId));
+  const flat = tagged
     .filter(({ base, openOrders }) => base === 0n && openOrders === 0)
-    .map(({ marketId }) => ({
-      marketId,
-      reap: next.reapExits(seatIndex, marketId, REAP_MAX, [
-        homePageOf(seatIndex),
-      ]),
-    }));
+    .map(({ marketId }) => marketId);
+  const pooled =
+    (seat.overflowCount ?? 0) > 0 ? heaped.filter((id) => !inline.has(id)) : [];
+  return [...flat.filter((id) => heaped.includes(id)), ...pooled].map(
+    (marketId) => ({ marketId, reap: reapOf(next, seatIndex, marketId) }),
+  );
+}
+
+/** `reap_exits_v4` of seat `seat` on `marketId`, as many records as a call may release, naming the seat's home page. */
+const reapOf = (next: InstructionsV4, seat: number, marketId: number) =>
+  next.reapExits(seat, marketId, REAP_MAX, [homePageOf(seat)]);
+
+/**
+ * The most reaps one transaction carries. The calls share every account but the
+ * heap of their market and the home page of their seat, so eight with eight
+ * pages and eight heaps fit a packet.
+ */
+export const REAPS_PER_TRANSACTION = 8;
+
+/**
+ * The transactions that carry `reaps` in order, at most `REAPS_PER_TRANSACTION`
+ * each, each asking for the whole compute budget: a reap that releases a record
+ * costs about 40,000 units, and eight are more than the default allows.
+ */
+export function reapTransactions(
+  reaps: TransactionInstruction[],
+): TransactionInstruction[][] {
+  const transactions: TransactionInstruction[][] = [];
+  for (let at = 0; at < reaps.length; at += REAPS_PER_TRANSACTION) {
+    transactions.push([
+      ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNITS }),
+      ...reaps.slice(at, at + REAPS_PER_TRANSACTION),
+    ]);
+  }
+  return transactions;
+}
+
+/** A seat and a market the keeper's pass over other seats' exits reaps. */
+export type ReapPair = { seat: number; marketId: number };
+
+/** Where the pass over other seats' exits goes on from: a seat, and the index of a market among those with a heap. */
+export type ReapCursor = { seat: number; market: number };
+
+/**
+ * The next `count` pairs of the keeper's pass over other seats' exits from
+ * `cursor`, over the seats below `capacity` but its own seat `own` and the markets
+ * `heaped`, each seat's markets in turn and then the next seat, back to seat 0
+ * after the last; and where the next pass goes on from. None when there is no
+ * market with a heap or no other seat. The pages and the heap are sealed, so the
+ * keeper cannot tell which seats list an exit and walks every pair: a reap that
+ * finds nothing to release changes nothing. A whole walk takes
+ * `(capacity - 1) * heaped.length / count` passes.
+ */
+export function nextReaps(
+  cursor: ReapCursor,
+  capacity: number,
+  own: number | null,
+  heaped: number[],
+  count: number,
+): { pairs: ReapPair[]; cursor: ReapCursor } {
+  const others = capacity - (own !== null && own < capacity ? 1 : 0);
+  if (heaped.length === 0 || others <= 0) return { pairs: [], cursor };
+  let { seat, market } = cursor;
+  if (seat >= capacity || market >= heaped.length) {
+    seat = 0;
+    market = 0;
+  }
+  const pairs: ReapPair[] = [];
+  const wanted = Math.min(count, others * heaped.length);
+  while (pairs.length < wanted) {
+    if (seat !== own) pairs.push({ seat, marketId: heaped[market] });
+    market += 1;
+    if (market === heaped.length) {
+      market = 0;
+      seat = (seat + 1) % capacity;
+    }
+  }
+  return { pairs, cursor: { seat, market } };
+}
+
+/**
+ * The compute a trigger pass on the next layout asks for: the whole budget. A pass
+ * of four fires whose orders each take sixteen fills against makers at twelve
+ * positions needs more than a transaction may have, so the pass is sent again with
+ * fewer fires until it fits (`passHalving`).
+ */
+export const FIRE_COMPUTE_UNITS = MAX_COMPUTE_UNITS;
+
+/**
+ * One trigger pass of the next layout on perp market `marketId` of at most `max`
+ * fires, as one transaction's instructions: the compute request, the market's
+ * price sync `sync` when one is given, and `fire_triggers_v4`, which names the
+ * risk pages of the perp markets `perpIds` and the pool's. The program lets
+ * nothing else beside a pass (`FireNotAlone`), and in one transaction nobody can
+ * act between the mark the sync sets and the pass that fires on it.
+ */
+export function firePass(
+  current: Instructions,
+  marketId: number,
+  max: number,
+  perpIds: number[],
+  sync: TransactionInstruction | null = null,
+): TransactionInstruction[] {
+  const budget = ComputeBudgetProgram.setComputeUnitLimit({
+    units: FIRE_COMPUTE_UNITS,
+  });
+  const pass = new InstructionsV4(current.programId).fireTriggers(
+    marketId,
+    max,
+    riskPagesOf(perpIds),
+    POOL_PAGE_NUMBERS,
+  );
+  return sync ? [budget, sync, pass] : [budget, pass];
 }
 
 /**
  * The keeper's instructions for an exchange whose layout word is `layout` and
  * whose perp markets, on that layout, are `perpIds`; `poolOn` when the root
- * record turns the pool on.
+ * record turns the pool on, and `heaped` the perp markets whose trigger heap
+ * exists (`marketsWithHeaps`).
  */
 export function keeperCalls(
   current: Instructions,
   layout: number,
   perpIds: number[],
   poolOn = false,
+  heaped: number[] = perpIds,
 ): KeeperCalls {
   if (layout !== EXCHANGE_LAYOUT_NEXT) {
     return {
@@ -250,6 +381,8 @@ export function keeperCalls(
       refreshes: null,
       repage: () => {},
       ownReaps: () => [],
+      otherReaps: () => [],
+      heaped: [],
     };
   }
   const riskPages = riskPagesOf(perpIds);
@@ -284,6 +417,11 @@ export function keeperCalls(
     refreshes: (rows, now) => rowRefreshes(next, rows, now),
     repage: (ids, on) => client.repage(ids, on),
     ownReaps: (seat, seatIndex) =>
-      poolOn ? ownReaps(next, seat, seatIndex) : [],
+      poolOn ? ownReaps(next, seat, seatIndex, heaped) : [],
+    otherReaps: (pairs) =>
+      poolOn
+        ? pairs.map(({ seat, marketId }) => reapOf(next, seat, marketId))
+        : [],
+    heaped: poolOn ? heaped : [],
   };
 }

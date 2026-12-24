@@ -40,6 +40,7 @@ import {
   MARKET_RESERVED_LEN,
   MARKET_STATUS,
   MAGICBLOCK_ORACLE_ID,
+  MAX_COMPUTE_UNITS,
   MAX_FIRES_PER_PASS,
   MAX_OWNER_EXPIRY_AHEAD,
   ORACLE_HEALTH,
@@ -340,12 +341,23 @@ import {
   seatCapacity,
 } from "../ops/keeper-reads";
 import {
+  FIRE_COMPUTE_UNITS,
+  REAPS_PER_TRANSACTION,
+  firePass,
   keeperCalls,
+  nextReaps,
   priceSync,
+  reapTransactions,
   refreshAfterSeconds,
   riskPagesOf,
   rowRefreshes,
 } from "../ops/keeper-layout";
+import {
+  failedInstruction,
+  passHalving,
+  startReaps,
+  syncedWithPass,
+} from "../ops/upkeep";
 import {
   AccountWatch,
   RollupClock,
@@ -3003,6 +3015,195 @@ describe("what the ops scripts decide and report, without a network", () => {
       );
     });
 
+    it("reaps the keeper's own exits in the pool too: while its seat keeps a position there, on each market with a heap it holds no inline slot for, and only on markets with a heap", () => {
+      const perps = [1, 3, 5, 7, 9, 11];
+      const seatIndex = 21;
+      const slot = (marketId: number, at: number, base: bigint): Position => ({
+        ...positionOn({ positions: [] }, marketId),
+        slot: at,
+        base,
+        openOrders: 0,
+      });
+      const positions = [
+        slot(1, 0, 5n),
+        slot(3, 1, 0n),
+        slot(5, 2, 4n),
+        slot(7, 3, 0n),
+      ];
+      const seat = (overflowCount: number) => ({
+        ...decodeSeat(new Uint8Array(SEAT_LEN), 2),
+        positions,
+        overflowCount,
+      });
+      const heaped = [1, 3, 5, 9, 11];
+      const on = keeperCalls(
+        instructions,
+        EXCHANGE_LAYOUT_NEXT,
+        perps,
+        true,
+        heaped,
+      );
+      expect(
+        on.ownReaps(seat(0), seatIndex).map(({ marketId }) => marketId),
+        "no position in the pool: the flat inline slot of a market with a heap",
+      ).to.deep.equal([3]);
+      const reaps = on.ownReaps(seat(2), seatIndex);
+      expect(
+        reaps.map(({ marketId }) => marketId),
+        "and each market with a heap it holds no inline slot for",
+      ).to.deep.equal([3, 9, 11]);
+      for (const { marketId, reap } of reaps) {
+        expect(flat(reap)).to.deep.equal(
+          flat(
+            next.reapExits(seatIndex, marketId, REAP_MAX, [
+              homePageOf(seatIndex),
+            ]),
+          ),
+        );
+      }
+      expect(on.heaped).to.deep.equal(heaped);
+      expect(
+        keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps, false, heaped)
+          .heaped,
+        "the pool off",
+      ).to.deep.equal([]);
+    });
+
+    it("sends reaps in transactions of at most eight, each asking for the whole compute budget first, and eight reaps of eight seats on eight markets fit a packet", () => {
+      const reaps = Array.from({ length: 11 }, (_, at) =>
+        next.reapExits(at * 261, at % 8, REAP_MAX, [homePageOf(at * 261)]),
+      );
+      expect(
+        new Set(reaps.slice(0, 8).map((_, at) => homePageOf(at * 261))).size,
+      ).to.equal(8);
+      const transactions = reapTransactions(reaps);
+      const budget = flat(
+        ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNITS }),
+      );
+      expect(
+        transactions.map((transaction) => transaction.length),
+      ).to.deep.equal([REAPS_PER_TRANSACTION + 1, 3 + 1]);
+      expect(
+        transactions.map((transaction) => flat(transaction[0])),
+      ).to.deep.equal([budget, budget]);
+      expect(
+        transactions.flatMap((transaction) => transaction.slice(1)),
+      ).to.deep.equal(reaps);
+      expect(reapTransactions([])).to.deep.equal([]);
+      const payer = Keypair.generate();
+      const packet = new Transaction({
+        feePayer: payer.publicKey,
+        recentBlockhash: PublicKey.default.toBase58(),
+      }).add(...transactions[0]);
+      packet.sign(payer);
+      expect(packet.serialize().length).to.be.at.most(PACKET_DATA_SIZE);
+    });
+
+    it("walks other seats' exits a bounded batch at a time: each seat's markets with a heap in turn, never its own seat, back to seat 0 after the last, and nothing with no heap or no other seat", () => {
+      const heaped = [2, 6];
+      const first = nextReaps({ seat: 0, market: 0 }, 4, 1, heaped, 3);
+      expect(first.pairs).to.deep.equal([
+        { seat: 0, marketId: 2 },
+        { seat: 0, marketId: 6 },
+        { seat: 2, marketId: 2 },
+      ]);
+      const second = nextReaps(first.cursor, 4, 1, heaped, 3);
+      expect(second.pairs, "seat 1 is the keeper's").to.deep.equal([
+        { seat: 2, marketId: 6 },
+        { seat: 3, marketId: 2 },
+        { seat: 3, marketId: 6 },
+      ]);
+      expect(
+        nextReaps(second.cursor, 4, 1, heaped, 3).pairs[0],
+        "back to seat 0",
+      ).to.deep.equal({ seat: 0, marketId: 2 });
+      expect(
+        nextReaps({ seat: 0, market: 0 }, 2, 1, heaped, 8).pairs,
+        "never more than one walk in a batch",
+      ).to.deep.equal([
+        { seat: 0, marketId: 2 },
+        { seat: 0, marketId: 6 },
+      ]);
+      expect(
+        nextReaps({ seat: 9, market: 5 }, 4, null, heaped, 1).pairs,
+        "a cursor past a table or markets that shrank starts again",
+      ).to.deep.equal([{ seat: 0, marketId: 2 }]);
+      expect(
+        nextReaps({ seat: 0, market: 0 }, 4, 1, [], 8).pairs,
+      ).to.deep.equal([]);
+      expect(
+        nextReaps({ seat: 0, market: 0 }, 1, 0, heaped, 8).pairs,
+      ).to.deep.equal([]);
+      const on = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, [2, 6], true);
+      expect(
+        on.otherReaps(first.pairs).map(flat),
+        "one reap of each pair, naming its seat's home page",
+      ).to.deep.equal(
+        first.pairs.map(({ seat, marketId }) =>
+          flat(next.reapExits(seat, marketId, REAP_MAX, [homePageOf(seat)])),
+        ),
+      );
+      expect(
+        keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, [2, 6]).otherReaps(
+          first.pairs,
+        ),
+        "the pool off",
+      ).to.deep.equal([]);
+    });
+
+    it("starts its reaps beside the sweep: a reap that is refused or never answers still leads to the liquidation being sent", async () => {
+      const sent: string[] = [];
+      const logged: string[] = [];
+      startReaps(
+        async () => {
+          sent.push("reap");
+          throw new Error("custom program error: 0x1772");
+        },
+        (error) => logged.push(String(error)),
+      );
+      startReaps(
+        () => new Promise<void>(() => sent.push("reap that never answers")),
+        (error) => logged.push(String(error)),
+      );
+      sent.push("liquidation");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(sent).to.deep.equal([
+        "liquidation",
+        "reap",
+        "reap that never answers",
+      ]);
+      expect(logged).to.deep.equal(["Error: custom program error: 0x1772"]);
+      const keeper = readFileSync("ops/keeper.ts", "utf8");
+      const reaping = keeper.indexOf("startReaps(");
+      expect(reaping, "the keeper starts its reaps").to.be.above(0);
+      expect(
+        keeper.indexOf("await reapedOwn("),
+        "and never waits for them",
+      ).to.equal(-1);
+      expect(
+        keeper.indexOf("for (const market of markets)", reaping),
+        "before the liquidation sweep",
+      ).to.be.above(reaping);
+    });
+
+    it("builds a trigger pass of the next layout with the whole compute budget first, then the market's sync when given, right before fire_triggers_v4 naming every perp's risk page and the pool", () => {
+      const sync = next.syncPrice(5, Keypair.generate().publicKey);
+      const budget = flat(
+        ComputeBudgetProgram.setComputeUnitLimit({ units: FIRE_COMPUTE_UNITS }),
+      );
+      expect(FIRE_COMPUTE_UNITS).to.equal(MAX_COMPUTE_UNITS);
+      const pass = flat(
+        next.fireTriggers(5, 2, riskPagesOf([1, 5, 40]), POOL_PAGE_NUMBERS),
+      );
+      expect(
+        firePass(instructions, 5, 2, [1, 5, 40], sync).map(flat),
+      ).to.deep.equal([budget, flat(sync), pass]);
+      expect(firePass(instructions, 5, 2, [1, 5, 40]).map(flat)).to.deep.equal([
+        budget,
+        pass,
+      ]);
+    });
+
     it("syncs, on the next layout only, each bound market whose row has passed half its max price age", () => {
       expect(
         keeperCalls(instructions, EXCHANGE_LAYOUT, [1]).refreshes,
@@ -3548,7 +3749,7 @@ describe("what the ops scripts decide and report, without a network", () => {
     ).to.deep.equal([4, 5]);
   });
 
-  it("starts no trigger pass on the next layout, which has no trigger book yet, so a healthy round there pings", () => {
+  it("starts no trigger pass on a market of the next layout without a trigger heap, so a healthy round there pings", () => {
     const synced: SyncedSource[] = [
       { marketId: 1, moved: true },
       { marketId: 7, moved: false },
@@ -3583,10 +3784,152 @@ describe("what the ops scripts decide and report, without a network", () => {
         `round ${round}: no pass, so none refused, and the round pings`,
       ).to.deep.equal([[], true]);
     }
-    const crank = readFileSync("ops/crank.ts", "utf8");
+    const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
     expect(crank).to.include(
-      "firesToStart(layout, results, firedAtMs, now, fires.inFlight)",
+      "firesToStart( layout, results, firedAtMs, now, fires.inFlight, heaped, )",
     );
+  });
+
+  it("starts a trigger pass on the next layout on each due market whose trigger heap exists, and none on another or one in flight", () => {
+    const synced: SyncedSource[] = [
+      { marketId: 1, moved: true },
+      { marketId: 3, moved: true },
+      { marketId: 7, moved: false },
+      { marketId: null, moved: true },
+    ];
+    expect(
+      firesToStart(
+        EXCHANGE_LAYOUT_NEXT,
+        synced,
+        new Map(),
+        0,
+        new Set([3]),
+        [1, 3, 9],
+      ),
+      "market 1: 3 has a pass in flight, 7 and the guard no heap",
+    ).to.deep.equal([1]);
+    expect(
+      firesToStart(
+        EXCHANGE_LAYOUT_NEXT,
+        synced,
+        new Map([[7, 0]]),
+        FIRE_EVERY_MS - 1,
+        new Set(),
+        [7],
+      ),
+      "market 7 fired a moment ago and did not move",
+    ).to.deep.equal([]);
+    expect(
+      firesToStart(EXCHANGE_LAYOUT, synced, new Map(), 0, new Set(), []),
+      "the current layout reads no heap",
+    ).to.deep.equal([1, 3, 7]);
+  });
+
+  it("sends a pass of fewer fires after each that runs out of compute, down to one, and throws any other failure at once", async () => {
+    const outOfCompute = new Error(
+      "Error processing Instruction 1: Computational budget exceeded",
+    );
+    const tried: number[] = [];
+    const sending =
+      (failUntil: number, failure: Error = outOfCompute) =>
+      async (instructions: number[]) => {
+        tried.push(instructions[0]);
+        if (instructions[0] > failUntil) throw failure;
+      };
+    expect(await passHalving(sending(1), (max) => [max], 4)).to.equal(1);
+    expect(tried).to.deep.equal([4, 2, 1]);
+    tried.length = 0;
+    expect(await passHalving(sending(4), (max) => [max], 4)).to.equal(4);
+    expect(tried).to.deep.equal([4]);
+    tried.length = 0;
+    const refused = new Error(
+      "Error processing Instruction 1: custom program error: 0x177e",
+    );
+    let thrown: unknown = null;
+    await passHalving(sending(0, refused), (max) => [max], 4).catch(
+      (error) => (thrown = error),
+    );
+    expect([thrown, tried]).to.deep.equal([refused, [4]]);
+    tried.length = 0;
+    thrown = null;
+    await passHalving(sending(0), (max) => [max], 4).catch(
+      (error) => (thrown = error),
+    );
+    expect([thrown, tried], "one fire still out of compute").to.deep.equal([
+      outOfCompute,
+      [4, 2, 1],
+    ]);
+    expect(failedInstruction(refused.message)).to.equal(1);
+    expect(failedInstruction("fetch failed")).to.equal(null);
+  });
+
+  it("sends a market's sync and its pass in one transaction, the sync alone when the pass fails or one fire runs out of compute, and throws when the sync itself is refused", async () => {
+    const SYNC = "sync";
+    const build = (max: number) => ["budget", SYNC, `pass ${max}`];
+    const run = async (fail: (instructions: string[]) => Error | null) => {
+      const sent: string[][] = [];
+      let thrown: unknown = null;
+      const passError = await syncedWithPass(
+        async (instructions: string[]) => {
+          sent.push(instructions);
+          const failure = fail(instructions);
+          if (failure) throw failure;
+        },
+        SYNC,
+        build,
+        1,
+        4,
+      ).catch((error) => {
+        thrown = error;
+        return "thrown";
+      });
+      return { passError, sent, thrown };
+    };
+    expect(await run(() => null)).to.deep.equal({
+      passError: null,
+      sent: [build(4)],
+      thrown: null,
+    });
+    const passRefused = new Error(
+      "Error processing Instruction 2: custom program error: 0xbc",
+    );
+    expect(
+      await run((instructions) =>
+        instructions.length > 1 ? passRefused : null,
+      ),
+      "the pass refused: the sync goes alone",
+    ).to.deep.equal({
+      passError: passRefused.message,
+      sent: [build(4), [SYNC]],
+      thrown: null,
+    });
+    const outOfCompute = new Error(
+      "Error processing Instruction 2: exceeded CUs meter at BPF instruction",
+    );
+    expect(
+      await run((instructions) =>
+        instructions.length > 1 ? outOfCompute : null,
+      ),
+      "one fire still out of compute: the sync goes alone",
+    ).to.deep.equal({
+      passError: outOfCompute.message,
+      sent: [build(4), build(2), build(1), [SYNC]],
+      thrown: null,
+    });
+    const syncRefused = new Error(
+      "Error processing Instruction 1: custom program error: 0x1791",
+    );
+    expect(
+      await run(() => syncRefused),
+      "the sync refused: thrown as a sync alone would be, and nothing sent after",
+    ).to.deep.equal({
+      passError: "thrown",
+      sent: [build(4)],
+      thrown: syncRefused,
+    });
+    const crank = readFileSync("ops/crank.ts", "utf8");
+    expect(crank).to.include("syncedWithPass(");
+    expect(crank).to.include("passHalving(sent, build, MAX_FIRES_PER_PASS)");
   });
 
   it("holds a failed trigger pass against the ping in every later round until that market's next pass succeeds", () => {

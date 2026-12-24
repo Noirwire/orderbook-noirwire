@@ -1007,9 +1007,10 @@ export function marketsToFire(
 
 /**
  * The trigger passes a crank round starts on an exchange whose layout word is
- * `layout`: each market `marketsToFire` gives that has no pass in flight. The
- * next layout has no trigger book yet and refuses `fire_triggers`, so there it
- * starts none, and no refused pass holds the crank's ping back.
+ * `layout`: each market `marketsToFire` gives that has no pass in flight. On the
+ * next layout only the markets of `heaped`, whose trigger heap exists with the
+ * pool on: a pass anywhere else is refused, and a refused pass would hold the
+ * crank's ping back.
  */
 export function firesToStart(
   layout: number,
@@ -1017,11 +1018,87 @@ export function firesToStart(
   firedAtMs: ReadonlyMap<number, number>,
   nowMs: number,
   inFlight: ReadonlySet<number>,
+  heaped: readonly number[] = [],
 ): number[] {
-  if (layout === EXCHANGE_LAYOUT_NEXT) return [];
   return marketsToFire(sources, firedAtMs, nowMs).filter(
-    (marketId) => !inFlight.has(marketId),
+    (marketId) =>
+      !inFlight.has(marketId) &&
+      (layout !== EXCHANGE_LAYOUT_NEXT || heaped.includes(marketId)),
   );
+}
+
+/** The instruction a failed transaction's `message` says failed, by its index, or null. */
+export function failedInstruction(message: string): number | null {
+  const named = /Error processing Instruction (\d+)/.exec(message);
+  return named ? Number(named[1]) : null;
+}
+
+const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
+/**
+ * One trigger pass on the next layout, sent as one transaction by `send`:
+ * `build(max)` gives its instructions for at most `max` fires. A pass that runs
+ * out of compute changed nothing and is sent again at half its `max`, down to
+ * one fire. Resolves to the `max` that went through; any other failure, or a
+ * pass of one fire still out of compute, throws.
+ */
+export async function passHalving<T>(
+  send: (instructions: T[]) => Promise<unknown>,
+  build: (max: number) => T[],
+  max: number,
+): Promise<number> {
+  for (let fires = max; ; fires = Math.floor(fires / 2)) {
+    try {
+      await send(build(fires));
+      return fires;
+    } catch (error) {
+      if (fires <= 1 || !isComputeFailure(messageOf(error))) throw error;
+    }
+  }
+}
+
+/**
+ * The price sync of a perp market and a trigger pass on it, in one transaction
+ * (`build(max)`, the sync at `syncAt` and the pass after it), so that nobody acts
+ * between the mark the sync sets and the pass that fires on it. A pass that runs
+ * out of compute is sent again with fewer fires (`passHalving`). When the pass
+ * fails (the error names an instruction after the sync, or one fire runs out of
+ * compute), `sync` is sent alone, so a price never waits on a pass, and the
+ * pass's error is returned; null when the pass went through. A failure of the
+ * sync itself throws, as the sync sent alone would.
+ */
+export async function syncedWithPass<T>(
+  send: (instructions: T[]) => Promise<unknown>,
+  sync: T,
+  build: (max: number) => T[],
+  syncAt: number,
+  max: number,
+): Promise<string | null> {
+  try {
+    await passHalving(send, build, max);
+    return null;
+  } catch (error) {
+    const message = messageOf(error);
+    const failed = failedInstruction(message);
+    const ofThePass =
+      isComputeFailure(message) || (failed !== null && failed > syncAt);
+    if (!ofThePass) throw error;
+    await send([sync]);
+    return message;
+  }
+}
+
+/**
+ * Starts `reaps` and returns at once, so a reap that fails, throws or never
+ * answers neither stops nor delays what the caller does next (the keeper's
+ * liquidation sweep). Its failure goes to `failed`.
+ */
+export function startReaps(
+  reaps: () => Promise<void>,
+  failed: (error: unknown) => void,
+): void {
+  void Promise.resolve().then(reaps).catch(failed);
 }
 
 /**

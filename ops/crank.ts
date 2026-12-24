@@ -67,12 +67,16 @@
  * a failure, so a stuck mark reaches whoever the supervisor tells before it
  * goes stale.
  *
- * After a round has synced its sources on the current layout (the next one has
- * no trigger book yet, so there no pass is started and none holds the ping
- * back), each perp market whose sync landed,
+ * After a round has synced its sources, each perp market whose sync landed,
  * or whose last pass was at least `FIRE_EVERY_MS` (1 s) ago, gets one
  * `fire_triggers` pass (take-profit and stop-loss orders the mark has
- * reached), at most `MAX_FIRES_PER_PASS` of them. The book is sealed, but each
+ * reached), at most `MAX_FIRES_PER_PASS` of them. On the next layout the pass
+ * is `fire_triggers_v4`, only on a market whose trigger heap exists with the
+ * pool on, and the round sends such a market's sync in one transaction with a
+ * pass (`syncedWithPass`), so nobody acts between the mark the sync sets and
+ * the pass that fires on it; when that pass fails, the sync goes alone and the
+ * pass counts as failed. A pass there that runs out of compute is sent again
+ * with half its fires, down to one (`passHalving`). The book is sealed, but each
  * order a pass places counts in the public stats account, so the crank reads
  * that counter around a pass: a pass that used every fire slot is followed at
  * once by another, up to four in a round, and a round whose fourth pass is
@@ -112,6 +116,8 @@ import {
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
+  AddressesV4,
+  EXCHANGE_LAYOUT_NEXT,
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
   ORACLE_HEALTH,
@@ -120,6 +126,7 @@ import {
   decodeExchange,
   decodeMarket,
   decodeStats,
+  decodeStats4,
 } from "../sdk/dist/index.js";
 import { BOUND_EXPO, observationIn } from "../sdk/dist/operator/index.js";
 import {
@@ -131,8 +138,8 @@ import {
   type Target,
 } from "./deployment";
 import { HEARTBEAT_LABEL, at, heartbeatTo, heartbeatUrl } from "./heartbeat";
-import { priceSync } from "./keeper-layout";
-import { finishedPerps } from "./keeper-reads";
+import { firePass, priceSync } from "./keeper-layout";
+import { finishedPerps, marketsWithHeaps, perpMarketIds } from "./keeper-reads";
 import { keyAt } from "./keys";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
@@ -157,6 +164,7 @@ import {
   marketIncident,
   mayPing,
   nameIn,
+  passHalving,
   positiveInteger,
   refusalOutcome,
   resendDue,
@@ -167,6 +175,7 @@ import {
   signedAgeSeconds,
   startUntilSettled,
   syncDecision,
+  syncedWithPass,
   withDeadline,
   withIncident,
   type Silent,
@@ -177,6 +186,8 @@ import {
 import { AccountWatch, RollupClock, Wakeup } from "./watching";
 
 const ROLLUP_READ = "Rollup read";
+/** Where a sync stands in the transaction that carries it with a trigger pass (`firePass`): after the compute request. */
+const SYNC_BESIDE_PASS_AT = 1;
 const SOCKET = "Rollup websocket";
 /** A good round pings the dead-man's switch at most this often, since rounds come as fast as accounts change. */
 const PING_EVERY_MS = 5_000;
@@ -252,6 +263,12 @@ type Source = {
   recorded: number;
   maxAge: number;
   sync: TransactionInstruction;
+  /**
+   * On the next layout, for a perp market whose trigger heap exists, the
+   * transaction that carries the sync with a trigger pass of at most `max`
+   * fires (`firePass`); null where the sync goes alone.
+   */
+  withPass: ((max: number) => TransactionInstruction[]) | null;
   /** The program's accounts a sync changes, read by hand after one is sent, ahead of their notifications. */
   touched: PublicKey[];
   state: () => Promise<SourceState>;
@@ -286,13 +303,16 @@ async function guardState(rig: Rig): Promise<SourceState> {
  * program refuses (`finishedPerps`, the keeper's reader too). `perp` is every
  * perp market of the exchange's layout (the root record's on the next layout),
  * which a trigger pass names as its risk markets. Each sync is the layout's own
- * (`priceSync`).
+ * (`priceSync`). `heaped` is every perp market of the next layout whose trigger
+ * heap exists with the pool on (`marketsWithHeaps`), the markets a pass goes to
+ * there, each with its sync in the pass's transaction.
  */
 async function sources(rig: Rig): Promise<{
   found: Source[];
   unreadable: string[];
   perp: number[];
   layout: number;
+  heaped: number[];
 }> {
   const { on, watch } = rig;
   const { addresses } = on.instructions;
@@ -310,9 +330,19 @@ async function sources(rig: Rig): Promise<{
   } = await finishedPerps(addresses, watch);
   const unreadable = missing.map((id) => `market ${id}`);
   const syncPrice = priceSync(on.instructions, layout);
+  const heaped =
+    layout === EXCHANGE_LAYOUT_NEXT
+      ? await marketsWithHeaps(
+          addresses.programId,
+          watch,
+          perp,
+          (await perpMarketIds(addresses, watch)).poolOn,
+        )
+      : [];
   for (const { id, params, feed } of finished) {
     const { binding, source } = feed;
     if (binding.account.equals(PublicKey.default)) continue;
+    const sync = syncPrice(id, binding.account);
     found.push({
       name: `market ${id}`,
       marketId: id,
@@ -321,7 +351,10 @@ async function sources(rig: Rig): Promise<{
       expo: binding.expo,
       recorded: Number(source.publishTime),
       maxAge: Number(params.maxPriceAge),
-      sync: syncPrice(id, binding.account),
+      sync,
+      withPass: heaped.includes(id)
+        ? (max) => firePass(on.instructions, id, max, perp, sync)
+        : null,
       touched: [addresses.market(id), addresses.priceFeed(id)],
       state: () => marketState(rig, id),
     });
@@ -338,11 +371,12 @@ async function sources(rig: Rig): Promise<{
       recorded: Number(quote.publishTime),
       maxAge: Number(quote.maxAge),
       sync: on.instructions.syncQuote(quote.account),
+      withPass: null,
       touched: [addresses.exchange],
       state: () => guardState(rig),
     });
   }
-  return { found, unreadable, perp, layout };
+  return { found, unreadable, perp, layout, heaped };
 }
 
 /**
@@ -355,6 +389,8 @@ type Round = {
   errored: boolean;
   ageSeconds: number | null;
   moved: boolean;
+  /** Whether the trigger pass sent with the sync failed, the sync then sent alone. */
+  passFailed?: boolean;
 };
 
 /** What the crank remembers of a source between rounds. */
@@ -391,6 +427,7 @@ async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
   let errored = false;
   let sent = false;
   let moved = false;
+  let passFailed = false;
   if (decision === "send" && observation) {
     const { refused } = memory;
     if (
@@ -402,23 +439,40 @@ async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
       sent = true;
       memory.refused = null;
       const connection = await sendingAs(on, crank);
-      await send(connection, source.sync, crank).then(
-        () => {
-          moved = true;
-        },
-        (error: Error) => {
-          detail = `: ${errorLine(error)}`;
-          outcome = refusalOutcome(error.message);
-          errored = errorCode(error.message) === null;
-          if (!errored) {
-            memory.refused = {
-              publishTime: observation.publishTime,
-              atMs: now,
-              outcome,
-            };
-          }
-        },
-      );
+      const landed = () => {
+        moved = true;
+      };
+      const refused = (error: Error) => {
+        detail = `: ${errorLine(error)}`;
+        outcome = refusalOutcome(error.message);
+        errored = errorCode(error.message) === null;
+        if (!errored) {
+          memory.refused = {
+            publishTime: observation.publishTime,
+            atMs: now,
+            outcome,
+          };
+        }
+      };
+      const { withPass } = source;
+      if (withPass) {
+        await syncedWithPass(
+          (instructions) => send(connection, instructions, crank),
+          source.sync,
+          withPass,
+          SYNC_BESIDE_PASS_AT,
+          MAX_FIRES_PER_PASS,
+        ).then((passError) => {
+          landed();
+          if (passError === null) return;
+          passFailed = true;
+          console.log(
+            `${at()} ${source.name.padEnd(11)} trigger pass with the sync failed, the sync sent alone: ${errorLine(passError)}`,
+          );
+        }, refused);
+      } else {
+        await send(connection, source.sync, crank).then(landed, refused);
+      }
     }
   }
   if (sent) await rig.watch.fresh(source.touched);
@@ -439,7 +493,7 @@ async function synced(rig: Rig, source: Source, clock: number): Promise<Round> {
         : futurePrintAlert(source.name, ageSeconds);
     if (alert) console.log(`${at()} ${alert}`);
   }
-  return { outcome: result, errored, ageSeconds, moved };
+  return { outcome: result, errored, ageSeconds, moved, passFailed };
 }
 
 /**
@@ -474,26 +528,39 @@ async function syncedOrFailed(
  * the public order counter around each pass), and a round whose last allowed
  * pass was saturated too logs an alert. It throws when a send fails or
  * `signal` aborts before one; the caller says so on one line, and the
- * triggers it missed are taken by a later pass.
+ * triggers it missed are taken by a later pass. On the next layout the pass is
+ * `fire_triggers_v4`, the public order counter is the root record's stats
+ * account, and a pass that runs out of compute is sent again with fewer fires
+ * (`passHalving`).
  */
 async function fired(
   rig: Rig,
   marketId: number,
   perp: number[],
+  layout: number,
   signal: AbortSignal,
 ): Promise<void> {
   const { on, key: crank } = rig;
   const connection = await sendingAs(on, crank);
+  const next = layout === EXCHANGE_LAYOUT_NEXT;
+  const stats = next
+    ? new AddressesV4(on.instructions.programId).stats4
+    : on.instructions.addresses.stats;
   const ordersNow = async () => {
-    const account = await on.rollup.getAccountInfo(
-      on.instructions.addresses.stats,
-    );
+    const account = await on.rollup.getAccountInfo(stats);
     if (!account)
       throw new SetupError("The stats account is not in the rollup.");
-    return decodeStats(account.data).orders;
+    return (next ? decodeStats4 : decodeStats)(account.data).orders;
   };
+  const build = (max: number) => firePass(on.instructions, marketId, max, perp);
+  const sent = (instructions: TransactionInstruction[]) =>
+    send(connection, instructions, crank);
   await firePasses(
     async () => {
+      if (next) {
+        await passHalving(sent, build, MAX_FIRES_PER_PASS);
+        return;
+      }
       await send(
         connection,
         withFullBudget(
@@ -523,13 +590,14 @@ function startFire(
   fires: Fires,
   marketId: number,
   perp: number[],
+  layout: number,
   deadlineSeconds: number,
 ): void {
   fires.inFlight.add(marketId);
   startUntilSettled(
     `Market ${marketId} trigger pass`,
     deadlineSeconds,
-    (signal) => fired(rig, marketId, perp, signal),
+    (signal) => fired(rig, marketId, perp, layout, signal),
     (error) => {
       console.log(
         `${at()} market ${marketId} trigger pass failed: ${errorLine(error)}`,
@@ -578,6 +646,7 @@ async function round(
   let errored = false;
   let found: Source[] = [];
   let perp: number[] = [];
+  let heaped: number[] = [];
   let layout: number | null = null;
   let clock = 0;
   try {
@@ -595,6 +664,7 @@ async function round(
     clock = rig.clock.seconds();
     found = read.found;
     perp = read.perp;
+    heaped = read.heaped;
     layout = read.layout;
     for (const name of read.unreadable) {
       console.log(
@@ -613,6 +683,9 @@ async function round(
   for (const source of found) {
     const result = await syncedOrFailed(rig, source, clock);
     results.push({ marketId: source.marketId, moved: result.moved });
+    if (result.passFailed && source.marketId !== null) {
+      fires.failing = afterFire(fires.failing, source.marketId, true);
+    }
     silent.set(
       source.name,
       result.outcome === "silent"
@@ -623,13 +696,18 @@ async function round(
     errored ||= result.errored;
   }
   const now = Date.now();
-  const toFire =
-    layout === null
-      ? []
-      : firesToStart(layout, results, firedAtMs, now, fires.inFlight);
+  if (layout === null) return { streaks, silent, errored };
+  const toFire = firesToStart(
+    layout,
+    results,
+    firedAtMs,
+    now,
+    fires.inFlight,
+    heaped,
+  );
   for (const marketId of toFire) {
     firedAtMs.set(marketId, now);
-    startFire(rig, fires, marketId, perp, deadlineSeconds);
+    startFire(rig, fires, marketId, perp, layout, deadlineSeconds);
   }
   return { streaks, silent, errored };
 }

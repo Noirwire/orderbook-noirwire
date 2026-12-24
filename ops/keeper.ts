@@ -117,7 +117,11 @@
  *
  * The Makefile is the way in (`make rehearsal-keeper`).
  */
-import { Connection, type Keypair } from "@solana/web3.js";
+import {
+  Connection,
+  type Keypair,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import {
   AddressesV4,
   InstructionsV4,
@@ -136,9 +140,9 @@ import {
   decodeRoot4,
   decodeView,
   positionOn,
+  viewOverflow,
   type OrderResult,
   type Root4,
-  type Seat,
 } from "../sdk/dist/index.js";
 import {
   errorLine,
@@ -164,9 +168,18 @@ import {
   type KeeperStatusSettings,
   type SweepRecord,
 } from "./keeper-status";
-import { keeperCalls, type KeeperCalls } from "./keeper-layout";
+import {
+  keeperCalls,
+  nextReaps,
+  reapTransactions,
+  REAPS_PER_TRANSACTION,
+  type KeeperCalls,
+  type KeeperSeat,
+  type ReapCursor,
+} from "./keeper-layout";
 import {
   markOf as heldMarkOf,
+  marketsWithHeaps,
   perpMarketCount as heldPerpMarketCount,
   perpMarketIds as heldPerpMarketIds,
   perpMarkets as heldPerpMarkets,
@@ -205,6 +218,7 @@ import {
   MAX_DEADLINE_SECONDS,
   passDeadlineSeconds,
   passIsSlow,
+  startReaps,
   startUntilSettled,
   stillOwed,
   sweepFailed,
@@ -328,11 +342,13 @@ const perpMarkets = (on: Target, fresh = false) =>
 
 /** The instructions this sweep sends, for the layout the exchange reads now. */
 async function callsNow(on: Target): Promise<KeeperCalls> {
+  const { addresses, programId } = on.instructions;
   const { layout, ids, poolOn } = await heldPerpMarketIds(
-    on.instructions.addresses,
+    addresses,
     rollupWatch,
   );
-  return keeperCalls(on.instructions, layout, ids, poolOn);
+  const heaped = await marketsWithHeaps(programId, rollupWatch, ids, poolOn);
+  return keeperCalls(on.instructions, layout, ids, poolOn, heaped);
 }
 
 /**
@@ -379,7 +395,8 @@ type HeldKeys = { manager: OrderKeyManager | null };
  * picks them up from the checkpoint kept beside the keeper's key. A
  * sweep given up on after its deadline stops at the first check of `signal`,
  * before it touches the keys held for the next. Its calls are built by
- * `calls.client`, the `_v4` forms on the next layout.
+ * `calls.client`, the `_v4` forms on the next layout. Comes with the signed-in
+ * connection it reads the view through.
  */
 async function signedIn(
   on: Target,
@@ -420,7 +437,7 @@ async function signedIn(
     { push: false, instructions: calls.client },
   );
   await client.ready();
-  return client;
+  return { client, reader };
 }
 
 /** What a `liquidate_range` call came to, as one line; `orderSeq` is where it stopped. */
@@ -788,32 +805,82 @@ async function refreshed(
 /**
  * On the next layout with the pool on, the reaps of the keeper's own seat that
  * free a slot listing an exit that protects nothing (`ops/keeper-layout.ts`),
- * sent before the liquidation sweep: a takeover never uses such a slot. A reap
- * that fails is said and the sweep goes on; a takeover that then finds no slot
- * ends that market's sweep at "slots full", which the keeper already alerts on.
+ * inline or in the pool, in one transaction while they fit one: a takeover never
+ * uses such a slot. Started beside the liquidation sweep and not waited for
+ * (`startReaps`), so a reap that fails or hangs neither stops nor delays a
+ * liquidation; a takeover that finds no slot meanwhile ends that market's sweep
+ * at "slots full", which the keeper already alerts on.
  */
 async function reapedOwn(
   on: Target,
   owner: Keypair,
   calls: KeeperCalls,
-  seat: Seat,
+  seat: KeeperSeat,
   seatIndex: number,
-  signal: AbortSignal,
 ): Promise<void> {
   const reaps = calls.ownReaps(seat, seatIndex);
   if (reaps.length === 0) return;
+  await reapsSent(
+    on,
+    owner,
+    reaps.map(({ reap }) => reap),
+  );
+  console.log(
+    `${at()} own stale exits reaped on markets ${reaps.map(({ marketId }) => marketId).join(", ")}`,
+  );
+}
+
+/** Where the keeper's pass over other seats' exits goes on from, and whether one is in flight. */
+const otherReapsAt: { cursor: ReapCursor; inFlight: boolean } = {
+  cursor: { seat: 0, market: 0 },
+  inFlight: false,
+};
+
+/**
+ * One step of the keeper's pass over other seats' exits on the next layout with
+ * the pool on: the next `REAPS_PER_TRANSACTION` (seat, market) pairs
+ * (`nextReaps`) in one transaction. Each releases a seat's exits that no
+ * longer protect a position, which frees its slot and heap entry; one that finds
+ * none changes nothing. Started beside the liquidation sweep and not waited for
+ * (`startReaps`); a step still in flight makes the next sweep skip its own, and
+ * the cursor moves on whether the step lands or not, so a pair that fails is
+ * tried again on the next walk.
+ */
+async function reapedOthers(
+  on: Target,
+  owner: Keypair,
+  calls: KeeperCalls,
+  capacity: number,
+  own: number | null,
+): Promise<void> {
+  if (otherReapsAt.inFlight) return;
+  const { pairs, cursor } = nextReaps(
+    otherReapsAt.cursor,
+    capacity,
+    own,
+    calls.heaped,
+    REAPS_PER_TRANSACTION,
+  );
+  otherReapsAt.cursor = cursor;
+  const reaps = calls.otherReaps(pairs);
+  if (reaps.length === 0) return;
+  otherReapsAt.inFlight = true;
+  try {
+    await reapsSent(on, owner, reaps);
+  } finally {
+    otherReapsAt.inFlight = false;
+  }
+}
+
+/** Sends `reaps` as the keeper, in the transactions `reapTransactions` packs them into, one after another. */
+async function reapsSent(
+  on: Target,
+  owner: Keypair,
+  reaps: TransactionInstruction[],
+): Promise<void> {
   const sender = await sendingAs(on, owner);
-  for (const { marketId, reap } of reaps) {
-    signal.throwIfAborted();
-    await send(sender, reap, owner)
-      .then(() =>
-        console.log(`${at()} market ${marketId}: own stale exits reaped`),
-      )
-      .catch((error: Error) =>
-        console.log(
-          `${at()} market ${marketId}: reap of own exits failed, ${errorLine(error)}`,
-        ),
-      );
+  for (const transaction of reapTransactions(reaps)) {
+    await send(sender, transaction, owner);
   }
 }
 
@@ -956,7 +1023,7 @@ async function sweptAll(
 ): Promise<SweepOutcome> {
   checkpointFailed = false;
   const calls = await callsNow(on);
-  const client = await signedIn(on, owner, held, signal, calls);
+  const { client, reader } = await signedIn(on, owner, held, signal, calls);
   let outcome: SweepOutcome;
   try {
     signal.throwIfAborted();
@@ -975,9 +1042,34 @@ async function sweptAll(
     console.log(
       `${at()} keeper seat ${view.seat}, collateral ${collateral} quote atoms, seats below ${capacity}`,
     );
-    if (view.seatRecorded) {
-      await reapedOwn(on, owner, calls, view.snapshot.seat, view.seat, signal);
+    if (view.seatRecorded && calls.heaped.length > 0) {
+      const raw = await reader.getAccountInfo(
+        on.instructions.addresses.view(owner.publicKey),
+      );
+      const seat: KeeperSeat = {
+        ...view.snapshot.seat,
+        overflowCount: raw ? viewOverflow(raw.data).overflowCount : 0,
+      };
+      startReaps(
+        () => reapedOwn(on, owner, calls, seat, view.seat),
+        (error) =>
+          console.log(`${at()} reap of own exits failed, ${errorLine(error)}`),
+      );
     }
+    startReaps(
+      () =>
+        reapedOthers(
+          on,
+          owner,
+          calls,
+          capacity,
+          view.seatRecorded ? view.seat : null,
+        ),
+      (error) =>
+        console.log(
+          `${at()} reap of other seats' exits failed, ${errorLine(error)}`,
+        ),
+    );
     let failed = unreadable.length > 0;
     for (const id of unreadable) {
       console.log(

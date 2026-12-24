@@ -6,6 +6,7 @@
  * so a sweep reads nothing over RPC for them.
  */
 import { PublicKey } from "@solana/web3.js";
+import { permissionPdaFromAccount } from "@magicblock-labs/ephemeral-rollups-sdk";
 import {
   AddressesV4,
   EXCHANGE_LAYOUT_NEXT,
@@ -78,6 +79,26 @@ export function perpIdsOfLayout(
   return Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
     (id) => (root4.perpMask >> BigInt(id)) & 1n,
   );
+}
+
+/**
+ * The markets of `ids` whose trigger heap exists, which every exit call names. The
+ * heap is sealed, so its permission says so: `add_heap_v4` creates the two in one
+ * call, and the permission is public. None while the pool is off, without which an
+ * exit call fails.
+ */
+export async function marketsWithHeaps(
+  programId: PublicKey,
+  held: Pick<Held, "get">,
+  ids: number[],
+  poolOn: boolean,
+): Promise<number[]> {
+  if (!poolOn) return [];
+  const next = new AddressesV4(programId);
+  const permissions = await Promise.all(
+    ids.map((id) => held.get(permissionPdaFromAccount(next.heap(id)))),
+  );
+  return ids.filter((_, at) => Boolean(permissions[at]));
 }
 
 /**
