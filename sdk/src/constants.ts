@@ -47,18 +47,24 @@ export const TOKENS = 4;
 export const MAX_OPEN_ORDERS = 32;
 export const MAX_FILLS = 32;
 /**
+ * The most fills one call makes on the next layout, whatever the exchange's `max_steps`
+ * allows: sixteen makers at twelve positions each fit in one transaction's compute and
+ * thirty-two do not.
+ */
+export const NEXT_LAYOUT_MAX_STEPS = 16;
+/**
  * Under a stop, the most resting orders one order walks past without filling,
  * because a fill would grow their maker. These skips are not steps.
  */
 export const MAX_SKIPS = 96;
 /**
  * On the next layout, the most fills and removals an order a fired exit places
- * takes, and under a stop the most resting orders it walks past: below an
- * order's own limits, so the costliest single fire fits one transaction. A fire
- * that stops on either is a partial fill, and its exit is tried again.
+ * takes, below an order's own limit, so the costliest single fire fits one
+ * transaction. Under a stop such an order walks past nothing: a resting order
+ * whose maker a fill could only grow is removed, as a step. A fire that stops
+ * on this budget is a partial fill, and its exit is tried again.
  */
 export const FIRED_ORDER_STEPS = 10;
-export const FIRED_ORDER_SKIPS = 32;
 export const TAPE_FILLS = 512;
 export const RESULTS = 16;
 export const ORDER_KEYS = 4;
@@ -354,7 +360,7 @@ export const RESULT_STATUS = {
   remainderCancelledBookFull: 5,
   refusedPostOnlyWouldMatch: 6,
   remainderCancelledFillCheck: 7,
-  /** Under a stop: the order walked past `MAX_SKIPS` orders it could not fill (`FIRED_ORDER_SKIPS` for a fired exit's) and met one more. */
+  /** Under a stop: the order walked past `MAX_SKIPS` orders it could not fill and met one more. A fired exit's order removes them instead. */
   remainderCancelledWalkLimit: 9,
   refused: 100,
 } as const;

@@ -32,6 +32,13 @@ import {
   POOL_PAGE_NUMBERS,
   RISK_ROWS_PER_PAGE,
 } from "./accounts.js";
+import {
+  extSettingsData,
+  marketExtAddress,
+  type MarketExtSettings,
+} from "./funding.js";
+import { CURSOR_SEED } from "./inbox.js";
+import { METER_SEED } from "./meter.js";
 
 type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
 
@@ -72,6 +79,12 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> &
      * has, in rising order, each once. The market's own page is writable.
      */
     riskPages: number[];
+    /**
+     * The market has an extension (the root record's `marketsWithExt`): it is named
+     * writable, and the market's funding clock settles before the call. Left out, the
+     * extension's address is named read-only, which a market with one refuses.
+     */
+    withExt?: boolean;
   };
 
 /** What `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4` take: an order key's usual call, with no risk markets. */
@@ -158,6 +171,44 @@ export class InstructionsV4 {
       keys,
       data,
     });
+  }
+
+  /**
+   * `set_paused` resuming the exchange on the next layout: it names the root record and
+   * the extension of every market in `withExt` (the root record's `marketsWithExt`), and
+   * is refused with `PauseNotSettled` while a running clock among them has not settled
+   * since the pause (`updateFunding` for its market, sent first, settles it).
+   */
+  resume(admin: PublicKey, withExt: number[]) {
+    return this.current.setPaused(admin, false, [
+      this.next.root4,
+      ...withExt.map((marketId) => marketExtAddress(this.programId, marketId)),
+    ]);
+  }
+
+  /** The custody meter, which books every collateral flow into or out of custody. */
+  private get meter(): PublicKey {
+    return PublicKey.findProgramAddressSync(
+      [Buffer.from(METER_SEED)],
+      this.programId,
+    )[0];
+  }
+
+  /**
+   * The custody meter writable, then the deposit cursor read-only: an outflow of custody
+   * books the meter and reads the cursor's unswept credit, which covers the meter beside
+   * custody.
+   */
+  private outflowMetas(): Meta[] {
+    return [
+      writable(this.meter),
+      readonly(
+        PublicKey.findProgramAddressSync(
+          [Buffer.from(CURSOR_SEED)],
+          this.programId,
+        )[0],
+      ),
+    ];
   }
 
   /** The risk pages named, all read-only but the page `marketId`'s own row is in, when given. */
@@ -371,12 +422,17 @@ export class InstructionsV4 {
     );
   }
 
-  /** A test network's build only: `publishPrice` on the next layout, which also writes the market's risk row. */
+  /**
+   * A test network's build only: `publishPrice` on the next layout, which also writes the
+   * market's risk row. A market with an extension (`withExt`) settles its funding clock
+   * at the old mark first, with its book writable.
+   */
   publishPrice(
     oracle: PublicKey,
     marketId: number,
     price: bigint,
     publishTime: bigint,
+    withExt = false,
   ) {
     return this.instruction(
       [
@@ -384,9 +440,10 @@ export class InstructionsV4 {
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
         readonly(this.addresses.market(marketId)),
-        readonly(this.addresses.book(marketId)),
+        this.bookMeta(marketId, withExt),
         writable(this.addresses.priceFeed(marketId)),
         writable(this.next.riskPageOf(marketId)),
+        this.clockMeta(marketId, withExt),
       ],
       instructionData("publish_price_v4")
         .u8(marketId)
@@ -399,24 +456,61 @@ export class InstructionsV4 {
   /**
    * `syncPrice` on the next layout: anyone may hand a market its bound price account,
    * `oraclePrice`, which may store 8, 5 or 3 decimals. The market's risk row follows
-   * whatever the sync changed, in the same transaction.
+   * whatever the sync changed, in the same transaction. A market with an extension
+   * (`withExt`, the root record's `marketsWithExt`) is synced with it and its book
+   * writable: its funding clock settles at the mark before the sync.
    */
-  syncPrice(marketId: number, oraclePrice: PublicKey) {
+  syncPrice(marketId: number, oraclePrice: PublicKey, withExt = false) {
+    const book = this.addresses.book(marketId);
     return this.instruction(
       [
         readonly(this.addresses.exchange),
         writable(this.addresses.market(marketId)),
-        readonly(this.addresses.book(marketId)),
+        withExt ? writable(book) : readonly(book),
         writable(this.addresses.priceFeed(marketId)),
         readonly(oraclePrice),
         writable(this.next.riskPageOf(marketId)),
+        readonly(this.next.root4),
+        ...this.extMetas(marketId, withExt),
       ],
       instructionData("sync_price_v4").u8(marketId).build(),
     );
   }
 
-  /** `setPriceSource` on the next layout: rebinds a paused market to feed number `feed` and sets its risk row. */
-  setPriceSource(admin: PublicKey, marketId: number, feed: number) {
+  /** The market's extension, writable, after a call's own accounts when it has one. */
+  private extMetas(marketId: number, withExt: boolean): Meta[] {
+    return withExt
+      ? [writable(marketExtAddress(this.programId, marketId))]
+      : [];
+  }
+
+  /**
+   * The account a call that settles the market's funding clock names in the extension's
+   * place: the extension, writable for a market with one (`withExt`), read-only for one
+   * without, whose call reads nothing there.
+   */
+  private clockMeta(marketId: number, withExt = false): Meta {
+    const ext = marketExtAddress(this.programId, marketId);
+    return withExt ? writable(ext) : readonly(ext);
+  }
+
+  /** The market's book, writable when the call settles the market's funding clock (`withExt`). */
+  private bookMeta(marketId: number, withExt: boolean): Meta {
+    const book = this.addresses.book(marketId);
+    return withExt ? writable(book) : readonly(book);
+  }
+
+  /**
+   * `setPriceSource` on the next layout: rebinds a paused market to feed number `feed` and
+   * sets its risk row. A market with an extension (`withExt`) settles its funding clock
+   * first.
+   */
+  setPriceSource(
+    admin: PublicKey,
+    marketId: number,
+    feed: number,
+    withExt = false,
+  ) {
     return this.instruction(
       [
         signer(admin),
@@ -425,26 +519,35 @@ export class InstructionsV4 {
         writable(this.addresses.book(marketId)),
         writable(this.addresses.priceFeed(marketId)),
         writable(this.next.riskPageOf(marketId)),
+        readonly(this.next.root4),
+        this.clockMeta(marketId, withExt),
       ],
       instructionData("set_price_source_v4").u8(marketId).u32(feed).build(),
     );
   }
 
-  /** A test network's build only: `resetPrice` on the next layout, which also sets the market's risk row. */
+  /**
+   * A test network's build only: `resetPrice` on the next layout, which also sets the
+   * market's risk row. A market with an extension (`withExt`) settles its funding clock
+   * first, with its book writable.
+   */
   resetPrice(
     admin: PublicKey,
     marketId: number,
     price: bigint,
     publishTime: bigint,
+    withExt = false,
   ) {
     return this.instruction(
       [
         signer(admin),
         readonly(this.addresses.exchange),
         writable(this.addresses.market(marketId)),
-        readonly(this.addresses.book(marketId)),
+        this.bookMeta(marketId, withExt),
         writable(this.addresses.priceFeed(marketId)),
         writable(this.next.riskPageOf(marketId)),
+        readonly(this.next.root4),
+        this.clockMeta(marketId, withExt),
       ],
       instructionData("reset_price_v4")
         .u8(marketId)
@@ -457,39 +560,61 @@ export class InstructionsV4 {
   /**
    * `resumeMarket` on the next layout. `riskPages` are the pages that hold the row of
    * every perp market the exchange has, and of the market itself: the shortfalls are read
-   * from them. The market's own page is writable.
+   * from them. The market's own page is writable. A market with an extension (`withExt`)
+   * settles its funding clock first, so the paused span charges nothing.
    */
-  resumeMarket(admin: PublicKey, marketId: number, riskPages: number[]) {
+  resumeMarket(
+    admin: PublicKey,
+    marketId: number,
+    riskPages: number[],
+    withExt = false,
+  ) {
     return this.instruction(
       [
         signer(admin),
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.addresses.market(marketId)),
-        readonly(this.addresses.book(marketId)),
+        this.bookMeta(marketId, withExt),
         readonly(this.addresses.priceFeed(marketId)),
+        this.clockMeta(marketId, withExt),
         ...this.riskPageMetas(riskPages, marketId),
       ],
       instructionData("resume_market_v4").u8(marketId).build(),
     );
   }
 
-  /** The accounts of an admin call that changes one market and sets its risk row from the market's accounts. */
-  private administerMarket(admin: PublicKey, marketId: number): Meta[] {
+  /**
+   * The accounts of an admin call that changes one market and sets its risk row from the
+   * market's accounts; a market with an extension (`withExt`) settles its funding clock
+   * first.
+   */
+  private administerMarket(
+    admin: PublicKey,
+    marketId: number,
+    withExt: boolean,
+  ): Meta[] {
     return [
       signer(admin),
       readonly(this.addresses.exchange),
       writable(this.addresses.market(marketId)),
-      readonly(this.addresses.book(marketId)),
+      this.bookMeta(marketId, withExt),
       readonly(this.addresses.priceFeed(marketId)),
       writable(this.next.riskPageOf(marketId)),
+      readonly(this.next.root4),
+      this.clockMeta(marketId, withExt),
     ];
   }
 
   /** `restrictMarket` on the next layout: pauses a market or leaves it reduce-only, and sets its risk row. */
-  restrictMarket(admin: PublicKey, marketId: number, status: number) {
+  restrictMarket(
+    admin: PublicKey,
+    marketId: number,
+    status: number,
+    withExt = false,
+  ) {
     return this.instruction(
-      this.administerMarket(admin, marketId),
+      this.administerMarket(admin, marketId, withExt),
       instructionData("restrict_market_v4").u8(marketId).u8(status).build(),
     );
   }
@@ -500,9 +625,14 @@ export class InstructionsV4 {
    * `mmBps` is refused unless the market is reduce-only or paused (`restrictMarket`),
    * and `mmBps` rises by 100 at most in one call.
    */
-  updateMarket(admin: PublicKey, marketId: number, limits: MarketLimits) {
+  updateMarket(
+    admin: PublicKey,
+    marketId: number,
+    limits: MarketLimits,
+    withExt = false,
+  ) {
     return this.instruction(
-      this.administerMarket(admin, marketId),
+      this.administerMarket(admin, marketId, withExt),
       marketLimitsData(
         instructionData("update_market_v4").u8(marketId),
         limits,
@@ -593,6 +723,7 @@ export class InstructionsV4 {
   private orderMetas(call: PlaceOrderV4Call): Meta[] {
     return [
       ...this.orderAccounts(call),
+      this.clockMeta(call.marketId, call.withExt),
       ...this.riskPageMetas(call.riskPages, call.marketId),
       ...this.poolMetas(call.poolPages),
     ];
@@ -609,9 +740,11 @@ export class InstructionsV4 {
   }
 
   /**
-   * Sets one take profit or stop loss, or one of each together, all or none, on the
-   * caller's position on `call.marketId`, with the accounts of `placeOrder` and the
-   * market's heap; once the pool is on it names all eight pool pages. A refusal that
+   * Sets up to eight take profits and stop losses, all or none, on the caller's position
+   * on `call.marketId`, with the accounts of `placeOrder` and the market's heap; once the
+   * pool is on it names all eight pool pages. The position's first take profit and first
+   * stop loss take its two places; any other is best effort, and may be refused for room
+   * (`HeapBestEffortFull` and the page's refusals). A refusal that
    * depends on the seat is one result in the view; a set writes one result a spec, in the
    * order given, each carrying its record's handle in `orderSeq` (`exitHandleOf`).
    */
@@ -638,7 +771,8 @@ export class InstructionsV4 {
    * Anyone: releases up to `max`, 1 to `REAP_MAX`, of seat `seat`'s exits on `marketId`
    * that no longer protect a position, and the pool slot of a position in the pool whose
    * last exit that was once it is no longer in use. Names the sidecar and `poolPages`, the
-   * seat's home page; without them the call fails with `ChainIncomplete`.
+   * seat's home page; without them the call fails with `ChainIncomplete`. The market's book
+   * is read for the orders exits ride on.
    */
   reapExits(seat: number, marketId: number, max: number, poolPages?: number[]) {
     return this.instruction(
@@ -647,19 +781,23 @@ export class InstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         writable(this.next.heap(marketId)),
+        readonly(this.addresses.book(marketId)),
         ...this.poolMetas(poolPages),
       ],
       instructionData("reap_exits_v4").u32(seat).u8(marketId).u8(max).build(),
     );
   }
 
-  /** Admin only: creates perp market `marketId`'s trigger heap, sealed and paid by the exchange. */
+  /**
+   * Admin only: creates perp market `marketId`'s trigger heap, sealed and paid by the
+   * exchange, and publishes its capacity in the root record (`Root4.heapCapacities`).
+   */
   addHeap(admin: PublicKey, marketId: number) {
     return this.instruction(
       [
         signer(admin),
         writable(this.addresses.exchange),
-        readonly(this.next.root4),
+        writable(this.next.root4),
         ...sealed(this.next.heap(marketId)),
         ...this.rollupPrograms(),
       ],
@@ -667,12 +805,16 @@ export class InstructionsV4 {
     );
   }
 
-  /** Admin only: adds `HEAP_GROW_ENTRIES` entries to market `marketId`'s heap, paid by the exchange. */
+  /**
+   * Admin only: adds `HEAP_GROW_ENTRIES` entries to market `marketId`'s heap, paid by the
+   * exchange, and publishes the grown capacity in the root record.
+   */
   growHeap(admin: PublicKey, marketId: number) {
     return this.instruction(
       [
         signer(admin),
         writable(this.addresses.exchange),
+        writable(this.next.root4),
         writable(this.next.heap(marketId)),
         writable(EPHEMERAL_VAULT_ID),
         readonly(MAGIC_PROGRAM_ID),
@@ -687,13 +829,15 @@ export class InstructionsV4 {
    * risk pages of every perp market by rising page number, the market's own writable, then
    * the pool, all eight pages once it is on. Send it as its own instruction, beside none
    * but the program's `syncPrice` and the compute budget program's, or it fails with
-   * `FireNotAlone`.
+   * `FireNotAlone`. A market with an extension (`withExt`) settles its funding clock
+   * before the exits fire; while its session is closed each fill only shrinks its maker.
    */
   fireTriggers(
     marketId: number,
     max: number,
     riskPages: number[],
     poolPages?: number[],
+    withExt = false,
   ) {
     return this.instruction(
       [
@@ -707,6 +851,7 @@ export class InstructionsV4 {
         writable(this.next.stats4),
         writable(this.next.heap(marketId)),
         readonly(SYSVAR_INSTRUCTIONS_PUBKEY),
+        this.clockMeta(marketId, withExt),
         ...this.riskPageMetas(riskPages, marketId),
         ...this.poolMetas(poolPages),
       ],
@@ -714,19 +859,32 @@ export class InstructionsV4 {
     );
   }
 
-  /** `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`. */
-  placeOrder(call: PlaceOrderV4Call, order: OrderInput) {
+  /**
+   * `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`.
+   * An order that opens or adds to a position may carry up to eight `exits`, each with a
+   * `shareBps` of what it opens or the whole of it, which the market's heap, named last,
+   * then holds (`orderWithExits` sends more than fit).
+   */
+  placeOrder(
+    call: PlaceOrderV4Call,
+    order: OrderInput,
+    exits: ExitSpec[] = [],
+  ) {
+    const heap =
+      exits.length === 0 ? [] : [writable(this.next.heap(call.marketId))];
     return this.instruction(
-      this.orderMetas(call),
-      this.keyedData("place_order_v4", call)
-        .u8(order.side)
-        .u8(order.orderType)
-        .u64(order.price)
-        .u64(order.size)
-        .fixed(order.secret, SECRET_LEN)
-        .bool(order.reduceOnly)
-        .i64(order.expiry ?? 0n)
-        .build(),
+      [...this.orderMetas(call), ...heap],
+      exitSpecs(
+        this.keyedData("place_order_v4", call)
+          .u8(order.side)
+          .u8(order.orderType)
+          .u64(order.price)
+          .u64(order.size)
+          .fixed(order.secret, SECRET_LEN)
+          .bool(order.reduceOnly)
+          .i64(order.expiry ?? 0n),
+        exits,
+      ).build(),
     );
   }
 
@@ -877,6 +1035,7 @@ export class InstructionsV4 {
         readonly(this.addresses.exchange),
         writable(this.addresses.ledger),
         ...this.current.custodyLeg(token, from),
+        writable(this.meter),
       ],
       instructionData("fund_insurance_v4").u64(amount).build(),
     );
@@ -914,6 +1073,7 @@ export class InstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         ...this.current.custodyLeg(token, to),
+        ...this.outflowMetas(),
         ...this.riskPageMetas(riskPages),
       ],
       assetKind(instructionData("collect_fees_v4"), asset).u64(amount).build(),
@@ -931,27 +1091,39 @@ export class InstructionsV4 {
     ];
   }
 
-  /** `updateFunding` on the next layout, which also writes the funding index to the market's risk row. */
-  updateFunding(marketId: number) {
+  /**
+   * `updateFunding` on the next layout, which also writes the funding index to the
+   * market's risk row. Anyone may send it, at any time and as often as they like: a
+   * market whose funding clock runs is charged the same whatever the schedule. A market
+   * with an extension (`withExt`) is named with it.
+   */
+  updateFunding(marketId: number, withExt = false) {
     return this.instruction(
-      this.fundingMetas(marketId),
+      [
+        ...this.fundingMetas(marketId),
+        readonly(this.next.root4),
+        ...this.extMetas(marketId, withExt),
+      ],
       instructionData("update_funding_v4").u8(marketId).build(),
     );
   }
 
-  /** `scheduleFunding` on the next layout: the task calls `update_funding_v4`. */
+  /** `scheduleFunding` on the next layout: the task calls `update_funding_v4`, with the market's extension when it has one now (`withExt`). */
   scheduleFunding(
     admin: PublicKey,
     marketId: number,
     taskId: bigint,
     intervalMs: bigint,
     iterations: bigint,
+    withExt = false,
   ) {
     return this.instruction(
       [
         { pubkey: admin, isSigner: true, isWritable: true },
         ...this.fundingMetas(marketId),
         readonly(MAGIC_PROGRAM_ID),
+        readonly(this.next.root4),
+        ...this.extMetas(marketId, withExt),
       ],
       instructionData("schedule_funding_v4")
         .u8(marketId)
@@ -959,6 +1131,96 @@ export class InstructionsV4 {
         .i64(intervalMs)
         .i64(iterations)
         .build(),
+    );
+  }
+
+  /**
+   * `attachMarketExt`: the admin gives a created perp market its extension, with
+   * `settings`; its clock starts from the house seat's position there, read from the
+   * ledger, and from the pool when `poolPages` names all eight, which a house seat with a
+   * position in the pool needs.
+   */
+  attachMarketExt(
+    admin: PublicKey,
+    marketId: number,
+    settings: MarketExtSettings,
+    poolPages?: number[],
+  ) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        writable(this.next.root4),
+        readonly(this.addresses.market(marketId)),
+        readonly(this.addresses.book(marketId)),
+        writable(marketExtAddress(this.programId, marketId)),
+        writable(this.next.riskPageOf(marketId)),
+        readonly(this.addresses.ledger),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
+        ...this.poolMetas(poolPages),
+      ],
+      extSettingsData(
+        instructionData("attach_market_ext_v4").u8(marketId),
+        settings,
+      ).build(),
+    );
+  }
+
+  /** `setSession`: the admin or the root record's session authority opens or closes a stock or metal market (`SESSION`). */
+  setSession(authority: PublicKey, marketId: number, session: number) {
+    return this.instruction(
+      [
+        signer(authority),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        readonly(this.addresses.market(marketId)),
+        writable(this.addresses.book(marketId)),
+        readonly(this.addresses.priceFeed(marketId)),
+        writable(marketExtAddress(this.programId, marketId)),
+        writable(this.next.riskPageOf(marketId)),
+      ],
+      instructionData("set_session_v4").u8(marketId).u8(session).build(),
+    );
+  }
+
+  /** `setSessionAuthority`: the admin names the key that may set sessions besides it, or none with the default key. */
+  setSessionAuthority(admin: PublicKey, authority: PublicKey) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.next.root4),
+      ],
+      instructionData("set_session_authority_v4").pubkey(authority).build(),
+    );
+  }
+
+  /**
+   * `updateMarketExt`: the admin replaces the settings of a market's extension, under the
+   * bounds of the attach. The funding clock settles first, so each step that ended keeps
+   * the settings it ended under.
+   */
+  updateMarketExt(
+    admin: PublicKey,
+    marketId: number,
+    settings: MarketExtSettings,
+  ) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        readonly(this.addresses.market(marketId)),
+        writable(this.addresses.book(marketId)),
+        readonly(this.addresses.priceFeed(marketId)),
+        writable(marketExtAddress(this.programId, marketId)),
+        writable(this.next.riskPageOf(marketId)),
+      ],
+      extSettingsData(
+        instructionData("update_market_ext_v4").u8(marketId),
+        settings,
+      ).build(),
     );
   }
 
@@ -1036,6 +1298,7 @@ export class InstructionsV4 {
         : writable(this.next.sidecar),
       writable(this.addresses.view(owner)),
       ...this.current.custodyLeg(token, to),
+      ...this.outflowMetas(),
       ...this.riskPageMetas(riskPages),
       ...(poolPages ?? []).map((page) => writable(this.next.poolPage(page))),
     ];
@@ -1114,6 +1377,7 @@ export class InstructionsV4 {
         writable(this.addresses.ledger),
         writable(this.addresses.view(owner)),
         ...this.current.custodyLeg(token, from),
+        writable(this.meter),
       ],
       assetKind(instructionData("deposit_v4"), asset).u64(amount).build(),
     );
@@ -1221,5 +1485,21 @@ export class InstructionsV4 {
         .u64(amount)
         .build(),
     );
+  }
+
+  /** `extendCompute`, which runs unchanged on the next layout: it takes no account. */
+  extendCompute() {
+    return this.current.extendCompute();
+  }
+
+  /** `growAccount`, which runs unchanged on the next layout. */
+  growAccount(
+    admin: PublicKey,
+    kind: number,
+    marketId: number,
+    target: PublicKey,
+    newLen: number,
+  ) {
+    return this.current.growAccount(admin, kind, marketId, target, newLen);
   }
 }

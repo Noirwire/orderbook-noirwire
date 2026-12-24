@@ -108,11 +108,16 @@ export type PriceSourceSettings = {
   quoteDecimals: number;
 };
 
-/** A test network's market, bound to no source and priced by the oracle key. */
+/**
+ * A test network's market, bound to no source and priced by the oracle key. It carries
+ * SOL's 9 base decimals and USDC's 6, since binding the market to a feed later keeps the
+ * decimals it was created with: with none, every price from the feed would be read
+ * 1,000 times too high.
+ */
 export const UNBOUND_PRICE_SOURCE: PriceSourceSettings = {
   feed: 0,
-  baseDecimals: 0,
-  quoteDecimals: 0,
+  baseDecimals: 9,
+  quoteDecimals: 6,
 };
 
 export type MarketSettings = {
@@ -441,9 +446,13 @@ export class Instructions {
     );
   }
 
-  setPaused(admin: PublicKey, paused: boolean) {
+  /**
+   * Pauses or resumes the exchange. On the next layout a resume also names `named`, read
+   * only: the root record and every market extension (`InstructionsV4.resume`).
+   */
+  setPaused(admin: PublicKey, paused: boolean, named: PublicKey[] = []) {
     return this.instruction(
-      this.administer(admin),
+      [...this.administer(admin), ...named.map(readonly)],
       instructionData("set_paused").bool(paused).build(),
     );
   }

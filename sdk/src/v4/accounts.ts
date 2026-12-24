@@ -65,7 +65,9 @@ export const MAX_POSITIONS = 12;
 /** `Root4.homePages` once the pool is on. */
 export const HOME_PAGES_ON = POOL_PAGES;
 const ROOT4_HOME_PAGES_AT = 36;
+const ROOT4_HOUSE_SEAT_AT = 40;
 const ROOT4_POOL_SUPPLY_AT = 128;
+const ROOT4_HEAP_STEPS_AT = 192;
 const ROW_HEAD_AT = 96;
 const ROW_COUNT_AT = 120;
 const SLOT_BODY_AT = 16;
@@ -113,12 +115,22 @@ export const EXIT_WHOLE = 1;
  */
 export const EXIT_RECORD_WHOLE = 1;
 export const EXIT_RECORD_BELOW = 2;
+/** The exit holds its kind's place on its position's list (`ExitBucket.held`). */
+export const EXIT_RECORD_PLACE = 4;
 export const EXIT_RECORD_UNFILLABLE = 64;
 export const EXIT_RECORD_BLOCKED = 128;
+/** A slot of the exit kind holds an exit, or a placeholder that keeps a place for one. */
+const EXIT_SUBTYPE = { exit: 1, placeholder: 3 } as const;
 const SLOT_KIND_EXIT = 2;
+const EXIT_NEXT_AT = 64;
+const EXIT_KIND_AT = 98;
+const EXIT_MARKET_AT = 110;
+const EXIT_SUBTYPE_AT = 111;
 const BUCKET_LEN = 24;
 const BUCKET_EXIT_HEAD_AT = 8;
 const BUCKET_EXIT_COUNT_AT = 16;
+const BUCKET_HELD_AT = 19;
+const BODY_HELD_AT = 78;
 const HEAP_LENS_AT = 20;
 const HEAP_RECORDS_AT = 40;
 const HEAP_NEXT_TIE_AT = 56;
@@ -211,11 +223,29 @@ export type Root4 = {
    */
   homePages: number;
   /**
+   * The seat the funding clocks count as the house's (`enableSharedBudget`), or null for
+   * none; it counts only while the owner it was given to holds it.
+   */
+  houseSeat: number | null;
+  /**
    * Each pool page's supply as of the last `publishPoolSupply`, page `p` at index
    * `p - 1`: its capacity and its free slots above its reserve. All zero until the first.
    */
   poolSupply: PoolPageSupply[];
+  /**
+   * Each market id's trigger heap capacity, as `add_heap_v4` and `grow_heap_v4` publish
+   * it (`heapCapacityOf`): zero while the market has no heap.
+   */
+  heapCapacities: number[];
 };
+
+/**
+ * The capacity of a heap of `steps` growth steps, as the root record keeps it: zero for
+ * none, `HEAP_CREATE_ENTRIES` for the step it is created with, `HEAP_GROW_ENTRIES` more a
+ * growth.
+ */
+const heapCapacityOf = (steps: number) =>
+  steps === 0 ? 0 : HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES * (steps - 1);
 
 /** One pool page's supply, public in the root record. */
 export type PoolPageSupply = { capacity: number; open: number };
@@ -260,12 +290,26 @@ export function decodeRoot4(data: Uint8Array): Root4 {
   const perpMask = reader.u64();
   const gates = reader.u32();
   const homePages = reader.seek(ROOT4_HOME_PAGES_AT).u8();
+  const housePlusOne = reader.seek(ROOT4_HOUSE_SEAT_AT).u32();
   reader.seek(ROOT4_POOL_SUPPLY_AT);
   const poolSupply = POOL_PAGE_NUMBERS.map(() => ({
     capacity: reader.u32(),
     open: reader.u32(),
   }));
-  return { ready, createdMask, perpMask, gates, homePages, poolSupply };
+  reader.seek(ROOT4_HEAP_STEPS_AT);
+  const heapCapacities = Array.from({ length: MARKET_IDS }, () =>
+    heapCapacityOf(reader.u8()),
+  );
+  return {
+    ready,
+    createdMask,
+    perpMask,
+    gates,
+    homePages,
+    houseSeat: housePlusOne === 0 ? null : housePlusOne - 1,
+    poolSupply,
+    heapCapacities,
+  };
 }
 
 /** One market's risk fields, as a page row holds them. */
@@ -507,6 +551,7 @@ function poolSlot(data: Uint8Array, index: number): PoolSlot {
         data,
         body + BODY_EXIT_HEAD_AT,
         body + BODY_EXIT_COUNT_AT,
+        body + BODY_HELD_AT,
       ),
     },
     bytes: data.slice(at, at + POOL_SLOT_LEN),
@@ -561,6 +606,27 @@ export function viewOverflow(data: Uint8Array): {
       openAskLots: reader.u64(),
     },
   };
+}
+
+/** The tag of the block a snapshot holds, after the pool position, for its market's bucket. */
+export const BUCKET_CASH_TAG = 3;
+const BUCKET_CASH_AT = 48;
+
+/**
+ * The cash of the bucket of the market the view's snapshot was last written on: the
+ * margin of a position held in isolated margin, which the sealed sidecar keeps. Null when
+ * the seat holds that market in cross margin, or not at all.
+ */
+export function viewBucketCash(
+  data: Uint8Array,
+): { marketId: number; cash: bigint } | null {
+  const reader = new Reader(data).seek(
+    VIEW_SNAPSHOT_AT + SEAT_LEN + BUCKET_CASH_AT,
+  );
+  if (reader.u8() !== BUCKET_CASH_TAG) return null;
+  const marketId = reader.u8();
+  reader.skip(6);
+  return { marketId, cash: reader.i64() };
 }
 
 export function decodePoolPage(data: Uint8Array): PoolPage {
@@ -625,8 +691,17 @@ export function decodeHeap(data: Uint8Array): Heap {
 /** The top bit of the word that holds `nextTie`, which the fire pass keeps and no tie reaches. */
 const HEAP_DEPTH_LEADS = 1n << 63n;
 
-/** A position's list of exits, as an inline slot's sidecar bucket or an overflow position's body heads it: its first record and how many it holds. */
-export type ExitBucket = { head: PoolHandle | null; count: number };
+/**
+ * A position's list of exits, as an inline slot's sidecar bucket or an overflow position's
+ * body heads it: its first node, how many exits it holds, and which of its two places a
+ * placeholder holds (bit 0 the take profit's, bit 1 the stop loss's). The list's nodes are
+ * its exits and its placeholders.
+ */
+export type ExitBucket = {
+  head: PoolHandle | null;
+  count: number;
+  held: number;
+};
 
 /** Seat `seat`'s bucket for its inline slot `slot`, 0 to 3, in the sidecar bytes `data`. */
 export function exitBucketOf(
@@ -638,16 +713,26 @@ export function exitBucketOf(
   if (data.length < at + BUCKET_LEN) {
     throw new Error(`the sidecar holds no row for seat ${seat}`);
   }
-  return exitListAt(data, at + BUCKET_EXIT_HEAD_AT, at + BUCKET_EXIT_COUNT_AT);
+  return exitListAt(
+    data,
+    at + BUCKET_EXIT_HEAD_AT,
+    at + BUCKET_EXIT_COUNT_AT,
+    at + BUCKET_HELD_AT,
+  );
 }
 
-/** The list of exits whose first record's handle is at `headAt` in `data` and whose count is the byte at `countAt`. */
+/** The list of exits whose first node's handle is at `headAt` in `data`, whose count is the byte at `countAt` and whose held places are the byte at `heldAt`. */
 function exitListAt(
   data: Uint8Array,
   headAt: number,
   countAt: number,
+  heldAt: number,
 ): ExitBucket {
-  return { head: handleAt(data, headAt), count: data[countAt] };
+  return {
+    head: handleAt(data, headAt),
+    count: data[countAt],
+    held: data[heldAt],
+  };
 }
 
 /** A take profit or stop loss as its pool slot stores it. */
@@ -676,9 +761,31 @@ export type ExitRecord = {
   marketId: number;
 };
 
-/** The exit a live slot of the exit kind holds, or null for any other slot. */
+/** A placeholder: the kind of exit whose place it keeps, its market, and the next node of its list. */
+export type Placeholder = {
+  kind: number;
+  marketId: number;
+  next: PoolHandle | null;
+};
+
+const subtypeOf = (slot: PoolSlot) =>
+  slot.tag === 2 && slot.kind === SLOT_KIND_EXIT
+    ? slot.bytes[SLOT_BODY_AT + EXIT_SUBTYPE_AT]
+    : null;
+
+/** The placeholder a live slot of the exit kind holds, or null for any other slot. */
+export function placeholderOf(slot: PoolSlot): Placeholder | null {
+  if (subtypeOf(slot) !== EXIT_SUBTYPE.placeholder) return null;
+  return {
+    kind: slot.bytes[SLOT_BODY_AT + EXIT_KIND_AT],
+    marketId: slot.bytes[SLOT_BODY_AT + EXIT_MARKET_AT],
+    next: handleAt(slot.bytes, SLOT_BODY_AT + EXIT_NEXT_AT),
+  };
+}
+
+/** The exit a live slot of the exit kind holds, or null for any other slot, a placeholder included. */
 export function exitRecordOf(slot: PoolSlot): ExitRecord | null {
-  if (slot.tag !== 2 || slot.kind !== SLOT_KIND_EXIT) return null;
+  if (subtypeOf(slot) !== EXIT_SUBTYPE.exit) return null;
   const reader = new Reader(slot.bytes).seek(SLOT_BODY_AT);
   const trigger = reader.u64();
   const worst = reader.u64();
@@ -687,7 +794,7 @@ export function exitRecordOf(slot: PoolSlot): ExitRecord | null {
   reader.skip(8);
   const tie = reader.u64();
   const secret = reader.bytes(16);
-  const next = handleAt(slot.bytes, SLOT_BODY_AT + 64);
+  const next = handleAt(slot.bytes, SLOT_BODY_AT + EXIT_NEXT_AT);
   reader.seek(SLOT_BODY_AT + 72);
   const size = reader.u32();
   reader.u32();
