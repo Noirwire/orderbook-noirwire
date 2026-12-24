@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
-    close_seat, deposit, release_empty_seats as engine_release_empty_seats,
+    close_seat, deposit, exit_slots_of, release_empty_seats as engine_release_empty_seats,
     release_if_empty_listing, reset_seat_epoch, take_seat, withdraw, Asset, Env, LedgerMut,
     OverflowStore, Trader, INSURANCE_SEAT, SEAT_SLOTS,
 };
@@ -813,8 +813,7 @@ pub fn withdraw_tokens(ctx: Context<Withdraw>, asset: AssetKind, amount: u64) ->
         false,
         asset,
         amount,
-        None,
-        false,
+        SeatPool::Off,
     )
 }
 
@@ -883,8 +882,7 @@ pub fn withdraw_tokens_by_key(
         true,
         asset,
         amount,
-        None,
-        false,
+        SeatPool::Off,
     )
 }
 
@@ -917,12 +915,20 @@ pub(crate) struct WithdrawAccounts<'a, 'info> {
 pub(crate) type LoadLedger =
     for<'a, 'b> fn(&Exchange, &'a AccountInfo<'b>) -> Result<LedgerAccount<'a>>;
 
+/// What a withdrawal reads of the seat's pool: nothing while the pool is off, when no
+/// seat holds an overflow position or lists an exit; once it is on, the sidecar's rows
+/// alone, for the seat's exit lists, or the named pool, with its overflow positions too.
+pub(crate) enum SeatPool<'s, 'o> {
+    Off,
+    Lists(&'s [u8]),
+    Named(&'s mut OverflowStore<'o>),
+}
+
 /// RULES 6, 9 and 11: every withdrawal's rules, whichever layout it runs under. The
 /// destination is checked, then the risk of every perp market is read through `risk_of`,
 /// then the seat is debited if margin allows and the owner paid from custody. The layout
-/// supplies `risk_of`, `load_ledger` and, on the next layout once the pool is on
-/// (`pool_on`), the seat's overflow positions and exit lists when the call names the pool;
-/// nothing else differs.
+/// supplies `risk_of`, `load_ledger` and, on the next layout, what the call names of the
+/// seat's pool (`seat_pool`); nothing else differs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn withdraw_core(
     accounts: &WithdrawAccounts<'_, '_>,
@@ -932,8 +938,7 @@ pub(crate) fn withdraw_core(
     require_ata: bool,
     asset: AssetKind,
     amount: u64,
-    overflow: Option<&mut OverflowStore<'_>>,
-    pool_on: bool,
+    seat_pool: SeatPool<'_, '_>,
 ) -> Result<()> {
     let exchange = accounts.exchange;
     let (token_index, pool) = asset.resolve(exchange);
@@ -965,8 +970,7 @@ pub(crate) fn withdraw_core(
             &mut ledger.engine(),
             pool,
             amount,
-            overflow,
-            pool_on,
+            seat_pool,
         )?;
     }
     transfer_out(
@@ -981,35 +985,30 @@ pub(crate) fn withdraw_core(
 /// Debits the view's seat, and gives the seat back when that left it empty and unpinned.
 /// Security: a view that does not hold the seat it records is refused with `NotSeated`
 /// before the engine runs, so a withdrawal never touches another owner's seat. With the
-/// pool, the withdrawal is valued with the seat's overflow positions; without it, a seat
-/// that holds any is refused with `ChainIncomplete`. A seat that holds any is never
-/// given back, and neither is one whose inline slots still list an exit or, the pool
-/// being on (`pool_on`) and not named, one whose lists the call cannot see.
+/// named pool, the withdrawal is valued with the seat's overflow positions; without it, a
+/// seat that holds any is refused with `ChainIncomplete`. A seat that holds any is never
+/// given back, and neither is one whose inline slots still list an exit, which the
+/// sidecar's rows say once the pool is on (`seat_pool`).
 pub(crate) fn debit_view(
     env: &Env<'_>,
     view: &mut ViewData,
     ledger: &mut LedgerMut<'_>,
     pool: Asset,
     amount: u64,
-    mut overflow: Option<&mut OverflowStore<'_>>,
-    pool_on: bool,
+    mut seat_pool: SeatPool<'_, '_>,
 ) -> Result<()> {
     let index = seated_index(view, ledger.seats)?;
-    withdraw(
-        ledger,
-        overflow.as_deref_mut(),
-        env,
-        trader(view),
-        pool,
-        amount,
-    )
-    .map_err(engine)?;
-    let listing = match overflow {
-        Some(store) => Some(store.exit_slots(index).map_err(engine)?),
-        None if pool_on => None,
-        None => Some([false; SEAT_SLOTS]),
+    let overflow = match &mut seat_pool {
+        SeatPool::Named(store) => Some(&mut **store),
+        SeatPool::Off | SeatPool::Lists(_) => None,
     };
-    if release_if_empty_listing(ledger, index, listing.as_ref()) {
+    withdraw(ledger, overflow, env, trader(view), pool, amount).map_err(engine)?;
+    let listing = match seat_pool {
+        SeatPool::Off => [false; SEAT_SLOTS],
+        SeatPool::Lists(rows) => exit_slots_of(rows, index).map_err(engine)?,
+        SeatPool::Named(store) => store.exit_slots(index).map_err(engine)?,
+    };
+    if release_if_empty_listing(ledger, index, Some(&listing)) {
         unseat(view);
         return Ok(());
     }

@@ -391,7 +391,7 @@ const liquidating =
       ANY_PRICE,
     );
 
-/** `withdraw_v4` of `amount` collateral, naming `riskPages` and, after the sidecar, `poolPages`, or no pool account when null. */
+/** `withdraw_v4` of `amount` collateral, naming `riskPages` and `poolPages` with the sidecar writable, or the sidecar read only and no pool page when null. */
 const withdrawingWith = (
   trader: Trader,
   amount: bigint,
@@ -989,12 +989,12 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     await refuses(
       withdrawn(trader, MOST, null),
       "ChainIncomplete",
-      "no pool account",
+      "no pool page, the sidecar read only",
     );
     await refuses(
       withdrawn(trader, MOST, []),
       "ChainIncomplete",
-      "the sidecar alone",
+      "no pool page, the sidecar writable",
     );
     await refuses(
       withdrawn(
@@ -1022,7 +1022,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     const withdrawal = withdrawingWith(trader, MOST, [home]);
     expect(
       withdrawal.keys.length,
-      "9 accounts, six risk pages, the sidecar and the home page",
+      "10 accounts with the sidecar, six risk pages and the home page",
     ).to.equal(17);
     const signature = await send(rollup, withdrawal, trader.owner);
     expect((await balanceOf(destination)) - paid).to.equal(MOST);

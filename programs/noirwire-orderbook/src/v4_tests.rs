@@ -594,6 +594,76 @@ fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
     &rest[..rest.find("\n}\n").unwrap()]
 }
 
+/// The instructions sysvar of a transaction of `programs` with this data each, while the
+/// one at `current` runs.
+fn transaction_of(programs: &[(Pubkey, Vec<u8>)], current: u16) -> AccountInfo<'static> {
+    use anchor_lang::solana_program::instruction::BorrowedInstruction;
+    use solana_instructions_sysvar::{construct_instructions_data, store_current_index_checked};
+
+    let borrowed: Vec<BorrowedInstruction> = programs
+        .iter()
+        .map(|(program_id, data)| BorrowedInstruction {
+            program_id,
+            accounts: vec![],
+            data,
+        })
+        .collect();
+    let mut data = construct_instructions_data(&borrowed);
+    store_current_index_checked(&mut data, current).unwrap();
+    let sysvar = crate::growth_tests::account(
+        solana_instructions_sysvar::ID,
+        solana_sdk_ids::sysvar::ID,
+        data.len(),
+        false,
+        false,
+    );
+    crate::growth_tests::write(&sysvar, 0, &data);
+    sysvar
+}
+
+#[test]
+fn a_pass_runs_beside_the_price_sync_and_other_programs_and_beside_no_other_call_of_the_program() {
+    use crate::instructions::v4_triggers::fire_alone;
+
+    let fire = (
+        crate::ID,
+        crate::instruction::FireTriggersV4 {
+            market_id: 1,
+            max: 4,
+        }
+        .data(),
+    );
+    let sync = (
+        crate::ID,
+        crate::instruction::SyncPriceV4 { market_id: 1 }.data(),
+    );
+    let funding = (
+        crate::ID,
+        crate::instruction::UpdateFundingV4 { market_id: 1 }.data(),
+    );
+    let budget = (solana_sdk_ids::compute_budget::ID, vec![2, 0, 0, 0, 0]);
+    let other = (Pubkey::new_unique(), fire.1.clone());
+
+    for (programs, current) in [
+        (vec![fire.clone()], 0),
+        (vec![budget.clone(), sync.clone(), fire.clone()], 2),
+        (vec![fire.clone(), sync.clone(), budget.clone()], 0),
+    ] {
+        assert_eq!(fire_alone(&transaction_of(&programs, current)), Ok(()));
+    }
+    for (programs, current) in [
+        (vec![sync.clone(), funding.clone(), fire.clone()], 2),
+        (vec![fire.clone(), funding.clone()], 0),
+        (vec![fire.clone(), fire.clone()], 1),
+        (vec![other.clone()], 0),
+    ] {
+        assert_eq!(
+            fire_alone(&transaction_of(&programs, current)),
+            Err(error!(OrderbookError::FireNotAlone))
+        );
+    }
+}
+
 #[test]
 fn setting_an_exit_reads_its_gate_and_firing_reads_none() {
     let source = include_str!("instructions/v4_triggers.rs");

@@ -10,19 +10,22 @@
 //! bands, with the record's secret.
 
 use anchor_lang::prelude::*;
+use anchor_lang::Discriminator;
 use bytemuck::{Pod, Zeroable};
 use core::cell::RefMut;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
-    self as engine_api, has_market, EngineError, ExitPass, ExitSpec, Fills, Journal, JournalEntry,
-    Trader, TriggerHeap, HEAP_BYTES_PER_CAP, HEAP_HEADER_SIZE, MAX_FIRES_PER_PASS,
+    self as engine_api, has_market, EngineError, ExitPass, ExitSpec, Fills, FireRules, Journal,
+    JournalEntry, Trader, TriggerHeap, HEAP_BYTES_PER_CAP, HEAP_HEADER_SIZE, MAX_FIRES_PER_PASS,
     PLACE_JOURNAL_EXTRA_ENTRIES,
 };
+use solana_instructions_sysvar as instructions_sysvar;
 
 use super::trading::{key_call_of, publish_open_interest, record_fills, result};
 use super::triggers::firing_env;
 use crate::ephemeral::{self, PermissionAccounts};
 use crate::errors::{engine, OrderbookError};
+use crate::instruction::SyncPriceV4;
 use crate::layout::require_gate;
 use crate::loader::{
     finalize_sized, load, load_mut, load_next_ledger, load_next_ledger_mut, ready_sized_data_mut,
@@ -34,7 +37,7 @@ use crate::risk::RiskTable;
 use crate::state::{
     Exchange, OrderResult, RollupAccount, Statistics, TapeData, BOOK_SEED, EXCHANGE_SEED,
     GROWTH_STEP, LEDGER_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, RESULT_CANCEL_TRIGGER,
-    RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED,
+    RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED, TRIGGER_RETRY_SECONDS,
 };
 use crate::v4::{
     create_sized_account, page_of, refresh_row, Root4Data, Stats4Data, ATTACHED_EXITS, CORE4,
@@ -324,18 +327,25 @@ impl RootFacts {
     }
 }
 
-/// The pool an exit call names, once the rest of its remaining accounts are checked as
-/// `place_order_v4` checks its own: the risk pages of every perp market and of the market
-/// itself, by rising page number, then the sidecar and all eight pool pages. A market
-/// that does not exist fails with `RiskRowMissing`, a call without the pool with
-/// `ChainIncomplete`, so a set and a cancel fail alike on a wrong list.
-fn exit_call_pool<'a, 'info>(
+/// The remaining accounts of an exit call, checked as `place_order_v4` checks its own:
+/// the risk pages of every perp market and of the market itself, by rising page number,
+/// with the risk they hold, then the sidecar and all eight pool pages.
+struct ExitCallAccounts<'a, 'info> {
+    risk: RiskTable,
+    pages: &'a [AccountInfo<'info>],
+    pool: PoolAccounts<'a, 'info>,
+}
+
+/// Loads an exit call's remaining accounts (`ExitCallAccounts`). A market that does not
+/// exist fails with `RiskRowMissing`, a call without the pool with `ChainIncomplete`, so
+/// a set, a cancel and a pass fail alike on a wrong list.
+fn exit_call_accounts<'a, 'info>(
     remaining: &'a [AccountInfo<'info>],
     root: RootFacts,
     loaded: &MarketAccounts,
     market_id: u8,
     seats: usize,
-) -> Result<PoolAccounts<'a, 'info>> {
+) -> Result<ExitCallAccounts<'a, 'info>> {
     if !has_market(root.created_mask, market_id) {
         return Err(engine(EngineError::RiskRowMissing));
     }
@@ -344,8 +354,9 @@ fn exit_call_pool<'a, 'info>(
     let needed = if loaded.is_perp() { root.perp_mask } else { 0 };
     let (pages, pool_accounts) = split_remaining(remaining, root.home_pages);
     risk.add_pages(pages, root.created_mask, needed, Some(market_id))?;
-    every_seat_pool(root.home_pages, pool_accounts, seats)?
-        .ok_or(engine(EngineError::ChainIncomplete))
+    let pool = every_seat_pool(root.home_pages, pool_accounts, seats)?
+        .ok_or(engine(EngineError::ChainIncomplete))?;
+    Ok(ExitCallAccounts { risk, pages, pool })
 }
 
 /// Sets one exit, `specs` holding exactly one, on the caller's position on perp market
@@ -395,13 +406,14 @@ pub fn set_trigger_v4(
         &accounts.price_feed,
         market_id,
     )?;
-    let mut pool = exit_call_pool(
+    let mut pool = exit_call_accounts(
         ctx.remaining_accounts,
         root,
         &loaded,
         market_id,
         ledger_account.seats.len(),
-    )?;
+    )?
+    .pool;
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
@@ -468,13 +480,14 @@ pub fn cancel_trigger_v4(
         &accounts.price_feed,
         market_id,
     )?;
-    let mut pool = exit_call_pool(
+    let mut pool = exit_call_accounts(
         ctx.remaining_accounts,
         root,
         &loaded,
         market_id,
         ledger_account.seats.len(),
-    )?;
+    )?
+    .pool;
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
@@ -531,10 +544,11 @@ pub struct ReapExitsV4<'info> {
 /// Anyone releases up to `max`, 1 to `REAP_MAX` (`InvalidSettings` otherwise), of seat
 /// `seat`'s exits on market `market_id` that no longer protect a position: expired, set
 /// under an earlier epoch, or whose position ended, flipped or left its slot. A record
-/// that still protects one is left as it is, and nothing is reported, so the call says
-/// nothing about the seat. Reads no feature bit and runs while the exchange is paused.
-/// The remaining accounts are the sidecar and the seat's home page (`pool::named_pool`);
-/// without them the call fails with `ChainIncomplete`.
+/// that still protects one is left as it is, and nothing is reported. Reads no feature bit
+/// and runs while the exchange is paused. The remaining accounts are the sidecar and the
+/// seat's home page (`pool::named_pool`); without them the call fails with
+/// `ChainIncomplete` before any record is read, so alike for a seat with exits and one
+/// without.
 pub fn reap_exits_v4(ctx: Context<ReapExitsV4>, seat: u32, market_id: u8, max: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reap_exits_v4")?;
@@ -550,6 +564,7 @@ pub fn reap_exits_v4(ctx: Context<ReapExitsV4>, seat: u32, market_id: u8, max: u
         _ => named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?,
     }
     .ok_or(engine(EngineError::ChainIncomplete))?;
+    pool.require_page(engine_api::home_page(seat).map_err(engine)?)?;
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
@@ -599,6 +614,33 @@ pub struct FireTriggersV4<'info> {
     /// the engine against its length.
     #[account(mut, seeds = [HEAP_SEED, &[market_id]], bump)]
     pub heap: UncheckedAccount<'info>,
+    /// CHECK: The instructions sysvar, by its address; read by `fire_alone`.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions: UncheckedAccount<'info>,
+}
+
+/// Refuses with `FireNotAlone` a pass that another program calls, or whose transaction
+/// carries an instruction of this program other than itself and `sync_price_v4`: a
+/// caller who could trade in the transaction of a pass could arrange the book a fired
+/// close fills into. Instructions of other programs, a compute budget among them, pass.
+pub(crate) fn fire_alone(sysvar: &AccountInfo) -> Result<()> {
+    let current = usize::from(instructions_sysvar::load_current_index_checked(sysvar)?);
+    let mut at = 0usize;
+    loop {
+        let instruction = match instructions_sysvar::load_instruction_at_checked(at, sysvar) {
+            Ok(instruction) => instruction,
+            Err(ProgramError::InvalidArgument) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let ours = instruction.program_id == crate::ID;
+        let allowed = if at == current {
+            ours
+        } else {
+            !ours || instruction.data.starts_with(SyncPriceV4::DISCRIMINATOR)
+        };
+        require!(allowed, OrderbookError::FireNotAlone);
+        at = at.checked_add(1).ok_or(OrderbookError::MathOverflow)?;
+    }
 }
 
 /// Everything one pass needs, handed over by reference so the frame that holds the
@@ -644,9 +686,12 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
         firing.env,
         firing.trading,
         &mut fills,
-        firing.max,
+        &FireRules {
+            max: firing.max,
+            retry_delay: TRIGGER_RETRY_SECONDS,
+        },
         |fills, _| {
-            if failure.is_some() {
+            if failure.is_some() || fills.as_slice().is_empty() {
                 return;
             }
             match record_fills(tape, stats, market_id, fills.as_slice(), now) {
@@ -659,7 +704,7 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
     if let Some(error) = failure {
         return Err(error);
     }
-    if pass.placed > 0 {
+    if pass.filled_lots > 0 {
         publish_open_interest(stats, market_id, market.book.open_interest)?;
     }
     Ok(pass)
@@ -667,9 +712,11 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
 
 /// Fires up to `max`, 1 to `MAX_FIRES_PER_PASS` (`InvalidSettings` otherwise), of perp
 /// market `market_id`'s exits whose trigger the mark (`MarketRisk::usable_mark`) has
-/// crossed, deepest first. Anyone may call: the caller chooses only `max` and when to
-/// call, never a seat, a size or a price. A paused exchange or market, a mark that is not
-/// usable and nothing due all succeed and change nothing. An exit whose position ended,
+/// crossed, deepest first and retried ones in turn (`engine_api::fire_exits`). Anyone may
+/// call: the caller chooses only `max` and when to call, never a seat, a size or a price,
+/// and sends the pass beside no other instruction of this program but `sync_price_v4`
+/// (`fire_alone`). A paused exchange or market, a mark that is not usable and nothing due
+/// all succeed and change nothing. An exit whose position ended,
 /// flipped or was opened again since, whose seat moved to a new epoch, or that expired is
 /// released with no order. A missing pool fails with `ChainIncomplete`, a heap entry that
 /// disagrees with its record with `HeapCorrupt`. The market's risk row is rewritten from
@@ -677,19 +724,15 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
 pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "fire_triggers_v4")?;
+    fire_alone(&accounts.instructions)?;
     require!(
         (1..=MAX_FIRES_PER_PASS).contains(&usize::from(max)),
         OrderbookError::InvalidSettings
     );
     let now = Clock::get()?.unix_timestamp;
-    let (created_mask, perp_mask, gates, home_pages) = {
+    let (root, gates) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        (
-            root.created_mask,
-            root.perp_mask,
-            root.gates,
-            root.home_pages,
-        )
+        (RootFacts::of(&root), root.gates)
     };
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     let mut loaded = MarketAccounts::load(
@@ -700,16 +743,17 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
     )?;
     let mut tape = load_mut::<TapeData>(&accounts.tape, Scope::Market(market_id))?;
     let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
-    if !has_market(created_mask, market_id) {
-        return Err(engine(EngineError::RiskRowMissing));
-    }
-    let mut risk = RiskTable::next_layout();
-    risk.set(market_id, loaded.risk())?;
-    let needed = if loaded.is_perp() { perp_mask } else { 0 };
-    let (pages, pool_accounts) = split_remaining(ctx.remaining_accounts, home_pages);
-    risk.add_pages(pages, created_mask, needed, Some(market_id))?;
-    let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?
-        .ok_or(engine(EngineError::ChainIncomplete))?;
+    let ExitCallAccounts {
+        risk,
+        pages,
+        mut pool,
+    } = exit_call_accounts(
+        ctx.remaining_accounts,
+        root,
+        &loaded,
+        market_id,
+        ledger.seats.len(),
+    )?;
     let mut store = pool.store()?;
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;

@@ -270,6 +270,15 @@ impl<'a, 'info> PoolAccounts<'a, 'info> {
         let (sidecar, pages) = accounts
             .split_first()
             .ok_or(engine(EngineError::ChainIncomplete))?;
+        Self::load_apart(sidecar, pages, seats)
+    }
+
+    /// `load`, with the sidecar named apart from the pages.
+    pub fn load_apart(
+        sidecar: &'a AccountInfo<'info>,
+        pages: &'a [AccountInfo<'info>],
+        seats: usize,
+    ) -> Result<Self> {
         let sidecar = ready_sidecar(sidecar, seats)?;
         let mut named: Vec<(u32, RefMut<'a, &'info mut [u8]>)> = Vec::with_capacity(pages.len());
         for account in pages {
@@ -294,6 +303,15 @@ impl<'a, 'info> PoolAccounts<'a, 'info> {
             OrderbookError::PoolPageMismatch
         );
         Ok(())
+    }
+
+    /// Refuses with `ChainIncomplete` unless the call names pool page `page`.
+    pub fn require_page(&self, page: u32) -> Result<()> {
+        if self.pages.iter().any(|(named, _)| *named == page) {
+            Ok(())
+        } else {
+            Err(engine(EngineError::ChainIncomplete))
+        }
     }
 
     /// The rows and the named pages as the engine takes them. A page left out is one the

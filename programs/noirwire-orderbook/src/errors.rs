@@ -338,6 +338,8 @@ pub enum OrderbookError {
     ExitLimit = 204,
     #[msg("No exit of the seat on the market answers to the handle")]
     ExitNotFound = 205,
+    #[msg("A trigger pass is sent by the transaction itself, beside no instruction of this program but the price sync")]
+    FireNotAlone = 206,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -544,6 +546,7 @@ mod tests {
             (OrderbookError::ExitInvalid, 203),
             (OrderbookError::ExitLimit, 204),
             (OrderbookError::ExitNotFound, 205),
+            (OrderbookError::FireNotAlone, 206),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

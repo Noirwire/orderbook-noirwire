@@ -327,7 +327,7 @@ mod tests {
             .split("pub fn ")
             .skip(1)
             .filter_map(|declaration| {
-                let name = declaration.split('(').next()?;
+                let name = declaration.split(['(', '<']).next()?;
                 let handler = declaration.split("instructions::").nth(1)?;
                 Some((name.to_owned(), handler.split('(').next()?.to_owned()))
             })
@@ -337,10 +337,11 @@ mod tests {
     /// The body of the free function `handler`, braces excluded, in the production code of
     /// the instruction modules.
     fn handler_body(handler: &str) -> Option<String> {
-        let marker = format!("pub fn {handler}(");
+        let markers = [format!("pub fn {handler}("), format!("pub fn {handler}<")];
         SOURCES.iter().find_map(|source| {
             let code = production(source);
-            let rest = &code[code.find(&marker)?..];
+            let at = markers.iter().find_map(|marker| code.find(marker))?;
+            let rest = &code[at..];
             let open = rest.find('{')?;
             let tail = after_block(&rest[open..]);
             let end = rest.len() - tail.len() - 1;

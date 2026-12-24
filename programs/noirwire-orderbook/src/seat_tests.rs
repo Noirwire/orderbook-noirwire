@@ -18,7 +18,7 @@ use crate::growth_tests::{
     account, at, bytes_of, exchange_account, free_list, header_of, ledger_of, live_exchange,
     refused_with, run, signer, write,
 };
-use crate::instructions::trader::{credit_view, debit_view};
+use crate::instructions::trader::{credit_view, debit_view, SeatPool};
 use crate::instructions::trading::{cancel_one, cancel_seat_orders};
 use crate::loader::active::{load_ledger, load_ledger_mut};
 use crate::loader::LedgerAccount;
@@ -69,14 +69,14 @@ fn credit(
 }
 
 fn debit(view: &mut ViewData, ledger: &mut LedgerAccount<'_>, amount: u64) -> Result<()> {
-    debit_with_pool(view, ledger, amount, false)
+    debit_with_pool(view, ledger, amount, SeatPool::Off)
 }
 
 fn debit_with_pool(
     view: &mut ViewData,
     ledger: &mut LedgerAccount<'_>,
     amount: u64,
-    pool_on: bool,
+    seat_pool: SeatPool<'_, '_>,
 ) -> Result<()> {
     let risks = vec![MarketRisk::NONE; MARKETS];
     let env = Env {
@@ -93,21 +93,41 @@ fn debit_with_pool(
         &mut ledger.engine(),
         Asset::Collateral,
         amount,
-        None,
-        pool_on,
+        seat_pool,
     )
 }
 
+/// The sidecar's rows of a ledger of `MIN_SEATS` seats, none of whose inline slots lists
+/// an exit but `listed`'s first.
+fn sidecar_rows(listed: usize) -> Vec<u8> {
+    let mut rows = vec![0; MIN_SEATS * SIDECAR_ROW_LEN];
+    rows[exit_count_at(listed) - SidecarData::LEN] = 1;
+    rows
+}
+
 #[test]
-fn an_emptying_withdrawal_keeps_the_seat_while_the_pool_is_on_and_its_exit_lists_are_not_named() {
+fn with_the_pool_on_an_emptying_withdrawal_that_names_only_the_sidecar_gives_back_a_seat_that_lists_no_exit(
+) {
     let info = ledger_of(MIN_SEATS);
     let mut ledger = load_ledger_mut(&info).unwrap();
-    let mut view = view_of(1);
-    credit(0, &mut view, &mut ledger, Asset::Collateral, 10).unwrap();
+    let (mut listing, mut empty) = (view_of(1), view_of(2));
+    credit(0, &mut listing, &mut ledger, Asset::Collateral, 10).unwrap();
+    credit(0, &mut empty, &mut ledger, Asset::Collateral, 10).unwrap();
+    assert_eq!(ledger.header.open_seats, 4);
+    let rows = sidecar_rows(listing.seat as usize);
 
-    debit_with_pool(&mut view, &mut ledger, 10, true).unwrap();
-    assert!(is_seated(&view, &ledger.seats));
-    assert_eq!(ledger.seats[view.seat as usize].collateral, 0);
+    debit_with_pool(&mut listing, &mut ledger, 10, SeatPool::Lists(&rows)).unwrap();
+    assert!(
+        is_seated(&listing, &ledger.seats),
+        "a seat whose row lists an exit is kept"
+    );
+    assert_eq!(ledger.seats[listing.seat as usize].collateral, 0);
+
+    debit_with_pool(&mut empty, &mut ledger, 10, SeatPool::Lists(&rows)).unwrap();
+    assert!(
+        !is_seated(&empty, &ledger.seats),
+        "a seat whose row lists none is given back"
+    );
     assert_eq!(ledger.header.open_seats, 3);
 }
 

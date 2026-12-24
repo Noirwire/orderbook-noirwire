@@ -460,6 +460,58 @@ fn moving_to_retry_keeps_the_id_and_the_tie_and_changes_the_key() {
 }
 
 #[test]
+fn an_entry_moves_back_out_of_retry_or_to_a_later_attempt_keeping_its_id_and_tie() {
+    let mut bytes = bytes_for(6);
+    let mut heap = heap_over(&mut bytes, 6);
+    fill(&mut heap, HeapRegion::ExitBelow, &[10, 20]);
+    fill(&mut heap, HeapRegion::Retry, &[7, 9]);
+    let retried = heap.peek(HeapRegion::Retry).unwrap().unwrap();
+    heap.move_entry(
+        HeapRegion::Retry,
+        HeapRegion::Retry,
+        retried.id,
+        retried.owner,
+        11,
+    )
+    .unwrap();
+    heap.audit().unwrap();
+    assert_eq!(heap.len(HeapRegion::Retry).unwrap(), 2);
+    let first = heap.peek(HeapRegion::Retry).unwrap().unwrap();
+    assert_eq!(first.key, 9, "the later attempt goes behind");
+
+    heap.move_entry(
+        HeapRegion::Retry,
+        HeapRegion::ExitBelow,
+        retried.id,
+        retried.owner,
+        30,
+    )
+    .unwrap();
+    heap.audit().unwrap();
+    assert_eq!(heap.len(HeapRegion::Retry).unwrap(), 1);
+    let back = heap.peek(HeapRegion::ExitBelow).unwrap().unwrap();
+    assert_eq!(
+        (back.id, back.tie, back.owner),
+        (retried.id, retried.tie, retried.owner)
+    );
+    assert_eq!(HeapRegion::ExitBelow.value(back.key), 30);
+    let before = bytes.clone();
+    let mut heap = TriggerHeap::open(&mut bytes).unwrap();
+    assert_eq!(
+        heap.move_entry(
+            HeapRegion::Retry,
+            HeapRegion::ExitBelow,
+            retried.id,
+            retried.owner,
+            1
+        ),
+        Err(E::HeapCorrupt),
+        "no longer in retry"
+    );
+    assert_eq!(bytes, before);
+}
+
+#[test]
 fn retry_serves_the_earliest_attempt_first_and_breaks_a_tie_by_tie() {
     let mut bytes = bytes_for(6);
     let mut heap = heap_over(&mut bytes, 6);

@@ -631,6 +631,8 @@ export type ExitRecord = {
   trigger: bigint;
   worst: bigint;
   expiry: bigint;
+  /** When it is tried again while its entry is in the retry region; zero in an exit region. */
+  nextAttempt: bigint;
   tie: bigint;
   secret: Uint8Array;
   next: PoolHandle | null;
@@ -657,7 +659,8 @@ export function exitRecordOf(slot: PoolSlot): ExitRecord | null {
   const trigger = reader.u64();
   const worst = reader.u64();
   const expiry = reader.i64();
-  reader.skip(16);
+  const nextAttempt = reader.i64();
+  reader.skip(8);
   const tie = reader.u64();
   const secret = reader.bytes(16);
   const next = handleAt(slot.bytes, SLOT_BODY_AT + 64);
@@ -678,6 +681,7 @@ export function exitRecordOf(slot: PoolSlot): ExitRecord | null {
     trigger,
     worst,
     expiry,
+    nextAttempt,
     tie,
     secret,
     next,

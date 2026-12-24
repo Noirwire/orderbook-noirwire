@@ -681,9 +681,10 @@ export class InstructionsV4 {
 
   /**
    * Anyone: fires up to `max`, 1 to `MAX_FIRES_PER_PASS`, of `marketId`'s exits the mark
-   * has crossed, each as its owner's reduce-only order. Names the risk pages of every perp
-   * market by rising page number, the market's own writable, then the pool, all eight
-   * pages once it is on.
+   * has crossed, each as its owner's reduce-only order. Names the instructions sysvar, the
+   * risk pages of every perp market by rising page number, the market's own writable, then
+   * the pool, all eight pages once it is on. Send it beside no other instruction of the
+   * program but `syncPrice`, or it fails with `FireNotAlone`.
    */
   fireTriggers(
     marketId: number,
@@ -702,6 +703,7 @@ export class InstructionsV4 {
         writable(this.addresses.tape(marketId)),
         writable(this.next.stats4),
         writable(this.next.heap(marketId)),
+        readonly(SYSVAR_INSTRUCTIONS_PUBKEY),
         ...this.riskPageMetas(riskPages, marketId),
         ...this.poolMetas(poolPages),
       ],
@@ -993,7 +995,9 @@ export class InstructionsV4 {
   /**
    * `withdraw` on the next layout. `riskPages` are the pages, by number, that hold the
    * row of every perp market the exchange has; a withdrawal without one is refused. A
-   * seat that holds a position in the pool needs `poolPages`.
+   * seat that holds a position in the pool needs `poolPages`. The sidecar is always
+   * named, read only without `poolPages`, so once the pool is on a withdrawal that
+   * empties a seat that lists no exit gives the seat back.
    */
   withdraw(
     owner: PublicKey,
@@ -1024,10 +1028,13 @@ export class InstructionsV4 {
       readonly(this.addresses.exchange),
       readonly(this.next.root4),
       writable(this.addresses.ledger),
+      poolPages === undefined
+        ? readonly(this.next.sidecar)
+        : writable(this.next.sidecar),
       writable(this.addresses.view(owner)),
       ...this.current.custodyLeg(token, to),
       ...this.riskPageMetas(riskPages),
-      ...this.poolMetas(poolPages),
+      ...(poolPages ?? []).map((page) => writable(this.next.poolPage(page))),
     ];
   }
 

@@ -380,7 +380,7 @@ impl<'a> TriggerHeap<'a> {
 
     /// The live entry `id` of `region`, which must name `owner` and sit where its `link`
     /// says, else `HeapCorrupt`. Writes nothing.
-    pub fn entry_of(
+    pub(crate) fn entry_of(
         &self,
         region: HeapRegion,
         id: u32,
@@ -425,14 +425,28 @@ impl<'a> TriggerHeap<'a> {
         if from == HeapRegion::Retry {
             return Err(EngineError::InvariantBroken);
         }
-        let retry = HeapRegion::Retry.slot();
-        if self.region_len(retry)? >= self.cap {
+        self.move_entry(from, HeapRegion::Retry, id, owner, next_attempt)
+    }
+
+    /// Moves the entry `id` out of `from` into `to` with `value` as its key there: a
+    /// trigger price, or the retry time for `Retry`. The id and the tie stay. `from` and
+    /// `to` may be the same region, which only changes the key. A corrupt entry is
+    /// `HeapCorrupt`, and nothing is written for it.
+    pub fn move_entry(
+        &mut self,
+        from: HeapRegion,
+        to: HeapRegion,
+        id: u32,
+        owner: HeapOwner,
+        value: u64,
+    ) -> EngineResult<()> {
+        if from != to && self.region_len(to.slot())? >= self.cap {
             return Err(EngineError::HeapFull);
         }
         let pos = self.locate(from.slot(), id, owner)?;
         self.detach(from.slot(), pos)?;
-        self.set_entry_u64(id, KEY_AT, HeapRegion::Retry.key(next_attempt))?;
-        self.push(retry, id)
+        self.set_entry_u64(id, KEY_AT, to.key(value))?;
+        self.push(to.slot(), id)
     }
 
     /// Checks every property the bytes promise, writing nothing: the counters, each

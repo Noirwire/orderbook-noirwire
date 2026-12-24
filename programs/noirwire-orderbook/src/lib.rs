@@ -611,12 +611,16 @@ pub mod noirwire_orderbook {
         )
     }
 
-    pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> Result<()> {
+    pub fn withdraw_v4<'info>(
+        ctx: Context<'info, WithdrawV4<'info>>,
+        asset: AssetKind,
+        amount: u64,
+    ) -> Result<()> {
         instructions::withdraw_v4(ctx, asset, amount)
     }
 
-    pub fn withdraw_by_key_v4(
-        ctx: Context<WithdrawByKeyV4>,
+    pub fn withdraw_by_key_v4<'info>(
+        ctx: Context<'info, WithdrawByKeyV4<'info>>,
         expires_at: i64,
         replacement: Pubkey,
         asset: AssetKind,

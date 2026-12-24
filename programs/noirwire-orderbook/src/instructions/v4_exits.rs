@@ -5,15 +5,20 @@ use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::MAX_OPEN_ORDERS;
 
 use crate::errors::OrderbookError;
-use crate::instructions::trader::{keyed_owner, withdraw_core, AssetKind, WithdrawAccounts};
+use crate::instructions::trader::{
+    keyed_owner, withdraw_core, AssetKind, SeatPool, WithdrawAccounts,
+};
 use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
 use crate::market::MarketAccounts;
-use crate::pool::{named_pool, seats_of, split_remaining, PoolAccounts};
+use crate::pool::{
+    named_pool, read_sidecar, seats_of, split_remaining, PoolAccounts, SidecarData, SIDECAR_SEED,
+};
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
+    Exchange, RollupAccount, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED,
+    VIEW_SEED,
 };
 use crate::v4::{Root4Data, ROOT4_SEED};
 
@@ -149,10 +154,13 @@ pub(crate) fn own_seat_accounts<'a, 'info>(
     Ok((pages, pool))
 }
 
-/// The accounts of `withdraw_v4`. The remaining accounts are exactly the risk pages that
-/// hold the rows of the perp markets, by rising page number, then, once the root record
-/// turns the pool on, optionally the sidecar and the pool pages the seat's slots live on
-/// (`pool::named_pool`). A seat that holds a position in the pool must name them, or the
+/// The accounts of `withdraw_v4`. The sidecar, whose row says whether the seat still
+/// lists an exit, is read only once the root record has turned the pool on, so before
+/// that it need not exist; it is named read only, since the rollup refuses a writable
+/// account that does not exist, and writable when the call names pool pages. The
+/// remaining accounts are exactly the risk pages that hold the rows of the perp markets,
+/// by rising page number, then, once the pool is on, optionally the pool pages the
+/// seat's slots live on. A seat that holds a position in the pool must name them, or the
 /// call is refused with `ChainIncomplete`.
 #[derive(Accounts)]
 pub struct WithdrawV4<'info> {
@@ -165,6 +173,10 @@ pub struct WithdrawV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Read only once the pool is on, and then checked by the loader against its
+    /// seeds, tag, size and readiness.
+    #[account(seeds = [SIDECAR_SEED], bump)]
+    pub sidecar: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [VIEW_SEED, owner.key().as_ref()], bump)]
     pub view: UncheckedAccount<'info>,
@@ -183,15 +195,15 @@ pub struct WithdrawV4<'info> {
 /// `withdraw` on the next layout: the same rules, with every perp market valued from its
 /// risk row, as `place_order_v4` values them. A withdrawal that would leave the seat
 /// under initial margin is refused.
-pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> Result<()> {
+pub fn withdraw_v4<'info>(
+    ctx: Context<'info, WithdrawV4<'info>>,
+    asset: AssetKind,
+    amount: u64,
+) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "withdraw_v4")?;
     let owner = accounts.owner.key();
-    let (pages, mut pool) =
-        own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
-    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
-    let pool_on = pool_is_on(&accounts.root4)?;
-    withdraw_core(
+    withdraw_next(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
             ledger: &accounts.ledger,
@@ -201,15 +213,62 @@ pub fn withdraw_v4(ctx: Context<WithdrawV4>, asset: AssetKind, amount: u64) -> R
             to: &accounts.to,
             token_program: &accounts.token_program,
         },
-        || perp_rows(&accounts.root4, pages),
-        load_next_ledger_mut,
+        &accounts.root4,
+        &accounts.sidecar,
+        ctx.remaining_accounts,
         &owner,
         false,
         asset,
         amount,
-        overflow.as_mut(),
-        pool_on,
     )
+}
+
+/// RULES 6, 9 and 11 on the next layout, for both withdrawals: every perp market valued
+/// from its row in the risk pages that open `remaining`. Once the root record turns the
+/// pool on, the seat's exit lists are read from `sidecar`, so a withdrawal that empties
+/// a seat that lists no exit gives the seat back whether or not it names a pool page;
+/// pool pages named after the risk pages bring the seat's overflow positions, and
+/// without them a seat that holds any is refused with `ChainIncomplete`.
+#[allow(clippy::too_many_arguments)]
+fn withdraw_next<'info>(
+    accounts: &WithdrawAccounts<'_, 'info>,
+    root4: &AccountInfo<'info>,
+    sidecar: &AccountInfo<'info>,
+    remaining: &[AccountInfo<'info>],
+    owner: &Pubkey,
+    require_ata: bool,
+    asset: AssetKind,
+    amount: u64,
+) -> Result<()> {
+    let home_pages = load::<Root4Data>(root4, Scope::Global)?.home_pages;
+    let (pages, pool_pages) = split_remaining(remaining, home_pages);
+    let risk_of = || perp_rows(root4, pages);
+    let withdrawn = |seat_pool| {
+        withdraw_core(
+            accounts,
+            risk_of,
+            load_next_ledger_mut,
+            owner,
+            require_ata,
+            asset,
+            amount,
+            seat_pool,
+        )
+    };
+    if home_pages == 0 {
+        return withdrawn(SeatPool::Off);
+    }
+    let seats = seats_of(accounts.ledger)?;
+    if pool_pages.is_empty() {
+        let data = read_sidecar(sidecar, seats)?;
+        let rows = data
+            .get(SidecarData::LEN..)
+            .ok_or(OrderbookError::WrongSize)?;
+        return withdrawn(SeatPool::Lists(rows));
+    }
+    let mut pool = PoolAccounts::load_apart(sidecar, pool_pages, seats)?;
+    let mut store = pool.store()?;
+    withdrawn(SeatPool::Named(&mut store))
 }
 
 /// The accounts of `withdraw_by_key_v4`, as `withdraw_v4`'s but signed by an order key.
@@ -224,6 +283,10 @@ pub struct WithdrawByKeyV4<'info> {
     /// CHECK: Checked by the loader.
     #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Read only once the pool is on, and then checked by the loader against its
+    /// seeds, tag, size and readiness.
+    #[account(seeds = [SIDECAR_SEED], bump)]
+    pub sidecar: UncheckedAccount<'info>,
     /// CHECK: The loader derives its address from its stored owner.
     #[account(mut)]
     pub view: UncheckedAccount<'info>,
@@ -241,8 +304,8 @@ pub struct WithdrawByKeyV4<'info> {
 
 /// `withdraw_by_key` on the next layout: the expiry is accepted and the key consumed,
 /// then `withdraw_v4`'s rules, paying the owner's associated token account only.
-pub fn withdraw_by_key_v4(
-    ctx: Context<WithdrawByKeyV4>,
+pub fn withdraw_by_key_v4<'info>(
+    ctx: Context<'info, WithdrawByKeyV4<'info>>,
     expires_at: i64,
     replacement: Pubkey,
     asset: AssetKind,
@@ -256,11 +319,7 @@ pub fn withdraw_by_key_v4(
         expires_at,
         &replacement,
     )?;
-    let (pages, mut pool) =
-        own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
-    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
-    let pool_on = pool_is_on(&accounts.root4)?;
-    withdraw_core(
+    withdraw_next(
         &WithdrawAccounts {
             exchange: &accounts.exchange,
             ledger: &accounts.ledger,
@@ -270,18 +329,12 @@ pub fn withdraw_by_key_v4(
             to: &accounts.to,
             token_program: &accounts.token_program,
         },
-        || perp_rows(&accounts.root4, pages),
-        load_next_ledger_mut,
+        &accounts.root4,
+        &accounts.sidecar,
+        ctx.remaining_accounts,
         &owner,
         true,
         asset,
         amount,
-        overflow.as_mut(),
-        pool_on,
     )
-}
-
-/// Whether the root record has turned the pool on, so a seat may list an exit.
-fn pool_is_on(root4: &AccountInfo) -> Result<bool> {
-    Ok(load::<Root4Data>(root4, Scope::Global)?.home_pages != 0)
 }

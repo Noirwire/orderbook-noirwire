@@ -18,14 +18,16 @@
  * reads. Anyone reaps an exit that outlived its position, and nothing else; an exit past
  * its expiry is released with no order. An exit that outlived its position keeps its
  * slot from another market and keeps its seat from being given back or closed, until a
- * reap. Runs after the pool story, which turns the pool on.
+ * reap. A stop whose close crosses no bid goes to the retry region and holds up none
+ * behind it; it is tried again once its retry time comes. Runs after the pool story,
+ * which turns the pool on.
  *
  * The story's market, G, is a perp created here with the order book's default limits,
  * priced by the oracle at 150,000: 1,000 bps of initial margin, 500 of maintenance, a
  * 400 bps band, a tick of 100 and a 5 bps taker fee.
  */
 import { expect } from "chai";
-import { TransactionInstruction } from "@solana/web3.js";
+import { TransactionInstruction, type Keypair } from "@solana/web3.js";
 import {
   ATTACHED_EXITS,
   CORE4,
@@ -41,6 +43,7 @@ import {
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
   NEW_CLAIMS,
+  NO_SEAT,
   ORDER_TYPE,
   POOL_GROW_SLOTS,
   POOL_PAGE_NUMBERS,
@@ -53,13 +56,17 @@ import {
   decodePoolPage,
   decodePriceFeed,
   decodeRoot4,
+  decodeStats4,
+  decodeTape,
   exitBucketOf,
   exitHandleOf,
   exitRecordOf,
   heapLen,
   homePageOf,
   positionOn,
+  randomClientOrderId,
   rollupRent,
+  signed,
   type ExitSpec,
   type OrderInput,
 } from "../../sdk/dist/index.js";
@@ -72,8 +79,10 @@ import {
   rollup,
   rollupNow,
   send,
+  shownBy,
   throughThePort,
   until,
+  viewThroughThePort,
 } from "../support";
 import {
   COLLATERAL,
@@ -85,9 +94,11 @@ import {
   custodyOf,
   exchangeBalance,
   mints,
+  oracle,
   order,
   perpMarket,
   refuses,
+  soon,
   stranger,
   tokenAccount,
   type Trader,
@@ -103,6 +114,7 @@ import {
 import { creating, grownAndFinalised } from "./risk-pages";
 import { seatedWith } from "./seats";
 import {
+  afterLastAccepted,
   gatesOnChain,
   keyedCall,
   next,
@@ -136,6 +148,12 @@ const LATER_STOP = 135_000n;
 const LATER_FALL = 134_000n;
 /** 2.2% under 134,000, for the stops that outlive their position there. */
 const LAST_STOP = 131_000n;
+/** Under 134,000: a stop whose worst price is its trigger, the stop behind it, and where the mark falls past both. */
+const STUCK_STOP = 132_000n;
+const BEHIND_STOP = 131_000n;
+const PAST_BOTH = 130_000n;
+/** 2.3% under 130,000. */
+const FINAL_STOP = 127_000n;
 const EXPIRES_IN = 5n;
 /** Three markets that fill a seat's other slots, and the seat's fifth. */
 const OTHERS = [41, 42, 43];
@@ -238,6 +256,39 @@ const reaping = (trader: Trader, max: number = REAP_MAX) =>
   next.reapExits(trader.seat, G, max, [homePageOf(trader.seat)]);
 const reaped = (trader: Trader) => send(rollup, reaping(trader), stranger);
 
+/**
+ * Sends `instructions` as one rollup transaction, which may be larger than a base-chain
+ * packet, and throws with the program's logs if it fails.
+ */
+async function sentOnRollup(
+  instructions: TransactionInstruction[],
+  feePayer: Keypair,
+  signers: Keypair[],
+): Promise<string> {
+  const { raw } = await signed(
+    rollup,
+    instructions,
+    feePayer,
+    signers,
+    undefined,
+    {
+      reach: "rollup",
+    },
+  );
+  const signature = await rollup.sendRawTransaction(raw, {
+    skipPreflight: true,
+  });
+  const status = await until(async () => {
+    const { value } = await rollup.getSignatureStatus(signature);
+    return value && value.confirmationStatus !== "processed" ? value : null;
+  }, "the transaction to land");
+  if (status.err) {
+    const { logs } = await shownBy(rollup, signature);
+    throw new Error(`${JSON.stringify(status.err)}\n${logs.join("\n")}`);
+  }
+  return signature;
+}
+
 /** A pass over G's exits that anyone may send, here a wallet with no seat. */
 const firing = (max: number) =>
   next.fireTriggers(G, max, story.pages, POOL_PAGE_NUMBERS);
@@ -245,6 +296,18 @@ const fired = (max: number) => send(rollup, firing(max), stranger);
 
 const heap = async () =>
   decodeHeap(await throughThePort(nextAddresses.heap(G)));
+/** What anyone reads of G's trading: the order and fill counters, G's columns and its tape. */
+async function publicCounters() {
+  const stats = decodeStats4(await throughThePort(nextAddresses.stats4));
+  const tape = decodeTape(await throughThePort(addresses.tape(G)));
+  return {
+    orders: stats.orders,
+    fills: stats.fills,
+    volume: stats.volume[G],
+    openInterest: stats.openInterest[G],
+    tape: tape.written,
+  };
+}
 const homePage = async (trader: Trader) =>
   decodePoolPage(
     await throughThePort(nextAddresses.poolPage(homePageOf(trader.seat))),
@@ -766,8 +829,8 @@ describe("take profits and stop losses on the next layout", () => {
     ).to.deep.equal([0n, 0n, 0n, 0n, 0n]);
     expect(
       keys.length,
-      "9 accounts, the risk pages, the sidecar and 8 pages",
-    ).to.equal(9 + story.pages.length + 9);
+      "10 accounts, the risk pages, the sidecar and 8 pages",
+    ).to.equal(10 + story.pages.length + 9);
     expect(keys.filter((key) => key.isWritable).length).to.be.at.most(
       MAX_WRITABLE,
     );
@@ -1037,5 +1100,190 @@ describe("take profits and stop losses on the next layout", () => {
     expect((await ledgerThroughThePort()).seats[leaver.seat].status).to.equal(
       SEAT_CLOSED,
     );
+  });
+
+  it("gives back the seat of a trader who lists no exit and withdraws everything with the pool on, naming the sidecar read only and no pool page", async () => {
+    const leaver = await seatedWith(USD);
+    const owner = leaver.owner.publicKey;
+    const { collateral } = await seatOf(leaver);
+    const withdrawal = next.withdraw(
+      owner,
+      tokenAccount(leaver, mints.nUSD),
+      custodyOf(mints.nUSD),
+      COLLATERAL,
+      collateral,
+      story.pages,
+    );
+    const named = withdrawal.keys.filter((meta) =>
+      meta.pubkey.equals(nextAddresses.sidecar),
+    );
+    expect(
+      named.map((meta) => meta.isWritable),
+      "the sidecar once, read only",
+    ).to.deep.equal([false]);
+    await send(rollup, withdrawal, leaver.owner);
+    expect(
+      (await ledgerThroughThePort()).seats[leaver.seat].status,
+      "the seat is given back",
+    ).to.equal(SEAT_CLOSED);
+    expect((await viewThroughThePort(owner)).seat).to.equal(NO_SEAT);
+  });
+
+  it("fires past a stop whose close crosses no bid: it goes to the retry region and the stop behind it fills in the same pass, measured; it waits for its retry time, is tried again without moving a public counter, and fills once a bid meets its worst price", async () => {
+    const { maker } = story;
+    const stuck = await seatedWith(2n * USD);
+    const behind = await seatedWith(2n * USD);
+    for (const seat of [stuck, behind]) {
+      await roomOnHomePage(seat);
+      await bought(maker, seat, LOTS, LATER_FALL);
+    }
+    const placed = await set(
+      stuck,
+      stopLoss(STUCK_STOP, { worst: STUCK_STOP }),
+    );
+    expect(placed.status).to.equal(RESULT_STATUS.done);
+    const { slot } = exitHandleOf(placed.orderSeq)!;
+    expect((await set(behind, stopLoss(BEHIND_STOP))).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    const retried = async () =>
+      exitRecordOf((await homePage(stuck)).slots[slot])!;
+
+    await walkedTo(G, PAST_BOTH);
+    expect((await ordered(maker, restingBid(PAST_BOTH, LOTS))).status).to.equal(
+      RESULT_STATUS.rested,
+    );
+    const counted = await publicCounters();
+    const signature = await fired(MAX_FIRES_PER_PASS);
+    await reportedUnits(
+      "fire_triggers_v4, a stop that fills nothing goes to retry and the stop behind it fills",
+      signature,
+    );
+    const moved = await publicCounters();
+    expect(
+      [moved.orders - counted.orders, moved.fills - counted.fills],
+      "only the close that filled is counted",
+    ).to.deep.equal([1n, 1n]);
+    expect((await held(behind)).base, "the stop behind fills").to.equal(0n);
+    expect((await held(stuck)).base, "the stuck stop stands").to.equal(LOTS);
+    const first = await retried();
+    expect([first.region, (await heap()).lengths]).to.deep.equal([
+      HEAP_REGION.retry,
+      [0, 0, 0, 0, 1],
+    ]);
+    expect(first.nextAttempt > 0n, "a retry time").to.equal(true);
+
+    const waiting = await exitsOf(stuck);
+    await fired(MAX_FIRES_PER_PASS);
+    expect(await exitsOf(stuck), "nothing before its retry time").to.deep.equal(
+      waiting,
+    );
+
+    await until(
+      async () => BigInt(await rollupNow()) >= first.nextAttempt,
+      "the stop's retry time",
+    );
+    const quiet = await publicCounters();
+    await fired(MAX_FIRES_PER_PASS);
+    expect(
+      await publicCounters(),
+      "a pass that fills nothing moves no public counter",
+    ).to.deep.equal(quiet);
+    const second = await retried();
+    expect(
+      second.nextAttempt > first.nextAttempt,
+      "tried again, and to be tried later again",
+    ).to.equal(true);
+    expect((await held(stuck)).base).to.equal(LOTS);
+
+    expect(
+      (await ordered(maker, restingBid(STUCK_STOP, LOTS))).status,
+    ).to.equal(RESULT_STATUS.rested);
+    await until(
+      async () => BigInt(await rollupNow()) >= second.nextAttempt,
+      "the stop's next retry time",
+    );
+    await fired(MAX_FIRES_PER_PASS);
+    expect(
+      (await held(stuck)).base,
+      "a bid at its worst price takes it",
+    ).to.equal(0n);
+    expect(await bucket(stuck)).to.deep.equal({ head: null, count: 0 });
+    const { records, lengths } = await heap();
+    expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
+  });
+
+  it("refuses alike, for a seat with a stop and a seat with no exit, a reap that names no home page", async () => {
+    const { maker, bystander } = story;
+    const guarded = await seatedWith(2n * USD);
+    await roomOnHomePage(guarded);
+    await bought(maker, guarded, LOTS, PAST_BOTH);
+    expect((await set(guarded, stopLoss(FINAL_STOP))).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    for (const [seat, what] of [
+      [guarded, "a stop"],
+      [bystander, "no exit"],
+    ] as const) {
+      const elsewhere = POOL_PAGE_NUMBERS.filter(
+        (page) => page !== homePageOf(seat.seat),
+      );
+      await refuses(
+        send(
+          rollup,
+          next.reapExits(seat.seat, G, REAP_MAX, elsewhere),
+          stranger,
+        ),
+        "ChainIncomplete",
+        `a seat with ${what}`,
+      );
+    }
+  });
+
+  it("refuses a pass sent in one transaction with a price move and a sell into the book, or with the sell alone, and nothing trades", async () => {
+    const { maker } = story;
+    const seller = await seatedWith(2n * USD);
+    expect((await ordered(maker, restingBid(PAST_BOTH, LOTS))).status).to.equal(
+      RESULT_STATUS.rested,
+    );
+    const counted = await publicCounters();
+    const { price } = decodePriceFeed(
+      await throughThePort(addresses.priceFeed(G)),
+    );
+    await afterLastAccepted(G);
+    const priceMove = next.publishPrice(
+      oracle.publicKey,
+      G,
+      price,
+      BigInt(await rollupNow()),
+    );
+    for (const [what, before] of [
+      ["a price move and a sell", [priceMove]],
+      ["a sell", []],
+    ] as const) {
+      const use = seller.keys.take();
+      try {
+        const sell = next.placeOrder(
+          {
+            ...keyedCall(seller, use, G, randomClientOrderId(), soon()),
+            riskPages: story.pages,
+            poolPages: POOL_PAGE_NUMBERS,
+          },
+          order(SIDE.ask, ORDER_TYPE.immediateOrCancel, PAST_BOTH, LOTS),
+        );
+        await refuses(
+          sentOnRollup(
+            [...before, sell, firing(MAX_FIRES_PER_PASS)],
+            use.keypair,
+            before.length > 0 ? [oracle] : [],
+          ),
+          "FireNotAlone",
+          what,
+        );
+      } finally {
+        seller.keys.release(use);
+      }
+    }
+    expect(await publicCounters(), "nothing traded").to.deep.equal(counted);
   });
 });

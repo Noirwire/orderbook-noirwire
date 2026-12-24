@@ -700,8 +700,8 @@ describe("room for 56 markets on the next layout", () => {
     );
     expect(
       withdrawal.keys.length,
-      "the withdrawal's 9 accounts and the four pages",
-    ).to.equal(13);
+      "the withdrawal's 10 accounts and the four pages",
+    ).to.equal(14);
     const signature = await send(rollup, withdrawal, trader.owner);
     expect((await balanceOf(destination)) - paid).to.equal(MOST);
     expect((await seatOf(trader)).collateral).to.equal(

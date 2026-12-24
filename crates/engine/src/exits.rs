@@ -26,7 +26,9 @@ use crate::state::{
     STATUS_PAUSED,
 };
 use crate::trigger_heap::{HeapEntry, HeapOwner, HeapRegion, TriggerHeap};
-use crate::triggers::fire::{clip_worst, is_permanent, smallest_order, MAX_FIRES_PER_PASS};
+use crate::triggers::fire::{
+    clip_worst, is_permanent, smallest_order, FireRules, MAX_FIRES_PER_PASS,
+};
 
 /// Bytes of one `ExitSpec` on the wire.
 pub const EXIT_SPEC_LEN: usize = 48;
@@ -41,6 +43,9 @@ pub const EXITS_PER_POSITION: u8 = 1;
 pub const MAX_LIST: usize = 66;
 /// Stale records a pass releases at most, on top of the ones it fires.
 pub const STALE_POPS_PER_PASS: usize = 8;
+/// Retried records a pass moves back to their exit region at most, on top of the ones it
+/// fires: those whose trigger the mark no longer crosses once their retry time comes.
+pub const PROMOTE_PER_PASS: usize = 4;
 
 /// The record's subtype at body byte 111, and its flag bits at byte 108.
 pub const SUBTYPE_EXIT: u8 = 1;
@@ -56,6 +61,7 @@ const BPS: u64 = 10_000;
 const TRIGGER_AT: usize = 0;
 const WORST_AT: usize = 8;
 const EXPIRY_AT: usize = 16;
+const NEXT_ATTEMPT_AT: usize = 24;
 const TIE_AT: usize = 40;
 const SECRET_AT: usize = 48;
 const NEXT_AT: usize = 64;
@@ -112,6 +118,8 @@ pub struct ExitRecord {
     pub trigger: u64,
     pub worst: u64,
     pub expiry: i64,
+    /// When a record in the retry region is tried again; zero in an exit region.
+    pub next_attempt: i64,
     pub tie: u64,
     pub secret: [u8; 16],
     pub next: Option<ExitHandle>,
@@ -143,6 +151,7 @@ impl ExitRecord {
             trigger: u64_at(body, TRIGGER_AT)?,
             worst: u64_at(body, WORST_AT)?,
             expiry: i64::from_le_bytes(array_at(body, EXPIRY_AT)?),
+            next_attempt: i64::from_le_bytes(array_at(body, NEXT_ATTEMPT_AT)?),
             tie: u64_at(body, TIE_AT)?,
             secret: array_at(body, SECRET_AT)?,
             next: read_handle(body, NEXT_AT)?,
@@ -166,6 +175,7 @@ impl ExitRecord {
         put(body, TRIGGER_AT, &self.trigger.to_le_bytes()).ok_or_else(fail)?;
         put(body, WORST_AT, &self.worst.to_le_bytes()).ok_or_else(fail)?;
         put(body, EXPIRY_AT, &self.expiry.to_le_bytes()).ok_or_else(fail)?;
+        put(body, NEXT_ATTEMPT_AT, &self.next_attempt.to_le_bytes()).ok_or_else(fail)?;
         put(body, TIE_AT, &self.tie.to_le_bytes()).ok_or_else(fail)?;
         put(body, SECRET_AT, &self.secret).ok_or_else(fail)?;
         write_handle(body, NEXT_AT, self.next)?;
@@ -186,6 +196,15 @@ impl ExitRecord {
 
     fn fires_below(&self) -> bool {
         self.flags & RECORD_BELOW != 0
+    }
+
+    /// Whether `mark` is at or past the trigger on the side the record fires.
+    fn crossed_at(&self, mark: u64) -> bool {
+        if self.fires_below() {
+            mark <= self.trigger
+        } else {
+            mark >= self.trigger
+        }
     }
 
     fn owner(&self, seat: u32, handle: ExitHandle) -> EngineResult<HeapOwner> {
@@ -230,7 +249,7 @@ pub fn handle_from_stored(stored: u64) -> Option<ExitHandle> {
 
 /// The heap region a stop loss of a long or a short is armed in: closing a long sells
 /// when the mark falls to the trigger, closing a short buys when it rises to it.
-pub fn stop_region(long: bool) -> HeapRegion {
+fn stop_region(long: bool) -> HeapRegion {
     if long {
         HeapRegion::ExitBelow
     } else {
@@ -341,7 +360,10 @@ fn no_room(
 /// Sets one exit on the trader's position on `params`' market: the record takes one slot
 /// of kind exit on the seat's home page, goes to the head of the position's list, binds
 /// the position's generation and the seat's epoch, and is armed in the market's heap. No
-/// byte of the seat changes.
+/// byte of the seat changes. Before it counts the list's limit it releases the seat's own
+/// records on the market that no longer protect a position (`reap_exits`), so a seat
+/// holds at most `EXITS_PER_POSITION` records a market and a heap with room for that many
+/// a seat of the ledger never refuses a set.
 ///
 /// The outer error is one the call must fail on: a malformed spec, a market that is not
 /// a perp, a seat that is not the trader's, or bytes that contradict each other. The inner
@@ -363,66 +385,148 @@ pub fn set_exit(
         return Err(EngineError::NotPerpMarket);
     }
     let seat = *owned_seat(seats, trader)?;
-    let market = usize::from(params.market_id);
-    let position = seat
-        .slot_index(market)
-        .and_then(|slot| seat.perp.get(slot).map(|perp| (slot, perp.base)));
-    let (slot, base) = match (spec.kind, spec.is_whole(), position, mark) {
-        (EXIT_STOP_LOSS, true, Some((slot, base)), Some(mark)) if base != 0 && mark != 0 => {
-            (slot, base)
-        }
-        _ => return Ok(Err(EngineError::ExitInvalid)),
+    let Some((slot, base, mark)) = stop_target(&seat, params.market_id, spec, mark) else {
+        return Ok(Err(EngineError::ExitInvalid));
     };
     let long = base > 0;
-    let mark = mark.ok_or(EngineError::InvariantBroken)?;
     let worst = match checked_stop(spec, params, long, mark, now) {
         Ok(worst) => worst,
         Err(EngineError::ExitInvalid) => return Ok(Err(EngineError::ExitInvalid)),
         Err(error) => return Err(error),
     };
-    let (head, count) = store.exit_bucket(trader.seat, slot)?;
-    if let Some(refusal) = no_room(store, heap, trader.seat, count)? {
-        return Ok(Err(refusal));
-    }
+    let (head, count) =
+        match made_room(seats, store, heap, trader.seat, slot, params.market_id, now)? {
+            Ok(list) => list,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    let stop = NewStop {
+        spec,
+        worst,
+        long,
+        market: params.market_id,
+        slot,
+        head,
+        count,
+    };
+    arm(store, heap, &seat, trader.seat, &stop).map(Ok)
+}
 
+/// The inline slot, the lots and the mark a stop loss is set at: the whole of a position
+/// the seat holds in an inline slot on `market`, at a usable mark that is not zero. `None`
+/// is `ExitInvalid`, as is any spec but a stop loss on the whole position.
+fn stop_target(
+    seat: &Seat,
+    market: u8,
+    spec: &ExitSpec,
+    mark: Option<u64>,
+) -> Option<(usize, i64, u64)> {
+    let slot = seat.slot_index(usize::from(market))?;
+    let base = seat.perp.get(slot)?.base;
+    let mark = mark.filter(|mark| *mark != 0)?;
+    (spec.kind == EXIT_STOP_LOSS && spec.is_whole() && base != 0).then_some((slot, base, mark))
+}
+
+/// Makes room for one more record of `market` on the list of the seat's inline slot
+/// `slot`: `ExitLimit` when the list is full even without the records that no longer
+/// protect a position, and otherwise those released first (`reap_exits`) and then
+/// `no_room` asked. Returns the list's head and count once there is room; a refusal found
+/// before the release writes nothing.
+fn made_room(
+    seats: &[Seat],
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    seat_index: u32,
+    slot: usize,
+    market: u8,
+    now: i64,
+) -> EngineResult<Result<(Option<ExitHandle>, u8), EngineError>> {
+    let seat = usize::try_from(seat_index)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .ok_or(EngineError::SeatOutOfRange)?;
+    let (_, listed) = store.exit_bucket(seat_index, slot)?;
+    let stale = stale_listed(seat, store, seat_index, slot, market, now)?;
+    if listed.saturating_sub(stale) >= EXITS_PER_POSITION {
+        return Ok(Err(EngineError::ExitLimit));
+    }
+    reap_exits(
+        seats,
+        store,
+        heap,
+        seat_index,
+        market,
+        now,
+        SEAT_SLOTS.saturating_mul(usize::from(EXITS_PER_POSITION)),
+    )?;
+    let (head, count) = store.exit_bucket(seat_index, slot)?;
+    Ok(match no_room(store, heap, seat_index, count)? {
+        Some(refusal) => Err(refusal),
+        None => Ok((head, count)),
+    })
+}
+
+/// A stop loss with room on its list, ready to be armed: its spec and worst price, the
+/// side of the position, the market, and the inline slot whose list holds `count`
+/// records from `head`.
+struct NewStop<'a> {
+    spec: &'a ExitSpec,
+    worst: u64,
+    long: bool,
+    market: u8,
+    slot: usize,
+    head: Option<ExitHandle>,
+    count: u8,
+}
+
+/// Claims the record's slot on the seat's home page, arms it in the stop region of the
+/// position's side, binds the position's generation and the seat's epoch, and puts it at
+/// the head of its list.
+fn arm(
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    seat: &Seat,
+    seat_index: u32,
+    stop: &NewStop<'_>,
+) -> EngineResult<ExitHandle> {
     let handle = store
-        .home_mut(trader.seat)?
-        .claim::<ExitKind>(trader.seat, false)?;
-    let region = stop_region(long);
+        .home_mut(seat_index)?
+        .claim::<ExitKind>(seat_index, false)?;
+    let region = stop_region(stop.long);
     let tie = heap.take_tie()?;
     heap.reserve(1)?;
     let owner = HeapOwner {
-        seat: trader.seat,
+        seat: seat_index,
         slot: stored_slot(handle)?,
         generation: handle.generation,
     };
-    let id = heap.insert(region, spec.trigger, tie, owner)?;
+    let id = heap.insert(region, stop.spec.trigger, tie, owner)?;
     let record = ExitRecord {
-        trigger: spec.trigger,
-        worst,
-        expiry: spec.expiry,
+        trigger: stop.spec.trigger,
+        worst: stop.worst,
+        expiry: stop.spec.expiry,
+        next_attempt: 0,
         tie,
-        secret: spec.secret,
-        next: head,
+        secret: stop.spec.secret,
+        next: stop.head,
         size: 0,
         executed: 0,
-        economic_gen: seat.generation(slot),
+        economic_gen: seat.generation(stop.slot),
         key_epoch: seat.seat_epoch(),
         ent_id: id.checked_add(1).ok_or(EngineError::MathOverflow)?,
         share_bps: 0,
         exit_kind: EXIT_STOP_LOSS,
-        flags: RECORD_WHOLE | if long { RECORD_BELOW } else { 0 },
+        flags: RECORD_WHOLE | if stop.long { RECORD_BELOW } else { 0 },
         region: region.number(),
-        market: params.market_id,
+        market: stop.market,
     };
     let body = store
-        .home_mut(trader.seat)?
-        .resolve_owned_mut(handle, trader.seat)
+        .home_mut(seat_index)?
+        .resolve_owned_mut(handle, seat_index)
         .ok_or(EngineError::PoolStaleHandle)?;
     record.write(body)?;
-    let count = count.checked_add(1).ok_or(EngineError::MathOverflow)?;
-    store.set_exit_bucket(trader.seat, slot, Some(handle), count)?;
-    Ok(Ok(handle))
+    let count = stop.count.checked_add(1).ok_or(EngineError::MathOverflow)?;
+    store.set_exit_bucket(seat_index, stop.slot, Some(handle), count)?;
+    Ok(handle)
 }
 
 /// Where a record sits: the inline slot whose list holds it and the record before it on
@@ -433,6 +537,93 @@ struct Listed {
     before: Option<ExitHandle>,
 }
 
+/// A walk over the lists of a seat's inline slots, in slot order, that yields each record
+/// it reaches with where it is listed and its body. A list that ends before its count, or
+/// a link that names no exit of the seat, is `ChainIncomplete`, after which the walk ends.
+struct Lists<'s, 'o> {
+    store: &'s OverflowStore<'o>,
+    seat: u32,
+    slots: core::ops::Range<usize>,
+    /// Walk every counted record and refuse a list that goes on past its count, as an
+    /// audit does; otherwise walk each list at most `MAX_LIST` records.
+    whole: bool,
+    left: usize,
+    at: Option<ExitHandle>,
+    place: Listed,
+}
+
+impl<'s, 'o> Lists<'s, 'o> {
+    /// Each list of the seat's inline slots `slots`, at most `MAX_LIST` records of it.
+    fn of(store: &'s OverflowStore<'o>, seat: u32, slots: core::ops::Range<usize>) -> Self {
+        Lists {
+            store,
+            seat,
+            slots,
+            whole: false,
+            left: 0,
+            at: None,
+            place: Listed {
+                slot: 0,
+                before: None,
+            },
+        }
+    }
+
+    /// Every list of the seat, each walked to its count and then checked to end there.
+    fn whole(store: &'s OverflowStore<'o>, seat: u32) -> Self {
+        Lists {
+            whole: true,
+            ..Lists::of(store, seat, 0..SEAT_SLOTS)
+        }
+    }
+
+    fn step(&mut self) -> EngineResult<Option<(Listed, ExitHandle, &'s [u8; POOL_BODY_SIZE])>> {
+        while self.left == 0 {
+            if self.whole && self.at.is_some() {
+                return Err(EngineError::ChainIncomplete);
+            }
+            let Some(slot) = self.slots.next() else {
+                return Ok(None);
+            };
+            let (head, count) = self.store.exit_bucket(self.seat, slot)?;
+            self.left = if self.whole {
+                usize::from(count)
+            } else {
+                usize::from(count).min(MAX_LIST)
+            };
+            self.at = head;
+            self.place = Listed { slot, before: None };
+        }
+        let handle = self.at.ok_or(EngineError::ChainIncomplete)?;
+        let body = self
+            .store
+            .home(self.seat)?
+            .resolve_owned(handle, self.seat)
+            .ok_or(EngineError::ChainIncomplete)?;
+        let place = self.place;
+        self.at = read_handle(body, NEXT_AT)?;
+        self.place.before = Some(handle);
+        self.left = self.left.saturating_sub(1);
+        Ok(Some((place, handle, body)))
+    }
+}
+
+impl<'s, 'o> Iterator for Lists<'s, 'o> {
+    type Item = EngineResult<(Listed, ExitHandle, &'s [u8; POOL_BODY_SIZE])>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.step() {
+            Ok(walked) => walked.map(Ok),
+            Err(error) => {
+                self.slots = 0..0;
+                self.left = 0;
+                self.at = None;
+                Some(Err(error))
+            }
+        }
+    }
+}
+
 /// Finds the list of the seat's inline slots that holds `handle`, walking each at most
 /// its counted length and `MAX_LIST`. `None` when no list holds it. A list that ends
 /// before its count, or a link that names no exit of the seat, is `ChainIncomplete`.
@@ -441,21 +632,10 @@ fn listed(
     seat: u32,
     handle: ExitHandle,
 ) -> EngineResult<Option<Listed>> {
-    for slot in 0..SEAT_SLOTS {
-        let (head, count) = store.exit_bucket(seat, slot)?;
-        let mut before = None;
-        let mut at = head;
-        for _ in 0..usize::from(count).min(MAX_LIST) {
-            let node = at.ok_or(EngineError::ChainIncomplete)?;
-            if node == handle {
-                return Ok(Some(Listed { slot, before }));
-            }
-            let body = store
-                .home(seat)?
-                .resolve_owned(node, seat)
-                .ok_or(EngineError::ChainIncomplete)?;
-            before = Some(node);
-            at = read_handle(body, NEXT_AT)?;
+    for walked in Lists::of(store, seat, 0..SEAT_SLOTS) {
+        let (place, node, _) = walked?;
+        if node == handle {
+            return Ok(Some(place));
         }
     }
     Ok(None)
@@ -512,13 +692,106 @@ pub enum ExitIdle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExitPass {
     pub idle: Option<ExitIdle>,
-    /// Records whose order was tried.
+    /// Steps taken: records whose order was tried.
     pub fired: u32,
     /// Orders the engine accepted.
     pub placed: u32,
     pub filled_lots: u64,
     /// Records released: spent, stale, or refused for good.
     pub released: u32,
+    /// Records moved to the retry region: their order left the position standing, or was
+    /// refused for a reason that may pass.
+    pub retried: u32,
+    /// Retried records the mark no longer crosses, moved back to their exit region.
+    pub promoted: u32,
+}
+
+/// Where a fire step takes its record from
+/// (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, 12.4 step 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// The retry region's root, once its retry time has come.
+    Retry,
+    /// The deeper crossing of the two exit regions' roots (`due_root`).
+    Depth,
+}
+
+/// The lanes step `step` of a pass tries, in order: the retry lane first when `window`
+/// (now over the retry delay) plus `step` is even, else the depth lane first. So each lane
+/// leads every other step, and while the depth lane has a record to give, retried records
+/// take at most `ceil(max / 2)` of a pass's steps.
+fn lanes(window: i64, step: usize) -> [Lane; 2] {
+    let window_even = window & 1 == 0;
+    let step_even = step & 1 == 0;
+    if window_even == step_even {
+        [Lane::Retry, Lane::Depth]
+    } else {
+        [Lane::Depth, Lane::Retry]
+    }
+}
+
+/// The root `lane` offers at `mark` and `now`: the retry region's root once its retry time
+/// is not after `now`, or `due_root`'s.
+fn lane_root(
+    heap: &TriggerHeap<'_>,
+    lane: Lane,
+    mark: u64,
+    now: i64,
+) -> EngineResult<Option<(HeapRegion, HeapEntry)>> {
+    match lane {
+        Lane::Depth => due_root(heap, mark),
+        Lane::Retry => {
+            let root = heap.peek(HeapRegion::Retry)?;
+            let due = root.filter(|entry| i64::try_from(entry.key).is_ok_and(|at| at <= now));
+            Ok(due.map(|entry| (HeapRegion::Retry, entry)))
+        }
+    }
+}
+
+/// What a pass fires at: the market, its mark, the time, and the time over the retry
+/// delay, which decides which lane leads each step (`lanes`).
+#[derive(Clone, Copy, Debug)]
+struct FireAt {
+    market: u8,
+    mark: u64,
+    now: i64,
+    window: i64,
+}
+
+/// The record `lane` gives the next fire step, once the stale roots in front of it are
+/// released (`STALE_POPS_PER_PASS` a pass in all, counted in `stale`) and the retried
+/// roots the mark no longer crosses are moved back to their exit region
+/// (`PROMOTE_PER_PASS` a pass). `None` when the lane has nothing due, or when its root
+/// needs a budget the pass has spent.
+fn next_due(
+    lane: Lane,
+    heap: &mut TriggerHeap<'_>,
+    seats: &[Seat],
+    store: &mut OverflowStore<'_>,
+    at: FireAt,
+    stale: &mut usize,
+    pass: &mut ExitPass,
+) -> EngineResult<Option<Due>> {
+    while let Some((region, entry)) = lane_root(heap, lane, at.mark, at.now)? {
+        let due = due_record(seats, store, region, &entry, at.market, at.now)?;
+        if due.live.is_none() {
+            if *stale >= STALE_POPS_PER_PASS {
+                return Ok(None);
+            }
+            retire(store, heap, &due, pass)?;
+            *stale = stale.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        } else if region == HeapRegion::Retry && !due.record.crossed_at(at.mark) {
+            if usize::try_from(pass.promoted).map_or(true, |done| done >= PROMOTE_PER_PASS) {
+                return Ok(None);
+            }
+            let region = stop_region(due.record.fires_below());
+            rearm(store, heap, &due, region, due.record.trigger, 0)?;
+            pass.promoted = pass.promoted.saturating_add(1);
+        } else {
+            return Ok(Some(due));
+        }
+    }
+    Ok(None)
 }
 
 /// The root that is due at `mark`, of the exit regions: of two, the deeper crossing,
@@ -657,25 +930,35 @@ fn first_stale(
         .ok()
         .and_then(|at| seats.get(at))
         .ok_or(EngineError::SeatOutOfRange)?;
-    for slot in 0..SEAT_SLOTS {
-        let (head, count) = store.exit_bucket(seat_index, slot)?;
-        let mut before = None;
-        let mut at = head;
-        for _ in 0..usize::from(count).min(MAX_LIST) {
-            let handle = at.ok_or(EngineError::ChainIncomplete)?;
-            let body = store
-                .home(seat_index)?
-                .resolve_owned(handle, seat_index)
-                .ok_or(EngineError::ChainIncomplete)?;
-            let record = ExitRecord::read(body)?;
-            if record.market == market && protected(seat, &record, slot, now).is_none() {
-                return Ok(Some((handle, record, Listed { slot, before })));
-            }
-            before = Some(handle);
-            at = record.next;
+    for walked in Lists::of(store, seat_index, 0..SEAT_SLOTS) {
+        let (place, handle, body) = walked?;
+        let record = ExitRecord::read(body)?;
+        if record.market == market && protected(seat, &record, place.slot, now).is_none() {
+            return Ok(Some((handle, record, place)));
         }
     }
     Ok(None)
+}
+
+/// How many records on the list of the seat's inline slot `slot` are of `market` and no
+/// longer protect a position, the ones `reap_exits` would release.
+fn stale_listed(
+    seat: &Seat,
+    store: &OverflowStore<'_>,
+    seat_index: u32,
+    slot: usize,
+    market: u8,
+    now: i64,
+) -> EngineResult<u8> {
+    let mut stale: u8 = 0;
+    for walked in Lists::of(store, seat_index, slot..slot.saturating_add(1)) {
+        let (_, _, body) = walked?;
+        let record = ExitRecord::read(body)?;
+        if record.market == market && protected(seat, &record, slot, now).is_none() {
+            stale = stale.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        }
+    }
+    Ok(stale)
 }
 
 /// Anyone releases up to `max` records of the seat on `market` that no longer protect a
@@ -711,19 +994,29 @@ fn still_live(seats: &[Seat], due: &Due) -> bool {
     seat.generation(due.listed.slot) == due.record.economic_gen && base != 0
 }
 
-/// One pass of firing over the market's exit regions. Anyone may run it: it takes up to
-/// `max` due records, deepest crossing first, and for each places the owner's own
-/// reduce-only market order of the whole live position at the record's worst price
-/// clipped into the bands around the mark, with the record's secret, through
-/// `place_order_under` with the pool. A record whose position ended or flipped, whose
-/// seat's epoch moved, that expired, or that is no longer on its position's list is
-/// released with no order, at most `STALE_POPS_PER_PASS` a pass beside the `max` fired.
+/// One pass of firing over the market's exits. Anyone may run it: it takes up to
+/// `rules.max` steps, and each fires one due record: it places the owner's own reduce-only
+/// market order of the whole live position at the record's worst price clipped into the
+/// bands around the mark, with the record's secret, through `place_order_under` with the
+/// pool.
+///
+/// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
+/// region's root once its retry time has come, first in first out, and the depth lane,
+/// of the two exit regions' roots that are due the deeper crossing, then the older tie,
+/// then the lower seat. The lanes take turns leading, so while the depth lane has a
+/// record to give, retried records take at most `ceil(max / 2)` steps of a pass. A record
+/// whose position ended or flipped, whose seat's epoch moved, that expired, or that is no
+/// longer on its position's list is released with no order, at most `STALE_POPS_PER_PASS`
+/// a pass; a retried record whose trigger the mark no longer crosses goes back to its exit
+/// region, at most `PROMOTE_PER_PASS` a pass; neither is a step.
 ///
 /// A record whose position is flat or of another generation after its order is spent and
 /// released; one refused for good (`is_permanent`, a band refusal, or no worst price
-/// inside the bands) is released; any other outcome keeps it armed and ends the pass, so
-/// no record is tried twice in one pass. Nothing happens while the exchange or the market
-/// is paused, for a market that is not a perp, or without a usable mark.
+/// inside the bands) is released. Any other outcome, an order that left the position
+/// standing or a refusal that may pass, moves the record to the retry region to be tried
+/// again `rules.retry_delay` seconds later (at least one), so no record is tried twice in
+/// one pass and none holds up the records behind it. Nothing happens while the exchange
+/// or the market is paused, for a market that is not a perp, or without a usable mark.
 ///
 /// An error means the bytes contradict each other and the caller must discard the pass.
 #[allow(clippy::too_many_arguments)]
@@ -736,60 +1029,47 @@ pub fn fire_exits<A>(
     env: &Env<'_>,
     trading: Trading,
     fills: &mut Fills,
-    max: usize,
+    rules: &FireRules,
     mut after_each: A,
 ) -> EngineResult<ExitPass>
 where
     A: FnMut(&Fills, &PlaceOutcome),
 {
     let mut pass = ExitPass::default();
-    let mark = match firing_mark(market, env, max) {
+    let mark = match firing_mark(market, env, rules.max) {
         Ok(mark) => mark,
         Err(why) => {
             pass.idle = Some(why);
             return Ok(pass);
         }
     };
-    let market_id = market.params.market_id;
+    let retry_delay = rules.retry_delay.max(1);
+    let window = env
+        .now
+        .checked_div(retry_delay)
+        .ok_or(EngineError::MathOverflow)?;
+    let retry_at = env
+        .now
+        .checked_add(retry_delay)
+        .ok_or(EngineError::MathOverflow)?;
+    let at = FireAt {
+        market: market.params.market_id,
+        mark,
+        now: env.now,
+        window,
+    };
     let mut stale = 0usize;
-    while usize::try_from(pass.fired).is_ok_and(|fired| fired < max) {
-        let Some((region, entry)) = due_root(heap, mark)? else {
+    for step in 0..rules.max {
+        let Some(due) = take_due(heap, ledger.seats, store, at, step, &mut stale, &mut pass)?
+        else {
             break;
         };
-        let due = due_record(ledger.seats, store, region, &entry, market_id, env.now)?;
-        let Some(base) = due.live else {
-            if stale >= STALE_POPS_PER_PASS {
-                break;
-            }
-            retire(store, heap, &due, &mut pass)?;
-            stale = stale.checked_add(1).ok_or(EngineError::MathOverflow)?;
-            continue;
-        };
         pass.fired = pass.fired.saturating_add(1);
-        let params = *market.params;
-        let side = if base > 0 { Side::Ask } else { Side::Bid };
-        let clipped = clip_worst(side, due.record.worst, mark, params.band_bps, params.tick)
-            .map_err(|_| EngineError::MathOverflow)?;
-        let Some(worst) = clipped else {
+        let Some(order) = closing_order(market.params, &due, mark)? else {
             retire(store, heap, &due, &mut pass)?;
             continue;
         };
-        let live = base.unsigned_abs();
-        let smallest = smallest_order(&params, worst).map_err(|_| EngineError::MathOverflow)?;
-        let order = NewOrder {
-            side,
-            order_type: OrderType::Market,
-            price: worst,
-            size: live.max(smallest),
-            secret: due.record.secret,
-            reduce_only: true,
-            expiry: 0,
-        };
-        let owner = usize::try_from(due.seat)
-            .ok()
-            .and_then(|at| ledger.seats.get(at))
-            .map(|seat| seat.owner)
-            .ok_or(EngineError::HeapCorrupt)?;
+        let owner = owner_of(ledger.seats, due.seat)?;
         let trader = Trader {
             seat: due.seat,
             owner: &owner,
@@ -806,23 +1086,119 @@ where
             trading,
             fills,
         );
-        match placed {
+        let spent = match placed {
             Ok(outcome) => {
                 pass.placed = pass.placed.saturating_add(1);
                 pass.filled_lots = pass.filled_lots.saturating_add(outcome.filled);
                 after_each(fills, &outcome);
-                if still_live(ledger.seats, &due) {
-                    break;
-                }
-                retire(store, heap, &due, &mut pass)?;
+                !still_live(ledger.seats, &due)
             }
-            Err(error) if is_permanent(error) || error == EngineError::PriceOutsideBand => {
-                retire(store, heap, &due, &mut pass)?;
-            }
-            Err(_) => break,
+            Err(error) => is_permanent(error) || error == EngineError::PriceOutsideBand,
+        };
+        if spent {
+            retire(store, heap, &due, &mut pass)?;
+        } else {
+            retry(store, heap, &due, retry_at, &mut pass)?;
         }
     }
     Ok(pass)
+}
+
+/// The record step `step` of a pass fires: from the lane that leads at that step, or from
+/// the other when the leading one has nothing due (`lanes`, `next_due`).
+fn take_due(
+    heap: &mut TriggerHeap<'_>,
+    seats: &[Seat],
+    store: &mut OverflowStore<'_>,
+    at: FireAt,
+    step: usize,
+    stale: &mut usize,
+    pass: &mut ExitPass,
+) -> EngineResult<Option<Due>> {
+    for lane in lanes(at.window, step) {
+        if let Some(due) = next_due(lane, heap, seats, store, at, stale, pass)? {
+            return Ok(Some(due));
+        }
+    }
+    Ok(None)
+}
+
+/// The owner's reduce-only market order that closes the whole live position of the due
+/// record at its worst price clipped into the bands around `mark`, at least the market's
+/// smallest order at that price. `None` when no worst price is inside the bands.
+fn closing_order(params: &MarketParams, due: &Due, mark: u64) -> EngineResult<Option<NewOrder>> {
+    let base = due.live.ok_or(EngineError::InvariantBroken)?;
+    let side = if base > 0 { Side::Ask } else { Side::Bid };
+    let clipped = clip_worst(side, due.record.worst, mark, params.band_bps, params.tick)
+        .map_err(|_| EngineError::MathOverflow)?;
+    let Some(worst) = clipped else {
+        return Ok(None);
+    };
+    let smallest = smallest_order(params, worst).map_err(|_| EngineError::MathOverflow)?;
+    Ok(Some(NewOrder {
+        side,
+        order_type: OrderType::Market,
+        price: worst,
+        size: base.unsigned_abs().max(smallest),
+        secret: due.record.secret,
+        reduce_only: true,
+        expiry: 0,
+    }))
+}
+
+/// The owner of the seat a heap entry names; a seat the ledger does not hold is
+/// `HeapCorrupt`.
+fn owner_of(seats: &[Seat], seat: u32) -> EngineResult<[u8; 32]> {
+    usize::try_from(seat)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .map(|seat| seat.owner)
+        .ok_or(EngineError::HeapCorrupt)
+}
+
+/// Moves the due record's heap entry into `to`, keyed by `value`, and writes the region
+/// and the retry time `next_attempt` into the record.
+fn rearm(
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    due: &Due,
+    to: HeapRegion,
+    value: u64,
+    next_attempt: i64,
+) -> EngineResult<()> {
+    let from = HeapRegion::from_where(due.record.region).ok_or(EngineError::HeapCorrupt)?;
+    let id = due
+        .record
+        .ent_id
+        .checked_sub(1)
+        .ok_or(EngineError::HeapCorrupt)?;
+    let owner = due.record.owner(due.seat, due.handle)?;
+    heap.move_entry(from, to, id, owner, value)?;
+    let record = ExitRecord {
+        region: to.number(),
+        next_attempt,
+        ..due.record
+    };
+    let body = store
+        .home_mut(due.seat)?
+        .resolve_owned_mut(due.handle, due.seat)
+        .ok_or(EngineError::ChainIncomplete)?;
+    record.write(body)
+}
+
+/// Moves the due record to the back of the retry region, to be tried again at `at`, and
+/// counts it in the pass.
+fn retry(
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    due: &Due,
+    at: i64,
+    pass: &mut ExitPass,
+) -> EngineResult<()> {
+    let key = u64::try_from(at).map_err(|_| EngineError::MathOverflow)?;
+    rearm(store, heap, due, HeapRegion::Retry, key, at)?;
+    pass.retried = pass.retried.saturating_add(1);
+    Ok(())
 }
 
 /// The mark a pass fires at, or why it does nothing: a budget outside
@@ -860,10 +1236,10 @@ fn retire(
 }
 
 /// Checks that the heap and the records of the seats `seats` agree, writing nothing: the
-/// heap's own `audit`, every live entry of the exit regions naming a record of its seat
-/// whose region, entry id and market agree with it, every record on a list being in the
-/// heap where it says, and the heap's `records` being the number of records found. For
-/// tests and off-chain checks; it reads every list of every seat.
+/// heap's own `audit`, every record on a list being in the heap where it says, under its
+/// trigger or in the retry region its retry time, the exit and retry regions holding
+/// exactly as many entries as records found, and the heap's `records` being that number.
+/// For tests and off-chain checks; it reads every list of every seat.
 pub fn audit_exits(
     heap: &TriggerHeap<'_>,
     store: &OverflowStore<'_>,
@@ -877,34 +1253,23 @@ pub fn audit_exits(
         if !seat.is_open() {
             continue;
         }
-        for slot in 0..SEAT_SLOTS {
-            let (head, count) = store.exit_bucket(seat_index, slot)?;
-            let mut node = head;
-            for _ in 0..count {
-                let handle = node.ok_or(EngineError::ChainIncomplete)?;
-                let body = store
-                    .home(seat_index)?
-                    .resolve_owned(handle, seat_index)
-                    .ok_or(EngineError::ChainIncomplete)?;
-                let record = ExitRecord::read(body)?;
-                if record.market == market {
-                    found = found.checked_add(1).ok_or(EngineError::MathOverflow)?;
-                    let region =
-                        HeapRegion::from_where(record.region).ok_or(EngineError::HeapCorrupt)?;
-                    if !in_region(heap, region, &record, seat_index, handle)? {
-                        return Err(EngineError::HeapCorrupt);
-                    }
+        for walked in Lists::whole(store, seat_index) {
+            let (_, handle, body) = walked?;
+            let record = ExitRecord::read(body)?;
+            if record.market == market {
+                found = found.checked_add(1).ok_or(EngineError::MathOverflow)?;
+                let region =
+                    HeapRegion::from_where(record.region).ok_or(EngineError::HeapCorrupt)?;
+                if !in_region(heap, region, &record, seat_index, handle)? {
+                    return Err(EngineError::HeapCorrupt);
                 }
-                node = record.next;
-            }
-            if node.is_some() {
-                return Err(EngineError::ChainIncomplete);
             }
         }
     }
     let armed = heap
         .len(HeapRegion::ExitAbove)?
         .checked_add(heap.len(HeapRegion::ExitBelow)?)
+        .and_then(|exits| exits.checked_add(heap.len(HeapRegion::Retry).ok()?))
         .ok_or(EngineError::MathOverflow)?;
     if found != heap.records()? || armed != found {
         return Err(EngineError::HeapCorrupt);
@@ -912,8 +1277,9 @@ pub fn audit_exits(
     Ok(())
 }
 
-/// Whether the record's entry is live in `region`, names it, and carries its trigger and
-/// tie. An entry that is not there at all is `HeapCorrupt`.
+/// Whether the record's entry is live in `region`, names it, and carries its tie and its
+/// trigger, or in the retry region its retry time. An entry that is not there at all is
+/// `HeapCorrupt`.
 fn in_region(
     heap: &TriggerHeap<'_>,
     region: HeapRegion,
@@ -926,5 +1292,11 @@ fn in_region(
         .checked_sub(1)
         .ok_or(EngineError::HeapCorrupt)?;
     let entry = heap.entry_of(region, id, record.owner(seat, handle)?)?;
-    Ok(entry.key == region.key(record.trigger) && entry.tie == record.tie)
+    let value = match region {
+        HeapRegion::Retry => {
+            u64::try_from(record.next_attempt).map_err(|_| EngineError::HeapCorrupt)?
+        }
+        _ => record.trigger,
+    };
+    Ok(entry.key == region.key(value) && entry.tie == record.tie)
 }
