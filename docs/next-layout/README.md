@@ -1,4 +1,4 @@
-# The next stored layout (NWX4): one contract in seven parts
+# The next stored layout (NWX4): one contract in eight parts
 
 **Status: working draft.** Nothing here is final until the code and its tests implement it. Where this folder and the code disagree, `RULES.md`, `DESIGN.md` and the code describe the live exchange.
 
@@ -19,8 +19,9 @@ Marks: (code) is read from source with `file:line`; (derived) is arithmetic show
 | `04-vault.md` | Maker vault | The Vault account, shares, the epoch close |
 | `05-markets-risk-funding-and-sessions.md` | Markets | `MarketExt`, risk pages, funding accumulator, sessions, the eleven launch markets |
 | `07-orders-seats-and-trader-calls.md` | Orders, cancels, seats, trader calls | The `place_order_v4` wire bytes and check order, the matching loop, the order record flags it stores, the result record bytes, the open, close, key, release and access calls, `vault_place_v4` and `vault_cancel_v4` |
+| `08-loss-bounds.md` | Loss bounds | The sizing check (gate bit 10): the margin rule over the keeper's latency, the group rule of open interest caps against insurance, the sizing settings, and which loss bounds are not built |
 
-Read 06 first (it frames the rest), then 01 and 02 (the storage and the money), then 03, 04 and 05, then 07 (it uses all of them).
+Read 06 first (it frames the rest), then 01 and 02 (the storage and the money), then 03, 04 and 05, then 07 (it uses all of them), then 08.
 
 Hard limits every file respects (measured on the local rollup except where marked): 37 writable accounts per transaction including the fee payer; 64 MiB (67,108,864 bytes) of loaded account data; the default 32 KiB heap; about 1.4 million compute units (assumed, not measured); every u64 and i64 at a multiple of 8 and no implicit padding (`repr(C)` Pod). Rent in the rollup is `(length + 60) * 32` lamports.
 
