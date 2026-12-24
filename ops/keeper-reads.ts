@@ -20,6 +20,7 @@ import {
   decodeRiskPage,
   decodeRoot4,
   liveSeatCapacity,
+  marketsWithExt,
   perpMarketIdsOf,
   type Exchange,
   type MarketParams,
@@ -103,12 +104,18 @@ export async function marketsWithHeaps(
 
 /**
  * The exchange's layout word, every perp market of that layout (`perpIdsOfLayout`),
- * and whether the root record turns the pool on.
+ * whether the root record turns the pool on, and the markets it lists with an
+ * extension (`marketsWithExt`).
  */
 export async function perpMarketIds(
   addresses: Addresses,
   held: Held,
-): Promise<{ layout: number; ids: number[]; poolOn: boolean }> {
+): Promise<{
+  layout: number;
+  ids: number[];
+  poolOn: boolean;
+  extended: number[];
+}> {
   const account = await held.get(addresses.exchange);
   if (!account) throw new SetupError("The exchange is not in the rollup.");
   const exchange = decodeExchange(account.data);
@@ -117,6 +124,7 @@ export async function perpMarketIds(
       layout: exchange.layout,
       ids: perpIdsOfLayout(exchange, null),
       poolOn: false,
+      extended: [],
     };
   }
   const held4 = await held.get(new AddressesV4(addresses.programId).root4);
@@ -125,6 +133,7 @@ export async function perpMarketIds(
     layout: exchange.layout,
     ids: perpIdsOfLayout(exchange, root4),
     poolOn: root4 !== null && root4.homePages === HOME_PAGES_ON,
+    extended: held4 ? marketsWithExt(held4.data) : [],
   };
 }
 

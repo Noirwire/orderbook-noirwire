@@ -1,0 +1,301 @@
+/**
+ * The admin's steps on the next layout once it is active, one a run:
+ *
+ *   ACTION=features GATES=<the whole gate word>
+ *   ACTION=update-market MARKET=<id> [OPEN_INTEREST_CAP=<lots>] [POSITION_CAP=<lots>]
+ *     [MAX_PRICE_AGE=<seconds>]
+ *   ACTION=market-status MARKET=<id> STATUS=paused|reduce-only|active
+ *   ACTION=create-market MARKET=<launch market id> OPEN_INTEREST_CAP=<lots>
+ *   ACTION=heap MARKET=<id>
+ *   ACTION=market-ext MARKET=<launch market id>
+ *   ACTION=custody-cap CAP=<atoms> [STAGE=<the meter's stage, or one above>]
+ *   ACTION=inbox-skip DEPOSITOR=<public key>
+ *   [APPLY=yes]
+ *
+ * `features` sets the root record's gates (`set_features_v4`: one newly set bit
+ * a call, each with its prerequisites). `update-market` writes a market's limits
+ * back with the figures given (`update_market_v4`), `market-status` restricts or
+ * resumes a market (`restrict_market_v4`, `resume_market_v4`), each naming the
+ * market's extension when it has one. `create-market` creates a launch market
+ * with the launch's settings and the cap given (`create_market_v4`), grows its
+ * book and tape and finalises it. `heap` creates a perp market's trigger heap
+ * (`add_heap_v4`) or, once it has one, grows it by a step (`grow_heap_v4`), and
+ * `market-ext` gives a launch market its extension with the launch's funding
+ * settings for its class (`attach_market_ext_v4`). `custody-cap` sets the custody meter's cap
+ * (`set_custody_cap_v4`), and `inbox-skip` passes the stuck record of the
+ * deposit inbox (`inbox_skip_v4`).
+ *
+ * The command shows the instruction it would send, and without APPLY=yes it
+ * loads no key and sends nothing. With it, it loads the admin key, simulates the
+ * call, stops on a refusal with the program's error, and sends.
+ * docs/LAUNCH.md is the runbook.
+ *
+ * The Makefile is the way in (`make local-next-admin`,
+ * `make rehearsal-next-admin`, `make mainnet-next-admin`).
+ */
+import {
+  ACCOUNT_LEN,
+  AddressesV4,
+  EXCHANGE_LAYOUT_NEXT,
+  GROW_KIND,
+  InboxInstructionsV4,
+  InstructionsV4,
+  LAUNCH_MARKETS,
+  MeterInstructionsV4,
+  POOL_PAGE_NUMBERS,
+  decodeMarket,
+  decodeMeter,
+  decodeRoot4,
+  growToFullSize,
+  launchExtSettings,
+  launchLimits,
+  launchMarketSettings,
+  marketsWithExt,
+  type Exchange,
+} from "../sdk/dist/index.js";
+import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import { DRY_RUN_LINE, adminSigner, statusCode } from "./administering";
+import { rollupIsRunBy, run, sendingAs, type Target } from "./deployment";
+import { riskPagesOf } from "./keeper-layout";
+import { shown } from "./leaving";
+import { limitsOf } from "./limits";
+import { exchangeInRollup } from "./market";
+import { gateNames, nextAdminRequest } from "./next-admin-request";
+import type { NextAdminRequest } from "./next-admin-request";
+import { instructionLines } from "./next-layouting";
+import { deployedAsBuilt } from "./program";
+import { send, simulatedError, withFullBudget } from "./sending";
+
+async function accountData(on: Target, address: PublicKey, what: string) {
+  const account = await on.rollup.getAccountInfo(address);
+  if (account === null) {
+    throw new Error(`${what} is not readable here. Nothing was sent.`);
+  }
+  return account.data;
+}
+
+const collateralOf = (exchange: Exchange) => {
+  const token = exchange.tokens[exchange.collateralToken];
+  return { mint: token.mint, custodyNonce: token.custodyNonce };
+};
+
+/** The instruction the request asks for, signed by `admin`. */
+async function built(
+  on: Target,
+  request: NextAdminRequest,
+  exchange: Exchange,
+  admin: PublicKey,
+): Promise<TransactionInstruction> {
+  const programId = on.instructions.programId;
+  const next = new InstructionsV4(programId);
+  const addresses = new AddressesV4(programId);
+  const rootData = await accountData(on, addresses.root4, "The root record");
+  const root = decodeRoot4(rootData);
+  const withExt = (marketId: number) =>
+    marketsWithExt(rootData).includes(marketId);
+  const perps = Array.from({ length: 64 }, (_, id) => id).filter(
+    (id) => (root.perpMask >> BigInt(id)) & 1n,
+  );
+  const marketParams = async (marketId: number) =>
+    decodeMarket(
+      await accountData(
+        on,
+        on.instructions.addresses.market(marketId),
+        `Market ${marketId}`,
+      ),
+    ).params;
+  switch (request.action) {
+    case "features":
+      shown(
+        "gates",
+        `${root.gates} (${gateNames(root.gates).join(", ") || "none"}) to ${request.gates} (${gateNames(request.gates).join(", ") || "none"})`,
+      );
+      return next.setFeatures(admin, request.gates);
+    case "update-market": {
+      const found = await marketParams(request.marketId);
+      const kept = limitsOf(found);
+      const limits = {
+        ...kept,
+        openInterestCap: request.openInterestCap ?? kept.openInterestCap,
+        positionCap: request.positionCap ?? kept.positionCap,
+        maxPriceAge: request.maxPriceAge ?? kept.maxPriceAge,
+        imBps: request.imBps ?? kept.imBps,
+        mmBps: request.mmBps ?? kept.mmBps,
+      };
+      shown(
+        "limits",
+        `market ${request.marketId}: open interest cap ${kept.openInterestCap} to ${limits.openInterestCap}, position cap ${kept.positionCap} to ${limits.positionCap}, max price age ${kept.maxPriceAge} to ${limits.maxPriceAge}, initial margin ${kept.imBps} to ${limits.imBps} bp, maintenance margin ${kept.mmBps} to ${limits.mmBps} bp (the program takes a margin change only on a market restricted first, and maintenance up 100 bp a call at most)`,
+      );
+      return next.updateMarket(
+        admin,
+        request.marketId,
+        limits,
+        withExt(request.marketId),
+      );
+    }
+    case "market-status": {
+      const found = await marketParams(request.marketId);
+      if (found.status === statusCode(request.status)) {
+        throw new Error(
+          `Market ${request.marketId} already has the status ${request.status}. Nothing was sent.`,
+        );
+      }
+      shown("status", `market ${request.marketId} to ${request.status}`);
+      return request.status === "active"
+        ? next.resumeMarket(
+            admin,
+            request.marketId,
+            riskPagesOf([...perps, request.marketId]),
+            withExt(request.marketId),
+          )
+        : next.restrictMarket(
+            admin,
+            request.marketId,
+            statusCode(request.status),
+            withExt(request.marketId),
+          );
+    }
+    case "create-market": {
+      const exists = await on.rollup.getAccountInfo(
+        on.instructions.addresses.market(request.marketId),
+      );
+      if (exists !== null) {
+        throw new Error(
+          `Market ${request.marketId} exists already. Nothing was sent.`,
+        );
+      }
+      const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
+      if (!market) throw new Error("Not a launch market. Nothing was sent.");
+      const base = limitsOf(await marketParams(0));
+      shown(
+        "market",
+        `${market.symbol}-PERP at id ${market.id}, feed ${market.feedAccount}, open interest cap ${request.openInterestCap} lots; its book and tape are grown and it is finalised after`,
+      );
+      return next.createMarket(
+        admin,
+        market.id,
+        launchMarketSettings(
+          market,
+          launchLimits(market, base, request.openInterestCap),
+        ),
+        market.decimals,
+      );
+    }
+    case "heap": {
+      const heap = await on.rollup.getAccountInfo(
+        addresses.heap(request.marketId),
+      );
+      shown(
+        "heap",
+        heap === null
+          ? `market ${request.marketId} has none: creating it`
+          : `market ${request.marketId}: growing it from ${root.heapCapacities[request.marketId] ?? 0} entries`,
+      );
+      return heap === null
+        ? next.addHeap(admin, request.marketId)
+        : next.growHeap(admin, request.marketId);
+    }
+    case "market-ext": {
+      const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
+      if (!market) throw new Error("Not a launch market. Nothing was sent.");
+      if (withExt(market.id)) {
+        throw new Error(
+          `Market ${market.id} has its extension already. Nothing was sent.`,
+        );
+      }
+      shown(
+        "extension",
+        `${market.symbol}-PERP at id ${market.id} with the launch's funding settings for its class`,
+      );
+      return next.attachMarketExt(
+        admin,
+        market.id,
+        launchExtSettings(market.assetClass),
+        POOL_PAGE_NUMBERS,
+      );
+    }
+    case "custody-cap": {
+      const meters = new MeterInstructionsV4(programId);
+      const stage =
+        request.stage ??
+        decodeMeter(await accountData(on, meters.meter, "The meter")).stage;
+      shown("cap", `${request.cap} atoms at stage ${stage}`);
+      return meters.setCustodyCap(
+        admin,
+        collateralOf(exchange),
+        request.cap,
+        stage,
+      );
+    }
+    case "inbox-skip":
+      shown("skip", `the stuck record of ${request.depositor}`);
+      return new InboxInstructionsV4(programId).inboxSkip(
+        admin,
+        new PublicKey(request.depositor),
+      );
+  }
+}
+
+run(async (on) => {
+  const request = nextAdminRequest(process.env);
+  if (on.profile === "mainnet") await deployedAsBuilt(on);
+  await rollupIsRunBy(on);
+  shown("network", `${on.network}, program ${on.instructions.programId}`);
+  const exchange = await exchangeInRollup(on);
+  if (exchange.layout !== EXCHANGE_LAYOUT_NEXT) {
+    throw new Error(
+      "The next layout is not active: move the exchange first (the next-layout command). Nothing was sent.",
+    );
+  }
+  if (!request.apply) {
+    const instruction = await built(on, request, exchange, exchange.admin);
+    for (const line of instructionLines(instruction)) {
+      shown("would send", line);
+    }
+    console.log(DRY_RUN_LINE);
+    return;
+  }
+  const admin = adminSigner(on, exchange.admin);
+  const connection = await sendingAs(on, admin);
+  const instructions = withFullBudget(
+    await built(on, request, exchange, admin.publicKey),
+  );
+  const refusal = await simulatedError(connection, instructions, admin);
+  if (refusal) {
+    throw new Error(
+      `The program refuses ${request.action}: ${refusal}. Nothing was sent.`,
+    );
+  }
+  shown(request.action, await send(connection, instructions, admin));
+  if (request.action === "create-market") {
+    const programId = on.instructions.programId;
+    const addresses = on.instructions.addresses;
+    const id = request.marketId;
+    await growToFullSize(
+      connection,
+      admin,
+      GROW_KIND.book,
+      id,
+      addresses.book(id),
+      ACCOUNT_LEN.book,
+      programId,
+    );
+    await growToFullSize(
+      connection,
+      admin,
+      GROW_KIND.tape,
+      id,
+      addresses.tape(id),
+      ACCOUNT_LEN.tape,
+      programId,
+    );
+    shown(
+      "finalize_market",
+      await send(
+        connection,
+        new InstructionsV4(programId).finalizeMarket(admin.publicKey, id),
+        admin,
+      ),
+    );
+  }
+});

@@ -7,7 +7,10 @@
  * liquidation runs; cancels and withdrawals stay open. It shows the change and
  * sends nothing unless APPLY=yes. Unpausing runs the mark check first, the one
  * `make mainnet-markcheck` prints, and refuses with the reason when it says a
- * resume is not safe, in a dry run as well.
+ * resume is not safe, in a dry run as well. On the next layout a resume names the
+ * root record and every market extension, and the program refuses it with
+ * `PauseNotSettled` until every running funding clock has settled since the pause,
+ * which the crank's funding update does each minute.
  *
  * `RUNNING_BUILD=<the program file mainnet runs>` (pausing only) checks the
  * deployed program against that file instead of this checkout's build, for the
@@ -16,18 +19,29 @@
  *
  * The Makefile is the way in (`make rehearsal-pause`, `make mainnet-pause`).
  */
-import { rollupIsRunBy, run, sendingAs } from "./deployment";
+import { AddressesV4 } from "../sdk/dist/index.js";
+import { extendedMarkets } from "./crank-funding";
+import { rollupIsRunBy, run, sendingAs, type Target } from "./deployment";
 import {
   DRY_RUN_LINE,
   adminSigner,
   pauseRefusal,
   pauseRequest,
+  resumeNamed,
 } from "./administering";
 import { shown } from "./leaving";
 import { resumeRefusal } from "./markchecking";
 import { exchangeInRollup } from "./market";
 import { deployedAsBuilt } from "./program";
 import { send, until } from "./sending";
+
+/** The root record's data as the rollup holds it, or null where there is none. */
+async function root4InRollup(on: Target): Promise<Uint8Array | null> {
+  const account = await on.rollup.getAccountInfo(
+    new AddressesV4(on.instructions.programId).root4,
+  );
+  return account?.data ?? null;
+}
 
 run(async (on) => {
   if (on.profile !== "mainnet") {
@@ -65,11 +79,18 @@ run(async (on) => {
   }
 
   const admin = adminSigner(on, exchange.admin);
+  const named = request.paused
+    ? []
+    : resumeNamed(
+        on.instructions.programId,
+        exchange.layout,
+        extendedMarkets(exchange.layout, await root4InRollup(on)),
+      );
   shown(
     "signature",
     await send(
       await sendingAs(on, admin),
-      on.instructions.setPaused(admin.publicKey, request.paused),
+      on.instructions.setPaused(admin.publicKey, request.paused, named),
       admin,
     ),
   );

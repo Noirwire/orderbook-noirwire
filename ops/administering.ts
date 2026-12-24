@@ -5,7 +5,12 @@
  * applies to.
  */
 import type { Keypair, PublicKey } from "@solana/web3.js";
-import { MARKET_STATUS } from "../sdk/dist/index.js";
+import {
+  AddressesV4,
+  EXCHANGE_LAYOUT_NEXT,
+  MARKET_STATUS,
+  marketExtAddress,
+} from "../sdk/dist/index.js";
 import { adminKeyPath, type Target } from "./deployment";
 import { adminRefusal } from "./handover";
 import { heldKey } from "./keys";
@@ -74,6 +79,23 @@ export function pauseRequest(settings: Settings): PauseRequest {
     apply: applyRequested(settings),
     runningBuild: runningBuildOf(settings, PAUSED === "yes", "unpausing"),
   };
+}
+
+/**
+ * What a resume names after the exchange account: nothing on the current layout; on the
+ * next layout the root record, then the extension of every market in `extended` (the root
+ * record's `marketsWithExt`), as `set_paused` requires there before it resumes.
+ */
+export function resumeNamed(
+  programId: PublicKey,
+  layout: number,
+  extended: number[],
+): PublicKey[] {
+  if (layout !== EXCHANGE_LAYOUT_NEXT) return [];
+  return [
+    new AddressesV4(programId).root4,
+    ...extended.map((marketId) => marketExtAddress(programId, marketId)),
+  ];
 }
 
 /** Why the exchange cannot be set to `wanted`, or null: it already is. */

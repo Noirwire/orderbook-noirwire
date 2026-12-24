@@ -74,20 +74,27 @@
  * is `fire_triggers_v4`, only on a market whose trigger heap exists with the
  * pool on, and the round sends such a market's sync in one transaction with a
  * pass (`syncedWithPass`), so nobody acts between the mark the sync sets and
- * the pass that fires on it, unless the market still has a pass in flight.
- * That transaction is sent once: if it lands it was the market's pass for the
- * round, and no other is sent; on any failure (the program refusing the pass,
- * the pass running out of compute, a send with no answer) the sync is sent
- * alone at once, so a price never waits on a pass, and the market's pass is
- * then started on its own with the round's other passes, after every sync. A
- * pass on its own that runs out of compute is sent again with half its fires,
- * down to one (`passHalving`). The book is sealed, but each
- * order a pass places counts in the public stats account, so the crank reads
- * that counter around a pass: a pass that used every fire slot is followed at
- * once by another, up to four in a round, and a round whose fourth pass is
- * saturated too logs one `ALERT` line. A pass with nothing due changes
- * nothing, so an extra pass costs a fee and no more; orders other traders
- * place in the same moment can only cause one. Otherwise a cascade, a retry
+ * the pass that fires on it, unless the market still has a pass in flight or
+ * its last such transaction failed. Each pass asks for the fires the market's
+ * last pass that landed asked for, with its sync or on its own (four until one
+ * has; `passMemoryOf`). The transaction with the sync is sent once and waited
+ * on for at most half the round's deadline (`bundleWaitMs`): if it lands it
+ * was the market's pass for the round; on any failure (the program refusing
+ * the pass, the pass running out of compute, no answer in that time) the sync
+ * is sent alone at once, so a price never waits on a pass, the market's next
+ * syncs go alone until one of its passes on its own lands, and its pass is
+ * started on its own with the round's other passes, after every sync. A sync
+ * the program refused inside that transaction is logged as the sync's
+ * refusal, not the pass's. A pass on its own that runs out of compute is sent
+ * again with half its fires, down to one (`passHalving`). The book is sealed,
+ * but the public stats account counts each pass that may have left work (on
+ * the next layout; on the current one each order a pass places), so the
+ * crank reads that counter around a pass, the one with the sync too: a pass
+ * that may have left work is followed at once by another on its own, up to
+ * four in a round counting the one with the sync, and a round whose fourth
+ * pass is saturated too logs one `ALERT` line. A pass with nothing due changes
+ * nothing, so an extra pass costs a fee and no more; other passes and orders
+ * in the same moment can only cause one. Otherwise a cascade, a retry
  * coming due and the fairness cursor drain at a pass a second or more with no
  * new price, since rounds come at least every `CRANK_EVERY_MS`.
  * A round starts the passes and does not wait for them, so a slow send never
@@ -97,6 +104,12 @@
  * logged on one line and holds back the ping to the dead-man's switch, in
  * every round, until that market's next pass succeeds; it never stops, delays
  * or counts toward giving up on the price rounds.
+ *
+ * On the next layout a round also starts, not awaited, one `update_funding_v4`
+ * for each finished perp market whose last one was `FUNDING_EVERY_MS` (60 s)
+ * ago, with the market's extension when the root record lists one, and each
+ * sync names that extension too (`ops/crank-funding.ts`). A funding update
+ * that fails is logged on one line and counts toward nothing.
  *
  * With `HEALTHCHECK_URL` set, a round with no error and no failing source or
  * open incident, then sends a plain GET to it, for a dead-man's switch outside the server, so the switch
@@ -131,7 +144,7 @@ import {
   decodeExchange,
   decodeMarket,
   decodeStats,
-  decodeStats4,
+  saturatedPassesOf,
 } from "../sdk/dist/index.js";
 import { BOUND_EXPO, observationIn } from "../sdk/dist/operator/index.js";
 import {
@@ -143,6 +156,13 @@ import {
   type Target,
 } from "./deployment";
 import { HEARTBEAT_LABEL, at, heartbeatTo, heartbeatUrl } from "./heartbeat";
+import {
+  extendedMarkets,
+  fundingDue,
+  fundingTargets,
+  startFundingUpdate,
+  type FundingTarget,
+} from "./crank-funding";
 import { firePass, priceSync } from "./keeper-layout";
 import { finishedPerps, marketsWithHeaps, perpMarketIds } from "./keeper-reads";
 import { keyAt } from "./keys";
@@ -153,14 +173,18 @@ import {
   SetupError,
   afterFire,
   afterOutcome,
+  afterPass,
   afterSilence,
   backoffMs,
+  bundleWaitMs,
   configuredEveryMs,
   crankEveryMs,
   crankPhaseMs,
   errorCode,
+  failedInstruction,
   failingSince,
   firePasses,
+  followUpsToStart,
   futurePrintAlert,
   givenUp,
   guardIncident,
@@ -170,6 +194,8 @@ import {
   mayPing,
   nameIn,
   passHalving,
+  passMemoryAt,
+  passWithSyncFailed,
   positiveInteger,
   refusalOutcome,
   resendDue,
@@ -183,6 +209,7 @@ import {
   syncedWithPass,
   withDeadline,
   withIncident,
+  type PassMemory,
   type Silent,
   type Standing,
   type SyncOutcome,
@@ -316,6 +343,7 @@ async function sources(rig: Rig): Promise<{
   perp: number[];
   layout: number;
   heaped: number[];
+  funding: FundingTarget[];
 }> {
   const { on, watch } = rig;
   const { addresses } = on.instructions;
@@ -333,6 +361,8 @@ async function sources(rig: Rig): Promise<{
   } = await finishedPerps(addresses, watch);
   const unreadable = missing.map((id) => `market ${id}`);
   const syncPrice = priceSync(on.instructions, layout);
+  const root4 = await watch.get(new AddressesV4(addresses.programId).root4);
+  const extended = extendedMarkets(layout, root4?.data ?? null);
   const heaped =
     layout === EXCHANGE_LAYOUT_NEXT
       ? await marketsWithHeaps(
@@ -345,7 +375,7 @@ async function sources(rig: Rig): Promise<{
   for (const { id, params, feed } of finished) {
     const { binding, source } = feed;
     if (binding.account.equals(PublicKey.default)) continue;
-    const sync = syncPrice(id, binding.account);
+    const sync = syncPrice(id, binding.account, extended.includes(id));
     found.push({
       name: `market ${id}`,
       marketId: id,
@@ -356,7 +386,15 @@ async function sources(rig: Rig): Promise<{
       maxAge: Number(params.maxPriceAge),
       sync,
       withPass: heaped.includes(id)
-        ? (max) => firePass(on.instructions, id, max, perp, sync)
+        ? (max) =>
+            firePass(
+              on.instructions,
+              id,
+              max,
+              perp,
+              sync,
+              extended.includes(id),
+            )
         : null,
       touched: [addresses.market(id), addresses.priceFeed(id)],
       state: () => marketState(rig, id),
@@ -379,7 +417,12 @@ async function sources(rig: Rig): Promise<{
       state: () => guardState(rig),
     });
   }
-  return { found, unreadable, perp, layout, heaped };
+  const funding = fundingTargets(
+    layout,
+    finished.map(({ id }) => id),
+    extended,
+  );
+  return { found, unreadable, perp, layout, heaped, funding };
 }
 
 /**
@@ -394,6 +437,8 @@ type Round = {
   moved: boolean;
   /** Whether a trigger pass landed in the sync's transaction, the market's pass for the round. */
   passed?: boolean;
+  /** Whether that pass may have left work, so more passes follow on their own. */
+  saturated?: boolean;
 };
 
 /** What the crank remembers of a source between rounds. */
@@ -412,15 +457,54 @@ const memoryOf = (name: string): Memory => {
   return held;
 };
 
+/** Each perp market's trigger passes, as the crank keeps them between rounds. */
+const passMemories = new Map<number, PassMemory>();
+
+/** When the crank last started each perp market's funding update (`fundingDue`). */
+const fundingSentAtMs = new Map<number, number>();
+
+const passMemoryOf = (marketId: number): PassMemory =>
+  passMemories.get(marketId) ?? passMemoryAt(MAX_FIRES_PER_PASS);
+
+/** Index of the sync in the transaction that carries it with a pass (`firePass`): after the compute request. */
+const SYNC_IN_BUNDLE = 1;
+
+/**
+ * The public counter that says whether a trigger pass may have left work,
+ * read now (`afterPass`): on the next layout the passes the root record's
+ * stats account counts as saturated (`saturatedPassesOf`), which such a pass
+ * moves by one; on the current layout the stats account's orders, which a
+ * pass that used every fire slot moves by as many.
+ */
+async function passCounter(on: Target, next: boolean): Promise<bigint> {
+  const stats = next
+    ? new AddressesV4(on.instructions.programId).stats4
+    : on.instructions.addresses.stats;
+  const account = await on.rollup.getAccountInfo(stats);
+  if (!account) throw new SetupError("The stats account is not in the rollup.");
+  return next
+    ? BigInt(saturatedPassesOf(account.data))
+    : decodeStats(account.data).orders;
+}
+
+/** How far a pass of `asked` fires that may have left work moves `passCounter`. */
+const fullPass = (next: boolean) => (asked: number) => (next ? 1 : asked);
+
 /**
  * One sync of one source, and the line that logs it; with a trigger pass in its
- * transaction when `besidePass` and the source has one (`withPass`).
+ * transaction when `besidePass`, the source has one (`withPass`) and its
+ * market's last pass with its sync did not fail. The pass asks for the fires
+ * the market's last pass that landed asked for (`passMemoryOf`), and the round
+ * waits on that transaction at most `bundleWaitMs` of its deadline before it
+ * sends the sync alone. The public counter, read around a pass that landed,
+ * says whether it may have left work (`passCounter`).
  */
 async function synced(
   rig: Rig,
   source: Source,
   clock: number,
   besidePass: boolean,
+  deadlineSeconds: number,
 ): Promise<Round> {
   const { on, key: crank } = rig;
   const account = await rig.watch.get(source.account);
@@ -439,6 +523,7 @@ async function synced(
   let sent = false;
   let moved = false;
   let passed = false;
+  let saturated = false;
   if (decision === "send" && observation) {
     const { refused } = memory;
     if (
@@ -465,18 +550,39 @@ async function synced(
           };
         }
       };
-      const bundle = besidePass ? source.withPass?.(MAX_FIRES_PER_PASS) : null;
-      if (bundle) {
+      const { marketId } = source;
+      const passMemory = marketId === null ? null : passMemoryOf(marketId);
+      const bundled =
+        besidePass && passMemory !== null && !passMemory.withSyncFailed
+          ? source.withPass
+          : null;
+      if (bundled && marketId !== null && passMemory !== null) {
+        const { fires } = passMemory;
+        const before = await passCounter(on, true).catch(() => null);
         await syncedWithPass(
           (instructions) => send(connection, instructions, crank),
           source.sync,
-          bundle,
-        ).then((bundleError) => {
+          bundled(fires),
+          bundleWaitMs(deadlineSeconds),
+        ).then(async (bundleError) => {
           landed();
           if (bundleError === null) {
             passed = true;
+            passMemories.set(marketId, passMemoryAt(fires));
+            const after = await passCounter(on, true).catch(() => null);
+            saturated =
+              before !== null &&
+              after !== null &&
+              afterPass(before, after, 1, fullPass(true)(fires)) === "again";
             return;
           }
+          if (failedInstruction(bundleError) === SYNC_IN_BUNDLE) {
+            console.log(
+              `${at()} ${source.name.padEnd(11)} sync refused in the transaction with its trigger pass, then sent alone: ${errorLine(bundleError)}`,
+            );
+            return;
+          }
+          passMemories.set(marketId, passWithSyncFailed(passMemory));
           console.log(
             `${at()} ${source.name.padEnd(11)} trigger pass with the sync failed, the sync sent alone and the pass to follow on its own: ${errorLine(bundleError)}`,
           );
@@ -504,7 +610,7 @@ async function synced(
         : futurePrintAlert(source.name, ageSeconds);
     if (alert) console.log(`${at()} ${alert}`);
   }
-  return { outcome: result, errored, ageSeconds, moved, passed };
+  return { outcome: result, errored, ageSeconds, moved, passed, saturated };
 }
 
 /**
@@ -516,9 +622,10 @@ async function syncedOrFailed(
   source: Source,
   clock: number,
   besidePass: boolean,
+  deadlineSeconds: number,
 ): Promise<Round> {
   try {
-    return await synced(rig, source, clock, besidePass);
+    return await synced(rig, source, clock, besidePass, deadlineSeconds);
   } catch (error) {
     if (roundErrorKind(error) === "fatal") throw error;
     console.log(
@@ -535,15 +642,17 @@ async function syncedOrFailed(
 
 /**
  * `fire_triggers` passes on `marketId`. Anyone may send them and only the
- * fee payer signs. A pass that used every one of its fire slots is followed
- * at once by another, up to `MAX_PASSES_PER_ROUND` in all (`afterPass` reads
- * the public order counter around each pass), and a round whose last allowed
- * pass was saturated too logs an alert. It throws when a send fails or
- * `signal` aborts before one; the caller says so on one line, and the
- * triggers it missed are taken by a later pass. On the next layout the pass is
- * `fire_triggers_v4`, the public order counter is the root record's stats
- * account, and a pass that runs out of compute is sent again with fewer fires
- * (`passHalving`).
+ * fee payer signs. A pass that may have left work is followed at once by
+ * another, up to `MAX_PASSES_PER_ROUND` in all, counting the `sent` one that
+ * went with the market's sync (`afterPass` reads `passCounter` around each
+ * pass), and a round whose last allowed pass was saturated too logs an alert.
+ * It throws when a send fails or `signal` aborts before one; the caller says
+ * so on one line, and the triggers it missed are taken by a later pass. On the
+ * next layout the pass is `fire_triggers_v4`, the counter is the saturated
+ * passes of the root record's stats account, each pass asks for the fires the
+ * market's last pass that landed asked for, and a pass that
+ * runs out of compute is sent again with fewer (`passHalving`); the count that
+ * lands is kept for the next.
  */
 async function fired(
   rig: Rig,
@@ -551,27 +660,31 @@ async function fired(
   perp: number[],
   layout: number,
   signal: AbortSignal,
+  sent: number,
 ): Promise<void> {
   const { on, key: crank } = rig;
   const connection = await sendingAs(on, crank);
   const next = layout === EXCHANGE_LAYOUT_NEXT;
-  const stats = next
-    ? new AddressesV4(on.instructions.programId).stats4
-    : on.instructions.addresses.stats;
-  const ordersNow = async () => {
-    const account = await on.rollup.getAccountInfo(stats);
-    if (!account)
-      throw new SetupError("The stats account is not in the rollup.");
-    return (next ? decodeStats4 : decodeStats)(account.data).orders;
-  };
-  const build = (max: number) => firePass(on.instructions, marketId, max, perp);
-  const sent = (instructions: TransactionInstruction[]) =>
+  const root4 = next
+    ? await rig.watch.get(new AddressesV4(on.instructions.programId).root4)
+    : null;
+  const withExt = extendedMarkets(layout, root4?.data ?? null).includes(
+    marketId,
+  );
+  const build = (max: number) =>
+    firePass(on.instructions, marketId, max, perp, null, withExt);
+  const sending = (instructions: TransactionInstruction[]) =>
     send(connection, instructions, crank);
   await firePasses(
     async () => {
       if (next) {
-        await passHalving(sent, build, MAX_FIRES_PER_PASS);
-        return;
+        const fires = await passHalving(
+          sending,
+          build,
+          passMemoryOf(marketId).fires,
+        );
+        passMemories.set(marketId, passMemoryAt(fires));
+        return fires;
       }
       await send(
         connection,
@@ -581,10 +694,12 @@ async function fired(
         crank,
       );
     },
-    ordersNow,
+    () => passCounter(on, next),
     MAX_FIRES_PER_PASS,
     (passes) => console.log(`${at()} ${saturatedPassAlert(marketId, passes)}`),
     () => signal.throwIfAborted(),
+    sent,
+    fullPass(next),
   );
 }
 
@@ -592,10 +707,11 @@ async function fired(
 type Fires = { inFlight: Set<number>; failing: ReadonlySet<number> };
 
 /**
- * Starts a `fired` pass on `marketId` without waiting for it. A pass that
- * overruns its deadline marks the market failing at once, but the market stays
- * in flight until the send itself ends, so no second pass overlaps it; its
- * real outcome is then recorded in `fires`, and a late success clears the mark.
+ * Starts a `fired` pass on `marketId` without waiting for it, after `sent`
+ * passes that already went this round. A pass that overruns its deadline
+ * marks the market failing at once, but the market stays in flight until the
+ * send itself ends, so no second pass overlaps it; its real outcome is then
+ * recorded in `fires`, and a late success clears the mark.
  */
 function startFire(
   rig: Rig,
@@ -604,12 +720,13 @@ function startFire(
   perp: number[],
   layout: number,
   deadlineSeconds: number,
+  sent = 0,
 ): void {
   fires.inFlight.add(marketId);
   startUntilSettled(
     `Market ${marketId} trigger pass`,
     deadlineSeconds,
-    (signal) => fired(rig, marketId, perp, layout, signal),
+    (signal) => fired(rig, marketId, perp, layout, signal, sent),
     (error) => {
       console.log(
         `${at()} market ${marketId} trigger pass failed: ${errorLine(error)}`,
@@ -645,9 +762,11 @@ type RoundResult = {
  * heap exists and that has no pass in flight, and then a trigger pass started,
  * not awaited, for each perp market whose sync landed or whose last pass was
  * `FIRE_EVERY_MS` ago, that has no pass in flight and whose pass did not go
- * with its sync. `firedAtMs` holds when each market's last pass started, and
- * the round records in it the passes that went with a sync and those it
- * starts; a pass that went with a sync is a pass that succeeded.
+ * with its sync; and the next passes, on their own, of each market whose pass
+ * went with its sync and may have left work (`followUpsToStart`).
+ * `firedAtMs` holds when each market's last pass started, and the round
+ * records in it the passes that went with a sync and those it starts; a pass
+ * that went with a sync is a pass that succeeded.
  */
 async function round(
   rig: Rig,
@@ -662,6 +781,7 @@ async function round(
   let found: Source[] = [];
   let perp: number[] = [];
   let heaped: number[] = [];
+  let funding: FundingTarget[] = [];
   let layout: number | null = null;
   let clock = 0;
   try {
@@ -680,6 +800,7 @@ async function round(
     found = read.found;
     perp = read.perp;
     heaped = read.heaped;
+    funding = read.funding;
     layout = read.layout;
     for (const name of read.unreadable) {
       console.log(
@@ -701,11 +822,13 @@ async function round(
       source,
       clock,
       source.marketId !== null && !fires.inFlight.has(source.marketId),
+      deadlineSeconds,
     );
     results.push({
       marketId: source.marketId,
       moved: result.moved,
       passed: result.passed,
+      saturated: result.saturated,
     });
     silent.set(
       source.name,
@@ -734,6 +857,19 @@ async function round(
   for (const marketId of toFire) {
     firedAtMs.set(marketId, now);
     startFire(rig, fires, marketId, perp, layout, deadlineSeconds);
+  }
+  for (const marketId of followUpsToStart(results, fires.inFlight)) {
+    startFire(rig, fires, marketId, perp, layout, deadlineSeconds, 1);
+  }
+  for (const target of fundingDue(funding, fundingSentAtMs, now)) {
+    fundingSentAtMs.set(target.marketId, now);
+    startFundingUpdate(
+      rig.on.instructions.programId,
+      target,
+      deadlineSeconds,
+      async (update) => send(await sendingAs(rig.on, rig.key), update, rig.key),
+      (line) => console.log(`${at()} ${line}`),
+    );
   }
   return { streaks, silent, errored };
 }

@@ -124,6 +124,7 @@ import {
 } from "@solana/web3.js";
 import {
   AddressesV4,
+  EXCHANGE_LAYOUT_NEXT,
   InstructionsV4,
   MARKET_STATUS,
   ORDER_KEYS,
@@ -199,6 +200,7 @@ import {
   dustAlert,
   emptySeatRefusal,
   endsSweep,
+  heapRoomAlerts,
   initialSweepWindow,
   marginAlert,
   marketsOwed,
@@ -344,12 +346,12 @@ const perpMarkets = (on: Target, fresh = false) =>
 /** The instructions this sweep sends, for the layout the exchange reads now. */
 async function callsNow(on: Target): Promise<KeeperCalls> {
   const { addresses, programId } = on.instructions;
-  const { layout, ids, poolOn } = await heldPerpMarketIds(
+  const { layout, ids, poolOn, extended } = await heldPerpMarketIds(
     addresses,
     rollupWatch,
   );
   const heaped = await marketsWithHeaps(programId, rollupWatch, ids, poolOn);
-  return keeperCalls(on.instructions, layout, ids, poolOn, heaped);
+  return keeperCalls(on.instructions, layout, ids, poolOn, heaped, extended);
 }
 
 /**
@@ -359,8 +361,11 @@ async function callsNow(on: Target): Promise<KeeperCalls> {
 async function repaged(on: Target, calls: KeeperCalls): Promise<void> {
   const { addresses } = on.instructions;
   await rollupWatch.fresh([new AddressesV4(addresses.programId).root4]);
-  const { ids, poolOn } = await heldPerpMarketIds(addresses, rollupWatch);
-  calls.repage(ids, poolOn);
+  const { ids, poolOn, extended } = await heldPerpMarketIds(
+    addresses,
+    rollupWatch,
+  );
+  calls.repage(ids, poolOn, extended);
 }
 
 /** The capacity after this sweep's read of the exchange, said when it grew. */
@@ -707,6 +712,24 @@ async function poolPagesLow(on: Target, owner: Keypair): Promise<boolean> {
   const alerts = poolAlerts(
     POOL_PAGE_NUMBERS.map((page) => publishedSupply(page, root)),
   );
+  for (const line of alerts) console.log(`${at()} ${line}`);
+  return alerts.length > 0;
+}
+
+/**
+ * On the next layout, reads the root record and says `heapRoomAlerts` for a ledger of
+ * `capacity` seats: one line for each perp market whose trigger heap has less than
+ * `HEAP_SPARE_MARGIN` entries beyond two a seat. Resolves to whether there is any.
+ */
+async function heapsShort(on: Target, capacity: number): Promise<boolean> {
+  const { addresses, programId } = on.instructions;
+  const { layout } = await heldPerpMarketIds(addresses, rollupWatch);
+  if (layout !== EXCHANGE_LAYOUT_NEXT) return false;
+  const root4 = new AddressesV4(programId).root4;
+  await rollupWatch.fresh([root4]);
+  const account = await rollupWatch.get(root4);
+  if (!account) throw new SetupError("The root record is not in the rollup.");
+  const alerts = heapRoomAlerts(decodeRoot4(account.data), capacity);
   for (const line of alerts) console.log(`${at()} ${line}`);
   return alerts.length > 0;
 }
@@ -1198,6 +1221,7 @@ async function keeper(on: Target): Promise<void> {
   let releasing = false;
   let releaseBeganAt: number | null = null;
   let poolLow = false;
+  let heapShort = false;
   const triggerSweep = { inFlight: false, failing: false };
   const sweepWindows = new Map<number, SweepWindow>();
   for (;;) {
@@ -1285,10 +1309,18 @@ async function keeper(on: Target): Promise<void> {
             console.log(`${at()} pool supply read failed: ${errorLine(error)}`);
             poolLow = true;
           });
+        void heapsShort(on, capacity)
+          .then((short) => {
+            heapShort = short;
+          })
+          .catch((error: Error) => {
+            console.log(`${at()} heap room read failed: ${errorLine(error)}`);
+            heapShort = true;
+          });
       }
       failed = sweep.failed || socketFault;
       alert = sweep.alert || triggerSweep.failing;
-      if (poolLow) alert = true;
+      if (poolLow || heapShort) alert = true;
       stale = staleSince(stale, sweep.stale, Date.now());
       first = false;
       erroredInARow = 0;

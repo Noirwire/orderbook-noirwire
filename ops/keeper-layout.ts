@@ -13,7 +13,9 @@
  * cannot be liquidated on any market. So before the liquidation sweep the
  * keeper sends `sync_price_v4` for every perp market whose row has passed half
  * its max price age, which anyone may send. The current layout has no row:
- * there the crank keeps the prices fresh.
+ * there the crank keeps the prices fresh. A market the root record lists with
+ * an extension refuses a sync, an order, a sweep or a trigger pass that does
+ * not name it (`MarketExtMissing`), so each of them names it there.
  *
  * Once the root record turns the pool on, a seat may keep positions beyond its
  * four slots in the pool, and every call that may touch another seat reads
@@ -70,13 +72,15 @@ export const refreshAfterSeconds = (maxPriceAge: number): number =>
 /**
  * The syncs that refresh every row in `rows` older than `refreshAfterSeconds`
  * of its max price age at `now`, the rollup's clock in seconds, each naming
- * the account its market is bound to. A market bound to no account has nothing
- * to sync.
+ * the account its market is bound to, and the market's extension when it is
+ * one of `extended`, the markets the root record lists with one, which refuse
+ * a sync without it. A market bound to no account has nothing to sync.
  */
 export function rowRefreshes(
   next: InstructionsV4,
   rows: RowAge[],
   now: number,
+  extended: number[] = [],
 ): RowRefresh[] {
   return rows
     .filter(
@@ -86,24 +90,30 @@ export function rowRefreshes(
     )
     .map(({ marketId, boundTo }) => ({
       marketId,
-      sync: next.syncPrice(marketId, boundTo),
+      sync: next.syncPrice(marketId, boundTo, extended.includes(marketId)),
     }));
 }
 
 /**
  * The price sync of an exchange whose layout word is `layout`: `sync_price` on
  * the current layout and `sync_price_v4` on the next, which also refreshes the
- * market's risk row. The crank builds its price syncs here.
+ * market's risk row, and names the market's extension when `withExt` says the
+ * root record lists one. The crank builds its price syncs here.
  */
 export function priceSync(
   current: Instructions,
   layout: number,
-): (marketId: number, oraclePrice: PublicKey) => TransactionInstruction {
+): (
+  marketId: number,
+  oraclePrice: PublicKey,
+  withExt?: boolean,
+) => TransactionInstruction {
   if (layout !== EXCHANGE_LAYOUT_NEXT) {
     return (marketId, oraclePrice) => current.syncPrice(marketId, oraclePrice);
   }
   const next = new InstructionsV4(current.programId);
-  return (marketId, oraclePrice) => next.syncPrice(marketId, oraclePrice);
+  return (marketId, oraclePrice, withExt = false) =>
+    next.syncPrice(marketId, oraclePrice, withExt);
 }
 
 /** The pages that hold the risk rows of `marketIds`, rising, each once. */
@@ -116,7 +126,8 @@ export const riskPagesOf = (marketIds: number[]): number[] =>
  * The builders the keeper's client signs its order-key calls with on the
  * next layout: an order (the unwind), the sync of its view and the liquidation
  * sweep are their `_v4` forms, valued against `riskPages`, with the pool pages
- * `poolPages` when the pool is on.
+ * `poolPages` when the pool is on, and an order or a sweep on one of `extended`
+ * names the market's extension.
  */
 class NextLayoutKeyCalls extends Instructions {
   private readonly v4: InstructionsV4;
@@ -125,22 +136,31 @@ class NextLayoutKeyCalls extends Instructions {
     programId: PublicKey,
     private riskPages: number[],
     private poolPages: number[] | undefined,
+    public extended: number[],
   ) {
     super(programId);
     this.v4 = new InstructionsV4(programId);
   }
 
-  /** From here on, the pages of the perp markets `perpIds`, with the pool's when `poolOn`. */
-  repage(perpIds: number[], poolOn: boolean): void {
+  /** From here on, the pages of the perp markets `perpIds`, with the pool's when `poolOn`, and the markets `extended` with an extension. */
+  repage(perpIds: number[], poolOn: boolean, extended: number[]): void {
     this.riskPages = riskPagesOf(perpIds);
     this.poolPages = poolOn ? POOL_PAGE_NUMBERS : undefined;
+    this.extended = extended;
+  }
+
+  /** The call's pages, and its market's extension when it has one. */
+  private valued(call: OrderKeyCall) {
+    return {
+      ...call,
+      riskPages: this.riskPages,
+      poolPages: this.poolPages,
+      withExt: this.extended.includes(call.marketId),
+    };
   }
 
   override placeOrder(call: OrderKeyCall, order: OrderInput) {
-    return this.v4.placeOrder(
-      { ...call, riskPages: this.riskPages, poolPages: this.poolPages },
-      order,
-    );
+    return this.v4.placeOrder(this.valued(call), order);
   }
 
   override syncView(call: OrderKeyCall) {
@@ -148,10 +168,7 @@ class NextLayoutKeyCalls extends Instructions {
   }
 
   override liquidateRange(call: OrderKeyCall, range: LiquidationRange) {
-    return this.v4.liquidateRange(
-      { ...call, riskPages: this.riskPages, poolPages: this.poolPages },
-      range,
-    );
+    return this.v4.liquidateRange(this.valued(call), range);
   }
 }
 
@@ -193,10 +210,12 @@ export type KeeperCalls = {
    * Has the client name, from its next call on, the pages of the perp markets
    * `perpIds` (and the pool's when `poolOn`), after the root record is read
    * again: a perp created during a sweep on a page none had held makes every
-   * call that names the old pages `RiskPageMismatch`. Nothing on the current
+   * call that names the old pages `RiskPageMismatch`; and the extensions of the
+   * markets `extended`, since a market given one during a sweep refuses every
+   * call that does not name it (`MarketExtMissing`). Nothing on the current
    * layout, which names no page.
    */
-  repage(perpIds: number[], poolOn: boolean): void;
+  repage(perpIds: number[], poolOn: boolean, extended?: number[]): void;
   /**
    * The reaps the keeper sends for its own seat `seatIndex`, as `seat` reads,
    * beside a sweep (`ownReaps`); none but on the next layout with the pool on.
@@ -253,10 +272,10 @@ const reapOf = (next: InstructionsV4, seat: number, marketId: number) =>
 
 /**
  * The most reaps one transaction carries. The calls share every account but the
- * heap of their market and the home page of their seat, so eight with eight
- * pages and eight heaps fit a packet.
+ * heap and the book of their market and the home page of their seat, so seven
+ * with seven pages, seven heaps and seven books fit a packet; eight do not.
  */
-export const REAPS_PER_TRANSACTION = 8;
+export const REAPS_PER_TRANSACTION = 7;
 
 /**
  * The transactions that carry `reaps` in order, at most `REAPS_PER_TRANSACTION`
@@ -331,9 +350,10 @@ export const FIRE_COMPUTE_UNITS = MAX_COMPUTE_UNITS;
  * One trigger pass of the next layout on perp market `marketId` of at most `max`
  * fires, as one transaction's instructions: the compute request, the market's
  * price sync `sync` when one is given, and `fire_triggers_v4`, which names the
- * risk pages of the perp markets `perpIds` and the pool's. The program lets
- * nothing else beside a pass (`FireNotAlone`), and in one transaction nobody can
- * act between the mark the sync sets and the pass that fires on it.
+ * risk pages of the perp markets `perpIds` and the pool's, and the market's
+ * extension when it has one (`withExt`). The program lets nothing else beside a
+ * pass (`FireNotAlone`), and in one transaction nobody can act between the mark
+ * the sync sets and the pass that fires on it.
  */
 export function firePass(
   current: Instructions,
@@ -341,6 +361,7 @@ export function firePass(
   max: number,
   perpIds: number[],
   sync: TransactionInstruction | null = null,
+  withExt = false,
 ): TransactionInstruction[] {
   const budget = ComputeBudgetProgram.setComputeUnitLimit({
     units: FIRE_COMPUTE_UNITS,
@@ -350,6 +371,7 @@ export function firePass(
     max,
     riskPagesOf(perpIds),
     POOL_PAGE_NUMBERS,
+    withExt,
   );
   return sync ? [budget, sync, pass] : [budget, pass];
 }
@@ -357,8 +379,9 @@ export function firePass(
 /**
  * The keeper's instructions for an exchange whose layout word is `layout` and
  * whose perp markets, on that layout, are `perpIds`; `poolOn` when the root
- * record turns the pool on, and `heaped` the perp markets whose trigger heap
- * exists (`marketsWithHeaps`).
+ * record turns the pool on, `heaped` the perp markets whose trigger heap
+ * exists (`marketsWithHeaps`), and `extended` the markets the root record
+ * lists with an extension (`marketsWithExt`).
  */
 export function keeperCalls(
   current: Instructions,
@@ -366,6 +389,7 @@ export function keeperCalls(
   perpIds: number[],
   poolOn = false,
   heaped: number[] = perpIds,
+  extended: number[] = [],
 ): KeeperCalls {
   if (layout !== EXCHANGE_LAYOUT_NEXT) {
     return {
@@ -392,6 +416,7 @@ export function keeperCalls(
     current.programId,
     riskPages,
     poolPages,
+    extended,
   );
   return {
     client,
@@ -414,8 +439,9 @@ export function keeperCalls(
     coverShortfallRange: (marketId, start, count) =>
       next.coverShortfallRange(marketId, start, count, poolPages),
     upkeep: false,
-    refreshes: (rows, now) => rowRefreshes(next, rows, now),
-    repage: (ids, on) => client.repage(ids, on),
+    refreshes: (rows, now) => rowRefreshes(next, rows, now, client.extended),
+    repage: (ids, on, listed = client.extended) =>
+      client.repage(ids, on, listed),
     ownReaps: (seat, seatIndex) =>
       poolOn ? ownReaps(next, seat, seatIndex, heaped) : [],
     otherReaps: (pairs) =>
