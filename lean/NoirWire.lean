@@ -10,3 +10,10 @@ import NoirWire.Witness
 import NoirWire.SlabProofs
 import NoirWire.FundingRate
 import NoirWire.VaultPromises
+import NoirWire.FundingClock
+import NoirWire.SharedFill
+import NoirWire.Isolated
+import NoirWire.ExitRoom
+import NoirWire.Inbox
+import NoirWire.VaultAccountPromises
+import NoirWire.MigrationProofs

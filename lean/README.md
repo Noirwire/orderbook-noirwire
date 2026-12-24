@@ -446,6 +446,206 @@ price would break `settle_mint_le`, so the program must cross-multiply by `e` an
 draft refuses a zero-share mint (`VaultZeroShares`); the model refunds it so the epoch can
 still be sealed.
 
+### Funding clock (`FundingClock.lean`)
+
+Model of `crates/engine/src/funding_clock.rs` on unbounded integers: one market's clock
+(the step due, the last touch, the seconds counted open, the time-weighted skew) and its
+book header (funding index, carry, rate). A reference clock steps one interval at a time;
+`settle` is the engine's closed form, which prices every whole step that ended at once and
+applies them as one product. `noirwire-funding-clock` runs it one operation per line
+(protocol at the top of `FundingClockMain.lean`).
+
+Stronger statements that are false, and what is proven instead:
+
+- **"Applying `n` steps at once equals applying them one at a time."** Not from any carry:
+  the proof needs a starting carry below one atom in magnitude, since rounding toward zero
+  of one large sum and of many small ones can differ from a larger carry. Every carry the
+  engine writes is below one atom in magnitude (`settle_carry_lt`), and from such a carry
+  the two agree (`applySteps_succ`).
+- **"The index never depends on when settles are called."** False when the exchange's
+  pause flag changed three or more times between two settles: the record keeps the last two
+  changes only, so the seconds before the earlier of them are taken as paused. With changes
+  at 90, 91 and 92, settling at 95 and 100 charges one second and settling at 89, 95 and 100
+  charges 90 (`pause_schedule_counterexample`). Proven: with two changes or fewer, a second
+  is counted only when it was not paused (`pauseSpans_safe`), and without pause changes the
+  index is the same for any schedule of settles (`settle_split`, `settle_many`).
+
+| Theorem                                   | Promise                                                                                                                            |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `settle_eq_ref`                           | the closed form gives exactly the state of stepping one interval at a time, from any reachable carry                               |
+| `settle_split`, `settle_many`             | a settle at a later time after any earlier settles gives the same index, carry and rate as that one settle alone                   |
+| `applySteps_succ`, `applySteps_conserves` | `n + 1` steps at once are `n` steps then one; whole atoms times 65,536 plus the new carry equal the old carry plus the exact steps |
+| `settle_carry_lt`                         | every carry a settle leaves is below one atom in magnitude                                                                         |
+| `settle_closed_fresh`, `count_closed`     | a span in which the session was closed and nothing was counted open leaves the index and the carry unchanged                       |
+| `settle_payments_zero`                    | after any settle, when the bases sum to zero, longs pay exactly what shorts receive                                                |
+| `pauseSpans_safe`                         | with at most two pause changes between settles, no second counted open was paused                                                  |
+| `pause_schedule_counterexample`           | with three pause changes, the index depends on the schedule of settles                                                             |
+
+### Isolated margin (`Isolated.lean`)
+
+Model of `crates/engine/src/isolated.rs` with one isolated slot: the trader's collateral
+and bucket, the insurance and fee seats, every other seat together, and the market's
+recorded shortfall. Operations are funding and removal (`move_isolated`), results of fills,
+funding and takeovers on the market, fees, the shortfall paid at a liquidation, closing the
+slot, covering a recorded shortfall and going back to cross margin. Prices and the holds
+enter as flags. `noirwire-isolated` runs it (protocol at the top of `IsolatedMain.lean`).
+
+| Theorem                                                       | Promise                                                                                                                               |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `cross_equity_indep`, `cross_req_indep`, `cross_health_indep` | whatever an isolated slot or its bucket holds, the cross account's equity, requirement and health are the same                        |
+| `bucket_health_local`                                         | a bucket's health reads its own slot and cash only                                                                                    |
+| `step_conserves`, `run_conserves`                             | every operation and every sequence of them conserves money across the trader, the bucket, the insurance and fee seats and other seats |
+| `market_keeps_collateral`, `run_collateral_bound`             | nothing on the market moves the collateral; over any sequence it falls by at most what was moved into the bucket                      |
+| `remove_meets_initial`                                        | a removal never leaves the bucket below zero, nor a bucket in use under initial margin                                                |
+| `fund_cross_initial`                                          | a funding leaves the cross account meeting initial margin                                                                             |
+| `shortfall_split`                                             | a liquidation shortfall is paid from the insurance then the fee seat's positive money, never more than the debt, the rest recorded    |
+| `cover_bounded`                                               | a cover pays no more than the bucket's debt or the record, and lowers the record by exactly what it paid                              |
+
+### Shared budget (`SharedFill.lean`)
+
+Model of `crates/engine/src/shared_fill.rs`: `passes` is `shared_fill_passes`, `interval` is
+`max_fill_interval`, `clip` is `shared_clip`. `noirwire-shared-fill` runs the three
+(protocol at the top of `SharedFillMain.lean`). Marks do not move between fills.
+
+| Theorem                   | Promise                                                                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `interval_exact`          | a size lies in the interval exactly when it is from 1 to the wanted size and leaves the maker meeting initial margin    |
+| `clip_le`                 | a clipped fill never exceeds the maker's remaining size, the taker's or the step's                                      |
+| `clip_passes`, `clip_max` | a clip that is not 0 passes, and it is the largest size up to the wanted one that passes                                |
+| `stateOf_passes_iff`      | on a seat with many positions, `passes` on the state the engine reads is the seat meeting initial margin after the fill |
+| `clip_sequence`           | after any sequence of clipped fills on any markets, the seat is untouched or meets initial margin                       |
+
+### Exit room in the trigger heap (`ExitRoom.lean`)
+
+Model of the room exits claim in one market's trigger heap (`reserve`,
+`reserve_best_effort`, `best_effort_room` and the releases in `trigger_heap.rs`, and `rooms`
+and `release` in `exits.rs`). A cancel, a fire, a reap and a release all remove one record.
+`noirwire-exit-room` runs it (protocol at the top of `ExitRoomMain.lean`).
+
+| Theorem                 | Promise                                                                                                                       |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `set_inv`, `remove_inv` | the record count and the best-effort count stay exact, best effort stays within its room, and a seat holds one first per kind |
+| `firsts_le`             | with one first per seat and kind, there are at most two firsts per seat                                                       |
+| `first_never_refused`   | with a capacity of two entries per seat, a seat's first exit of a kind is never refused for room                              |
+| `grow_counterexample`   | growing the ledger when the heap holds two entries per seat of the grown ledger is not enough: a new seat's first is refused  |
+| `growSafe_inv`          | a grow that also needs the best-effort count to fit the grown ledger's room keeps every promise above                         |
+
+### Deposit inbox and rollup cursor (`Inbox.lean`)
+
+Model of `crates/engine/src/inbox.rs`: the base chain's deposits, marks, sweeps, releases
+and refunds, and the rollup cursor's credits and skips, as one state any interleaving of
+which is a sequence of steps. The ring's window, finality time and call sizes are left
+out. `noirwire-inbox` runs it (protocol at the top of `InboxMain.lean`).
+
+| Theorem                                           | Promise                                                                                                                    |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `step_inv`, `run_inv`                             | every step, and every sequence of steps in any order, keeps the base totals equal to the sums of their records             |
+| `marks_stable`                                    | a mark, once given, never changes, except refundable to refunded                                                           |
+| `disp_stable`                                     | a cursor decision is never changed nor taken back, so each record is decided once                                          |
+| `credited_never_refunded`, `parked_not_credited`  | a record credited to a seat or skipped into custody is bound for credit and never refunded; a parked one is never credited |
+| `paid_le_deposited`, `swept_le_credited`          | swept and refunded together never exceed what was deposited, and nothing is swept that was not marked for credit           |
+| `cursor_le_base`, `booked_le_cursor`, `booked_eq` | the cursor passes no more than the base marked; `booked` is exactly the sum credited to seats, part of what was passed     |
+
+### Vault account (`VaultAccount.lean`, `VaultAccountProofs.lean`, `VaultAccountPromises.lean`)
+
+Model of `crates/engine/src/vault_account.rs` around the share accounting above: the table
+of owners (one entry per owner, a free entry reused by the next new owner, an allow flag),
+the door (closed or allowlist, never open), the limits, the epoch cutoff and its grace, the
+vault seat, the escrow seat holding pending deposits and unpaid claims, and every other seat
+together. A close strikes the vault seat's equity at usable marks (the stored equity when
+nothing is pending, zero once the grace has passed without usable marks), seals the table at
+that price with the cash the seat's room allows, and moves the net cash once between the two
+seats. `trade` stands for every fill, fee, funding payment and liquidation of the vault seat.
+Left out: the pause, seat ownership and the requester's seat, the check that a seat would not
+empty, margin and the debit check, how equity and room are computed from marks (both are
+inputs), and fixed-width overflow other than the strike's bound. `noirwire-vault-account`
+runs it one operation per line (protocol at the top of `VaultAccountMain.lean`).
+
+Stronger statements that are false, and what is proven instead:
+
+- **"A holder with nothing pending gains nothing from another holder's request."** False:
+  what a depositor or withdrawer loses to rounding stays in the vault and belongs to every
+  share. With 3 shares struck at 2 atoms, a deposit of 1 atom mints 1 share and leaves 1 atom,
+  and a holder of 2 shares goes from `4 / 3` to `6 / 4` atoms (`rounding_gain_counterexample`);
+  nothing smaller gains (`rounding_needs_six`). Proven: an idle holder of `s` shares gains
+  exactly `s * (dustIn + dustOut) / (T * T')` (`idle_gain_eq`); with one depositor and no
+  withdrawal, a holder that moved `D` atoms into the vault seat before the strike ends with
+  `gain * T * T' <= s * (e - 1) - D`, less than `s / T` of one share
+  (`one_depositor_gain_le`).
+- **"Moving atoms into the vault seat before a close never pays."** False, even with one
+  depositor: a holder of 2 of 3 shares at equity 4, facing a deposit of 3, ends a fifth of an
+  atom ahead by moving 1 atom in first, because a strike of 5 mints one share where 4 mints
+  two (`donation_counterexample`); this is the smallest case (`donation_needs_eleven`). The
+  donation always pays `D * (T - s) / T` to the other shares (`donor_gain_eq`) and the gain
+  stays within `one_depositor_gain_le`. A first depositor is never alone: the locked shares of
+  the bootstrap, at least one, belong to nobody (`reachable_holder_below_total`).
+- **"A deposit never lowers the value of the other holders' shares."** True against the
+  struck price (`close_price_not_lower`, `close_idle_value`). False against the same epoch
+  without that deposit: a deposit that rounds exactly dilutes the rounding another left
+  (`counterfactual_counterexample`).
+
+| Theorem                                                                                        | Promise                                                                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reachable_escrow_eq`, `reachable_assets`                                                      | the escrow seat holds exactly the pending deposits and the unpaid claims; the two seats together hold what bootstraps and deposits brought in, less what holders collected, plus the vault seat's trading result           |
+| `apply_ledger`, `run_ledger`, `apply_pnl`                                                      | no operation and no sequence creates or destroys money across the vault seat, the escrow seat and the other seats; only `trade` moves the trading result                                                                   |
+| `reachable_door_shut`, `reachable_free_entry`, `reachable_owner_unique`, `deposit_fresh_entry` | the door never opens to everyone; a free entry holds nothing and is not allowed; no two entries share an owner; a new owner's deposit takes a free entry that held nothing                                                 |
+| `close_ok`, `close_pays_within_share`, `cashOf_le`                                             | an accepted close pays every holder at most its withdrawn shares at the struck equity, all of them together at most that equity and the cash the strike allows, which is at most the vault seat's collateral when positive |
+| `close_empty_reads_no_mark`, `close_stale_refused`, `close_impaired`                           | a close with nothing pending reads no mark; with requests pending and no usable mark it is refused until the grace ends, then strikes zero: every deposit refunded, every withdrawal returned as shares, nothing paid      |
+| `close_cutoff`, `request_before_cutoff`                                                        | a close is accepted only from the cutoff and moves it to the next boundary on the same cadence, at most one epoch away; requests are taken only before the cutoff                                                          |
+| `withdraw_oversized_refused`, `sharesOf_none`, `withdraw_moves_shares`                         | a withdrawal of more shares than the owner holds, or by an owner with no entry, is refused and changes nothing; an accepted one moves exactly the shares asked from held to withdrawing                                    |
+| `settle_keeps_price`, `close_price_not_lower`, `close_idle_value`                              | each holder's deposit or withdrawal, struck at the epoch price, never lowers the price of a share, alone and in any order; after a close an idle holder keeps its shares and their value at the struck price               |
+| `holder_below_total`, `reachable_holder_below_total`                                           | no holder ever owns the whole supply                                                                                                                                                                                       |
+| `idle_gain_eq`, `donor_gain_eq`, `one_depositor_gain_le`                                       | an idle holder gains exactly its part of the epoch's rounding; a donation pays the other shares their part; with one depositor the gain is less than `s / T` of one share and each atom donated lowers the bound           |
+| `rounding_gain_counterexample`, `rounding_needs_six`, `counterfactual_counterexample`          | an idle holder can gain from another's deposit, first with 6 shares, atoms and deposit together; a deposit can leave the others below where the epoch without it would have                                                |
+| `donation_counterexample`, `donation_needs_eleven`                                             | a donation can pay with a single depositor, first at 11 shares, atoms, deposit and donation together                                                                                                                       |
+
+### The move to the next layout (`Migration.lean`, `MigrationProofs.lean`)
+
+Model of the move as `crates/engine/src/migration.rs` and the program's `v4_migration.rs`
+make it. The current layout's accounts are its seats (collateral, the collateral token's
+spot balance, the overflow count and isolated byte, and per slot the market tag, base, quote,
+funding checkpoint, open lots and resting orders), its markets (perp or not, funding index,
+open interest), the trigger books' take profit and stop loss records, custody and the pause
+flag. `freeze` (paused only) starts a new record and census; `clear` drops the trigger records
+of the next 32 seats of a perp market; `build` creates one of the next layout's six other
+accounts; `count` reads the next seats into the census at once, refusing a seat that does not
+convert or still holds a trigger record, and at the last seat checks every market's long and
+short lots against its open interest; `meter` writes the custody meter at what the census
+booked; `switch` stamps the next layout when every check passes; `abort` gives the exchange
+back to the current layout. While frozen, and after the switch, every operation of the
+current layout is refused. The next layout reads the same ledger, books and markets in place,
+so the switch converts nothing. Left out: the content of the six accounts and the statistics
+the activation compares, the heap and reserve sizes, the freeze's heap room and reconcile
+cursor checks, the trigger book with no account that clears in one call, the census's
+position, order and open seat counters, and fixed-width overflow. `noirwire-migration` runs
+it one operation per line (protocol at the top of `MigrationMain.lean`).
+
+Stronger statements that are false, and what is proven instead:
+
+- **"An abort before the switch gives back the exact state at the freeze."** False for the
+  trigger books: with a take profit on seat 0, a freeze, one clearing call and an abort leave
+  the record gone (`abort_keeps_cleared`). Sections 5.3, 9.5 (the abort test) and 10 of
+  `docs/next-layout/06-cutover-gates-and-instruction-index.md` promise every old account
+  byte for byte; its as-built section 9.6 does not override them, and says both that the
+  only write to an old account is the layout and that `clear_triggers_v4` drops every
+  record. Proven: every seat, market, custody and the pause flag come back exactly, and the
+  trigger records are a sublist of those at the freeze (`abort_restores`); with no record at
+  the freeze, or no clearing call, the restore is exact (`abort_exact`,
+  `abort_exact_uncleared`).
+
+| Theorem                                                                            | Promise                                                                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `frozen_refuses_setup`, `next_refuses_all`                                         | while frozen every operation of the current layout is refused and changes nothing; after the switch every operation is refused                                                                                                                                                                          |
+| `move_keeps_old`, `move_keeps_old_exact`, `apply_keeps_frozen`, `run_keeps_frozen` | no step of the move writes a seat, a market, custody or the pause flag; trigger records only shrink, and only the clearing step touches them                                                                                                                                                            |
+| `clear_moves_no_money`                                                             | clearing trigger records changes the records of its window and where the next call starts, and no seat, market, custody, census, booked sum or meter                                                                                                                                                    |
+| `censusOf_eq`, `Reachable.inv`                                                     | from the freeze on the census is exactly the census of the seats before its cursor: summed I1', summed collateral, the fee and insurance seats' collateral, and each market's long and short lots                                                                                                       |
+| `switch_done`, `switch_census`                                                     | the switch is refused unless the census has read every seat, each of which converts, every market's long lots equal its short lots and its open interest, the booked sum is the seats' summed I1' and not negative, custody covers it, and no trigger record is left                                    |
+| `switch_refused`                                                                   | a mismatched market, an unconvertible seat, custody short of what the seats are owed, a negative sum or a trigger record left each refuses the switch                                                                                                                                                   |
+| `move_preserves`                                                                   | from an accepted freeze through any steps but an abort to an accepted switch, the accounts the next layout reads are the frozen ones without trigger records: every seat's collateral and position, the fee and insurance seats, custody and open interest identical, and the census holds their totals |
+| `abort_restores`, `abort_exact`, `abort_exact_uncleared`, `abort_keeps_cleared`    | an abort at any step before the switch restores every seat, market, custody and the pause flag; trigger records the clearing step dropped stay dropped                                                                                                                                                  |
+| `count_never_triggers_live`                                                        | the census's trigger check never fires: clearing must finish first and nothing writes a trigger book while frozen                                                                                                                                                                                       |
+| `demo_switch`, `census_catches_open_interest`                                      | a two-seat move is accepted end to end and books 150; an open interest the positions do not add up to stops the census                                                                                                                                                                                  |
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine tests check it against the model on random
@@ -493,6 +693,18 @@ still be sealed.
 - `NoirWire/Vault.lean`, `NoirWire/VaultProofs.lean`, `NoirWire/VaultPromises.lean`: the
   deposit vault's share accounting, its invariant and per-holder rounding lemmas, and the
   promises in the table above. `VaultMain.lean` runs it as a program.
+- `NoirWire/FundingClock.lean`, `NoirWire/Isolated.lean`, `NoirWire/SharedFill.lean`,
+  `NoirWire/ExitRoom.lean`, `NoirWire/Inbox.lean`: the funding clock, isolated margin, the
+  shared budget clip rule, exit room in the trigger heap, and the deposit inbox with the
+  rollup cursor. `FundingClockMain.lean`, `IsolatedMain.lean`, `SharedFillMain.lean`,
+  `ExitRoomMain.lean` and `InboxMain.lean` run them as programs.
+- `NoirWire/VaultAccount.lean`, `NoirWire/VaultAccountProofs.lean`,
+  `NoirWire/VaultAccountPromises.lean`: the vault account around the share accounting (the
+  owner table, the door, the cutoff, the strike, the two seats), its invariant, and the
+  promises in its table. `VaultAccountMain.lean` runs it as a program.
+- `NoirWire/Migration.lean`, `NoirWire/MigrationProofs.lean`: the move to the next layout
+  (freeze, clearing, census, meter, switch and abort over the current layout's accounts), its
+  invariant and promises. `MigrationMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
 - `Hygiene.lean`: the axiom audit and the check that every cited name exists.
