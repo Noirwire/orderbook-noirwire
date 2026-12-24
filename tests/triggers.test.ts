@@ -317,6 +317,7 @@ describe("the client's trigger support", () => {
         "cancel_all",
         "cancel_order",
         "cancel_trigger",
+        "clear_triggers_v4",
         "create_trigger_book",
         "finalize_trigger_book",
         "fire_triggers",

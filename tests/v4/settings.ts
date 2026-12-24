@@ -69,6 +69,7 @@ import {
   cancelled,
   cancelledBy,
   exchangeOnChain,
+  TRADING,
   gatesOnChain,
   keyedCall,
   marketOf,
@@ -262,7 +263,7 @@ describe("market settings on the next layout", () => {
 
   before(async () => {
     Object.assign(served, await nextFixturesOnSolana());
-    expect(await gatesOnChain()).to.equal(CORE4);
+    expect(await gatesOnChain()).to.equal(TRADING);
     expect((await exchangeOnChain()).paused).to.equal(false);
     const perp = await marketOf(PERP);
     expect([

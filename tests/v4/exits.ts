@@ -58,10 +58,12 @@ import {
   cancellingOrder,
   cast,
   exchangeOnChain,
+  TRADING,
   gatesOnChain,
   keyedCall,
   movedTo,
   next,
+  exchangePausing,
   onPerp,
   placed,
   resultOf,
@@ -171,9 +173,11 @@ describe("exits on the next layout", () => {
     );
   });
 
-  it("opens the core switch again", async () => {
+  it("opens the core switch again, then new claims", async () => {
     await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
     expect(await gatesOnChain()).to.equal(CORE4);
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
+    expect(await gatesOnChain()).to.equal(TRADING);
   });
 
   it("cancels a resting order, and the margin it held is free again to the atom", async () => {
@@ -411,7 +415,7 @@ describe("exits on the next layout", () => {
     await withdrawingByKey(sweeper, amount);
     expect((await balanceOf(destination)) - paidBefore).to.equal(amount);
 
-    await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+    await send(rollup, await exchangePausing(false), admin);
     expect((await exchangeOnChain()).paused).to.equal(false);
     expect((await placed(sweeper, PERP, restingBid(140_100n))).status).to.equal(
       RESULT_STATUS.rested,

@@ -13,7 +13,11 @@
  * sidecar are created, and a seat holds positions on more than four markets, its fifth
  * and later kept in pool slots that are claimed and given back; then a perp market's
  * trigger heap is created and seats set stop losses that anyone fires once the mark
- * crosses. It is one story, and no part runs alone.
+ * crosses, then up to eight exits a position, some sent with the order; then a seat holds a market in isolated margin, funds and draws on its
+ * bucket, and closes; then anyone sweeps the shortfall through the custody meter, an
+ * order that would claim a slot waits for `new_claims`, and deposits paid into the inbox
+ * on Solana are credited to their seats or refunded. It is one story, and no part runs
+ * alone.
  */
 import "./orderbook/exchange-on-solana";
 import "./orderbook/set-up";
@@ -26,3 +30,8 @@ import "./v4/settings";
 import "./v4/many-markets";
 import "./v4/pool";
 import "./v4/protection";
+import "./v4/exits-ladder";
+import "./v4/margin";
+import "./v4/vault";
+import "./v4/funding";
+import "./v4/deposits";

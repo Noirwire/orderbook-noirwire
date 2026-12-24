@@ -5,17 +5,26 @@
  */
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
+  ASSET_CLASS,
   EXIT_KIND,
   EXIT_WHOLE,
+  InboxInstructionsV4,
   Instructions,
   InstructionsV4,
   MARKET_KIND,
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
   MAX_MARKETS,
+  MarginInstructionsV4,
+  MeterInstructionsV4,
+  MigrationInstructionsV4,
+  VaultInstructionsV4,
+  auditHeap,
+  launchExtSettings,
   ORDER_TYPE,
   POOL_PAGE_NUMBERS,
   REAP_MAX,
+  SESSION,
   SIDE,
   TRIGGER_KIND,
   type MarketLimits,
@@ -57,6 +66,11 @@ export function builtInstructions(
   instructions: Instructions,
 ): Record<string, TransactionInstruction> {
   const next = new InstructionsV4(instructions.programId);
+  const meter = new MeterInstructionsV4(instructions.programId);
+  const inbox = new InboxInstructionsV4(instructions.programId);
+  const migration = new MigrationInstructionsV4(instructions.programId);
+  const vault = new VaultInstructionsV4(instructions.programId);
+  const margin = new MarginInstructionsV4(instructions.programId);
   const admin = key(1);
   const other = key(2);
   const keys = [3, 4, 5, 6].map(key);
@@ -98,6 +112,16 @@ export function builtInstructions(
     reduceOnly: false,
     expiry: 0n,
   };
+  const vaultLimits = {
+    capTotal: 1n,
+    capHolder: 1n,
+    minDeposit: 1n,
+    floor: 1n,
+    epochSeconds: 3_600n,
+    impairGrace: 3_600n,
+    markAge: 60n,
+  };
+  const valued = { riskPages: [] };
   return {
     initialize_exchange: instructions.initializeExchange(admin, settings),
     update_exchange: instructions.updateExchange(admin, settings),
@@ -239,6 +263,22 @@ export function builtInstructions(
     fire_triggers_v4: next.fireTriggers(7, MAX_FIRES_PER_PASS, []),
     cancel_trigger_v4: next.cancelTrigger({ ...use, riskPages: [] }, 1n),
     reap_exits_v4: next.reapExits(2, 7, REAP_MAX),
+    attach_market_ext_v4: next.attachMarketExt(admin, 7, {
+      assetClass: ASSET_CLASS.stock,
+      baseMicroBp: 1_250_000,
+      skewMaxMicroBp: 3_000_000,
+      scaleAtoms: 1_000_000_000n,
+      multPpm: 500_000,
+    }),
+    set_session_v4: next.setSession(admin, 7, SESSION.closed),
+    set_session_authority_v4: next.setSessionAuthority(admin, other),
+    update_market_ext_v4: next.updateMarketExt(admin, 7, {
+      assetClass: ASSET_CLASS.metal,
+      baseMicroBp: 1_000_000,
+      skewMaxMicroBp: 2_000_000,
+      scaleAtoms: 1_000_000_000n,
+      multPpm: 500_000,
+    }),
     reset_price: instructions.resetPrice(admin, 1, 1n, 1n),
     sync_price: instructions.syncPrice(1, other),
     sync_quote: instructions.syncQuote(other),
@@ -310,6 +350,87 @@ export function builtInstructions(
     sweep_triggers: instructions.sweepTriggers(1, 2048),
     scan_seat_layout: instructions.scanSeatLayout(admin, 2048),
     activate_layout: instructions.activateLayout(admin),
+    reconcile_scan_v4: declaredOnly(meter.reconcileScan(1, [0]), 1),
+    reconcile_apply_v4: declaredOnly(meter.reconcileApply(0, [7]), 1),
+    dev_meter_v4: meter.devMeter(admin, 1n, token),
+    set_custody_cap_v4: meter.setCustodyCap(admin, token, 1n, 0),
+    init_inbox: inbox.initInbox(admin, token.mint, other, 1n),
+    configure_inbox: inbox.configureInbox(admin, true, 1n),
+    base_deposit: inbox.baseDeposit(other, token.mint, 1n),
+    ack_inbox: inbox.ackInbox(admin, 1n, Uint8Array.of(1)),
+    sweep_inbox: inbox.sweepInbox(admin, token.mint, other, 1n),
+    refund_deposit: inbox.refundDeposit(token.mint, other, 1n),
+    inbox_credit_v4: declaredOnly(inbox.inboxCredit([other]), 1),
+    acknowledge_sweep_v4: declaredOnly(
+      inbox.acknowledgeSweep(admin, token, 1n),
+      1,
+    ),
+    set_inbox_mode_v4: inbox.setInboxMode(admin, 1),
+    dev_cursor_v4: inbox.devCursor(admin),
+    inbox_skip_v4: inbox.inboxSkip(admin, other),
+    freeze_v4: migration.freeze(admin),
+    abort_migration_v4: migration.abort(admin),
+    migrate_root_v4: declaredOnly(
+      migration.migrateRoot(admin, []),
+      MAX_MARKETS,
+    ),
+    migrate_risk_page_v4: migration.migrateRiskPage(admin, 1),
+    migrate_pool_page_v4: migration.migratePoolPage(admin, 1),
+    migrate_sidecar_v4: declaredOnly(
+      migration.migrateSidecar(admin),
+      POOL_PAGE_NUMBERS.length,
+    ),
+    migrate_heap_v4: migration.migrateHeap(admin, 0),
+    migrate_market_ext_v4: migration.migrateMarketExt(
+      admin,
+      0,
+      launchExtSettings(ASSET_CLASS.crypto),
+    ),
+    count_seats_v4: declaredOnly(migration.countSeats(admin, 1_024, [0]), 2),
+    migrate_meter_v4: migration.migrateMeter(admin, 1n, token),
+    activate_layout_v4: migration.activate(admin, token),
+    clear_triggers_v4: migration.clearTriggers(admin, 0),
+    audit_heap_v4: auditHeap(next, admin, 7, 0, 0, 1, []),
+    set_margin_mode_v4: declaredOnly(
+      margin.setMarginMode({ ...use, poolPages: [] }, true),
+      1,
+    ),
+    move_isolated_v4: declaredOnly(
+      margin.moveIsolated({ ...use, poolPages: [], riskPages: [] }, -1n),
+      1,
+    ),
+    vault_init_v4: vault.init(admin, vaultLimits),
+    vault_bootstrap_v4: vault.bootstrap(admin, other, 2, 1n, 1n, valued),
+    vault_set_mode_v4: vault.setMode(admin, 1),
+    vault_allow_v4: vault.allow(admin, other, true),
+    vault_set_bot_v4: vault.setBot(admin, other),
+    vault_set_limits_v4: vault.setLimits(admin, vaultLimits),
+    vault_request_deposit_v4: vault.requestDeposit(other, 2, 1n, valued),
+    vault_cancel_deposit_v4: vault.cancelDeposit(other),
+    vault_request_withdraw_v4: vault.requestWithdraw(other, 1n),
+    vault_close_epoch_v4: vault.closeEpoch(other, valued),
+    vault_claim_v4: vault.claim(other, 2),
+    enable_shared_budget_v4: vault.enableSharedBudget(admin, 2, 1n),
+    close_budget_v4: vault.closeBudget(admin, 2),
+    place_shared_order_v4: vault.placeSharedOrder(
+      { ...use, riskPages: [] },
+      2,
+      sample,
+    ),
+    vault_place_v4: vault.vaultPlace(
+      {
+        botKey: other,
+        expiresAt: 1n,
+        clientOrderId: 1n,
+        marketId: 7,
+        riskPages: [],
+      },
+      sample,
+    ),
+    vault_cancel_v4: vault.vaultCancel(
+      { signer: other, expiresAt: 1n, clientOrderId: 1n, marketId: 7 },
+      1n,
+    ),
   };
 }
 

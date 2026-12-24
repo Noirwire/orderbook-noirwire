@@ -4,13 +4,18 @@
  * so that file reads as stories.
  */
 import { expect } from "chai";
-import { TransactionInstruction, type Keypair } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  TransactionInstruction,
+  type Keypair,
+} from "@solana/web3.js";
 import {
   ATTACHED_EXITS,
   CORE4,
   EXIT_KIND,
   EXIT_WHOLE,
   LEDGER_PREFIX,
+  MAX_COMPUTE_UNITS,
   MAX_OPEN_ORDERS,
   NEW_CLAIMS,
   ORDER_TYPE,
@@ -20,6 +25,7 @@ import {
   RESULT_STATUS,
   SEAT_LEN,
   SIDE,
+  decodeExchange,
   decodeHeap,
   decodePoolPage,
   decodePriceFeed,
@@ -29,10 +35,13 @@ import {
   exitBucketOf,
   homePageOf,
   overflowCountOf,
+  placeholderOf,
   positionOn,
+  randomClientOrderId,
   signed,
   type ExitSpec,
   type OrderInput,
+  type PoolHandle,
 } from "../../sdk/dist/index.js";
 import {
   addresses,
@@ -44,7 +53,14 @@ import {
   throughThePort,
   until,
 } from "../support";
-import { attempted, order, stranger, type Trader } from "../orderbook/world";
+import {
+  attempted,
+  order,
+  resultFor,
+  soon,
+  stranger,
+  type Trader,
+} from "../orderbook/world";
 import { bid, offer } from "./markets";
 import {
   gatesOnChain,
@@ -123,17 +139,18 @@ export const orderedOn = (
 export const ordered = (trader: Trader, sample: OrderInput) =>
   orderedOn(trader, G, sample);
 
-/** `set_trigger_v4` of every spec of `specs` in one call on G by `trader`, naming the pool unless told otherwise. */
+/** `set_trigger_v4` of every spec of `specs` in one call on `marketId`, G unless told otherwise, by `trader`, naming the pool unless told otherwise. */
 export const settingAll =
   (
     trader: Trader,
     specs: ExitSpec[],
     poolPages: number[] | null = POOL_PAGE_NUMBERS,
+    marketId = G,
   ): KeyedBuild =>
   (use, clientOrderId, expiresAt) =>
     next.setTrigger(
       {
-        ...keyedCall(trader, use, G, clientOrderId, expiresAt),
+        ...keyedCall(trader, use, marketId, clientOrderId, expiresAt),
         riskPages: story.pages,
         poolPages: poolPages ?? undefined,
       },
@@ -216,6 +233,31 @@ export async function sentOnRollup(
   return signature;
 }
 
+/**
+ * Sends one call by `trader` as a rollup transaction, which may be larger than a
+ * base-chain packet, with the most compute a transaction has, and returns the program's
+ * result for it.
+ */
+export async function resultOnRollupOf(trader: Trader, build: KeyedBuild) {
+  const use = trader.keys.take();
+  const clientOrderId = randomClientOrderId();
+  try {
+    await sentOnRollup(
+      [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNITS }),
+        build(use, clientOrderId, soon()),
+      ],
+      use.keypair,
+      [],
+    );
+    trader.keys.confirm(use);
+  } catch (error) {
+    trader.keys.release(use);
+    throw error;
+  }
+  return resultFor(trader, clientOrderId);
+}
+
 /** A pass over G's exits that anyone may send, here a wallet with no seat. */
 export const firing = (max: number) =>
   next.fireTriggers(G, max, story.pages, POOL_PAGE_NUMBERS);
@@ -239,17 +281,78 @@ export const homePage = async (trader: Trader) =>
   decodePoolPage(
     await throughThePort(nextAddresses.poolPage(homePageOf(trader.seat))),
   );
-export const held = async (trader: Trader) =>
-  positionOn(await seatOf(trader), G);
-/** The list of exits the slot of G's position heads, read from the sidecar. */
-export async function bucket(trader: Trader) {
-  const { slot } = await held(trader);
-  if (slot === null) throw new Error(`seat ${trader.seat} has no slot on G`);
+export const held = async (trader: Trader, marketId = G) =>
+  positionOn(await seatOf(trader), marketId);
+/** The list of exits the slot of the position on `marketId` heads, read from the sidecar. */
+export async function bucket(trader: Trader, marketId = G) {
+  const { slot } = await held(trader, marketId);
+  if (slot === null) {
+    throw new Error(`seat ${trader.seat} has no slot on ${marketId}`);
+  }
   return exitBucketOf(
     await throughThePort(nextAddresses.sidecar),
     trader.seat,
     slot,
   );
+}
+
+/**
+ * A list's held byte names each place a placeholder keeps by the kind of exit it keeps
+ * the place of: 1 the take profit's, 2 the stop loss's.
+ */
+export const BOTH_PLACES = EXIT_KIND.takeProfit | EXIT_KIND.stopLoss;
+
+/** The handles of the placeholders keeping `trader`'s places on G, by the kind of exit each keeps the place of; null where it keeps none. */
+export async function placesOf(trader: Trader) {
+  const { slots } = await homePage(trader);
+  const handleOf = (kind: number): PoolHandle | null => {
+    const found = slots.find((slot) => {
+      const place = placeholderOf(slot);
+      return (
+        slot.ownerSeat === trader.seat &&
+        place?.marketId === G &&
+        place.kind === kind
+      );
+    });
+    return found ? { slot: found.index, generation: found.generation } : null;
+  };
+  return {
+    takeProfit: handleOf(EXIT_KIND.takeProfit),
+    stopLoss: handleOf(EXIT_KIND.stopLoss),
+  };
+}
+
+/** The list of a position on G that holds both its places and no exit: the take profit's placeholder heads it. */
+export const placedList = async (trader: Trader) => ({
+  head: (await placesOf(trader)).takeProfit,
+  count: 0,
+  held: BOTH_PLACES,
+});
+
+/** The handle the slot of `handle` holds once a set or a release has written it again. */
+export const reissued = (handle: PoolHandle): PoolHandle => ({
+  slot: handle.slot,
+  generation: handle.generation + 1,
+});
+
+/**
+ * Runs `body` with `trader`'s home page reserving every slot it has free, so that no
+ * ordinary claim fits there, and gives the page back the reserve it had after.
+ */
+export async function atItsReserve<T>(
+  trader: Trader,
+  body: () => Promise<T>,
+): Promise<T> {
+  const page = homePageOf(trader.seat);
+  const { free, reserve } = await homePage(trader);
+  const reserving = (slots: number) =>
+    send(rollup, next.devPoolReserve(admin.publicKey, page, slots), admin);
+  await reserving(free);
+  try {
+    return await body();
+  } finally {
+    await reserving(reserve);
+  }
 }
 export const seatBytes = async (trader: Trader) => {
   const at = LEDGER_PREFIX + trader.seat * SEAT_LEN;
@@ -258,20 +361,30 @@ export const seatBytes = async (trader: Trader) => {
     at + SEAT_LEN,
   );
 };
-/** What an exit call may change: the heap's counts, the seat's list and position, and the home page's live exits. */
+/** The live slots `trader` owns on its home page: its positions, and its exits and placeholders. */
+export async function ownedSlots(trader: Trader) {
+  const owned = (await homePage(trader)).slots.filter(
+    (slot) => slot.tag === SLOT_LIVE && slot.ownerSeat === trader.seat,
+  );
+  const ofKind = (kind: number) =>
+    owned.filter((slot) => slot.kind === kind).length;
+  return { positions: ofKind(KIND_POSITION), exits: ofKind(KIND_EXIT) };
+}
+
+/** What an exit call may change: the heap's counts, the seat's list and position, and the exit slots it owns on its home page. */
 export async function exitsOf(trader: Trader) {
-  const [{ records, lengths }, list, position, page] = await Promise.all([
+  const [{ records, lengths }, list, position, owned] = await Promise.all([
     heap(),
     bucket(trader),
     held(trader),
-    homePage(trader),
+    ownedSlots(trader),
   ]);
   return {
     records,
     lengths,
     list,
     base: position.base,
-    liveExits: page.liveExits,
+    exitSlots: owned.exits,
   };
 }
 
@@ -440,13 +553,59 @@ export async function perpsOnChain() {
   );
 }
 
-/** Opens new claims, then attached exits, one bit a call, from the core switch alone. */
+/** The seats the ledger holds, as the exchange records them. */
+export async function ledgerSeats(): Promise<number> {
+  const { seatCapacity } = decodeExchange(
+    await throughThePort(addresses.exchange),
+  );
+  expect(seatCapacity, "the exchange records its ledger").to.not.equal(null);
+  return seatCapacity ?? 0;
+}
+
+/** The capacity the root record publishes for market `marketId`'s heap. */
+export async function publishedHeap(marketId: number): Promise<number> {
+  return decodeRoot4(await throughThePort(nextAddresses.root4)).heapCapacities[
+    marketId
+  ];
+}
+
+/**
+ * Grows market `marketId`'s heap, creating it first when it has none, until it holds two
+ * entries a ledger seat, and checks after each call that the root record publishes the
+ * capacity the heap itself has.
+ */
+export async function grownForTheLedger(marketId: number) {
+  const seats = await ledgerSeats();
+  if ((await publishedHeap(marketId)) === 0) {
+    await send(rollup, next.addHeap(admin.publicKey, marketId), admin);
+  }
+  for (;;) {
+    const { capacity } = decodeHeap(
+      await throughThePort(nextAddresses.heap(marketId)),
+    );
+    expect(
+      await publishedHeap(marketId),
+      `market ${marketId}'s heap as the root record publishes it`,
+    ).to.equal(capacity);
+    if (capacity >= 2 * seats) return;
+    await send(rollup, next.growHeap(admin.publicKey, marketId), admin);
+  }
+}
+
+/**
+ * Opens new claims, then attached exits, one bit a call, from the core switch alone, once
+ * every perp market's heap holds two entries a ledger seat (`grownForTheLedger`), which
+ * attached exits need.
+ */
 export async function opened() {
   await send(
     rollup,
     next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS),
     admin,
   );
+  for (const marketId of await perpsOnChain()) {
+    await grownForTheLedger(marketId);
+  }
   await send(
     rollup,
     next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS | ATTACHED_EXITS),

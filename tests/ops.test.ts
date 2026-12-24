@@ -134,6 +134,7 @@ import {
 import {
   pauseRefusal,
   pauseRequest,
+  resumeNamed,
   statusCode,
   statusRefusal,
   statusRequest,
@@ -353,9 +354,18 @@ import {
   rowRefreshes,
 } from "../ops/keeper-layout";
 import {
+  HEAP_SPARE_MARGIN,
+  MAX_PASSES_PER_ROUND,
+  bundleWaitMs,
+  failedInstruction,
+  firePasses,
+  followUpsToStart,
+  heapRoomAlerts,
   isComputeFailure,
   oneAtATime,
   passHalving,
+  passMemoryAt,
+  passWithSyncFailed,
   startReaps,
   syncedWithPass,
 } from "../ops/upkeep";
@@ -429,6 +439,15 @@ import {
   withFlippedSignatureByte,
 } from "../ops/owner-acting";
 import nacl from "tweetnacl";
+import {
+  FUNDING_EVERY_MS,
+  extendedMarkets,
+  fundingDue,
+  fundingTargets,
+  fundingUpdate,
+  startFundingUpdate,
+} from "../ops/crank-funding";
+import { marketExtAddress } from "../sdk/dist/index.js";
 
 const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -2645,6 +2664,64 @@ describe("what the ops scripts decide and report, without a network", () => {
       named(calls.coverShortfallRange(3, 0, 256), "cover_shortfall_range_v4");
     });
 
+    it("names the extension of a market the root record lists in the keeper's refresh, unwind, sweep and trigger pass, and follows a repage", () => {
+      const ext = (writable: boolean) =>
+        `${marketExtAddress(PROGRAM_ID, 1).toBase58()} false ${writable}`;
+      const calls = keeperCalls(
+        instructions,
+        EXCHANGE_LAYOUT_NEXT,
+        [1, 5],
+        false,
+        [],
+        [1],
+      );
+      const client = clientWith(calls.client);
+      const valued = { ...call, riskPages: [0], withExt: true };
+      expect(flat(client.placeOrder(call, unwind))).to.deep.equal(
+        flat(next.placeOrder(valued, unwind)),
+      );
+      expect(flat(client.placeOrder(call, unwind)).keys).to.include(ext(true));
+      expect(flat(client.liquidateRange(call, range))).to.deep.equal(
+        flat(next.liquidateRange(valued, range)),
+      );
+      const oracle = Keypair.generate().publicKey;
+      const row = {
+        marketId: 1,
+        publishTime: 0n,
+        maxPriceAge: 60,
+        boundTo: oracle,
+      };
+      const [refresh] = calls.refreshes!([row], 1_000);
+      expect(flat(refresh.sync)).to.deep.equal(
+        flat(next.syncPrice(1, oracle, true)),
+      );
+      expect(flat(refresh.sync).keys.at(-1)).to.equal(ext(true));
+      calls.repage([1, 5], false, []);
+      expect(
+        flat(client.placeOrder(call, unwind)).keys,
+        "named read-only once the root record lists none",
+      ).to.include(ext(false));
+      expect(flat(calls.refreshes!([row], 1_000)[0].sync)).to.deep.equal(
+        flat(next.syncPrice(1, oracle)),
+      );
+      const pass = (withExt: boolean) =>
+        flat(firePass(instructions, 1, 2, [1, 5], null, withExt).at(-1)!);
+      expect(pass(true).keys).to.include(ext(true));
+      expect(pass(false).keys).to.include(ext(false));
+      const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
+      expect(keeper).to.include(
+        "keeperCalls(on.instructions, layout, ids, poolOn, heaped, extended)",
+      );
+      expect(keeper).to.include("calls.repage(ids, poolOn, extended)");
+      const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+      expect(crank, "the crank's own trigger passes").to.include(
+        "firePass(on.instructions, marketId, max, perp, null, withExt)",
+      );
+      expect(crank).to.include(
+        "firePass( on.instructions, id, max, perp, sync, extended.includes(id), )",
+      );
+    });
+
     it("reads the perp markets of the next layout from the root record, and the pages that hold their rows", () => {
       expect(
         perpIdsOfLayout({ layout: EXCHANGE_LAYOUT, perpMarkets: 0b110 }, null),
@@ -3076,20 +3153,25 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.deep.equal([]);
     });
 
-    it("sends reaps in transactions of at most eight, each asking for the whole compute budget first, and eight reaps of eight seats on eight markets fit a packet", () => {
+    it("sends reaps in transactions of at most seven, each asking for the whole compute budget first, and seven reaps of seven seats on seven markets fit a packet", () => {
+      expect(REAPS_PER_TRANSACTION).to.equal(7);
       const reaps = Array.from({ length: 11 }, (_, at) =>
         next.reapExits(at * 261, at % 8, REAP_MAX, [homePageOf(at * 261)]),
       );
       expect(
-        new Set(reaps.slice(0, 8).map((_, at) => homePageOf(at * 261))).size,
-      ).to.equal(8);
+        new Set(
+          reaps
+            .slice(0, REAPS_PER_TRANSACTION)
+            .map((_, at) => homePageOf(at * 261)),
+        ).size,
+      ).to.equal(REAPS_PER_TRANSACTION);
       const transactions = reapTransactions(reaps);
       const budget = flat(
         ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNITS }),
       );
       expect(
         transactions.map((transaction) => transaction.length),
-      ).to.deep.equal([REAPS_PER_TRANSACTION + 1, 3 + 1]);
+      ).to.deep.equal([REAPS_PER_TRANSACTION + 1, 4 + 1]);
       expect(
         transactions.map((transaction) => flat(transaction[0])),
       ).to.deep.equal([budget, budget]);
@@ -3922,6 +4004,8 @@ describe("what the ops scripts decide and report, without a network", () => {
   describe("a price sync beside a trigger pass, through the sender the crank uses", () => {
     const payer = Keypair.generate();
     const FIRE_NOT_ALONE = 6206;
+    /** How long the crank waits on a pair at its default round deadline. */
+    const WAIT_MS = bundleWaitMs(15);
     const instruction = (tag: number) =>
       new TransactionInstruction({
         programId: PublicKey.unique(),
@@ -3989,6 +4073,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         sendingTo(rollupAnswering([refusedPass, null], refusalLogs), sent),
         sync,
         bundle,
+        WAIT_MS,
       );
       expect(sent, "the pair once, then the sync alone").to.deep.equal([
         bundle,
@@ -4006,6 +4091,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         sendingTo(rollupAnswering([outOfCompute, null], computeLogs), sent),
         sync,
         bundle,
+        WAIT_MS,
       );
       expect(sent, "no pass of fewer fires before the sync").to.deep.equal([
         bundle,
@@ -4028,6 +4114,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         },
         sync,
         bundle,
+        WAIT_MS,
       );
       expect([sent, String(bundleError)]).to.deep.equal([
         [bundle, [sync]],
@@ -4041,6 +4128,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         sendingTo(rollupAnswering([refusedSync, refusedSync], []), again),
         sync,
         bundle,
+        WAIT_MS,
       ).then(
         () => null,
         (error: Error) => error.message,
@@ -4066,6 +4154,7 @@ describe("what the ops scripts decide and report, without a network", () => {
           sendingTo(rollup, sent),
           sync,
           bundle,
+          WAIT_MS,
         );
         results.push({
           marketId: id,
@@ -4112,7 +4201,182 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.deep.equal([true, true]);
       expect(crank).to.not.include("await startFire(");
       expect(crank).to.include("passed: result.passed");
-      expect(crank).to.include("passHalving(sent, build, MAX_FIRES_PER_PASS)");
+      expect(crank).to.include(
+        "passHalving( sending, build, passMemoryOf(marketId).fires, )",
+      );
+    });
+
+    it("sends the sync alone once the pair has had no answer for half the round's deadline, inside the deadline, and the late pair changes nothing it reports", async () => {
+      expect(bundleWaitMs(15), "half of the default 15 s").to.equal(7_500);
+      const { sync, bundle } = marketOf(1);
+      const sent: TransactionInstruction[][] = [];
+      const waitMs = 30;
+      const started = Date.now();
+      const pair = { answer: () => {} };
+      const bundleError = await syncedWithPass(
+        (instructions: TransactionInstruction[]) => {
+          sent.push(instructions);
+          return instructions === bundle
+            ? new Promise<void>((answer) => (pair.answer = answer))
+            : Promise.resolve();
+        },
+        sync,
+        bundle,
+        waitMs,
+      );
+      const waited = Date.now() - started;
+      expect(sent, "the pair, then the sync alone").to.deep.equal([
+        bundle,
+        [sync],
+      ]);
+      expect(String(bundleError)).to.include(`no answer within ${waitMs} ms`);
+      expect(waited, "it waited on the pair, and no longer").to.be.within(
+        waitMs,
+        waitMs + 1_000,
+      );
+      pair.answer();
+      await sleep(0);
+      expect(sent.length, "nothing more once the pair answers").to.equal(2);
+    });
+
+    it("keeps the fires of each market's last pass that landed, and sends the next sync alone after a pair that failed for its pass, until a pass on its own lands", () => {
+      const fresh = passMemoryAt(MAX_FIRES_PER_PASS);
+      expect(fresh).to.deep.equal({
+        fires: MAX_FIRES_PER_PASS,
+        withSyncFailed: false,
+      });
+      const failed = passWithSyncFailed(passMemoryAt(2));
+      expect(failed, "the fires that last landed are kept").to.deep.equal({
+        fires: 2,
+        withSyncFailed: true,
+      });
+      expect(passMemoryAt(1), "a pass of one on its own landed").to.deep.equal({
+        fires: 1,
+        withSyncFailed: false,
+      });
+      const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+      for (const wired of [
+        "besidePass && passMemory !== null && !passMemory.withSyncFailed ? source.withPass : null",
+        "bundled(fires), bundleWaitMs(deadlineSeconds),",
+        "passMemories.set(marketId, passMemoryAt(fires));",
+        "passMemories.set(marketId, passWithSyncFailed(passMemory));",
+      ]) {
+        expect(crank, wired).to.include(wired);
+      }
+      expect(crank).to.not.include("source.withPass?.(MAX_FIRES_PER_PASS)");
+    });
+
+    it("names the sync and not the pass when the program refused the sync inside the pair", () => {
+      expect(
+        failedInstruction(
+          `${JSON.stringify({ InstructionError: [1, { Custom: 6038 }] })}\nlogs`,
+        ),
+      ).to.equal(1);
+      expect(
+        failedInstruction(JSON.stringify(refusedPass)),
+        "the pass, after the compute request and the sync",
+      ).to.equal(2);
+      expect(failedInstruction("fetch failed")).to.equal(null);
+      const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+      expect(crank).to.include(
+        "if (failedInstruction(bundleError) === SYNC_IN_BUNDLE) {",
+      );
+      expect(crank).to.include(
+        "sync refused in the transaction with its trigger pass, then sent alone",
+      );
+      const { sync, bundle } = marketOf(3);
+      expect(bundle.indexOf(sync), "the sync's place in the pair").to.equal(1);
+    });
+
+    it("follows a pair that used every fire slot with passes on their own, four in the round counting it, and raises the alert when the fourth is saturated too", async () => {
+      expect(
+        followUpsToStart(
+          [
+            { marketId: 1, moved: true, passed: true, saturated: true },
+            { marketId: 2, moved: true, passed: true, saturated: false },
+            { marketId: 3, moved: true, passed: false },
+            { marketId: 4, moved: true, passed: true, saturated: true },
+            { marketId: null, moved: true },
+          ],
+          new Set([4]),
+        ),
+        "market 1: 2 used fewer slots, 3 had no pass with its sync, 4 has one in flight",
+      ).to.deep.equal([1]);
+
+      let orders = 0n;
+      const alerts: number[] = [];
+      const passes = await firePasses(
+        async () => {
+          orders += 2n;
+          return 2;
+        },
+        async () => orders,
+        MAX_FIRES_PER_PASS,
+        (count) => alerts.push(count),
+        () => {},
+        1,
+      );
+      expect(
+        [passes, alerts],
+        "three passes of two on their own, every slot used each time",
+      ).to.deep.equal([MAX_PASSES_PER_ROUND, [MAX_PASSES_PER_ROUND]]);
+      const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+      expect(crank).to.include(
+        'afterPass(before, after, 1, fullPass(true)(fires)) === "again"',
+      );
+      expect(crank).to.include(
+        "for (const marketId of followUpsToStart(results, fires.inFlight)) { startFire(rig, fires, marketId, perp, layout, deadlineSeconds, 1); }",
+      );
+    });
+  });
+
+  describe("the keeper's check of trigger heap room", () => {
+    const SEATS = 2_048;
+    /** A root record with perp markets 1, 2 and 9, spot market 3, and heaps as given by id. */
+    const rootWith = (capacities: Record<number, number>) => ({
+      createdMask: (1n << 1n) | (1n << 2n) | (1n << 3n) | (1n << 9n),
+      perpMask: (1n << 1n) | (1n << 2n) | (1n << 9n),
+      heapCapacities: Array.from(
+        { length: 56 },
+        (_, id) => capacities[id] ?? 0,
+      ),
+    });
+
+    it("warns for each perp market whose heap has less than one growth beyond two entries a seat, and for none else", () => {
+      expect(HEAP_SPARE_MARGIN, "one growth step").to.equal(196);
+      const enough = 2 * SEATS + HEAP_SPARE_MARGIN;
+      expect(
+        heapRoomAlerts(rootWith({ 1: enough, 2: enough, 9: enough }), SEATS),
+        "every perp heap a growth beyond two a seat; the spot market has none",
+      ).to.deep.equal([]);
+      const alerts = heapRoomAlerts(
+        rootWith({ 1: enough - 1, 2: 2 * SEATS - 1, 3: 0, 9: enough }),
+        SEATS,
+      );
+      expect(alerts).to.have.length(2);
+      expect(alerts[0]).to.match(
+        /^market 1 trigger heap: ALERT, 4291 entries for 2048 seats, 195 beyond two a seat, under 196: Grow it/,
+      );
+      expect(alerts[1]).to.match(
+        /^market 2 trigger heap: ALERT, 4095 entries for 2048 seats, -1 beyond two a seat, under 196: its exits are refused HeapShort\. Grow it/,
+      );
+    });
+
+    it("warns for a perp market that has no heap at all", () => {
+      expect(heapRoomAlerts(rootWith({ 1: 8_035, 2: 8_035 }), SEATS))
+        .to.have.length(1)
+        .and.to.satisfy((lines: string[]) =>
+          lines[0].startsWith("market 9 trigger heap: ALERT, 0 entries"),
+        );
+    });
+
+    it("is read by the keeper at its release cadence and raises its alert", () => {
+      const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
+      expect(keeper).to.include(
+        "const alerts = heapRoomAlerts(decodeRoot4(account.data), capacity);",
+      );
+      expect(keeper).to.include("void heapsShort(on, capacity)");
+      expect(keeper).to.include("if (poolLow || heapShort) alert = true;");
     });
   });
 
@@ -5429,6 +5693,33 @@ describe("what the pause and market-status commands decide, without a network", 
     );
   });
 
+  it("names the root record and every market extension in a resume on the next layout, and nothing on the current one", () => {
+    const next = new AddressesV4(PROGRAM_ID);
+    const named = resumeNamed(PROGRAM_ID, EXCHANGE_LAYOUT_NEXT, [3, 48]);
+    expect(named.map(String)).to.deep.equal(
+      [
+        next.root4,
+        marketExtAddress(PROGRAM_ID, 3),
+        marketExtAddress(PROGRAM_ID, 48),
+      ].map(String),
+    );
+    expect(
+      resumeNamed(PROGRAM_ID, EXCHANGE_LAYOUT_NEXT, []).map(String),
+    ).to.deep.equal([String(next.root4)]);
+    expect(resumeNamed(PROGRAM_ID, EXCHANGE_LAYOUT, [3])).to.deep.equal([]);
+    const resume = new Instructions(PROGRAM_ID).setPaused(
+      Keypair.generate().publicKey,
+      false,
+      named,
+    );
+    expect(
+      resume.keys
+        .slice(2)
+        .map((key) => [String(key.pubkey), key.isWritable, key.isSigner]),
+      "read only, after the admin and the exchange",
+    ).to.deep.equal(named.map((key) => [String(key), false, false]));
+  });
+
   it("takes the build mainnet runs for a pause or a restriction, and refuses it for an unpause or a resume", () => {
     const RUNNING_BUILD = "target/mainnet/earlier/noirwire_orderbook.so";
     expect(
@@ -6256,20 +6547,19 @@ describe("what the mainnet build check refuses", () => {
     const { idl, binary } = built(names, address);
     return mainnetBuildFaults(idl, binary, ID);
   };
+  const syncs = ["sync_price", "sync_quote", "sync_price_v4"];
 
-  it("passes a build with both syncs and no price writer, declaring its id", () => {
-    expect(faults(["sync_price", "sync_quote", "place_order"])).to.deep.equal(
-      [],
-    );
+  it("passes a build with every sync and no price writer, declaring its id", () => {
+    expect(faults([...syncs, "place_order"])).to.deep.equal([]);
   });
 
   it("refuses a price writer in the interface file or the binary alone", () => {
-    expect(faults(["sync_price", "sync_quote", "publish_price"])).to.deep.equal(
-      ["has publish_price"],
-    );
-    const { idl } = built(["sync_price", "sync_quote"]);
+    expect(faults([...syncs, "publish_price"])).to.deep.equal([
+      "has publish_price",
+    ]);
+    const { idl } = built(syncs);
     const binary = Buffer.concat([
-      built(["sync_price", "sync_quote"]).binary,
+      built(syncs).binary,
       discriminator("reset_price"),
     ]);
     expect(mainnetBuildFaults(idl, binary, ID)).to.deep.equal([
@@ -6280,8 +6570,7 @@ describe("what the mainnet build check refuses", () => {
   it("refuses the next layout's test-only instructions by name and by discriminator", () => {
     expect(
       faults([
-        "sync_price",
-        "sync_quote",
+        ...syncs,
         "publish_price_v4",
         "reset_price_v4",
         "dev_activate_v4",
@@ -6292,41 +6581,62 @@ describe("what the mainnet build check refuses", () => {
       "has dev_activate_v4",
     ]);
     const binary = Buffer.concat([
-      built(["sync_price", "sync_quote"]).binary,
+      built(syncs).binary,
       discriminator("dev_activate_v4"),
     ]);
-    expect(
-      mainnetBuildFaults(built(["sync_price", "sync_quote"]).idl, binary, ID),
-    ).to.deep.equal(["has dev_activate_v4"]);
+    expect(mainnetBuildFaults(built(syncs).idl, binary, ID)).to.deep.equal([
+      "has dev_activate_v4",
+    ]);
   });
 
-  it("refuses the test networks' risk page, sidecar and pool reserve instructions by name and by discriminator", () => {
+  it("refuses the test networks' risk page, sidecar, pool reserve, meter and cursor instructions by name and by discriminator", () => {
     const seams = [
       "dev_create_risk_page_v4",
       "dev_sidecar_v4",
       "dev_pool_reserve_v4",
+      "dev_meter_v4",
+      "dev_cursor_v4",
     ];
-    expect(faults(["sync_price", "sync_quote", ...seams])).to.deep.equal(
+    expect(faults([...syncs, ...seams])).to.deep.equal(
       seams.map((name) => `has ${name}`),
     );
     for (const name of seams) {
-      const binary = Buffer.concat([
-        built(["sync_price", "sync_quote"]).binary,
-        discriminator(name),
-      ]);
+      const binary = Buffer.concat([built(syncs).binary, discriminator(name)]);
       expect(
-        mainnetBuildFaults(built(["sync_price", "sync_quote"]).idl, binary, ID),
+        mainnetBuildFaults(built(syncs).idl, binary, ID),
         name,
       ).to.deep.equal([`has ${name}`]);
     }
   });
 
+  it("refuses a build that lacks, by name or by discriminator, any instruction of the test network's interface file but its test-only ones", () => {
+    const real = [...syncs, "place_order_v4", "withdraw_v4", "inbox_skip_v4"];
+    const full = [...real, "publish_price_v4", "dev_meter_v4", "dev_cursor_v4"];
+    const { idl, binary } = built(real);
+    expect(mainnetBuildFaults(idl, binary, ID, full)).to.deep.equal([]);
+    const short = built(real.filter((name) => name !== "withdraw_v4"));
+    expect(mainnetBuildFaults(short.idl, short.binary, ID, full)).to.deep.equal(
+      ["lacks withdraw_v4"],
+    );
+    expect(
+      mainnetBuildFaults(short.idl, binary, ID, full),
+      "in the binary but not the interface file",
+    ).to.deep.equal(["lacks withdraw_v4"]);
+    expect(
+      mainnetBuildFaults(idl, short.binary, ID, full),
+      "in the interface file but not the binary",
+    ).to.deep.equal(["lacks withdraw_v4"]);
+  });
+
   it("refuses a build missing a sync or declaring another id", () => {
-    expect(faults(["sync_price"])).to.deep.equal(["lacks sync_quote"]);
-    const other = Keypair.generate().publicKey.toBase58();
-    expect(faults(["sync_price", "sync_quote"], other)).to.deep.equal([
-      `declares ${other}`,
+    expect(faults(["sync_price", "sync_price_v4"])).to.deep.equal([
+      "lacks sync_quote",
     ]);
+    expect(faults(["sync_price", "sync_quote"])).to.deep.equal([
+      "lacks sync_price_v4",
+    ]);
+    const other = Keypair.generate().publicKey.toBase58();
+    expect(faults(syncs, other)).to.deep.equal([`declares ${other}`]);
   });
 });
 
@@ -6401,9 +6711,11 @@ describe("the pool pages, without a network", () => {
     perpMask: 0n,
     gates: 0,
     homePages: 8,
+    houseSeat: null,
     poolSupply: POOL_PAGE_NUMBERS.map(
       (page) => supply[page - 1] ?? { capacity: 0, open: 0 },
     ),
+    heapCapacities: [] as number[],
   });
 
   it("reads a page's supply from the root record where the page is sealed, and nothing before the first publish", () => {
@@ -8093,5 +8405,110 @@ describe("the crank's websocket watch, without a network", () => {
       1_700_000_000 + Math.floor(at() / 1_000),
     );
     expect(watch.state().fault).to.equal(null);
+  });
+});
+
+describe("the crank's funding updates on the next layout, without a network", () => {
+  const keyed = (built: TransactionInstruction) =>
+    built.keys.map(
+      ({ pubkey, isSigner, isWritable }) =>
+        `${pubkey.toBase58()} ${isSigner} ${isWritable}`,
+    );
+  const rootWithExt = (ids: number[]) => {
+    const data = new Uint8Array(ROOT4_LEN);
+    const mask = ids.reduce((bits, id) => bits | (1n << BigInt(id)), 0n);
+    new DataView(data.buffer).setBigUint64(64, mask, true);
+    return data;
+  };
+
+  it("sends none on the current layout, and one for each finished perp market on the next, with its extension when the root record lists one", () => {
+    const root = rootWithExt([5, 9]);
+    expect(extendedMarkets(EXCHANGE_LAYOUT, root)).to.deep.equal([]);
+    expect(extendedMarkets(EXCHANGE_LAYOUT_NEXT, null)).to.deep.equal([]);
+    expect(extendedMarkets(EXCHANGE_LAYOUT_NEXT, root)).to.deep.equal([5, 9]);
+    expect(fundingTargets(EXCHANGE_LAYOUT, [1, 5], [5])).to.deep.equal([]);
+    expect(fundingTargets(EXCHANGE_LAYOUT_NEXT, [1, 5], [5, 9])).to.deep.equal([
+      { marketId: 1, withExt: false },
+      { marketId: 5, withExt: true },
+    ]);
+  });
+
+  it("updates each market at most once every FUNDING_EVERY_MS, and a market never updated at once", () => {
+    const targets = [
+      { marketId: 1, withExt: false },
+      { marketId: 5, withExt: true },
+    ];
+    const sent = new Map([[1, 1_000]]);
+    expect(
+      fundingDue(targets, sent, 1_000 + FUNDING_EVERY_MS - 1).map(
+        ({ marketId }) => marketId,
+      ),
+    ).to.deep.equal([5]);
+    expect(
+      fundingDue(targets, sent, 1_000 + FUNDING_EVERY_MS).map(
+        ({ marketId }) => marketId,
+      ),
+    ).to.deep.equal([1, 5]);
+  });
+
+  it("names the root record, and the market's extension writable after it, in the funding update and in the sync", () => {
+    const next = new InstructionsV4(PROGRAM_ID);
+    const ext = `${marketExtAddress(PROGRAM_ID, 5).toBase58()} false true`;
+    const root4 = `${new AddressesV4(PROGRAM_ID).root4.toBase58()} false false`;
+    const plain = fundingUpdate(PROGRAM_ID, { marketId: 5, withExt: false });
+    expect(keyed(plain)).to.deep.equal(keyed(next.updateFunding(5)));
+    expect(keyed(plain).at(-1)).to.equal(root4);
+    const extended = fundingUpdate(PROGRAM_ID, { marketId: 5, withExt: true });
+    expect(keyed(extended).slice(-2)).to.deep.equal([root4, ext]);
+    expect(Buffer.from(extended.data.subarray(0, 8)).toString("hex")).to.equal(
+      Buffer.from(discriminatorOf("update_funding_v4")).toString("hex"),
+    );
+    expect(extended.data[8]).to.equal(5);
+    const oracle = Keypair.generate().publicKey;
+    const sync = priceSync(new Instructions(PROGRAM_ID), EXCHANGE_LAYOUT_NEXT)(
+      5,
+      oracle,
+      true,
+    );
+    expect(keyed(sync).slice(-2)).to.deep.equal([root4, ext]);
+    expect(sync.keys[2].isWritable, "the book, whose clock settles").to.equal(
+      true,
+    );
+    const current = new Instructions(PROGRAM_ID);
+    expect(
+      keyed(priceSync(current, EXCHANGE_LAYOUT)(5, oracle, true)),
+      "the current layout names no extension",
+    ).to.deep.equal(keyed(current.syncPrice(5, oracle)));
+  });
+
+  it("starts the updates after the round's passes, not awaited, and logs a failure on one line", async () => {
+    const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+    expect(crank).to.include(
+      "syncPrice(id, binding.account, extended.includes(id))",
+    );
+    const followUps = crank.indexOf(
+      "followUpsToStart(results, fires.inFlight)",
+    );
+    const funding = crank.indexOf(
+      "for (const target of fundingDue(funding, fundingSentAtMs, now))",
+    );
+    expect([followUps > 0, funding > followUps]).to.deep.equal([true, true]);
+    expect(crank).to.not.include("await startFundingUpdate(");
+    const lines: string[] = [];
+    let sent = 0;
+    startFundingUpdate(
+      PROGRAM_ID,
+      { marketId: 5, withExt: true },
+      1,
+      async () => {
+        sent += 1;
+        throw new Error("refused");
+      },
+      (line) => lines.push(line),
+    );
+    await new Promise((done) => setTimeout(done, 20));
+    expect(sent).to.equal(1);
+    expect(lines).to.have.length(1);
+    expect(lines[0]).to.match(/^market 5 funding update failed: /);
   });
 });

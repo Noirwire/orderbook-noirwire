@@ -75,7 +75,9 @@ import {
   NEXT_MARKET,
   cancelled,
   exchangeOnChain,
+  TRADING,
   gatesOnChain,
+  exchangePausing,
   keyedCall,
   marketOf,
   movedTo,
@@ -704,8 +706,9 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     await send(
       rollup,
       [
-        instructions.setPaused(admin.publicKey, false),
+        await exchangePausing(false),
         next.setFeatures(admin.publicKey, CORE4),
+        next.setFeatures(admin.publicKey, TRADING),
       ],
       admin,
     );
@@ -815,7 +818,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     const pausedBid = await growingBid();
     await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
     expect((await exchangeOnChain()).paused).to.equal(true);
-    expect(await gatesOnChain()).to.equal(CORE4);
+    expect(await gatesOnChain()).to.equal(TRADING);
     await refuses(
       placed(funding, PERP, bid(REDUCED_AT, 10n)),
       "ExchangePaused",
@@ -838,7 +841,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     await leftAlone(paused);
     await coverChangesNothing();
 
-    await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+    await send(rollup, await exchangePausing(false), admin);
     const closedBid = await growingBid();
     await send(rollup, next.setFeatures(admin.publicKey, 0), admin);
     expect((await exchangeOnChain()).paused).to.equal(false);
@@ -862,7 +865,8 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     await leftAlone(paused);
     await coverChangesNothing();
     await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
-    expect(await gatesOnChain()).to.equal(CORE4);
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
+    expect(await gatesOnChain()).to.equal(TRADING);
 
     const restrictedBid = await growingBid();
     await restricting(PERP, MARKET_STATUS.reduceOnly);
@@ -962,14 +966,11 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
      */
     await send(rollup, instructions.setPaused(admin.publicKey, true), admin);
     expect((await exchangeOnChain()).paused).to.equal(true);
-    expect(await gatesOnChain()).to.equal(CORE4);
+    expect(await gatesOnChain()).to.equal(TRADING);
     const { result: smallResult } = await liquidation(small);
     await send(
       rollup,
-      [
-        instructions.setPaused(admin.publicKey, false),
-        next.setFeatures(admin.publicKey, 0),
-      ],
+      [await exchangePausing(false), next.setFeatures(admin.publicKey, 0)],
       admin,
     );
     expect((await exchangeOnChain()).paused).to.equal(false);
@@ -1015,6 +1016,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     );
     await reportedUnits("liquidate_range_v4", signature);
     await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
     const swept = await resultFor(seats.liquidator, clientOrderId);
     expect(swept.kind).to.equal(RESULT_KIND.liquidateRange);
     expect(swept.status).to.equal(RESULT_STATUS.done);
@@ -1081,8 +1083,9 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     await send(
       rollup,
       [
-        instructions.setPaused(admin.publicKey, false),
+        await exchangePausing(false),
         next.setFeatures(admin.publicKey, CORE4),
+        next.setFeatures(admin.publicKey, TRADING),
       ],
       admin,
     );

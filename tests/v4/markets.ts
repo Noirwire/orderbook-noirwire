@@ -3,7 +3,11 @@
  * place, a market's limits changed in place, the reserves' collateral, a call measured
  * by its accounts and its compute, and funding applied once an interval has passed.
  */
-import type { AccountMeta } from "@solana/web3.js";
+import type {
+  AccountMeta,
+  PublicKey,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import {
   FEE_SEAT,
   INSURANCE_SEAT,
@@ -85,6 +89,18 @@ export async function measured(trader: Trader, build: KeyedBuild) {
 }
 
 /** Reports the compute a call used against the seat table's size. */
+/** The accounts `instructions` write, sent as one transaction `payer` pays for, the payer counted once. */
+export const writableWithPayer = (
+  instructions: TransactionInstruction[],
+  payer: PublicKey,
+): number =>
+  new Set([
+    payer.toBase58(),
+    ...instructions.flatMap(({ keys }) =>
+      keys.filter((key) => key.isWritable).map((key) => key.pubkey.toBase58()),
+    ),
+  ]).size;
+
 export async function reportedUnits(
   name: string,
   signature: string,

@@ -12,8 +12,11 @@ import {
   AddressesV4,
   CORE4,
   GROW_KIND,
+  InboxInstructionsV4,
   InstructionsV4,
   MARKET_STATUS,
+  MeterInstructionsV4,
+  NEW_CLAIMS,
   ORDER_KEYS,
   ORDER_TYPE,
   RESULT_KIND,
@@ -25,6 +28,7 @@ import {
   decodeRiskPage,
   decodeRoot4,
   growToFullSize,
+  marketsWithExt,
   positionOn,
   riskRowOf,
   setupMarket,
@@ -99,6 +103,12 @@ export type KeyedBuild = Parameters<typeof attempted>[1];
 
 export const next = new InstructionsV4(PROGRAM_ID);
 export const nextAddresses = new AddressesV4(PROGRAM_ID);
+
+/**
+ * The gates the stories trade under: the core switch, and new claims, without which an
+ * order that takes a market slot is refused.
+ */
+export const TRADING = CORE4 | NEW_CLAIMS;
 
 /** An order key's call as the next layout takes it, which names no risk market. */
 export const keyedCall = (...args: Parameters<typeof call>) => {
@@ -193,6 +203,16 @@ export const exchangeOnChain = async () =>
 
 export const gatesOnChain = async () =>
   decodeRoot4(await throughThePort(nextAddresses.root4)).gates;
+
+/** `set_paused` as the admin; a resume names every market extension the root record lists. */
+export async function exchangePausing(paused: boolean) {
+  return paused
+    ? instructions.setPaused(admin.publicKey, true)
+    : next.resume(
+        admin.publicKey,
+        marketsWithExt(await throughThePort(nextAddresses.root4)),
+      );
+}
 
 /** `withdraw_v4` of `amount` collateral to `trader`'s own token account, naming `riskPages`. */
 export const withdrawing = (
@@ -426,6 +446,18 @@ describe("the next layout's skeleton", () => {
       "the last market named by its address alone",
     );
     await send(rollup, next.devActivate(admin.publicKey, EXISTING), admin);
+    await send(
+      rollup,
+      [
+        new MeterInstructionsV4(PROGRAM_ID).devMeter(
+          admin.publicKey,
+          1n << 48n,
+          custodyOf(mints.nUSD),
+        ),
+        new InboxInstructionsV4(PROGRAM_ID).devCursor(admin.publicKey),
+      ],
+      admin,
+    );
     const exchange = decodeExchange(await throughThePort(addresses.exchange));
     expect(exchange.layout).to.equal(EXCHANGE_LAYOUT_NEXT);
     const root = decodeRoot4(await throughThePort(nextAddresses.root4));
@@ -442,7 +474,7 @@ describe("the next layout's skeleton", () => {
     expect(perpRow.kind).to.equal(2);
   });
 
-  it("creates no market until the admin opens the core switch", async () => {
+  it("creates no market until the admin opens the core switch, then opens new claims for the orders that take a market slot", async () => {
     await refuses(
       send(
         rollup,
@@ -460,6 +492,10 @@ describe("the next layout's skeleton", () => {
     expect(
       decodeRoot4(await throughThePort(nextAddresses.root4)).gates,
     ).to.equal(CORE4);
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
+    expect(
+      decodeRoot4(await throughThePort(nextAddresses.root4)).gates,
+    ).to.equal(TRADING);
   });
 
   it("refuses the current layout's instructions with the layout error", async () => {

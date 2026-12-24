@@ -64,9 +64,14 @@ import {
 /**
  * Enough to pay for the ledger's growth to its limit as well as the views the story
  * opens, and on the next layout for thirteen more markets, each about 5,200,000 lamports
- * of book and tape, with the eight pool pages and the sidecar, about 11,500,000.
+ * of book and tape, with the eight pool pages and the sidecar, about 11,500,000. The next
+ * layout's whole story also pays for a trigger heap of two entries a ledger seat on every
+ * perp market and for each extension, budget and record it creates, so it sends more,
+ * in SOL, through `STORY_EXCHANGE_FLOAT_SOL`; the stranger who sends it has 5 SOL.
  */
-export const EXCHANGE_FLOAT = 0.75 * LAMPORTS_PER_SOL;
+export const EXCHANGE_FLOAT = Math.round(
+  Number(process.env.STORY_EXCHANGE_FLOAT_SOL ?? "0.75") * LAMPORTS_PER_SOL,
+);
 export const SEATS_PER_DAY = 1_000;
 export const SECONDS_PER_DAY = 86_400n;
 

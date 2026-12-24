@@ -76,6 +76,8 @@ import {
   cancelled,
   cancellingOrder,
   exchangeOnChain,
+  TRADING,
+  exchangePausing,
   gatesOnChain,
   movedTo,
   next,
@@ -345,7 +347,7 @@ async function holdings(trader: Trader) {
 
 describe("new traders on the next layout", () => {
   before(async () => {
-    expect(await gatesOnChain()).to.equal(CORE4);
+    expect(await gatesOnChain()).to.equal(TRADING);
     expect((await exchangeOnChain()).paused).to.equal(false);
     const row = await riskRowOnChain(PERP);
     expect([row.mark, row.status]).to.deep.equal([PRICE, MARKET_STATUS.active]);
@@ -733,6 +735,7 @@ describe("new traders on the next layout", () => {
       rollup,
       [
         next.setFeatures(admin.publicKey, CORE4),
+        next.setFeatures(admin.publicKey, TRADING),
         instructions.setPaused(admin.publicKey, true),
       ],
       admin,
@@ -740,7 +743,7 @@ describe("new traders on the next layout", () => {
     expect((await exchangeOnChain()).paused).to.equal(true);
     await admission("ExchangePaused");
     await exits("while paused");
-    await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+    await send(rollup, await exchangePausing(false), admin);
     expect(
       (await seatOf(taker)).collateral,
       "2,000,000 less the fee of 500 and the two atoms withdrawn",

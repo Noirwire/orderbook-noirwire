@@ -91,6 +91,7 @@ import {
   NEXT_MARKET,
   cancelledBy,
   exchangeOnChain,
+  TRADING,
   gatesOnChain,
   keyedCall,
   marketOf,
@@ -351,7 +352,7 @@ async function repaid(trader: Trader, amount: bigint): Promise<void> {
 describe("room for 56 markets on the next layout", () => {
   before(async () => {
     story.served = await nextFixturesOnSolana();
-    expect(await gatesOnChain()).to.equal(CORE4);
+    expect(await gatesOnChain()).to.equal(TRADING);
     expect((await exchangeOnChain()).paused).to.equal(false);
     const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
     expect(perpMask).to.equal(
@@ -641,8 +642,8 @@ describe("room for 56 markets on the next layout", () => {
     );
     expect(
       touch.accounts,
-      "the order's 10 accounts and the four pages",
-    ).to.equal(14);
+      "the order's 11 accounts, its market's extension among them, and the four pages",
+    ).to.equal(15);
     await reportedUnits(
       `place_order_v4, four positions on pages 0, 1, 2 and 6, ${touch.accounts} accounts`,
       touch.signature,
@@ -700,8 +701,8 @@ describe("room for 56 markets on the next layout", () => {
     );
     expect(
       withdrawal.keys.length,
-      "the withdrawal's 10 accounts and the four pages",
-    ).to.equal(14);
+      "the withdrawal's 12 accounts, the meter and the deposit cursor among them, and the four pages",
+    ).to.equal(16);
     const signature = await send(rollup, withdrawal, trader.owner);
     expect((await balanceOf(destination)) - paid).to.equal(MOST);
     expect((await seatOf(trader)).collateral).to.equal(
@@ -806,8 +807,8 @@ describe("room for 56 markets on the next layout", () => {
     });
     expect(
       landed.accounts,
-      "the order's 10 accounts and the four pages",
-    ).to.equal(14);
+      "the order's 11 accounts, its market's extension among them, and the four pages",
+    ).to.equal(15);
     await reportedUnits(
       `liquidate_v4, target with four positions on pages 0, 1, 2 and 6, ${landed.accounts} accounts`,
       landed.signature,

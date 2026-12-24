@@ -16,7 +16,8 @@
  * takeover still claims there, one reserve slot per seat at a time, until no slot is free
  * at all. A pass of one fire is measured on an inline position and one in the pool, its
  * order taking its own fill budget from makers at twelve positions and, on a reduce-only
- * market, first walking its own walk budget of their bids. Runs last: from here every
+ * market, spending it first on removing their bids it cannot fill, which cannot be posted
+ * again there, and filling behind them at its retry. Runs last: from here every
  * order and liquidation names the sidecar and all eight pool pages.
  *
  * Every market here is created for this story, priced by the oracle at 150,000, and
@@ -31,7 +32,6 @@ import {
   CORE4,
   EXIT_KIND,
   EXIT_WHOLE,
-  FIRED_ORDER_SKIPS,
   FIRED_ORDER_STEPS,
   HOME_PAGES_ON,
   LEDGER_PREFIX,
@@ -39,6 +39,8 @@ import {
   MARKET_IDS,
   MARKET_STATUS,
   MAX_FILLS,
+  NEXT_LAYOUT_MAX_STEPS,
+  MAX_FIRES_PER_PASS,
   MAX_POSITIONS,
   MAX_SKIPS,
   NEW_CLAIMS,
@@ -53,6 +55,7 @@ import {
   RESULT_STATUS,
   SEAT_LEN,
   SIDE,
+  TRIGGER_RETRY_SECONDS,
   decodeHeap,
   decodePoolPage,
   decodeRoot4,
@@ -65,6 +68,7 @@ import {
   sidecarLen,
   sidecarRow,
   viewOverflow,
+  type ExitSpec,
   type OrderInput,
   type PoolPosition,
 } from "../../sdk/dist/index.js";
@@ -73,7 +77,7 @@ import {
   firePass,
   riskPagesOf,
 } from "../../ops/keeper-layout";
-import { send as sentAsTheCrankSends } from "../../ops/sending";
+import { send as sentAsTheCrankSends, until } from "../../ops/sending";
 import { isComputeFailure } from "../../ops/upkeep";
 import {
   addresses,
@@ -121,6 +125,8 @@ import { creating, grownAndFinalised } from "./risk-pages";
 import { seatedWith } from "./seats";
 import {
   NEXT_MARKET,
+  TRADING,
+  exchangePausing,
   gatesOnChain,
   keyedCall,
   movedTo,
@@ -132,6 +138,7 @@ import {
   walkedTo,
   type KeyedBuild,
 } from "./tracer";
+import { grownForTheLedger, perpsOnChain } from "./protection-support";
 
 const BPS = 10_000n;
 const PRICE = 150_000n;
@@ -165,6 +172,7 @@ const GROWN_RENT = 327_680;
 const SLOT_FREE = 1;
 const SLOT_LIVE = 2;
 const KIND_POSITION = 1;
+const KIND_EXIT = 2;
 /** Where a slot's record body starts, and where the body keeps its market's id. */
 const SLOT_BODY_AT = 16;
 const BODY_MARKET_AT = 74;
@@ -335,27 +343,47 @@ const WALL_MIN_NOTIONAL = 100_000n;
 const CALIBRATION_SKIPS = 16;
 /**
  * The markets where one fire is measured: one the crowd holds in a seat's slots and one
- * it holds in the pool, each given a heap. Two holders buy to `HOLDER_LOTS`, more than a
+ * it holds in the pool. Two holders buy to `HOLDER_LOTS`, more than a
  * fired order fills, from the dealer at `DEALER_PRICE`, and ten crowd seats sell twice
  * their lots to the dealer there to go short. Their one-lot bids at `FILLED_BID`, which a
- * fill shrinks, and the long seats' at `SKIPPED_BID` above them, which a fill grows, sit
+ * fill shrinks, and the long seats' at `BLOCKING_BID` above them, which a fill grows, sit
  * above every bid earlier steps leave at `PRICE`.
  */
 const FIRED_INLINE = A;
 const FIRED_POOLED = MEASURED_ONLY[1];
-/** The markets this story gives a heap, by rising id. */
-export const HEAPED_HERE = [FIRED_INLINE, FIRED_POOLED];
 const HOLDER_LOTS = 2n * MEASURED_LOTS;
 const DEALER_PRICE = PRICE + 1_500n;
-const SKIPPED_BID = PRICE + 1_000n;
+const BLOCKING_BID = PRICE + 1_000n;
 const FILLED_BID = PRICE + 500n;
-/** The seats whose bids a fired order walks past, `FIRED_ORDER_SKIPS` between them. */
-const SKIPPED_MAKERS = 4;
+/**
+ * The bids behind the wall a fired order on a reduce-only market fills in the attempt
+ * that removes the wall: it removes a bid it could only grow only when that same attempt
+ * fills behind it.
+ */
+const FILLED_BEHIND_THE_WALL = 2;
+/** The long seats whose bids a fired order on a reduce-only market removes, the rest of its step budget between them. */
+const BLOCKING_MAKERS = 2;
+const BIDS_PER_BLOCKING_MAKER =
+  (FIRED_ORDER_STEPS - FILLED_BEHIND_THE_WALL) / BLOCKING_MAKERS;
+const WALL_BIDS = BLOCKING_MAKERS * BIDS_PER_BLOCKING_MAKER;
 /** The first holder's stop fires on an open market, the second's on a reduce-only one. */
 const OPEN_STOP = PRICE - 1_000n;
 const OPEN_FALL = PRICE - 1_500n;
 const STOPPED_STOP = PRICE - 2_500n;
 const STOPPED_FALL = PRICE - 3_000n;
+/**
+ * The costliest pass of one fire: the most retried records a pass moves back to their
+ * region and the most stale ones it releases beside its fire. Four take profits fire at
+ * `RETRIED_TAKE_PROFIT` into no bid and wait in the retry region; eight stops at
+ * `STALE_STOP` go stale as their seats close; the fire is a stop at `VICTIM_STOP`, the
+ * stale stops deeper below the mark at `VICTIM_FALL`.
+ */
+const PROMOTED_PER_PASS = 4;
+const STALE_PER_PASS = 8;
+const RETRIED_TAKE_PROFIT = PRICE + 2_000n;
+const STALE_STOP = PRICE - 1_000n;
+const VICTIM_STOP = PRICE - 2_000n;
+const VICTIM_FALL = PRICE - 2_500n;
 /** The root record's published pool supply: eight pages of a capacity and a free count, from byte 128. */
 const ROOT4_POOL_SUPPLY_AT = 128;
 const ROOT4_POOL_SUPPLY_END = ROOT4_POOL_SUPPLY_AT + 8 * 8;
@@ -631,6 +659,18 @@ async function lotsOn(trader: Trader, marketId: number): Promise<bigint> {
   return found?.base ?? 0n;
 }
 
+/** The lots the seat counts as resting bids on the market, inline or in the pool. */
+async function openBidsOn(trader: Trader, marketId: number): Promise<bigint> {
+  const inline = (await seatOf(trader)).positions.find(
+    (position) => position.marketId === marketId,
+  );
+  if (inline !== undefined) return inline.openBidLots;
+  const found = (await chainOf(trader)).find(
+    (position) => position.marketId === marketId,
+  );
+  return found?.openBidLots ?? 0n;
+}
+
 /** Grows the seat's home page until an ordinary claim there has a slot. */
 async function roomForAnExit(trader: Trader) {
   for (;;) {
@@ -679,6 +719,21 @@ const cancellingExit =
       handle,
     );
 
+/**
+ * Turns the trigger feature on, with the new claims an exit record needs, once every perp
+ * market's heap holds two entries a ledger seat.
+ */
+const turnedOnExits = async () => {
+  for (const marketId of await perpsOnChain()) {
+    await grownForTheLedger(marketId);
+  }
+  await send(
+    rollup,
+    next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS | ATTACHED_EXITS),
+    admin,
+  );
+};
+
 /** The records `marketId`'s heap counts and its five region lengths. */
 const heapOn = async (marketId: number) => {
   const { records, lengths } = decodeHeap(
@@ -703,7 +758,8 @@ async function loadedBytes(
 
 /**
  * Custody equals every open seat's balances, its collateral and, for each position in
- * its slots or in the pool, the quote less the funding it has not settled.
+ * its slots or in the pool, the quote less the funding it has not settled. A live pool
+ * slot that holds an exit record holds no money and is not counted.
  */
 async function custodyMatchesLedgerAndPool(): Promise<void> {
   const ledger = await ledgerThroughThePort();
@@ -713,7 +769,7 @@ async function custodyMatchesLedgerAndPool(): Promise<void> {
     ...open.flatMap((seat) => seat.positions),
     ...pages.flatMap((page) =>
       page.slots
-        .filter((slot) => slot.tag === SLOT_LIVE)
+        .filter((slot) => slot.tag === SLOT_LIVE && slot.kind === KIND_POSITION)
         .map((slot) => slot.position),
     ),
   ];
@@ -1129,8 +1185,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     const withdrawal = withdrawingWith(trader, MOST, [home]);
     expect(
       withdrawal.keys.length,
-      "10 accounts with the sidecar, six risk pages and the home page",
-    ).to.equal(17);
+      "12 accounts, the meter and the deposit cursor among them, with the sidecar, six risk pages and the home page",
+    ).to.equal(19);
     const signature = await send(rollup, withdrawal, trader.owner);
     expect((await balanceOf(destination)) - paid).to.equal(MOST);
     expect((await seatOf(trader)).collateral).to.equal(INITIAL_MARGIN);
@@ -1233,8 +1289,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     ]);
     expect(
       touch.accounts,
-      "the order's 10 accounts, six risk pages, the sidecar and eight pool pages",
-    ).to.equal(25);
+      "the order's 11 accounts, its market's extension among them, six risk pages, the sidecar and eight pool pages",
+    ).to.equal(26);
     await reportedUnits(
       `place_order_v4, five positions, one in the pool, ${touch.accounts} accounts`,
       touch.signature,
@@ -1314,7 +1370,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       insurance: reserved.insurance + PENALTY_A / 2n,
       fees: reserved.fees,
     });
-    expect(onA.accounts, "25 accounts").to.equal(25);
+    expect(onA.accounts, "26 accounts").to.equal(26);
     await reportedUnits(
       `liquidate_v4 on an inline position, target with five positions, one in the pool, ${onA.accounts} accounts`,
       onA.signature,
@@ -1826,8 +1882,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       next.devPoolReserve(admin.publicKey, reserved, PUBLISHED_RESERVE),
       admin,
     );
-    const pausing = (paused: boolean) =>
-      send(rollup, instructions.setPaused(admin.publicKey, paused), admin);
+    const pausing = async (paused: boolean) =>
+      send(rollup, await exchangePausing(paused), admin);
     await pausing(true);
     let signature: string;
     try {
@@ -2019,40 +2075,73 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         `seat ${maker.seat}'s offer`,
       ).to.equal(RESULT_STATUS.rested);
     });
-    let fills = MAX_FILLS;
-    let filled = null;
-    while (filled === null && fills >= 1) {
-      const lots = BigInt(fills) * MEASURED_LOTS;
-      const label = `place_order_v4 that fills ${fills} makers at twelve positions, each order the maker's last on the market`;
-      try {
-        const placed = await measured(
-          dealer,
-          ordering(dealer, OFFERED, bid(MAKER_ASK, lots)),
-        );
-        const writable = placed.keys.filter((key) => key.isWritable).length + 1;
-        const loaded = await loadedBytes(placed.keys);
-        expect([placed.result.status, placed.result.filled]).to.deep.equal([
-          RESULT_STATUS.filled,
-          lots,
-        ]);
-        await reportedUnits(
-          `${label}, ${placed.accounts} accounts, ${writable} writable, ${loaded} bytes`,
-          placed.signature,
-        );
-        filled = placed;
-      } catch (error) {
-        const why = error instanceof Error ? error.message : String(error);
-        expect(isComputeFailure(why), why).to.equal(true);
-        console.log(`      CU | ${label}: out of compute at 1,400,000`);
-        fills = Math.floor(fills / 2);
-      }
-    }
-    expect(filled, "an order that fits").to.not.equal(null);
+    const fills = NEXT_LAYOUT_MAX_STEPS;
+    const placed = await measured(
+      dealer,
+      ordering(
+        dealer,
+        OFFERED,
+        bid(MAKER_ASK, BigInt(MAX_FILLS) * MEASURED_LOTS),
+      ),
+    );
+    const writable = placed.keys.filter((key) => key.isWritable).length + 1;
+    const loaded = await loadedBytes(placed.keys);
+    expect(
+      [placed.result.status, placed.result.filled],
+      `an exchange allowing ${MAX_FILLS} steps, the next layout's call stops at ${fills}`,
+    ).to.deep.equal([
+      RESULT_STATUS.remainderCancelledStepLimit,
+      BigInt(fills) * MEASURED_LOTS,
+    ]);
+    await reportedUnits(
+      `place_order_v4 that fills ${fills} makers at twelve positions, each order the maker's last on the market, and stops at the step limit, ${placed.accounts} accounts, ${writable} writable, ${loaded} bytes`,
+      placed.signature,
+    );
     await send(
       rollup,
       instructions.updateExchange(admin.publicKey, settings()),
       admin,
     );
+
+    await inBatches(makers.slice(fills), async (maker) => {
+      const cancel = await resultOf(maker, (use, clientOrderId, expiresAt) =>
+        next.cancelAll(
+          {
+            ...keyedCall(maker, use, OFFERED, clientOrderId, expiresAt),
+            poolPages: [homePageOf(maker.seat)],
+          },
+          1,
+        ),
+      );
+      expect(cancel.cancelled, `seat ${maker.seat}'s offer left`).to.equal(1n);
+    });
+    expect(
+      (
+        await ordered(
+          dealer,
+          OFFERED,
+          offer(CROWD_PRICE, BigInt(fills) * MEASURED_LOTS),
+        )
+      ).status,
+      "the dealer's offer the filled makers buy back from",
+    ).to.equal(RESULT_STATUS.rested);
+    await inBatches(makers.slice(0, fills), async (maker) => {
+      const bought = await ordered(
+        maker,
+        OFFERED,
+        bid(CROWD_PRICE, MEASURED_LOTS),
+      );
+      expect(
+        [bought.status, bought.filled],
+        `seat ${maker.seat} buys its position back`,
+      ).to.deep.equal([RESULT_STATUS.filled, MEASURED_LOTS]);
+    });
+    for (const seat of makers) {
+      expect(
+        await countInLedger(seat),
+        `seat ${seat.seat} at twelve positions again, for the steps after`,
+      ).to.equal(MAX_POSITIONS - INLINE.length);
+    }
   });
 
   it("measures a reduce-only sale under a pause that walks past the whole walk budget of bids from makers at twelve positions and fills behind them, and stops one bid further with the walk limit", async function () {
@@ -2068,8 +2157,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     const perMaker = Math.ceil((MAX_SKIPS + 1) / makers.length);
     expect(perMaker, "the bids each maker rests").to.be.at.most(8);
 
-    const pausing = (paused: boolean) =>
-      send(rollup, instructions.setPaused(admin.publicKey, paused), admin);
+    const pausing = async (paused: boolean) =>
+      send(rollup, await exchangePausing(paused), admin);
     let walled = 0;
     /** `count` more bids of one lot at `WALL_BID`, spread over the makers. */
     const walledBy = async (count: number) => {
@@ -2147,7 +2236,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     await updating(WALKED, { minNotional: limits().minNotional });
   });
 
-  it("measures a pass of one fire whose order takes its own fill budget from makers at twelve positions and, on a reduce-only market, first walks its own walk budget of their bids, on an inline position and one in the pool, the stop retried with the rest", async function () {
+  it("measures a pass of one fire whose order takes its own fill budget from makers at twelve positions and, on a reduce-only market, spends it removing the bids it cannot fill only in the attempt that fills behind them and fills the rest at its retry, on an inline position and one in the pool, the stop retried with the rest", async function () {
     this.timeout(1_800_000);
     const { dealer, crowd } = story;
     const atTwelve: Trader[] = [];
@@ -2158,23 +2247,24 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     }
     const [openHolder, stoppedHolder, ...makers] = atTwelve;
     const filling = makers.slice(0, FIRED_ORDER_STEPS);
-    const skipped = makers.slice(
+    const blocking = makers.slice(
       FIRED_ORDER_STEPS,
-      FIRED_ORDER_STEPS + SKIPPED_MAKERS,
+      FIRED_ORDER_STEPS + BLOCKING_MAKERS,
     );
-    expect(skipped.length, "seats at twelve positions enough").to.equal(
-      SKIPPED_MAKERS,
+    expect(blocking.length, "seats at twelve positions enough").to.equal(
+      BLOCKING_MAKERS,
     );
     const perps = [...EARLIER_PERPS, ...CREATED];
     const flipped = 2n * MEASURED_LOTS;
 
-    expect(await gatesOnChain(), "the core switch alone").to.equal(CORE4);
-    for (const gates of [
-      CORE4 | NEW_CLAIMS,
-      CORE4 | NEW_CLAIMS | ATTACHED_EXITS,
-    ]) {
-      await send(rollup, next.setFeatures(admin.publicKey, gates), admin);
-    }
+    expect(
+      await gatesOnChain(),
+      "the core switch and new claims, attached exits closed",
+    ).to.equal(TRADING);
+    expect(await perpsOnChain(), "the story's perp markets").to.have.members(
+      perps,
+    );
+    await turnedOnExits();
     for (const marketId of [FIRED_INLINE, FIRED_POOLED]) {
       const where =
         marketId === FIRED_INLINE
@@ -2196,8 +2286,9 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       };
       const lotsOf = (seats: Trader[]) =>
         Promise.all(seats.map((seat) => lotsOn(seat, marketId)));
+      const openBidsOf = (seats: Trader[]) =>
+        Promise.all(seats.map((seat) => openBidsOn(seat, marketId)));
 
-      await send(rollup, next.addHeap(admin.publicKey, marketId), admin);
       await updating(marketId, { minNotional: WALL_MIN_NOTIONAL });
       await movedTo(marketId, PRICE);
       expect(
@@ -2301,15 +2392,25 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       ).to.deep.equal({ records: 2, lengths: [0, 1, 0, 0, 1] });
       await cancelled(openHolder);
 
-      await inBatches(skipped, async (maker) => {
-        for (let bid = 0; bid < FIRED_ORDER_SKIPS / SKIPPED_MAKERS; bid += 1) {
+      await inBatches(blocking, async (maker) => {
+        for (let bid = 0; bid < BIDS_PER_BLOCKING_MAKER; bid += 1) {
           expect(
-            (await ordered(maker, marketId, restingBid(SKIPPED_BID, ONE)))
+            (await ordered(maker, marketId, restingBid(BLOCKING_BID, ONE)))
               .status,
             `seat ${maker.seat}'s bid`,
           ).to.equal(RESULT_STATUS.rested);
         }
       });
+      expect(await openBidsOf(blocking)).to.deep.equal(
+        blocking.map(() => BigInt(BIDS_PER_BLOCKING_MAKER)),
+      );
+      const topUp = filling.slice(0, FILLED_BEHIND_THE_WALL);
+      for (const maker of topUp) {
+        expect(
+          (await ordered(maker, marketId, restingBid(FILLED_BID, ONE))).status,
+          `seat ${maker.seat}'s third bid, so the retry meets a whole budget of bids`,
+        ).to.equal(RESULT_STATUS.rested);
+      }
       await movedTo(marketId, STOPPED_FALL);
       await send(
         rollup,
@@ -2322,7 +2423,43 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       );
       try {
         await firedOnce(
-          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order walking past ${FIRED_ORDER_SKIPS} one-lot bids of makers at twelve positions and filling ${FIRED_ORDER_STEPS} behind them`,
+          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order removing ${WALL_BIDS} one-lot bids of makers at twelve positions it could only grow and filling ${FILLED_BEHIND_THE_WALL} behind them`,
+        );
+        expect(
+          await lotsOn(stoppedHolder, marketId),
+          "the step budget spent on the removals and the fills behind them",
+        ).to.equal(HOLDER_LOTS - BigInt(FILLED_BEHIND_THE_WALL));
+        expect(
+          [await lotsOf(blocking), await openBidsOf(blocking)],
+          "the long seats keep their lots and their bids are gone",
+        ).to.deep.equal([
+          blocking.map(() => MEASURED_LOTS),
+          blocking.map(() => 0n),
+        ]);
+        expect(
+          (await lotsOf(filling)).filter(
+            (lots) => lots === 2n * ONE - MEASURED_LOTS,
+          ).length,
+          "one short seat's bid behind the wall for each lot filled",
+        ).to.equal(FILLED_BEHIND_THE_WALL);
+        await refuses(
+          ordered(blocking[0], marketId, restingBid(BLOCKING_BID, ONE)),
+          "MarketReduceOnly",
+          "a removed bid cannot be posted again while the market is reduce-only",
+        );
+        expect(await heapOn(marketId), "the stop retried").to.deep.equal({
+          records: 1,
+          lengths: [0, 0, 0, 0, 1],
+        });
+        const tried = BigInt(await rollupNow());
+        await until(
+          async () =>
+            BigInt(await rollupNow()) >= tried + BigInt(TRIGGER_RETRY_SECONDS),
+          "the stop's retry time",
+        );
+        await movedTo(marketId, STOPPED_FALL);
+        await firedOnce(
+          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order filling ${FIRED_ORDER_STEPS} one-lot bids of makers at twelve positions at its retry`,
         );
       } finally {
         await send(
@@ -2333,31 +2470,18 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       }
       expect(
         await lotsOn(stoppedHolder, marketId),
-        "the whole walk budget, then the whole fill budget",
-      ).to.equal(HOLDER_LOTS - BigInt(FIRED_ORDER_STEPS));
+        "the whole fill budget at the next attempt",
+      ).to.equal(
+        HOLDER_LOTS - BigInt(FILLED_BEHIND_THE_WALL + FIRED_ORDER_STEPS),
+      );
       expect(
         await lotsOf(filling),
-        "the second bid of each short seat",
-      ).to.deep.equal(filling.map(() => 2n * ONE - MEASURED_LOTS));
-      expect(
-        await lotsOf(skipped),
-        "the long seats' bids walked past",
-      ).to.deep.equal(skipped.map(() => MEASURED_LOTS));
-      await inBatches(skipped, async (maker) => {
-        const cleared = await resultOf(maker, (use, clientOrderId, expiresAt) =>
-          next.cancelAll(
-            {
-              ...keyedCall(maker, use, marketId, clientOrderId, expiresAt),
-              poolPages: [homePageOf(maker.seat)],
-            },
-            FIRED_ORDER_SKIPS,
-          ),
-        );
-        expect(
-          cleared.cancelled,
-          `seat ${maker.seat}'s bids walked past, cancelled`,
-        ).to.equal(BigInt(FIRED_ORDER_SKIPS / SKIPPED_MAKERS));
-      });
+        "every bid of each short seat",
+      ).to.deep.equal(
+        filling.map(
+          (maker) => (topUp.includes(maker) ? 3n : 2n) * ONE - MEASURED_LOTS,
+        ),
+      );
       expect(await heapOn(marketId), "the stop retried").to.deep.equal({
         records: 1,
         lengths: [0, 0, 0, 0, 1],
@@ -2366,10 +2490,247 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       expect((await heapOn(marketId)).records).to.equal(0);
       await updating(marketId, { minNotional: limits().minNotional });
     }
-    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
   });
 
-  it("keeps custody equal to the ledger with every position in the pool counted", async () => {
+  it("measures the costliest pass of one fire: it moves back four retried take profits, releases eight stale stops of seats at twelve positions held in the pool, and fires a stop whose order fills its whole budget from makers at twelve positions", async function () {
+    this.timeout(1_800_000);
+    const { dealer, crowd } = story;
+    const marketId = FIRED_POOLED;
+    const perps = [...EARLIER_PERPS, ...CREATED];
+    const atTwelve: Trader[] = [];
+    for (const seat of crowd.slice(0, CROWD_SEATS - UNDERWATER_SEATS)) {
+      if ((await countInLedger(seat)) === MAX_POSITIONS - INLINE.length) {
+        atTwelve.push(seat);
+      }
+    }
+    const filling = atTwelve.slice(2, 2 + FIRED_ORDER_STEPS);
+    const fresh = atTwelve.slice(2 + FIRED_ORDER_STEPS + BLOCKING_MAKERS);
+    const [victim, ...others] = fresh;
+    const promoted = others.slice(0, PROMOTED_PER_PASS);
+    const stale = others.slice(
+      PROMOTED_PER_PASS,
+      PROMOTED_PER_PASS + STALE_PER_PASS,
+    );
+    expect(stale.length, "seats at twelve positions enough").to.equal(
+      STALE_PER_PASS,
+    );
+    const lotsOf = (seats: Trader[]) =>
+      Promise.all(seats.map((seat) => lotsOn(seat, marketId)));
+    const setExit = async (seat: Trader, spec: ExitSpec) => {
+      await roomForAnExit(seat);
+      const set = await resultOf(seat, (use, clientOrderId, expiresAt) =>
+        next.setTrigger(
+          {
+            ...keyedCall(seat, use, marketId, clientOrderId, expiresAt),
+            riskPages: PAGES,
+            poolPages: POOL_PAGE_NUMBERS,
+          },
+          spec,
+        ),
+      );
+      expect(set.status, `seat ${seat.seat}'s exit`).to.equal(
+        RESULT_STATUS.done,
+      );
+      return set.orderSeq;
+    };
+    const secret = order(SIDE.bid, ORDER_TYPE.limit, ONE, ONE).secret;
+
+    await turnedOnExits();
+    await updating(marketId, { minNotional: WALL_MIN_NOTIONAL });
+    await walkedTo(marketId, PRICE);
+    expect(
+      (await ordered(dealer, marketId, offer(DEALER_PRICE, MEASURED_LOTS)))
+        .status,
+      "the dealer's offer",
+    ).to.equal(RESULT_STATUS.rested);
+    const bought = await ordered(
+      victim,
+      marketId,
+      bid(DEALER_PRICE, MEASURED_LOTS),
+    );
+    expect([bought.status, bought.filled]).to.deep.equal([
+      RESULT_STATUS.filled,
+      MEASURED_LOTS,
+    ]);
+
+    const handles = new Map<Trader, bigint>();
+    for (const seat of promoted) {
+      handles.set(
+        seat,
+        await setExit(seat, {
+          kind: EXIT_KIND.takeProfit,
+          flags: EXIT_WHOLE,
+          trigger: RETRIED_TAKE_PROFIT,
+          worst: RETRIED_TAKE_PROFIT,
+          secret,
+        }),
+      );
+    }
+    for (const seat of stale) {
+      await setExit(seat, {
+        kind: EXIT_KIND.stopLoss,
+        flags: EXIT_WHOLE,
+        trigger: STALE_STOP,
+        secret,
+      });
+    }
+    expect(
+      (
+        await ordered(
+          dealer,
+          marketId,
+          restingBid(DEALER_PRICE, MEASURED_LOTS * BigInt(STALE_PER_PASS)),
+        )
+      ).status,
+      "the dealer's bid",
+    ).to.equal(RESULT_STATUS.rested);
+    await inBatches(stale, async (seat) => {
+      const sold = await ordered(
+        seat,
+        marketId,
+        order(
+          SIDE.ask,
+          ORDER_TYPE.immediateOrCancel,
+          DEALER_PRICE,
+          MEASURED_LOTS,
+        ),
+      );
+      expect([sold.status, sold.filled], `seat ${seat.seat}`).to.deep.equal([
+        RESULT_STATUS.filled,
+        MEASURED_LOTS,
+      ]);
+    });
+    expect(await lotsOf(stale), "flat, so their stops are stale").to.deep.equal(
+      stale.map(() => 0n),
+    );
+    handles.set(
+      victim,
+      await setExit(victim, {
+        kind: EXIT_KIND.stopLoss,
+        flags: EXIT_WHOLE,
+        trigger: VICTIM_STOP,
+        secret,
+      }),
+    );
+
+    await walkedTo(marketId, RETRIED_TAKE_PROFIT);
+    await sentAsTheCrankSends(
+      rollup,
+      firePass(instructions, marketId, MAX_FIRES_PER_PASS, perps),
+      stranger,
+    );
+    const retriedAt = BigInt(await rollupNow());
+    expect(
+      [await heapOn(marketId), await lotsOf(promoted)],
+      "the take profits fired, filled nothing and wait for their retry",
+    ).to.deep.equal([
+      {
+        records: 1 + PROMOTED_PER_PASS + STALE_PER_PASS,
+        lengths: [0, 1 + STALE_PER_PASS, 0, 0, PROMOTED_PER_PASS],
+      },
+      promoted.map(() => MEASURED_LOTS),
+    ]);
+    await inBatches(filling, async (maker) => {
+      expect(
+        (await ordered(maker, marketId, restingBid(FILLED_BID, ONE))).status,
+        `seat ${maker.seat}'s bid`,
+      ).to.equal(RESULT_STATUS.rested);
+    });
+    const shortBefore = await lotsOf(filling);
+
+    await walkedTo(marketId, VICTIM_FALL);
+    await until(
+      async () =>
+        BigInt(await rollupNow()) >= retriedAt + BigInt(TRIGGER_RETRY_SECONDS),
+      "the take profits' retry time",
+    );
+    await movedTo(marketId, VICTIM_FALL);
+    const label = `fire_triggers_v4 of one stop on a position in the pool, the holder at twelve positions, its order filling ${FIRED_ORDER_STEPS} one-lot bids of makers at twelve positions, beside ${PROMOTED_PER_PASS} retried take profits moved back and ${STALE_PER_PASS} stale stops of seats at twelve positions released`;
+    const signature = await sentAsTheCrankSends(
+      rollup,
+      firePass(instructions, marketId, 1, perps),
+      stranger,
+    );
+    await reportedUnits(label, signature);
+    const units = await computeUnits(signature);
+    console.log(
+      `      CU | ${label}: ${FIRE_COMPUTE_UNITS - units} units to spare of ${FIRE_COMPUTE_UNITS}`,
+    );
+    expect(units).to.be.below(FIRE_COMPUTE_UNITS);
+    expect(
+      await heapOn(marketId),
+      "four take profits back in their region, the stale stops gone, the stop retried",
+    ).to.deep.equal({
+      records: 1 + PROMOTED_PER_PASS,
+      lengths: [PROMOTED_PER_PASS, 0, 0, 0, 1],
+    });
+    expect(await lotsOn(victim, marketId)).to.equal(
+      HOLDER_LOTS - BigInt(FIRED_ORDER_STEPS),
+    );
+    expect(await lotsOf(filling)).to.deep.equal(
+      shortBefore.map((lots) => lots + ONE),
+    );
+    for (const seat of stale) {
+      expect(
+        await countInLedger(seat),
+        `seat ${seat.seat}'s flat position given back with its stop`,
+      ).to.equal(MAX_POSITIONS - INLINE.length - 1);
+    }
+
+    for (const [seat, handle] of handles) {
+      const cancelled = await resultOf(seat, (use, clientOrderId, expiresAt) =>
+        next.cancelTrigger(
+          {
+            ...keyedCall(seat, use, marketId, clientOrderId, expiresAt),
+            riskPages: PAGES,
+            poolPages: POOL_PAGE_NUMBERS,
+          },
+          handle,
+        ),
+      );
+      expect(cancelled.status, `seat ${seat.seat}'s exit`).to.equal(
+        RESULT_STATUS.done,
+      );
+    }
+    expect((await heapOn(marketId)).records).to.equal(0);
+    await updating(marketId, { minNotional: limits().minNotional });
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
+  });
+
+  it("keeps custody equal to the ledger with every position in the pool counted, and a stop left resting in the pool counted as no position", async () => {
+    const { crowd } = story;
+    let holder: Trader | undefined;
+    for (const seat of crowd) {
+      if ((await lotsOn(seat, FIRED_POOLED)) > 0n) {
+        holder = seat;
+        break;
+      }
+    }
+    expect(holder, "a crowd seat still long there").to.not.equal(undefined);
+    if (holder === undefined) return;
+    await turnedOnExits();
+    await roomForAnExit(holder);
+    await movedTo(FIRED_POOLED, VICTIM_FALL);
+    const set = await resultOf(
+      holder,
+      settingStop(holder, FIRED_POOLED, VICTIM_FALL - 1_000n),
+    );
+    expect(set.status).to.equal(RESULT_STATUS.done);
+    const page = await homePage(holder);
+    expect(
+      page.slots.filter(
+        (slot) => slot.tag === SLOT_LIVE && slot.kind === KIND_EXIT,
+      ).length,
+      "the stop's record is live on its home page",
+    ).to.be.at.least(1);
+    await custodyMatchesLedgerAndPool();
+    const cancelled = await resultOf(
+      holder,
+      cancellingExit(holder, FIRED_POOLED, set.orderSeq),
+    );
+    expect(cancelled.status).to.equal(RESULT_STATUS.done);
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
     await custodyMatchesLedgerAndPool();
   });
 });

@@ -3,9 +3,12 @@
  * (docs/next-layout/01-seats-pool-and-conditional-orders.md, sections 6, 7, 10 and 12).
  * The admin creates a perp market's trigger heap, sealed and paid by the exchange, and
  * grows it a step. No exit is set until the admin opens new claims and then attached
- * exits, each only beside the bits it needs. A seat sets a stop loss on its position with
- * the accounts of an order and the heap: the record takes a slot of the exit kind on the
- * seat's home page and one heap entry, and no byte of the seat changes. A refusal that
+ * exits, each only beside the bits it needs. While they are open, a position that opens on
+ * a market with a heap claims two places on the seat's home page, a take profit's and a
+ * stop loss's. A seat sets a stop loss on its position with the accounts of an order and
+ * the heap: the record takes the stop loss's place under a new handle and one heap entry,
+ * and no byte of the seat changes; a cancel, a release or a fire gives the place back, and
+ * the places go with the position. A refusal that
  * depends on the seat is a result only the owner reads, and changes nothing; a malformed
  * call fails. Anyone may fire, and chooses only how many: nothing happens above the
  * trigger or while the mark is stale, and once the mark crosses, with those two bits
@@ -32,11 +35,16 @@
  * inline position and one in the pool. An ordinary order that flips a position, or
  * closes it whole, leaves both its exits dead: neither fires, a reap frees those of the
  * closed one and one pass those of the flipped one. A liquidator takes over whole a
- * short held inline and one held in the pool, each listing both exits: neither stop
- * fires, no lot of the liquidator's is closed, a reap frees the inline slot for another
- * market and one pass gives back the pool slot. On a market bound to a price account the
- * crank sends the sync in one transaction with a pass, which fires on the mark the sync
- * set, measured. Runs after the pool story, which turns the pool on.
+ * short held inline and one held in the pool, each listing both exits, into a home page
+ * with no ordinary claim left, and takes no place from its reserve: neither stop fires, no
+ * lot of the liquidator's is closed, a reap frees the inline slot for another market and
+ * one pass gives back the pool slot. With no ordinary claim left on their home pages, a
+ * position inline and one in the pool each set their pair into their places, while a
+ * position opened on a market before it had a heap holds none, and its stop is refused
+ * for room. On a market bound to a price account the crank sends the sync in one
+ * transaction with a pass, which fires on the mark the sync set, measured. Runs after the
+ * pool story, which turns the pool on, and closes attached exits again at the end, so the
+ * stories after it claim no places.
  *
  * The story's market, G, is a perp created here with the order book's default limits,
  * priced by the oracle at 150,000: 1,000 bps of initial margin, 500 of maintenance, a
@@ -53,7 +61,10 @@ import {
   CORE4,
   EXCHANGE_LAYOUT_NEXT,
   EXIT_KIND,
+  EXIT_LIMIT,
   EXIT_RECORD_BELOW,
+  EXIT_RECORD_GUARANTEED,
+  EXIT_RECORD_PLACE,
   EXIT_RECORD_UNFILLABLE,
   EXIT_RECORD_WHOLE,
   HEAP_CREATE_ENTRIES,
@@ -79,6 +90,7 @@ import {
   exitRecordOf,
   heapLen,
   homePageOf,
+  placeholderOf,
   positionOn,
   randomClientOrderId,
   rollupRent,
@@ -88,7 +100,12 @@ import {
 import { firePass, priceSync, riskPagesOf } from "../../ops/keeper-layout";
 import { finishedPerps, marketsWithHeaps } from "../../ops/keeper-reads";
 import { send as sentAsTheCrankSends } from "../../ops/sending";
-import { firesToStart, passHalving, syncedWithPass } from "../../ops/upkeep";
+import {
+  bundleWaitMs,
+  firesToStart,
+  passHalving,
+  syncedWithPass,
+} from "../../ops/upkeep";
 import { NEXT_FEEDS, PUBLISH_TIME_AT } from "../upgrade/price-fixtures";
 import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 import {
@@ -125,13 +142,14 @@ import {
 } from "../orderbook/world";
 import {
   SEALED_PERMISSION_LEN,
+  bid,
   measured,
   offer,
   reportedUnits,
   updating,
 } from "./markets";
-import { HEAPED_HERE } from "./pool";
 import {
+  BOTH_PLACES,
   FIFTH,
   G,
   KIND_EXIT,
@@ -140,6 +158,7 @@ import {
   PRICE,
   SLOT_FREE,
   SLOT_LIVE,
+  atItsReserve,
   bought,
   bucket,
   cancel,
@@ -152,8 +171,10 @@ import {
   freshOthers,
   heap,
   held,
+  grownForTheLedger,
   homePage,
   inThePool,
+  ledgerSeats,
   liquidating,
   noSpecs,
   olderThan,
@@ -161,13 +182,18 @@ import {
   opened,
   ordered,
   orderedOn,
+  ownedSlots,
   pairSet,
   perpsOnChain,
+  placedList,
+  placesOf,
   poolSlotOnG,
   publicCounters,
+  publishedHeap,
   reaped,
   reaping,
   reduceOnlySell,
+  reissued,
   restingBid,
   resultsFor,
   roomOnHomePage,
@@ -176,6 +202,7 @@ import {
   set,
   setting,
   settingAll,
+  resultOnRollupOf,
   sold,
   stopLoss,
   story,
@@ -184,6 +211,7 @@ import { creating, grownAndFinalised } from "./risk-pages";
 import { seated, seatedWith } from "./seats";
 import {
   afterLastAccepted,
+  exchangePausing,
   gatesOnChain,
   keyedCall,
   next,
@@ -192,6 +220,7 @@ import {
   resultOf,
   riskRowOnChain,
   seatOf,
+  TRADING,
   walkedTo,
 } from "./tracer";
 
@@ -260,6 +289,9 @@ const LIQUIDATED_TAKE_PROFIT = 120_000n;
 const LIQUIDATED_PAST = 147_500n;
 const INLINE_TARGET_COLLATERAL = 200_000n;
 const POOLED_TARGET_COLLATERAL = 205_000n;
+/** A pair on longs bought at `LIQUIDATED_PAST`, which no later price of G reaches. */
+const PLACED_TAKE_PROFIT = 150_000n;
+const PLACED_STOP = 145_000n;
 /** The smallest notional of the other markets while seats hold one lot there: one lot at 150,000 clears it. */
 const ONE_LOT_NOTIONAL = 100_000n;
 /**
@@ -285,8 +317,9 @@ const EXPIRES_IN = 5n;
 const RESTING = 149_000n;
 /** What the program answers a refused exit with. */
 const EXIT_INVALID = 203;
-const EXIT_LIMIT = 204;
+const EXIT_LIMIT_CODE = 204;
 const EXIT_NOT_FOUND = 205;
+const POOL_RESERVE_ONLY = 84;
 /** The most writable accounts a transaction may have. */
 const MAX_WRITABLE = 37;
 
@@ -318,9 +351,20 @@ describe("take profits and stop losses on the next layout", () => {
     story.trader = await seatedWith(2n * USD);
     story.maker = await seatedWith(20n * USD);
     story.bystander = await seatedWith(USD);
-    for (const trader of [story.trader, story.bystander]) {
+    for (const trader of [story.trader, story.maker, story.bystander]) {
       await roomOnHomePage(trader);
     }
+  });
+
+  after(async () => {
+    await send(
+      rollup,
+      next.setFeatures(
+        admin.publicKey,
+        (await gatesOnChain()) & ~ATTACHED_EXITS,
+      ),
+      admin,
+    );
   });
 
   it("creates G's trigger heap at one growth step, sealed and paid by the exchange, by the admin alone, refuses a spot market, a market that does not exist and a second heap, and grows it a step", async () => {
@@ -352,9 +396,16 @@ describe("take profits and stop losses on the next layout", () => {
       created.lengths,
       created.records,
     ]).to.deep.equal([true, G, HEAP_CREATE_ENTRIES, [0, 0, 0, 0, 0], 0]);
+    expect(
+      await publishedHeap(G),
+      "the root record publishes the capacity",
+    ).to.equal(HEAP_CREATE_ENTRIES);
     await refuses(
       send(rollup, next.addHeap(admin.publicKey, G), admin),
       "AccountExists",
+    );
+    expect(await publishedHeap(G), "a refused add writes nothing").to.equal(
+      HEAP_CREATE_ENTRIES,
     );
 
     await refuses(
@@ -376,13 +427,29 @@ describe("take profits and stop losses on the next layout", () => {
     expect((await throughThePort(nextAddresses.heap(G))).length).to.equal(
       heapLen(grownCapacity),
     );
+    expect(await publishedHeap(G), "and the grown capacity").to.equal(
+      grownCapacity,
+    );
+    await refuses(
+      send(rollup, next.growHeap(stranger.publicKey, G), stranger),
+      "NotAdmin",
+    );
+    expect(
+      await publishedHeap(G),
+      "a stranger's growth writes nothing",
+    ).to.equal(grownCapacity);
   });
 
   it("refuses an exit while attached exits is closed, and opens new claims and then attached exits one bit a call, each only beside the bits it needs", async () => {
     const { trader } = story;
     expect(
       await gatesOnChain(),
-      "the stories before open the core switch only",
+      "the stories before open the core switch and new claims",
+    ).to.equal(TRADING);
+    await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
+    expect(
+      await gatesOnChain(),
+      "clearing new claims is never refused",
     ).to.equal(CORE4);
     const closed = () =>
       refuses(
@@ -408,13 +475,45 @@ describe("take profits and stop losses on the next layout", () => {
       admin,
     );
     await closed();
+    const seats = await ledgerSeats();
+    expect(
+      await publishedHeap(G),
+      "G's heap, short of two entries a seat",
+    ).to.be.below(2 * seats);
+    await refuses(
+      send(
+        rollup,
+        next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS | ATTACHED_EXITS),
+        admin,
+      ),
+      "HeapShort",
+      "one perp market's heap short of the ledger",
+    );
+    expect(await gatesOnChain(), "nothing written").to.equal(
+      CORE4 | NEW_CLAIMS,
+    );
     await opened();
+    for (const id of await perpsOnChain()) {
+      expect(
+        await publishedHeap(id),
+        `market ${id}'s heap, grown for the ledger`,
+      ).to.be.at.least(2 * seats);
+    }
     expect((await heap()).records, "nothing was stored").to.equal(0);
   });
 
-  it("sets a stop loss on the seat's position with an order's accounts and the heap: one exit slot on its home page, one heap entry, and no byte of the seat changed", async () => {
+  it("sets a stop loss on the seat's position with an order's accounts and the heap: the stop loss's place, which the position claimed on its home page as it opened, takes the record under a new handle, one heap entry, and no byte of the seat changed", async () => {
     const { trader, maker } = story;
     await bought(maker, trader, LOTS, PRICE);
+    const places = await placesOf(trader);
+    expect(
+      [places.takeProfit === null, places.stopLoss === null],
+      "the position claims both places as it opens",
+    ).to.deep.equal([false, false]);
+    expect(
+      await bucket(trader),
+      "the take profit's place heads the list",
+    ).to.deep.equal(await placedList(trader));
     const position = await held(trader);
     const seat = await seatOf(trader);
     const seatBefore = await seatBytes(trader);
@@ -441,7 +540,13 @@ describe("take profits and stop losses on the next layout", () => {
     );
 
     const page = await homePage(trader);
-    expect(page.liveExits).to.equal(pageBefore.liveExits + 1);
+    expect(
+      [page.liveExits, page.free],
+      "the place takes the stop: no slot claimed",
+    ).to.deep.equal([pageBefore.liveExits, pageBefore.free]);
+    expect(handle, "the stop loss's place under a new handle").to.deep.equal(
+      reissued(places.stopLoss!),
+    );
     const slot = page.slots[handle!.slot];
     expect(
       [slot.tag, slot.kind, slot.generation, slot.ownerSeat],
@@ -464,7 +569,7 @@ describe("take profits and stop losses on the next layout", () => {
       DEFAULT_WORST,
       0n,
       EXIT_KIND.stopLoss,
-      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW,
+      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW | EXIT_RECORD_PLACE,
       HEAP_REGION.exitBelow,
       G,
       position.generation,
@@ -473,7 +578,18 @@ describe("take profits and stop losses on the next layout", () => {
     ]);
     expect(Buffer.from(record.secret)).to.deep.equal(Buffer.from(spec.secret));
     expect(record.entryId).to.be.greaterThan(0);
-    expect(await bucket(trader)).to.deep.equal({ head: handle, count: 1 });
+    expect(
+      await bucket(trader),
+      "the take profit's place, then the stop",
+    ).to.deep.equal({
+      head: places.takeProfit,
+      count: 1,
+      held: EXIT_KIND.takeProfit,
+    });
+    expect(
+      placeholderOf(page.slots[places.takeProfit!.slot])?.next,
+      "linked to the stop under its new handle",
+    ).to.deep.equal(handle);
     const { records, lengths } = await heap();
     expect([records, lengths]).to.deep.equal([1, [0, 1, 0, 0, 0]]);
   });
@@ -481,31 +597,36 @@ describe("take profits and stop losses on the next layout", () => {
   it("refuses, as a result only the owner reads and changing nothing, an exit the position or the mark does not allow, and fails a malformed one or one that names no pool", async () => {
     const { trader, bystander } = story;
     const before = await exitsOf(trader);
-    const refusals: [Trader, ExitSpec, number, string][] = [
-      [trader, stopLoss(STOP), EXIT_LIMIT, "a second exit on the position"],
+    const refusals: [Trader, ExitSpec[], number, string][] = [
       [
         trader,
-        stopLoss(PRICE - 1_000n, { kind: EXIT_KIND.takeProfit }),
+        Array(EXIT_LIMIT).fill(stopLoss(STOP)),
+        EXIT_LIMIT_CODE,
+        "eight more exits beside the stop loss the position holds, one past the limit",
+      ],
+      [
+        trader,
+        [stopLoss(PRICE - 1_000n, { kind: EXIT_KIND.takeProfit })],
         EXIT_INVALID,
         "a take profit the mark has passed",
       ],
       [
         trader,
-        stopLoss(PRICE + 1_000n),
+        [stopLoss(PRICE + 1_000n)],
         EXIT_INVALID,
         "a stop that fires at once",
       ],
-      [trader, stopLoss(STOP + 50n), EXIT_INVALID, "a stop off the tick"],
+      [trader, [stopLoss(STOP + 50n)], EXIT_INVALID, "a stop off the tick"],
       [
         trader,
-        stopLoss(STOP, { worst: STOP + 100n }),
+        [stopLoss(STOP, { worst: STOP + 100n })],
         EXIT_INVALID,
         "a worst price above a long's stop",
       ],
-      [bystander, stopLoss(STOP), EXIT_INVALID, "no position on G"],
+      [bystander, [stopLoss(STOP)], EXIT_INVALID, "no position on G"],
     ];
-    for (const [who, spec, code, what] of refusals) {
-      const result = await set(who, spec);
+    for (const [who, specs, code, what] of refusals) {
+      const result = await resultOnRollupOf(who, settingAll(who, specs));
       expect([result.status, result.code], what).to.deep.equal([
         RESULT_STATUS.refused,
         code,
@@ -534,7 +655,7 @@ describe("take profits and stop losses on the next layout", () => {
     expect(await exitsOf(trader), "nothing changed").to.deep.equal(before);
   });
 
-  it("fires nothing above the trigger, for a budget out of range or with a stale mark, then once the mark crosses, with new claims and attached exits closed, closes the whole position with the owner's reduce-only sell against a resting bid and releases the exit", async () => {
+  it("fires nothing above the trigger, for a budget out of range or with a stale mark, then once the mark crosses, with new claims and attached exits closed, closes the whole position with the owner's reduce-only sell against a resting bid and releases the exit and both places", async () => {
     const { trader, maker } = story;
     const armed = await exitsOf(trader);
     await fired(MAX_FIRES_PER_PASS);
@@ -560,6 +681,7 @@ describe("take profits and stop losses on the next layout", () => {
 
     const page = await homePage(trader);
     const { head } = await bucket(trader);
+    const stop = placeholderOf(page.slots[head!.slot])!.next!;
     const makerBefore = (await held(maker)).base;
     await send(rollup, next.setFeatures(admin.publicKey, CORE4), admin);
     const signature = await fired(MAX_FIRES_PER_PASS);
@@ -571,10 +693,20 @@ describe("take profits and stop losses on the next layout", () => {
     expect((await held(maker)).base - makerBefore, "against the bid").to.equal(
       LOTS,
     );
-    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    expect(await bucket(trader)).to.deep.equal({
+      head: null,
+      count: 0,
+      held: 0,
+    });
     const after = await homePage(trader);
-    expect(after.liveExits).to.equal(page.liveExits - 1);
-    expect(after.slots[head!.slot].tag, "the slot is free").to.equal(SLOT_FREE);
+    expect(
+      [
+        after.slots[stop.slot].tag,
+        after.slots[head!.slot].tag,
+        (await ownedSlots(trader)).exits,
+      ],
+      "the stop's slot and the take profit's place are free: both places went with the position",
+    ).to.deep.equal([SLOT_FREE, SLOT_FREE, 0]);
     const { records, lengths } = await heap();
     expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
 
@@ -586,13 +718,14 @@ describe("take profits and stop losses on the next layout", () => {
     ).to.deep.equal(spent);
   });
 
-  it("releases with no order a stop whose position closed since, and never fires it for the position opened after", async () => {
+  it("releases with no order a stop whose position closed since, back to its place, and never fires it for the position opened after", async () => {
     const { trader, maker } = story;
     await bought(maker, trader, LOTS, CROSSED);
     const first = await held(trader);
     expect((await set(trader, stopLoss(SECOND_STOP))).status).to.equal(
       RESULT_STATUS.done,
     );
+    const { head } = await bucket(trader);
     expect((await ordered(maker, restingBid(CROSSED, LOTS))).status).to.equal(
       RESULT_STATUS.rested,
     );
@@ -614,12 +747,19 @@ describe("take profits and stop losses on the next layout", () => {
     await fired(MAX_FIRES_PER_PASS);
     expect((await held(trader)).base, "the new position stands").to.equal(LOTS);
     expect((await held(maker)).openBidLots, "the bid stands").to.equal(LOTS);
-    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    expect(
+      await bucket(trader),
+      "the new position keeps both places, the one it took from the stop again",
+    ).to.deep.equal({ head, count: 0, held: BOTH_PLACES });
     expect((await heap()).records).to.equal(0);
 
     expect(
       (await ordered(trader, reduceOnlySell(SECOND_FALL, LOTS))).filled,
     ).to.equal(LOTS);
+    expect(
+      await bucket(trader),
+      "the places go with the position",
+    ).to.deep.equal({ head: null, count: 0, held: 0 });
   });
 
   it("sets a stop while the exchange is paused and fires nothing until it is not, then fires the deepest crossing first and four stops in one pass, within the transaction's limits", async () => {
@@ -652,7 +792,7 @@ describe("take profits and stop losses on the next layout", () => {
       await fired(MAX_FIRES_PER_PASS);
       expect(await heap(), "nothing fires while paused").to.deep.equal(before);
     } finally {
-      await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+      await send(rollup, await exchangePausing(false), admin);
     }
 
     const total = BigInt(story.crowd.length) * LOTS;
@@ -683,8 +823,8 @@ describe("take profits and stop losses on the next layout", () => {
     ).to.deep.equal([0n, 0n, 0n, 0n, 0n]);
     expect(
       keys.length,
-      "10 accounts, the risk pages, the sidecar and 8 pages",
-    ).to.equal(10 + story.pages.length + 9);
+      "11 accounts, the market's extension among them, the risk pages, the sidecar and 8 pages",
+    ).to.equal(11 + story.pages.length + 9);
     expect(keys.filter((key) => key.isWritable).length).to.be.at.most(
       MAX_WRITABLE,
     );
@@ -692,7 +832,7 @@ describe("take profits and stop losses on the next layout", () => {
     expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
   });
 
-  it("cancels the owner's stop by the handle its set returned, with the gates closed and a set's accounts, and gives back the slot, the place on the list and the heap entry; another seat's cancel and a second cancel are a result only the canceller reads and change nothing", async () => {
+  it("cancels the owner's stop by the handle its set returned, with the gates closed and a set's accounts, and gives back the heap entry and the stop loss's place, which keeps its slot under a new handle; another seat's cancel and a second cancel are a result only the canceller reads and change nothing", async () => {
     const { trader, maker, bystander } = story;
     await bought(maker, trader, LOTS, CROWD_FALL);
     const unprotected = await exitsOf(trader);
@@ -735,7 +875,15 @@ describe("take profits and stop losses on the next layout", () => {
     expect(await exitsOf(trader), "as before the set").to.deep.equal(
       unprotected,
     );
-    expect((await homePage(trader)).slots[slot].tag).to.equal(SLOT_FREE);
+    const place = (await homePage(trader)).slots[slot];
+    expect(
+      [place.tag, place.generation, placeholderOf(place)?.kind],
+      "the slot keeps the stop loss's place again, under a new handle",
+    ).to.deep.equal([
+      SLOT_LIVE,
+      reissued(exitHandleOf(handle)!).generation,
+      EXIT_KIND.stopLoss,
+    ]);
 
     const again = await cancel(trader, handle);
     expect([again.status, again.code], "a second cancel").to.deep.equal([
@@ -746,7 +894,7 @@ describe("take profits and stop losses on the next layout", () => {
     await opened();
   });
 
-  it("leaves a stop that protects its position to any reap, refuses a reap budget out of range or a reap without the pool, and once the position closes releases the stop to a stranger's reap while the exchange is paused, measured", async () => {
+  it("leaves a stop that protects its position to any reap, refuses a reap budget out of range or a reap without the pool, and once the position closes releases the stop and both places to a stranger's reap while the exchange is paused, measured", async () => {
     const { trader, maker } = story;
     expect((await set(trader, stopLoss(LATER_STOP))).status).to.equal(
       RESULT_STATUS.done,
@@ -779,8 +927,8 @@ describe("take profits and stop losses on the next layout", () => {
     const ix = reaping(trader);
     expect(
       ix.keys.length,
-      "four accounts, the sidecar and the home page",
-    ).to.equal(6);
+      "five accounts, the market's book read only among them, the sidecar and the home page",
+    ).to.equal(7);
     expect(
       ix.keys.filter((key) => key.isWritable).length,
       "the ledger, the heap, the sidecar and the home page",
@@ -790,30 +938,33 @@ describe("take profits and stop losses on the next layout", () => {
       const signature = await send(rollup, ix, stranger);
       await reportedUnits("reap_exits_v4, one stop", signature);
     } finally {
-      await send(rollup, instructions.setPaused(admin.publicKey, false), admin);
+      await send(rollup, await exchangePausing(false), admin);
     }
     const after = await exitsOf(trader);
     expect([
       after.list,
       after.records,
       after.lengths,
-      after.liveExits,
+      outlived.exitSlots,
+      after.exitSlots,
     ]).to.deep.equal([
-      { head: null, count: 0 },
+      { head: null, count: 0, held: 0 },
       0,
       [0, 0, 0, 0, 0],
-      outlived.liveExits - 1,
+      2,
+      0,
     ]);
   });
 
-  it("releases with no order, on the first pass after the mark crosses, a stop whose expiry has passed, and leaves the position and the bid standing", async () => {
+  it("releases with no order, on the first pass after the mark crosses, a stop whose expiry has passed, back to its place, and leaves the position and the bid standing", async () => {
     const { trader, maker } = story;
     await bought(maker, trader, LOTS, CROWD_FALL);
     const expiry = BigInt(await rollupNow()) + EXPIRES_IN;
     expect(
       (await set(trader, stopLoss(LATER_STOP, { expiry }))).status,
     ).to.equal(RESULT_STATUS.done);
-    expect((await bucket(trader)).count).to.equal(1);
+    const { head, count } = await bucket(trader);
+    expect(count).to.equal(1);
     await until(
       async () => BigInt(await rollupNow()) > expiry,
       "the stop's expiry to pass",
@@ -826,7 +977,11 @@ describe("take profits and stop losses on the next layout", () => {
     await fired(MAX_FIRES_PER_PASS);
     expect((await held(trader)).base, "the position stands").to.equal(LOTS);
     expect((await held(maker)).openBidLots, "the bid stands").to.equal(LOTS);
-    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    expect(await bucket(trader), "the stop back in its place").to.deep.equal({
+      head,
+      count: 0,
+      held: BOTH_PLACES,
+    });
     expect((await heap()).records).to.equal(0);
 
     expect(
@@ -882,7 +1037,10 @@ describe("take profits and stop losses on the next layout", () => {
     expect((await bucket(trader)).count).to.equal(1);
 
     await reaped(trader);
-    expect(await bucket(trader)).to.deep.equal({ head: null, count: 0 });
+    expect(
+      await bucket(trader),
+      "the stop and both places given back",
+    ).to.deep.equal({ head: null, count: 0, held: 0 });
     const cancelled = await resultOf(trader, (use, clientOrderId, expiresAt) =>
       next.cancelOrder(
         {
@@ -1082,7 +1240,11 @@ describe("take profits and stop losses on the next layout", () => {
       (await held(stuck)).base,
       "a bid at its worst price takes it",
     ).to.equal(0n);
-    expect(await bucket(stuck)).to.deep.equal({ head: null, count: 0 });
+    expect(await bucket(stuck)).to.deep.equal({
+      head: null,
+      count: 0,
+      held: 0,
+    });
     const { records, lengths } = await heap();
     expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
   });
@@ -1177,21 +1339,22 @@ describe("take profits and stop losses on the next layout", () => {
     expect(await publicCounters(), "nothing traded").to.deep.equal(counted);
   });
 
-  it("sets a take profit of part of a position and a stop loss of all of it in one call, measured, one result each; refuses a pair of one kind and a second take profit as results only the owner reads; the take profit fills part, then places nothing for what is left below the smallest order and marks it, and the stop loss closes only what the position still holds", async () => {
+  it("sets a take profit of part of a position and a stop loss of all of it in one call, measured, one result each, each in the place its position claimed; refuses a pair one of which fires at once, and seven more exits beside the pair, one past the limit of eight a position, as results only the owner reads; the take profit fills part, then places nothing for what is left below the smallest order and marks it, and the stop loss closes only what the position still holds", async () => {
     const { maker } = story;
     const holder = await seatedWith(4n * USD);
     await roomOnHomePage(holder);
     await bought(maker, holder, 2n * LOTS, PAIR_ENTRY);
     const unprotected = await exitsOf(holder);
+    const places = await placesOf(holder);
 
-    const twoStops = await resultOf(
+    const oneFiresAtOnce = await resultOf(
       holder,
-      settingAll(holder, [stopLoss(PAIR_STOP), stopLoss(PAIR_STOP - 500n)]),
+      settingAll(holder, [stopLoss(PAIR_STOP), stopLoss(PAIR_TAKE_PROFIT)]),
     );
     expect(
-      [twoStops.status, twoStops.code],
-      "two stop losses in one call",
-    ).to.deep.equal([RESULT_STATUS.refused, EXIT_LIMIT]);
+      [oneFiresAtOnce.status, oneFiresAtOnce.code],
+      "a pair whose second stop loss fires at once sets neither",
+    ).to.deep.equal([RESULT_STATUS.refused, EXIT_INVALID]);
     expect(await exitsOf(holder), "nothing changed").to.deep.equal(unprotected);
 
     const takeProfit = stopLoss(PAIR_TAKE_PROFIT, {
@@ -1232,15 +1395,24 @@ describe("take profits and stop losses on the next layout", () => {
     );
     const recordOf = async (handle: typeof profit) =>
       exitRecordOf((await homePage(holder)).slots[handle.slot])!;
+    expect(
+      [profit, loss],
+      "each in its own place, under a new handle",
+    ).to.deep.equal([reissued(places.takeProfit!), reissued(places.stopLoss!)]);
     const armed = await exitsOf(holder);
-    expect(armed.list, "the stop loss heads the list").to.deep.equal({
-      head: loss,
+    expect(armed.list, "the take profit heads the list").to.deep.equal({
+      head: profit,
       count: 2,
+      held: 0,
     });
-    expect([
-      armed.records - unprotected.records,
-      armed.liveExits - unprotected.liveExits,
-    ]).to.deep.equal([2, 2]);
+    expect(
+      [
+        armed.records - unprotected.records,
+        unprotected.exitSlots,
+        armed.exitSlots,
+      ],
+      "two heap entries and no slot claimed: the pair is in the two places",
+    ).to.deep.equal([2, 2, 2]);
     const taking = await recordOf(profit);
     expect([
       taking.kind,
@@ -1251,11 +1423,11 @@ describe("take profits and stop losses on the next layout", () => {
       taking.next,
     ]).to.deep.equal([
       EXIT_KIND.takeProfit,
-      0,
+      EXIT_RECORD_PLACE,
       HEAP_REGION.exitAbove,
       PAIR_TAKE_LOTS,
       0,
-      null,
+      loss,
     ]);
     const stopping = await recordOf(loss);
     expect([
@@ -1265,18 +1437,23 @@ describe("take profits and stop losses on the next layout", () => {
       stopping.next,
     ]).to.deep.equal([
       EXIT_KIND.stopLoss,
-      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW,
+      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW | EXIT_RECORD_PLACE,
       HEAP_REGION.exitBelow,
-      profit,
+      null,
     ]);
-    const secondProfit = await set(
+    const pastTheLimit = await resultOnRollupOf(
       holder,
-      stopLoss(PAIR_TAKE_PROFIT + 1_000n, { kind: EXIT_KIND.takeProfit }),
+      settingAll(
+        holder,
+        Array(EXIT_LIMIT - 1).fill(
+          stopLoss(PAIR_TAKE_PROFIT + 1_000n, { kind: EXIT_KIND.takeProfit }),
+        ),
+      ),
     );
     expect(
-      [secondProfit.status, secondProfit.code],
-      "a second take profit",
-    ).to.deep.equal([RESULT_STATUS.refused, EXIT_LIMIT]);
+      [pastTheLimit.status, pastTheLimit.code],
+      "seven more take profits beside the pair, one past the limit",
+    ).to.deep.equal([RESULT_STATUS.refused, EXIT_LIMIT_CODE]);
     expect(await exitsOf(holder), "nothing changed").to.deep.equal(armed);
 
     await walkedTo(G, PAIR_TAKE_PROFIT);
@@ -1292,7 +1469,7 @@ describe("take profits and stop losses on the next layout", () => {
     expect([partly.executed, partly.region, partly.flags]).to.deep.equal([
       Number(SMALLEST),
       HEAP_REGION.retry,
-      0,
+      EXIT_RECORD_PLACE,
     ]);
 
     await until(
@@ -1308,7 +1485,7 @@ describe("take profits and stop losses on the next layout", () => {
     ).to.deep.equal([
       Number(SMALLEST),
       HEAP_REGION.retry,
-      EXIT_RECORD_UNFILLABLE,
+      EXIT_RECORD_UNFILLABLE | EXIT_RECORD_PLACE,
     ]);
     expect(marked.nextAttempt > partly.nextAttempt, "tried").to.equal(true);
     expect(await publicCounters(), "nothing placed").to.deep.equal(quiet);
@@ -1334,16 +1511,16 @@ describe("take profits and stop losses on the next layout", () => {
       after.list,
       after.records,
       after.lengths,
-      after.liveExits,
+      after.exitSlots,
     ]).to.deep.equal([
-      { head: null, count: 0 },
+      { head: null, count: 0, held: 0 },
       unprotected.records,
       unprotected.lengths,
-      unprotected.liveExits,
+      0,
     ]);
   });
 
-  it("keeps the exits of a position held in the pool on its body: a set there, measured, and a cancel; a stop that outlived its position keeps the slot until a stranger's reap gives both back; a position opened again in the slot that kept its stop never inherits it; and one pass fires the stops of four positions in the pool, measured, each slot given back after its record", async () => {
+  it("keeps the exits of a position held in the pool on its body, beside its places: a set there into its place, measured, and a cancel back to it; a stop that outlived its position keeps the slot until a stranger's reap gives back all of them; a position opened again in the slot that kept its stop never inherits it; and one pass fires the stops of four positions in the pool, measured, each slot given back after its record", async () => {
     const { maker } = story;
     const holders: Trader[] = [];
     for (let at = 0; at < MAX_FIRES_PER_PASS; at += 1) {
@@ -1360,7 +1537,7 @@ describe("take profits and stop losses on the next layout", () => {
         ).to.equal(RESULT_STATUS.rested);
       }
     }
-    const pagesBefore = await Promise.all(holders.map(homePage));
+    const ownedBefore = await Promise.all(holders.map(ownedSlots));
     const heapBefore = await heap();
     await walkedTo(G, PAIR_ENTRY);
     await freshOthers();
@@ -1370,9 +1547,12 @@ describe("take profits and stop losses on the next layout", () => {
         positionOn(await seatOf(holder), G).slot,
         "G is in the pool",
       ).to.equal(null);
-      expect(await inThePool(holder)).to.deep.equal({
+      expect(
+        await inThePool(holder),
+        "its body lists both places",
+      ).to.deep.equal({
         base: LOTS,
-        exits: { head: null, count: 0 },
+        exits: await placedList(holder),
         counted: 1,
       });
     }
@@ -1380,6 +1560,8 @@ describe("take profits and stop losses on the next layout", () => {
 
     const seatBefore = await seatBytes(first);
     const body = (await poolSlotOnG(first))!;
+    const places = await placesOf(first);
+    const placed = await homePage(first);
     const { result, accounts, signature } = await measured(
       first,
       setting(first, stopLoss(PAIR_STOP)),
@@ -1397,11 +1579,18 @@ describe("take profits and stop losses on the next layout", () => {
       0,
     ]);
     const handle = exitHandleOf(result.orderSeq)!;
+    expect(handle, "the stop loss's place under a new handle").to.deep.equal(
+      reissued(places.stopLoss!),
+    );
     const listing = (await poolSlotOnG(first))!;
     expect(
       [listing.index, listing.generation, listing.position.exits],
-      "the position's body heads the list",
-    ).to.deep.equal([body.index, body.generation, { head: handle, count: 1 }]);
+      "the position's body heads the list, the take profit's place first",
+    ).to.deep.equal([
+      body.index,
+      body.generation,
+      { head: places.takeProfit, count: 1, held: EXIT_KIND.takeProfit },
+    ]);
     const record = exitRecordOf((await homePage(first)).slots[handle.slot])!;
     expect([
       record.marketId,
@@ -1412,14 +1601,15 @@ describe("take profits and stop losses on the next layout", () => {
       G,
       body.position.generation,
       HEAP_REGION.exitBelow,
-      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW,
+      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW | EXIT_RECORD_PLACE,
     ]);
     expect(await seatBytes(first), "no byte of the seat").to.deep.equal(
       seatBefore,
     );
-    expect((await homePage(first)).liveExits).to.equal(
-      pagesBefore[0].liveExits + 1,
-    );
+    expect(
+      (await homePage(first)).liveExits,
+      "the place takes the stop: no slot claimed",
+    ).to.equal(placed.liveExits);
     const cancelled = await cancel(first, result.orderSeq);
     expect([cancelled.status, cancelled.cancelled]).to.deep.equal([
       RESULT_STATUS.done,
@@ -1427,15 +1617,13 @@ describe("take profits and stop losses on the next layout", () => {
     ]);
     expect(
       await inThePool(first),
-      "the list is empty and the open position keeps its slot",
+      "the list holds both places again and the open position keeps its slot",
     ).to.deep.equal({
       base: LOTS,
-      exits: { head: null, count: 0 },
+      exits: await placedList(first),
       counted: 1,
     });
-    expect((await homePage(first)).liveExits).to.equal(
-      pagesBefore[0].liveExits,
-    );
+    expect((await homePage(first)).liveExits).to.equal(placed.liveExits);
 
     expect((await set(outlived, stopLoss(PAIR_STOP))).status).to.equal(
       RESULT_STATUS.done,
@@ -1451,18 +1639,18 @@ describe("take profits and stop losses on the next layout", () => {
     await reaped(outlived);
     expect(
       await inThePool(outlived),
-      "a stranger's reap gives back the stop and the slot",
+      "a stranger's reap gives back the stop, the places and the slot",
     ).to.deep.equal({ base: 0n, exits: null, counted: 0 });
     expect((await seatOf(outlived)).version, "the seat changed").to.equal(
       version + 1n,
     );
     const pageAfterReap = await homePage(outlived);
-    expect([
-      pageAfterReap.livePositions,
-      pageAfterReap.liveExits,
-    ]).to.deep.equal([
+    expect(
+      [pageAfterReap.livePositions, pageAfterReap.liveExits],
+      "the body, the stop and the take profit's place",
+    ).to.deep.equal([
       pageBeforeReap.livePositions - 1,
-      pageBeforeReap.liveExits - 1,
+      pageBeforeReap.liveExits - 2,
     ]);
 
     const outlivedStop = await set(reopened, stopLoss(OUTLIVED_STOP));
@@ -1502,16 +1690,17 @@ describe("take profits and stop losses on the next layout", () => {
     expect(await publicCounters(), "no order").to.deep.equal(quiet);
     expect(
       await inThePool(reopened),
-      "the stop is gone and the position it never protected stands",
+      "the stop is gone and the position it never protected stands, holding both places",
     ).to.deep.equal({
       base: LOTS,
-      exits: { head: null, count: 0 },
+      exits: await placedList(reopened),
       counted: 1,
     });
+    const place = (await homePage(reopened)).slots[staleAt];
     expect(
-      (await homePage(reopened)).slots[staleAt].tag,
-      "its record given back",
-    ).to.equal(SLOT_FREE);
+      [place.tag, placeholderOf(place)?.kind],
+      "its record goes back to the stop loss's place",
+    ).to.deep.equal([SLOT_LIVE, EXIT_KIND.stopLoss]);
 
     for (const holder of holders) {
       expect((await set(holder, stopLoss(PAIR_STOP))).status).to.equal(
@@ -1535,8 +1724,8 @@ describe("take profits and stop losses on the next layout", () => {
     );
     expect(
       ix.keys.length,
-      "10 accounts, the risk pages, the sidecar and 8 pages",
-    ).to.equal(10 + story.pages.length + 9);
+      "11 accounts, the market's extension among them, the risk pages, the sidecar and 8 pages",
+    ).to.equal(11 + story.pages.length + 9);
     for (const holder of holders) {
       expect(
         await inThePool(holder),
@@ -1548,13 +1737,10 @@ describe("take profits and stop losses on the next layout", () => {
       heapBefore.records,
       heapBefore.lengths,
     ]);
-    const pagesAfter = await Promise.all(holders.map(homePage));
     expect(
-      pagesAfter.map((page) => [page.livePositions, page.liveExits]),
-      "every page counts as before the story",
-    ).to.deep.equal(
-      pagesBefore.map((page) => [page.livePositions, page.liveExits]),
-    );
+      await Promise.all(holders.map(ownedSlots)),
+      "each seat owns on its page what it owned before the story: no body, no exit and no place left",
+    ).to.deep.equal(ownedBefore);
   });
 
   it("measures a reap of a seat whose stop protects its position, of one whose stop outlived it, and of one that lists no exit: each succeeds and changes nothing a stranger reads, and only the compute units tell them apart", async () => {
@@ -1631,10 +1817,20 @@ describe("take profits and stop losses on the next layout", () => {
       perps,
       true,
     );
+    const { heapCapacities } = decodeRoot4(
+      await throughThePort(nextAddresses.root4),
+    );
     expect(
       heaped,
-      "G and the markets the pool's story measured a fire on have a heap",
-    ).to.deep.equal([...HEAPED_HERE, G]);
+      "the markets whose heap the root record publishes, G among them",
+    ).to.deep.equal(perps.filter((id) => heapCapacities[id] > 0));
+    expect(heaped).to.include(G);
+    for (const id of [...OTHERS, FIFTH]) {
+      expect(
+        heaped,
+        `market ${id}, created after attached exits opened`,
+      ).to.not.include(id);
+    }
     expect(
       await marketsWithHeaps(instructions.programId, reading, perps, false),
       "none with the pool off",
@@ -1673,12 +1869,13 @@ describe("take profits and stop losses on the next layout", () => {
     ).to.deep.equal({ base: 0n, exits: null, counted: 0 });
   });
 
-  it("leaves both exits of a position dead when an ordinary order flips it or closes it whole: neither ever fires, a reap frees those of the closed one, and one pass, once the mark crosses, those of the flipped one", async () => {
+  it("leaves both exits of a position dead when an ordinary order flips it or closes it whole: neither ever fires, a reap frees those of the closed one with its places, and one pass, once the mark crosses, those of the flipped one, whose long keeps both places", async () => {
     await clearedOnG(story.maker);
     const counterparty = await seatedWith(10n * USD);
     const flipped = await seatedWith(USD);
     const closer = await seatedWith(USD);
     const heapBefore = await heap();
+    await roomOnHomePage(counterparty);
     for (const trader of [flipped, closer]) {
       await roomOnHomePage(trader);
       await sold(counterparty, trader, LOTS, CRANK_FALL);
@@ -1709,9 +1906,9 @@ describe("take profits and stop losses on the next layout", () => {
     await fired(MAX_FIRES_PER_PASS);
     expect(await publicCounters(), "no order").to.deep.equal(quiet);
     expect(
-      [(await held(flipped)).base, (await bucket(flipped)).count],
-      "the long stands and one pass freed both",
-    ).to.deep.equal([LOTS, 0]);
+      [(await held(flipped)).base, await bucket(flipped)],
+      "the long stands and one pass freed both, each back to its place",
+    ).to.deep.equal([LOTS, await placedList(flipped)]);
     const { records, lengths } = await heap();
     expect([records, lengths]).to.deep.equal([
       heapBefore.records,
@@ -1719,11 +1916,12 @@ describe("take profits and stop losses on the next layout", () => {
     ]);
   });
 
-  it("takes over whole a liquidated short held inline and one held in the pool, each listing a stop loss and a take profit: neither stop ever fires, nothing the old owners listed closes a lot of the liquidator's, a reap frees the inline slot for another market, and one pass gives back the pool slot", async () => {
+  it("takes over whole a liquidated short held inline and one held in the pool, each listing a stop loss and a take profit, into a liquidator whose home page has no ordinary claim left, which takes no place from its reserve and is not refused for one: neither stop ever fires, nothing the old owners listed closes a lot of the liquidator's, a reap frees the inline slot for another market, and one pass gives back the pool slot", async () => {
     const counterparty = await seatedWith(10n * USD);
     const liquidator = await seatedWith(5n * USD);
     const inline = await seatedWith(INLINE_TARGET_COLLATERAL);
     const pooled = await seatedWith(POOLED_TARGET_COLLATERAL);
+    await roomOnHomePage(counterparty);
     await roomOnHomePage(inline);
     await roomOnHomePage(pooled, 3);
     const others = [...OTHERS, FIFTH];
@@ -1747,24 +1945,31 @@ describe("take profits and stop losses on the next layout", () => {
     }
 
     await walkedTo(G, LIQUIDATED_MARK);
-    for (const [target, taken] of [
-      [inline, LOTS],
-      [pooled, 2n * LOTS],
-    ] as const) {
-      const result = await resultOf(
-        liquidator,
-        liquidating(liquidator, target),
-      );
-      expect(
-        [result.kind, result.status, result.filled],
-        "a whole takeover",
-      ).to.deep.equal([
-        RESULT_KIND.liquidate,
-        LIQUIDATION_STATUS.liquidated,
-        LOTS,
-      ]);
-      expect(positionOn(await seatOf(liquidator), G).base).to.equal(-taken);
-    }
+    const liquidatorPage = await homePage(liquidator);
+    await atItsReserve(liquidator, async () => {
+      for (const [target, taken] of [
+        [inline, LOTS],
+        [pooled, 2n * LOTS],
+      ] as const) {
+        const result = await resultOf(
+          liquidator,
+          liquidating(liquidator, target),
+        );
+        expect(
+          [result.kind, result.status, result.filled],
+          "a whole takeover, with no ordinary claim left on the liquidator's home page",
+        ).to.deep.equal([
+          RESULT_KIND.liquidate,
+          LIQUIDATION_STATUS.liquidated,
+          LOTS,
+        ]);
+        expect(positionOn(await seatOf(liquidator), G).base).to.equal(-taken);
+      }
+    });
+    expect(
+      [await bucket(liquidator), (await homePage(liquidator)).free],
+      "the takeover claims no place from the reserve: its short holds none",
+    ).to.deep.equal([{ head: null, count: 0, held: 0 }, liquidatorPage.free]);
     expect(
       [(await held(inline)).base, (await bucket(inline)).count],
       "flat, and the inline slot kept while it lists both",
@@ -1808,6 +2013,198 @@ describe("take profits and stop losses on the next layout", () => {
     }
   });
 
+  it("keeps the two places of a position opened while attached exits are open on its home page, inline and in the pool: with no ordinary claim left above the page's reserve its pair sets into them, a third exit and an exit where the seat holds no position take none, an exit cancelled goes back to its place and its handle names nothing after, and the places go with the position; a position opened on a market with no heap holds none once the market has one, so its stop is refused for room there and is best effort", async () => {
+    const counterparty = await seatedWith(10n * USD);
+    const inline = await seatedWith(2n * USD);
+    const pooled = await seatedWith(4n * USD);
+    const late = await seatedWith(2n * USD);
+    await roomOnHomePage(counterparty);
+    await roomOnHomePage(inline);
+    await roomOnHomePage(pooled, 3);
+    await roomOnHomePage(late);
+    await freshOthers();
+    for (const id of [...OTHERS, FIFTH]) {
+      expect(
+        (await orderedOn(pooled, id, restingBid(RESTING, LOTS))).status,
+        "every inline slot in use on a market with no heap",
+      ).to.equal(RESULT_STATUS.rested);
+    }
+    for (const holder of [inline, pooled]) {
+      await bought(counterparty, holder, LOTS, LIQUIDATED_PAST);
+    }
+    expect(
+      [await bucket(inline), (await inThePool(pooled)).exits],
+      "each position lists both its places",
+    ).to.deep.equal([await placedList(inline), await placedList(pooled)]);
+    const places = await Promise.all([inline, pooled].map(placesOf));
+
+    const pairOf = async (holder: Trader) => {
+      const { clientOrderId } = await attempted(
+        holder,
+        settingAll(holder, [
+          stopLoss(PLACED_TAKE_PROFIT, { kind: EXIT_KIND.takeProfit }),
+          stopLoss(PLACED_STOP),
+        ]),
+      );
+      const results = await resultsFor(holder, clientOrderId, 2);
+      expect(
+        results.map((result) => result.status),
+        `seat ${holder.seat}'s pair`,
+      ).to.deep.equal([RESULT_STATUS.done, RESULT_STATUS.done]);
+      return results.map((result) => result.orderSeq);
+    };
+    const pooledPair = await atItsReserve(inline, () =>
+      atItsReserve(pooled, async () => {
+        const full = await Promise.all([inline, pooled].map(homePage));
+        expect(
+          full.map((page) => page.free - page.reserve),
+          "no ordinary claim left on either home page",
+        ).to.deep.equal([0, 0]);
+        const pairs = [await pairOf(inline), await pairOf(pooled)];
+        expect(
+          pairs.map((pair) => pair.map((stored) => exitHandleOf(stored))),
+          "each exit in its own place, under a new handle",
+        ).to.deep.equal(
+          places.map((kept) => [
+            reissued(kept.takeProfit!),
+            reissued(kept.stopLoss!),
+          ]),
+        );
+        expect(
+          (await Promise.all([inline, pooled].map(homePage))).map((page) => [
+            page.free,
+            page.liveExits,
+          ]),
+          "no slot claimed",
+        ).to.deep.equal(full.map((page) => [page.free, page.liveExits]));
+        expect(
+          [await bucket(inline), (await inThePool(pooled)).exits],
+          "each pair lists both exits and no place",
+        ).to.deep.equal(
+          pairs.map(([profit]) => ({
+            head: exitHandleOf(profit),
+            count: 2,
+            held: 0,
+          })),
+        );
+
+        const third = await set(inline, stopLoss(PLACED_STOP - 1_000n));
+        const nowhere = await set(late, stopLoss(PLACED_STOP));
+        expect(
+          [
+            [third.status, third.code],
+            [nowhere.status, nowhere.code],
+          ],
+          "a third exit, best effort with no ordinary claim above the reserve, and an exit where the seat holds no position",
+        ).to.deep.equal([
+          [RESULT_STATUS.refused, POOL_RESERVE_ONLY],
+          [RESULT_STATUS.refused, EXIT_INVALID],
+        ]);
+
+        const [, stop] = pairs[0];
+        const cancelled = await cancel(inline, stop);
+        expect([cancelled.status, cancelled.cancelled]).to.deep.equal([
+          RESULT_STATUS.done,
+          1n,
+        ]);
+        const place = (await homePage(inline)).slots[exitHandleOf(stop)!.slot];
+        expect(
+          [place.tag, placeholderOf(place)?.kind, place.generation],
+          "the stop back in its place, under a new handle",
+        ).to.deep.equal([
+          SLOT_LIVE,
+          EXIT_KIND.stopLoss,
+          reissued(exitHandleOf(stop)!).generation,
+        ]);
+        const again = await cancel(inline, stop);
+        expect(
+          [again.status, again.code],
+          "its handle names nothing after",
+        ).to.deep.equal([RESULT_STATUS.refused, EXIT_NOT_FOUND]);
+        const reset = await set(inline, stopLoss(PLACED_STOP));
+        expect(
+          [reset.status, exitHandleOf(reset.orderSeq)],
+          "the place takes a stop again, under the next handle",
+        ).to.deep.equal([
+          RESULT_STATUS.done,
+          reissued(reissued(exitHandleOf(stop)!)),
+        ]);
+        return pairs[1];
+      }),
+    );
+
+    await closed(counterparty, inline, LIQUIDATED_PAST);
+    expect(
+      (await bucket(inline)).count,
+      "the pair outlives the position",
+    ).to.equal(2);
+    await reaped(inline);
+    expect(
+      [await bucket(inline), await ownedSlots(inline)],
+      "a reap gives back the pair, and with it both places",
+    ).to.deep.equal([
+      { head: null, count: 0, held: 0 },
+      { positions: 0, exits: 0 },
+    ]);
+
+    for (const exit of pooledPair) {
+      expect((await cancel(pooled, exit)).cancelled).to.equal(1n);
+    }
+    expect(
+      [(await inThePool(pooled)).exits, await ownedSlots(pooled)],
+      "both exits back in their places",
+    ).to.deep.equal([await placedList(pooled), { positions: 1, exits: 2 }]);
+    await closed(counterparty, pooled, LIQUIDATED_PAST);
+    expect(
+      [await inThePool(pooled), await ownedSlots(pooled)],
+      "the close gives back the body and both places",
+    ).to.deep.equal([
+      { base: 0n, exits: null, counted: 0 },
+      { positions: 0, exits: 0 },
+    ]);
+
+    const [unheaped] = OTHERS;
+    await freshOthers();
+    expect(
+      (await orderedOn(counterparty, unheaped, offer(PRICE, LOTS))).status,
+    ).to.equal(RESULT_STATUS.rested);
+    expect((await orderedOn(late, unheaped, bid(PRICE, LOTS))).filled).to.equal(
+      LOTS,
+    );
+    await grownForTheLedger(unheaped);
+    expect(
+      await bucket(late, unheaped),
+      "its slot came into use before the market had a heap",
+    ).to.deep.equal({ head: null, count: 0, held: 0 });
+    const lateStop = () =>
+      settingAll(late, [stopLoss(STOP)], POOL_PAGE_NUMBERS, unheaped);
+    await atItsReserve(late, async () => {
+      const refused = await resultOf(late, lateStop());
+      expect(
+        [refused.status, refused.code],
+        "no place, and no ordinary claim left",
+      ).to.deep.equal([RESULT_STATUS.refused, POOL_RESERVE_ONLY]);
+      expect(await bucket(late, unheaped), "nothing written").to.deep.equal({
+        head: null,
+        count: 0,
+        held: 0,
+      });
+    });
+    const bestEffort = await resultOf(late, lateStop());
+    expect(bestEffort.status, "set once the page has room").to.equal(
+      RESULT_STATUS.done,
+    );
+    const handle = exitHandleOf(bestEffort.orderSeq)!;
+    const record = exitRecordOf((await homePage(late)).slots[handle.slot])!;
+    expect(
+      [record.flags, await bucket(late, unheaped)],
+      "a slot of its own, no place: the first stop of a slot that holds none counts as its place",
+    ).to.deep.equal([
+      EXIT_RECORD_WHOLE | EXIT_RECORD_BELOW | EXIT_RECORD_GUARANTEED,
+      { head: handle, count: 1, held: 0 },
+    ]);
+  });
+
   it("sends, as the crank does on a market bound to a price account, the sync in one transaction with a pass: the sync carries the mark past a stop no pass closed before it, and the pass beside it closes the position on that mark, measured", async () => {
     await creating(
       BOUND,
@@ -1836,6 +2233,7 @@ describe("take profits and stop losses on the next layout", () => {
     await send(rollup, next.addHeap(admin.publicKey, BOUND), admin);
     const dealer = await seatedWith(5n * USD);
     const holder = await seatedWith(USD);
+    await roomOnHomePage(dealer);
     await roomOnHomePage(holder);
     const onBound = (trader: Trader, sample: OrderInput) =>
       orderedOn(trader, BOUND, sample);
@@ -1851,7 +2249,11 @@ describe("take profits and stop losses on the next layout", () => {
         )
       ).filled,
     ).to.equal(LOTS);
-    const stop = await resultOf(holder, (use, clientOrderId, expiresAt) =>
+    const settingBoundStop: Parameters<typeof attempted>[1] = (
+      use,
+      clientOrderId,
+      expiresAt,
+    ) =>
       next.setTrigger(
         {
           ...keyedCall(holder, use, BOUND, clientOrderId, expiresAt),
@@ -1859,8 +2261,14 @@ describe("take profits and stop losses on the next layout", () => {
           poolPages: POOL_PAGE_NUMBERS,
         },
         stopLoss(BOUND_STOP),
-      ),
+      );
+    await refuses(
+      attempted(holder, settingBoundStop),
+      "HeapShort",
+      "a market created with attached exits on, its heap as created",
     );
+    await grownForTheLedger(BOUND);
+    const stop = await resultOf(holder, settingBoundStop);
     expect(stop.status).to.equal(RESULT_STATUS.done);
     expect(
       (await onBound(dealer, offer(BOUND_OFFER, LOTS))).status,
@@ -1945,6 +2353,7 @@ describe("take profits and stop losses on the next layout", () => {
       },
       sync,
       bundle,
+      bundleWaitMs(15),
     );
     expect(refused, "the sync and the pass landed together").to.equal(null);
     await reportedUnits(
