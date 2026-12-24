@@ -1,6 +1,6 @@
 # NWX4 part 3: deposits and withdrawals
 
-This part is the contract for how USDC gets from a wallet on the base chain into a seat in the rollup, and back out. It ships two things: the deposit and withdrawal path that exists today with its fee and rent constants corrected (the launch path), and a second, gated-off route through a program-owned vault on the base chain and a numbered inbox the rollup credits from. The inbox route has one sequence ledger (the cursor), so no deposit is credited twice; a lost-state case fails closed (5.5).
+This part is the contract for how USDC gets from a wallet on the base chain into a seat in the rollup, and back out. It ships two things: the deposit and withdrawal path that exists today with its fee and rent constants corrected (the launch path), and a second, gated-off route through a program-owned vault on the base chain and a numbered inbox the rollup credits from. The base chain decides each inbox record first, bound for credit or refundable, and never changes that mark; the rollup credits only a record bound for credit, and a refund pays only a refundable one, so no deposit is both credited and refunded whatever any key signs (8.3). The cursor decides each number once, and a record it cannot pass has an admin way out that pays nobody (5.5).
 
 Marks on numbers: (code) a value read from source with `file:line`, (derived) arithmetic shown, (proposed) a choice made here, (measured) a value read from a network call or test, with its date and scope. Nothing in this file has been measured on a hosted rollup; section 14 lists what must be.
 
@@ -40,22 +40,22 @@ User-visible cost at launch (arithmetic in section 12): first deposit 0.26 USDC 
 | Seeds | `["inbox"]`, `["deposit-authority"]`, `["inbox-cursor"]` | (proposed) |
 | Tags | `nwinbox_`, `nwcursor` | (proposed) |
 | Cursor modes | 0 closed, 1 rollup reads the inbox, 2 reserved (refused with `InboxModeInvalid`; the operator-relay route is not built) | (proposed) |
-| Disposition values | base state: 0 pending, 1 credited, 2 refundable (parked), 3 refunded; rollup `disp`: 0 none, 1 credited, 2 parked, 3 reserved (never written) | (proposed) |
+| Disposition values | base state: 0 pending, 1 bound for credit, 2 refundable, 3 refunded; rollup `disp`: 0 none, 1 credited, 2 passed as refundable, 3 skipped into custody (`inbox_skip_v4`, 5.5) | (proposed) |
 | Error names | section 11 | (proposed numbers 240 to 250; 219 and 221 keep their numbers) |
-| Instruction names | `deposit_v4`; base chain: `init_inbox`, `configure_inbox`, `base_deposit`, `ack_inbox`, `sweep_inbox`, `refund_deposit`; rollup: `inbox_credit_v4`, `acknowledge_sweep_v4`, `set_inbox_mode_v4` | (proposed) |
+| Instruction names | `deposit_v4`; base chain: `init_inbox`, `configure_inbox`, `base_deposit`, `ack_inbox`, `sweep_inbox`, `refund_deposit`; rollup: `inbox_credit_v4`, `inbox_skip_v4`, `acknowledge_sweep_v4`, `set_inbox_mode_v4` | (proposed) |
 | Requirement on withdrawals | a withdrawal pays at most the custody token balance (`UnsweptFunds`) | 6.3 |
 
 ## 2. Scope: what is built, what is cut
 
 Built and live at launch: `deposit_v4` and the withdrawal custody leg (section 6). These are today's instructions with the layout's checks added (root4 gate, meter, cap, sidecar, collateral token only).
 
-Built, shipped in the binary, gated off: the vault, the inbox, the cursor and the nine instructions of sections 4 and 5 (route 1 only).
+Built, shipped in the binary, gated off: the vault, the inbox, the cursor and the ten instructions of sections 4 and 5 (route 1 only).
 
 Cut, with the room left so it can be added without another layout change:
 
 - **Route 2, the operator relay (`inbox_relay_v4`, cursor mode 2).** It trusted the admin key for the contents of a credit, needed its own attestation of base finality, and its cap argument did not hold. It is not built at launch. Room: cursor mode value 2 stays reserved and `set_inbox_mode_v4` refuses it. A later relay needs a stated way for the rollup to learn base finality and a record that proves the deposit, which is a new design, not a switch.
 - **Deposit for another wallet through the inbox.** The inbox beneficiary is the signer. (Route T keeps "anyone may deposit for anyone", RULES.md section 11.) Room: none needed; a later record kind would be a new account.
-- **Late credit of a parked record.** A record that cannot be credited at its turn is refund-only. Room: the state value 2 (refundable) may move to 1 (credited) through a future base instruction that checks the record has not been refunded; the states and the ring rule already allow it.
+- **Credit of a refundable record.** A record the base chain marked refundable is refund-only for good: a mark never changes, and that is what makes a record unable to be both credited and refunded (8.3). Room: none, by design.
 - **A second mint, or a larger ring.** One mint, 128 records. Room: a new inbox account under a new seed; the cursor has a mode byte and spare bytes (3.2).
 - **A base-chain outbox (pooled payouts).** Withdrawals stay the rollup's own payout plus the operator's relay (section 6). Room: a second ring account with the same record and state rules.
 - **A unilateral depositor exit for a record nobody decided.** Cut deliberately (8.3). Route T is the way to keep a path that needs no operator.
@@ -75,18 +75,18 @@ Seed `["inbox"]`, tag `nwinbox_`. Length 6,368 (derived: 224 + 128 * 48). Writte
 | --- | --- | --- | --- |
 | 0 | 16 | Header | as 3.0 |
 | 16 | 8 | u64 | `next_seq`: the sequence number the next deposit takes; the first record has seq 1 |
-| 24 | 8 | u64 | `swept_seq`: every record at or below this is either swept (credited) or refunded; always `>= released` (4.7) |
-| 32 | 8 | u64 | `credit_ack`: records at or below this have a disposition (credited or refundable) |
-| 40 | 8 | u64 | `released`: every record at or below this is resolved (credited and swept, or refunded); the ring may reuse its slot |
+| 24 | 8 | u64 | `swept_seq`: every record at or below this is either swept (bound for credit) or refunded; always `>= released` (4.7) |
+| 32 | 8 | u64 | `credit_ack`: records at or below this have a base mark (bound for credit or refundable) |
+| 40 | 8 | u64 | `released`: every record at or below this is resolved (bound for credit and swept, or refunded); the ring may reuse its slot |
 | 48 | 8 | u64 | `deposited_total`: sum of every record's amount |
-| 56 | 8 | u64 | `credited_total`: sum of the amounts of records whose disposition is credited |
+| 56 | 8 | u64 | `credited_total`: sum of the amounts of records marked bound for credit |
 | 64 | 8 | u64 | `refunded_total`: sum of the amounts refunded |
 | 72 | 8 | u64 | `swept_total`: sum of the amounts swept out of the vault |
 | 80 | 8 | u64 | `min_deposit`: smallest `base_deposit` amount in atoms |
 | 88 | 4 | u32 | `capacity`: 128 |
 | 92 | 4 | u32 | `flags`: bit 0 `open`; bits 1 to 31 reserved, 0 |
 | 96 | 32 | pubkey | `admin`: signer of `configure_inbox`, `ack_inbox`, `sweep_inbox`; set at `init_inbox` |
-| 128 | 32 | pubkey | `sweep_to`: the only token account `sweep_inbox` pays; set once at `init_inbox`, never changed (4.1, 4.2) |
+| 128 | 32 | pubkey | `sweep_owner`: `sweep_inbox` pays only a token account of the mint whose owner field is this key (4.5); the owner of the `sweep_to` account given at `init_inbox`, never changed (4.1, 4.2) |
 | 160 | 32 | pubkey | `mint`: the collateral mint; the only mint a deposit may carry |
 | 192 | 32 | `[u8; 32]` | `states`: two bits per slot, 128 slots; slot `i = (q - 1) mod 128` is at byte `i / 4`, shift `2 * (i mod 4)` |
 | 224 | 6,144 | `[Record; 128]` | records; record `q` lives at `224 + 48 * ((q - 1) mod 128)` |
@@ -101,7 +101,7 @@ Record (48 bytes, written once at deposit, never changed until the slot is reuse
 
 The record carries no sequence number: its slot and `next_seq` fix it. A reader accepts slot `i` as record `q` only for `q` in `[max(1, next_seq - 128), next_seq - 1]`.
 
-State values (two bits): 0 pending (no disposition yet), 1 credited, 2 refundable, 3 refunded. A state moves only forward: 0 to 1, 0 to 2, 2 to 3. Appending a record sets its slot's state to 0.
+State values (two bits): 0 pending (no mark yet), 1 bound for credit, 2 refundable, 3 refunded. A state moves only forward: 0 to 1, 0 to 2, 2 to 3; nothing moves 1 to 2 or 2 to 1. Appending a record sets its slot's state to 0.
 
 **Base-chain footprint (derived).** Base rent is `(length + 128) * 2,575` lamports (measured: `getMinimumBalanceForRentExemption(165)` returned 754,475 = 293 * 2,575, 2026-12-21, mainnet RPC).
 
@@ -111,7 +111,7 @@ State values (two bits): 0 pending (no disposition yet), 1 credited, 2 refundabl
 | Vault token account (3.3) | 165 | 754,475 | 0.04 USD |
 | Total, paid once, never closed | 6,533 | 17,481,675 | 1.00 USD |
 
-For comparison, a 1,024-record ring of 64-byte records (65,600 bytes) costs `(65,600 + 128) * 2,575` = 169,249,600 lamports (derived), ten times as much. The ring is small because it holds only records not yet resolved. **Head-of-line blocking is a stated property, not a rare case:** a record is released only in order, so one record that is decided but unresolved (a parked record whose refund nobody has paid, or a refund that cannot be paid) blocks the append of seq 129 and everything after it until it is resolved. At 1,000 deposits a day the 128 slots last `128 / 1,000 * 24 * 60` = 184.32 minutes with no release at all. A refund that can never be paid (the depositor's associated token account is frozen, or its owner cannot receive) blocks the whole ring until the admin takes the inbox out of service; deposits then use route T (the inbox's own `flags.open` clear refuses new records, so nothing new is trapped). Keepers therefore watch the **oldest unresolved record**, not the average (12.4), and the sweep policy fires on ring occupancy.
+For comparison, a 1,024-record ring of 64-byte records (65,600 bytes) costs `(65,600 + 128) * 2,575` = 169,249,600 lamports (derived), ten times as much. The ring is small because it holds only records not yet resolved. **Head-of-line blocking is a stated property, not a rare case:** a record is released only in order, so one record that is decided but unresolved (a refundable record whose refund nobody has paid, or a record bound for credit not yet swept) blocks the append of seq 129 and everything after it until it is resolved. At 1,000 deposits a day the 128 slots last `128 / 1,000 * 24 * 60` = 184.32 minutes with no release at all. Every unresolved state has a way out that needs no program change: the admin marks a pending record (4.4); the admin sweeps a record bound for credit to any token account of the sweep owner, which anyone can create (4.5); anyone refunds a refundable record to any token account the depositor owns with no delegate, which anyone can create, so a frozen or closed associated token account is no obstacle (4.6). Only a depositor every one of whose token accounts the mint's freeze authority freezes leaves a refund that can never be paid; that blocks the ring until the admin takes the inbox out of service, and deposits then use route T (the inbox's own `flags.open` clear refuses new records, so nothing new is trapped). Keepers therefore watch the **oldest unresolved record**, not the average (12.4), and the sweep policy fires on ring occupancy.
 
 ### 3.2 InboxCursor (rollup, program-written, public read)
 
@@ -121,16 +121,16 @@ Seed `["inbox-cursor"]`, tag `nwcursor`. Length 88 (derived: 16 + 24 + 8 + 8 + 3
 | --- | --- | --- | --- |
 | 0 | 16 | Header | as 3.0 |
 | 16 | 8 | u64 | `next_seq`: the next sequence number to decide; every seq below it has a disposition here. Starts at 1 |
-| 24 | 8 | u64 | `credited_total`: sum of amounts credited to seats through the inbox since activation |
+| 24 | 8 | u64 | `credited_total`: sum of the amounts of the records bound for credit the cursor has passed since activation: credited to seats, or skipped into custody (5.5) |
 | 32 | 8 | u64 | `swept_acked_total`: the part of `credited_total` whose tokens have reached rollup custody (acknowledged) |
 | 40 | 8 | u64 | `ack_seen`: the highest `credit_ack` of the inbox this cursor has seen; never decreases |
 | 48 | 1 | u8 | `mode`: 0 closed, 1 rollup reads the inbox; 2 reserved and refused |
 | 49 | 7 | | reserved, 0 |
-| 56 | 32 | `[u8; 32]` | `disp`: two bits per slot, same index and shift rule as the inbox `states`; values 0 none, 1 credited, 2 parked; 3 reserved, never written. Holds only the latest lap: slot `i` describes the newest sequence number the cursor decided for that slot |
+| 56 | 32 | `[u8; 32]` | `disp`: two bits per slot, same index and shift rule as the inbox `states`; values 0 none, 1 credited, 2 passed as refundable, 3 skipped into custody. Holds only the latest lap: slot `i` describes the newest sequence number the cursor decided for that slot |
 
 `unswept` (derived, not stored) is `credited_total - swept_acked_total`. Rollup rent is `(88 + 60) * 32` = 4,736 lamports (derived, the rate of 3.3).
 
-A slot of `disp` is written once per sequence number, when the cursor decides that number, and is read only by the operator that builds an `ack_inbox`. Reuse is safe: slot `i` is rewritten for `q + 128` only when the inbox ring held `q + 128`, which needed `released >= q` and so `credit_ack >= q` (5.1 rule 2), and the operator has by then acknowledged `q`. The credit loop enforces the same bound itself with `ack_seen` (5.2 rule 4). `ack_seen` is written only when it would increase, and route T never touches the cursor.
+A slot of `disp` is written once per sequence number, when the cursor decides that number, and is a record for readers; no instruction reads it to decide anything. Reuse is safe: the cursor decides only numbers at or below `credit_ack`, so slot `i` is rewritten for `q + 128` only after the base chain marked `q + 128`, which needed the ring to hold it. `ack_seen` is written only when it would increase, and route T never touches the cursor.
 
 ### 3.3 Deposit vault (base chain)
 
@@ -144,11 +144,11 @@ All base instructions are small: at most 8 keys (`init_inbox`: 8 accounts, one o
 
 ### 4.1 `init_inbox`
 
-Signer: the program's upgrade authority (the same proof `initialize_exchange` uses, code `programs/noirwire-orderbook/src/instructions/exchange.rs:31-39`). Accounts: authority (s, w, pays rent), program, program data, inbox (w, created here), mint, deposit authority, vault, system (8 keys, the program among them). Arguments: `sweep_to` pubkey, `min_deposit` u64. Writes the header with `admin` = the signer, `mint`, `capacity` 128, `flags` 0 (closed), `next_seq` 1, all other counters 0. Refuses if the inbox exists (`AccountExists`) or the vault is wrong (`InboxWrongAccount`). `sweep_to` must be an **initialized token account of `inbox.mint` and different from the vault**, else `InboxWrongAccount`; it is passed as a read-only account and is fixed for the life of the inbox (there is no instruction that changes it; replacing it means a new deployment, which a held sweep key cannot do). W = 2 (authority, inbox); keys 9 with `sweep_to`.
+Signer: the program's upgrade authority (the same proof `initialize_exchange` uses, code `programs/noirwire-orderbook/src/instructions/exchange.rs:31-39`). Accounts: authority (s, w, pays rent), program, program data, inbox (w, created here), mint, deposit authority, vault, system (8 keys, the program among them). Arguments: `sweep_to` pubkey, `min_deposit` u64. Writes the header with `admin` = the signer, `mint`, `capacity` 128, `flags` 0 (closed), `next_seq` 1, all other counters 0. Refuses if the inbox exists (`AccountExists`) or the vault is wrong (`InboxWrongAccount`). `sweep_to` must be an **initialized token account of `inbox.mint` whose owner is not the deposit authority** (so neither the vault nor any other account of the authority), else `InboxWrongAccount`; it is passed as a read-only account, and its owner field is stored as `sweep_owner`, fixed for the life of the inbox (there is no instruction that changes it; replacing it means a new deployment, which a held sweep key cannot do). The account itself is not stored: a sweep may pay any token account of that owner (4.5), so closing one does not stop the sweep. W = 2 (authority, inbox); keys 9 with `sweep_to`.
 
 ### 4.2 `configure_inbox`
 
-Signer `inbox.admin`. Accounts: admin (s, w), inbox (w). Arguments: `open` u8 (0 or 1), `min_deposit` u64. Sets `flags` bit 0 and `min_deposit` (at least 1). Changing these never touches a record or a counter. `sweep_to` is not an argument: a stolen or mistaken admin key must not be able to redirect the vault (the sweep key can only move tokens to the address fixed at `init_inbox`). `flags.open` governs **new deposits only**: clearing it never blocks `ack_inbox`, `sweep_inbox` or `refund_deposit`. W = 2.
+Signer `inbox.admin`. Accounts: admin (s, w), inbox (w). Arguments: `open` u8 (0 or 1), `min_deposit` u64. Sets `flags` bit 0 and `min_deposit` (at least 1). Changing these never touches a record or a counter. The sweep owner is not an argument: a stolen or mistaken admin key must not be able to redirect the vault (the sweep key can only move tokens to an account of the owner fixed at `init_inbox`). `flags.open` governs **new deposits only**: clearing it never blocks `ack_inbox`, `sweep_inbox` or `refund_deposit`. W = 2.
 
 ### 4.3 `base_deposit`
 
@@ -163,28 +163,39 @@ Rules, in this order:
 5. Move `amount` from `from` to `vault` (the depositor signs the transfer). The tokens move first, then the record is written, as `deposit_tokens` orders its work (code `programs/noirwire-orderbook/src/instructions/trader.rs:505-535`).
 6. Write record `next_seq`: `depositor`, `amount`, `time` = the base clock's unix time; set its state to 0; `deposited_total += amount` (checked); `next_seq += 1` (checked).
 
-The depositor must have a view in the rollup before depositing (6.1). The program cannot check that on the base chain; a deposit without one is refunded (5.4). A deposit whose record then waits for a refund keeps its ring slot until the refund (3.1, head-of-line blocking).
+The depositor must have a view in the rollup before depositing (6.1). The program cannot check that on the base chain; the admin marks a deposit without one refundable (4.4). A deposit whose record then waits for a refund keeps its ring slot until the refund (3.1, head-of-line blocking).
 
 ### 4.4 `ack_inbox`
 
 Signer `inbox.admin`. Accounts: admin (s, w), inbox (w). Arguments: `to_seq` u64, `dispositions` bytes (two bits per record, packed low bits first, for the records `credit_ack + 1 ..= to_seq`). W = 2.
+
+**The base chain decides first.** `ack_inbox` marks each pending record before the rollup sees it: 1, bound for credit, whose tokens only a sweep moves (4.5) and which only the rollup credits (5.2); or 2, refundable, whose tokens only a refund moves, to the depositor (4.6), and which the rollup passes without crediting. A mark never changes.
 
 1. `credit_ack < to_seq <= next_seq - 1`, else `AckRange`. The span `to_seq - credit_ack` is at most 128 because the ring holds at most 128 unreleased records.
 2. `dispositions` has exactly `ceil(span / 4)` bytes, each used pair is 1 or 2, unused high pairs are 0, else `DispositionInvalid`.
 3. For each record in order: its state must be 0, else `DispositionInvalid`; set the state to the given value; if 1, `credited_total += amount`.
 4. `credit_ack = to_seq`.
 
-A repeat of an earlier range fails rule 1 and changes nothing. The operator builds `dispositions` from the cursor's `disp` bits for those sequence numbers; the value 3 is never written, so it never appears in a range.
+A repeat of an earlier range fails rule 1 and changes nothing. The operator marks a record 1 when, on its read of the rollup, the depositor has a usable view (5.4 rule 1) and the credit would pass the rest of 5.4; otherwise 2. A record marked 1 that the rollup then cannot credit waits at the cursor (5.4) until it can, or until the exchange admin skips it into custody (5.5).
 
-**Trust, stated plainly (a guarantee the contract does not have).** The base chain cannot read the rollup, so it cannot verify a disposition: `ack_inbox` is an **admin statement**. The program checks range, shape and state, not truth. Two wrong acknowledgments pass every check and every invariant DI1 to DI8: swap the dispositions of record A (credited 10 to seat A) and record B (parked, 10 with no view): the base then marks A refundable and B credited; sweep pays the vault tokens of B to custody, and A's depositor collects a refund of 10 while A's seat also holds 10. The vault was funded by A and B, so the vault loses nothing, but custody now backs A's seat with B's tokens and B's depositor, refunded nothing, has lost 10. The only control is procedural, and it is a **precondition for every acknowledgment** (14.1): before signing each `ack_inbox`, a second party compares the packed dispositions, sequence by sequence, to the **finalized** cursor `disp` bits and to the credit logs, and the signing tool refuses to sign a range it did not compare. A key that signs without the comparison defeats the safeguard; no program rule substitutes for it.
+**Trust, stated plainly.** The base chain cannot read the rollup, so a mark is an **admin statement**: the program checks range, shape and state, not whether the depositor can be credited. What a wrong mark can do, and what it cannot:
+
+- It cannot pay a record twice. The rollup credits only a record the base marked 1 (5.2), a refund pays only a record the base marked 2 (4.6), and no instruction moves a record between the two. So no key, the base admin's alone or with any accomplice, makes one deposit both a seat credit and a refund. A stale rollup read shows a record pending, which the cursor waits for, or the same mark (8.2). Tested over random interleavings of deposits, marks of any value, credits on stale reads, sweeps, refunds and skips (`crates/engine/tests/inbox.rs`).
+- A record wrongly marked 2 is refunded to its depositor: the deposit comes back, nothing is lost.
+- A record wrongly marked 1 for a depositor with no usable view waits at the cursor and blocks the credits behind it. The depositor can open a view and be credited; the exchange admin can instead skip it into custody (5.5), and then the depositor's tokens become custody surplus that no seat and no key can spend. That is a loss to the depositor that takes two keys acting together (the base admin's mark and the exchange admin's skip), and it pays nobody.
+- The sweep owner receives the tokens of every record marked 1 (4.5) and is trusted to bring them to custody, as the relay's shuttle is on route T (8.3).
+
+The operator's control is procedural (14.1 precondition 2): the signing tool reads the rollup at finalized commitment and marks 1 only a depositor it found with a usable view.
 
 ### 4.5 `sweep_inbox`
 
 Signer `inbox.admin`. Accounts: admin (s, w), inbox (w), vault (w), deposit authority, destination (w), token program. Argument: `upto_seq` u64. W = 4.
 
-1. `swept_seq < upto_seq <= credit_ack`, else `SweepRange`. A sweep proves no credit: it can only cover records that already have a disposition. Because `swept_seq >= released` always holds (4.7), every record read here is still in its slot (`released < seq <= upto_seq < next_seq`), and the scan covers at most 128 records.
-2. `destination == inbox.sweep_to`, vault and program as 3.3, else `InboxWrongAccount`.
-3. `amount` = sum of `amount` over records `swept_seq + 1 ..= upto_seq` whose state is 1. Records in state 2 or 3 add nothing and their tokens stay in the vault until refunded. (Without the invariant of 4.7 a refund-driven release could leave `swept_seq` below `released`, and this scan would read a slot already reused by a newer record and pay it a second time.)
+1. `swept_seq < upto_seq <= credit_ack`, else `SweepRange`. A sweep proves no credit: it can only cover records that already have a base mark. Because `swept_seq >= released` always holds (4.7), every record read here is still in its slot (`released < seq <= upto_seq < next_seq`), and the scan covers at most 128 records.
+2. `destination` is a token account of `inbox.mint`, owned by the token program, initialized and not frozen, whose owner field is `inbox.sweep_owner` and that has no delegate (its close authority may be anyone: the token program closes only an empty account); vault and program as 3.3; else `InboxWrongAccount`. Any such account will do, so a closed destination is replaced by creating another for the same owner, which needs no signature of the owner.
+3. `amount` = sum of `amount` over records `swept_seq + 1 ..= upto_seq` whose state is 1. Records in state 2 or 3 add nothing and their tokens stay in the vault until refunded.
+
+**Sweep no further than the cursor.** The base chain cannot see how far the rollup has credited, so a sweep may cover records bound for credit the cursor has not yet passed. If a record bound for credit then waits at the cursor (5.4) while sweeps, refunds and new deposits go on, the ring can lap the cursor: the cursor falls behind the ring window and stops with `InboxGap`, and the only way on is `inbox_skip_v4`, which passes every record bound for credit it missed into custody and credits none of them (5.5). The operator's rule is therefore that `upto_seq` is at most the cursor's `next_seq - 1` as read at finalized commitment; then `released` never passes the cursor and the window never leaves it behind (`crates/engine/tests/inbox.rs`, the skip tests). (Without the invariant of 4.7 a refund-driven release could leave `swept_seq` below `released`, and this scan would read a slot already reused by a newer record and pay it a second time.)
 4. If `amount > 0`, transfer `amount` from `vault` to `destination` signed by the deposit authority.
 5. `swept_seq = upto_seq`; `swept_total += amount`; advance `released` (4.7).
 
@@ -193,27 +204,29 @@ Signer `inbox.admin`. Accounts: admin (s, w), inbox (w), vault (w), deposit auth
 Signer: anyone (the fee payer). Accounts: payer (s, w), inbox (w), vault (w), deposit authority, depositor token account (w), token program. Argument: `seq` u64. W = 4.
 
 1. `max(1, next_seq - 128) <= seq <= next_seq - 1` and the record's state is 2, else `RefundNotDue`.
-2. The depositor token account is the associated token account of `record.depositor` for `inbox.mint`, initialized; the vault and program as 3.3; else `InboxWrongAccount`. If that account was closed, the caller creates it first in the same transaction with an idempotent create-associated-token-account instruction; the program does nothing special.
+2. The depositor token account is a token account of `inbox.mint`, owned by the token program, initialized and not frozen, whose owner field is `record.depositor` and that has no delegate; its close authority may be anyone (the token program closes only an empty account, so a close authority can never move what the refund pays); the vault and program as 3.3; else `InboxWrongAccount`. It need not be the associated token account: if that one is frozen or closed, the caller creates any token account with the depositor as owner, which needs no signature of the depositor.
 3. Transfer `record.amount` from the vault to it, signed by the deposit authority; state to 3; `refunded_total += amount`; advance `released` (4.7).
 
-The refund is authenticated by the record itself: the depositor key and amount were written by a transaction the depositor signed, the payee is derived from that key, and the state value 2 can only be set by `ack_inbox`. Nobody can redirect it, and it can be paid once.
+The refund is authenticated by the record itself: the depositor key and amount were written by a transaction the depositor signed, the payee must be an account only that key can move tokens out of (owner field the depositor, no delegate), and the state value 2 can only be set by `ack_inbox`. Nobody can redirect it, and it can be paid once.
 
 ### 4.7 Advancing `released`
 
 After a sweep or a refund: while `released < credit_ack` and record `released + 1` is resolved, `released += 1`. A record is resolved when its state is 3, or its state is 1 and its seq is at most `swept_seq`. At most 128 steps (derived). Then, in the same instruction, `swept_seq = max(swept_seq, released)`: everything at or below `released` is resolved, so it is either swept or refunded, and a later sweep must start above it. This keeps `swept_seq >= released` as an invariant of the base chain (DI4).
 
-Vector (the old text pays twice): ring capacity 128; seqs 1 to 128 are deposited (10 each), the cursor parks all of them, `ack_inbox(128)` marks all refundable, and `swept_seq` stays 0. All of 1 to 128 are refunded: `released` goes to 128 and, with the rule above, `swept_seq` to 128. Seq 129 is deposited for 10 and takes slot 0 (it replaced seq 1), then is credited and acknowledged (`credit_ack` 129). `sweep_inbox(upto 129)` now scans only seq 129 and pays 10, once. Without the rule `swept_seq` was 0 and the scan read seqs 1 to 129, found slot 0 in state 1 for seq 129 at the position of seq 1, and paid its 10 again at the position of seq 129: 20.
+Vector (the old text pays twice): ring capacity 128; seqs 1 to 128 are deposited (10 each), `ack_inbox(128)` marks all refundable, and `swept_seq` stays 0. All of 1 to 128 are refunded: `released` goes to 128 and, with the rule above, `swept_seq` to 128. Seq 129 is deposited for 10 and takes slot 0 (it replaced seq 1), then is marked bound for credit (`credit_ack` 129). `sweep_inbox(upto 129)` now scans only seq 129 and pays 10, once. Without the rule `swept_seq` was 0 and the scan read seqs 1 to 129, found slot 0 in state 1 for seq 129 at the position of seq 1, and paid its 10 again at the position of seq 129: 20.
+
+As built (`instructions/v4_inbox.rs`, engine `crates/engine/src/inbox.rs`), the six base calls read no Exchange, so their gate is `Always`, and each takes the accounts above with these differences. Only the signer that pays is writable: `configure_inbox`, `ack_inbox` and `sweep_inbox` list the admin (s), not (s, w), and `refund_deposit` lists no payer, only inbox (w), vault (w), deposit authority, destination (w), token program (5 accounts, W 3); its sender is the transaction's fee payer. `init_inbox` lists authority (s, w), program, program data, inbox (w), mint, deposit authority, vault, `sweep_to`, system program (9). It also refuses a `sweep_to` argument that is not the `sweep_to` account passed, a mint that is not an initialized SPL mint, a vault not yet created, and a `min_deposit` of 0 (`DepositTooSmall`); lamports sent to the inbox address beforehand are kept and topped up, so they cannot stop the creation. Every refused call writes nothing: the engine works on a copy of the inbox, which is written back only as the instruction's last step, after its transfer. A record is decided once: `ack_inbox` refuses a range already given (`AckRange`) and a record not in state 0, a sweep pays only records in state 1 above `swept_seq`, to an account of the sweep owner, and a refund only a record in state 2, to an account of the record's depositor, and leaves it in state 3. A payee of another owner, with a delegate, of another mint, frozen, or not of the token program is `InboxWrongAccount` (`crates/engine/tests/inbox.rs`, `programs/noirwire-orderbook/src/inbox_tests.rs`).
 
 ## 5. Rollup instructions
 
-Common: `inbox_credit_v4` needs gate bit 8 set (else `FeatureGateClosed`, 194 as built) and `cursor.mode` equal to 1 (else `InboxModeInvalid`). `acknowledge_sweep_v4` and `set_inbox_mode_v4` are admin calls behind no gate (class `Exit`), so a switched-off route can always be wound down. The unsuffixed `deposit` is replaced by `deposit_v4` (section 6).
+Common: `inbox_credit_v4` needs gate bit 8 set (else `FeatureGateClosed`, 194 as built) and `cursor.mode` equal to 1 (else `InboxModeInvalid`). `inbox_skip_v4`, `acknowledge_sweep_v4` and `set_inbox_mode_v4` are admin calls behind no gate (class `Exit`), so a switched-off route can always be wound down. The unsuffixed `deposit` is replaced by `deposit_v4` (section 6).
 
 ### 5.1 The ring rule (base side, restated for readers of the cursor)
 
 1. A new record takes slot `(next_seq - 1) mod 128`; that slot last held `next_seq - 128`.
 2. It may be reused only when that record is resolved (4.7), that is, `next_seq - 128 <= released`. Equivalent form: the ring accepts a deposit iff `next_seq - released <= capacity`.
 3. `released` rises only through `sweep_inbox` and `refund_deposit`, only over a contiguous run of resolved records, and never past `credit_ack`.
-4. So a record is overwritten only after it was decided, and, if credited, swept, and, if refundable, refunded. A record that is decided but unresolved (a parked record awaiting its refund) blocks reuse of its slot and nothing else: crediting continues past it because the cursor, not the ring, decides crediting.
+4. So a record is overwritten only after it was marked, and, if bound for credit, swept, and, if refundable, refunded. A refundable record awaiting its refund blocks reuse of its slot and nothing else: the cursor passes it at once. A record bound for credit is released by its sweep whether or not the cursor has passed it, which is why a sweep goes no further than the cursor (4.5).
 
 ### 5.2 `inbox_credit_v4` (route 1: the rollup reads the inbox)
 
@@ -221,11 +234,11 @@ Signer: anyone. Mode 1. Accounts, in order: payer (s, w), exchange (r), root4 (r
 
 1. Checks: gate and mode; the inbox account address is the program's `["inbox"]` address and its owner is the program, with tag, length 6,368, schema 1, ready 1, **and `inbox.mint` equals the exchange's collateral mint** (else `InboxWrongAccount`: a different mint would credit atoms of another token); ledger, sidecar, root4, meter, cursor as their loaders require. The base read must be at **finalized** commitment (14.1 precondition 3); if the rollup cannot read the account at that commitment the call fails closed (`InboxWrongAccount`) and credits nothing. The 60-second `FINAL_SECONDS` below is a freshness margin for clock skew and is **not** evidence that the base transaction is rooted.
 2. `if inbox.credit_ack > cursor.ack_seen { cursor.ack_seen = inbox.credit_ack }` (written only when it increases).
-3. Window: let `h = inbox.next_seq`. **If `cursor.next_seq <= inbox.credit_ack` the cursor is behind a disposition the base chain already holds, which only happens if rollup state was restored to an older point: the call fails closed with `InboxGap` and credits nothing** (there is no skip path: skipping would hide a possibly lost credit; see 5.5). The lower ring bound is saturating: if `cursor.next_seq < max(1, h - 128)` (computed as `h.saturating_sub(128).max(1)`) the call also fails `InboxGap`. If `cursor.next_seq >= h` there is nothing to do and the call succeeds without writing (a stale read is harmless, 8.2).
-4. For view `v` in order, with `s = cursor.next_seq`, stop (success, keep what was done) at the first of: `s >= h`; the record is not final (`now < record.time + FINAL_SECONDS`, `now` the rollup clock); `s > cursor.ack_seen + 128` computed in u128 (never expected; it protects `disp`). On the first lap (`s <= 128`) the term `s - 128` is never formed, so nothing underflows.
-5. (Removed. The base chain deciding a number the cursor has not reached is the condition of rule 3, a hard failure.)
-6. A view whose address differs from the program address `["view", record.depositor]` fails `InboxViewMismatch` (the whole transaction fails; the caller cannot make a good deposit look uncreditable by passing a wrong account). A view at the right address that is **malformed, or whose owner field differs from the depositor**, is not a failure: the record is parked (5.4 rule 1).
-7. Decide the record with `credit_or_park` (5.4). Write `disp`, advance `cursor.next_seq` by 1.
+3. Window: let `h = inbox.next_seq`. The lower ring bound is saturating: if `cursor.next_seq < max(1, h - 128)` (computed as `h.saturating_sub(128).max(1)`) the ring has reused slots the cursor never decided, and the call fails `InboxGap` and credits nothing; the way on is `inbox_skip_v4` (5.5). If `cursor.next_seq > inbox.credit_ack` there is nothing the base chain has marked and the call succeeds, writing only `ack_seen` (a stale read is harmless, 8.2).
+4. For view `v` in order, with `s = cursor.next_seq`, stop (success, keep what was done) at the first of: `s > inbox.credit_ack` (the base chain has not marked it); the record is not final (`now < record.time + FINAL_SECONDS`, `now` the rollup clock); a record bound for credit that cannot be credited now (5.4). On the first lap (`s <= 128`) the term `s - 128` is never formed, so nothing underflows.
+5. A record the base chain marked refundable (state 2, or 3 once refunded) is passed: `disp = 2`, nothing credited, its view account not read.
+6. For a record bound for credit (state 1), a view whose address differs from the program address `["view", record.depositor]` fails `InboxViewMismatch` (the whole transaction fails; the caller cannot make a good deposit look uncreditable by passing a wrong account). A view at the right address that is **malformed, or whose owner field differs from the depositor**, is not a failure: the record waits (5.4 rule 1).
+7. Decide the record bound for credit with `credit_or_wait` (5.4). On a credit write `disp = 1` and advance `cursor.next_seq` by 1.
 
 Work bound: at most 8 records; each is one view check and one credit; no ledger scan. Loaded bytes (derived): ledger 10,485,616, sidecar 4,415,072, exchange 596, root4 256, meter 88, cursor 88, inbox 6,368, eight views 38,848 = 14,946,932 (14.25 MiB), under the 64 MiB limit. Compute is not measured (E3).
 
@@ -233,23 +246,33 @@ Work bound: at most 8 records; each is one view check and one credit; no ledger 
 
 The operator relay (`inbox_relay_v4`, mode 2) is cut (section 2). Its section number is kept so references stay stable.
 
-### 5.4 `credit_or_park` (one function)
+### 5.4 `credit_or_wait` (one function)
 
-For a final record `(depositor, amount)` and its view account `v`, in this order. Nothing is written until the outcome is decided: a parked record changes no seat, no view, no meter, no total. Every test that could make the later take or credit fail is run **first, without mutation**, so a failure there parks the record instead of failing the call (a failing call would stop the whole cursor behind one record, which is the stall this function exists to prevent).
+For a final record `(depositor, amount)` bound for credit and its view account `v`, in this order. Nothing is written until the outcome is decided: a record that waits changes no seat, no view, no meter, no total, and the cursor stays on it. Every test that could make the later take or credit fail is run **first, without mutation**, so a failure there ends the call without error instead of failing it. A record bound for credit can never be refunded (4.4), so it is not passed: it waits until it can be credited (a view opened, the cap raised, a seat freed) or until the exchange admin skips it (5.5).
 
-1. `v` is empty (owned by the system program, no data), or holds a schema-0 view, or is malformed, or its owner is not `depositor`: parked.
-2. `meter.booked + amount > meter.cap` or `meter.booked + amount > BALANCE_CAP` (code `crates/engine/src/state.rs:76`), the sums formed in u128 so no input can overflow: parked. A cap refusal is a terminal refund, not a stall.
-3. The view is seated (`is_seated`): credit the seat. Otherwise: `amount >= Exchange.min_seat_deposit` **and** a preflight (no mutation) shows that `credit_view`'s take would succeed (a free seat exists, so `SeatTableFull` cannot fire; a take needs no page and reserves nothing, file 01 3.5): take a seat and credit it; else parked.
+1. `v` is empty (owned by the system program, no data), or holds a schema-0 view, or is malformed, or its owner is not `depositor`: waits.
+2. `meter.booked + amount > meter.cap` or `meter.booked + amount > BALANCE_CAP` (code `crates/engine/src/state.rs:76`), the sums formed in u128 so no input can overflow: waits until the cap rises (file 02 7.2).
+3. The view is seated (`is_seated`): credit the seat. Otherwise: `amount >= Exchange.min_seat_deposit` **and** a preflight (no mutation) shows that `credit_view`'s take would succeed (a free seat exists, so `SeatTableFull` cannot fire; a take needs no page and reserves nothing, file 01 3.5): take a seat and credit it; else waits.
 4. On credit: seat collateral `+= amount` (through `credit_view`); `meter.booked += amount`, `meter.inflow_total += amount`, `meter.high_water = max(high_water, booked)`; `cursor.credited_total += amount`; `disp = 1`.
-5. On park: `disp = 2`, and the reason (no view, cap, no seat, seat too small) is logged, not stored.
+5. On a wait: the call ends, keeping the records it decided before, and the reason (no view, cap, no seat, seat too small) is logged, not stored.
 
-The seat checks that today's `deposit_tokens` makes before it credits (code `trader.rs:541-570`) are the same ones, run in preflight form: `deposit_v4` keeps the failing form (it can fail the caller's own call), the inbox uses the parking form.
+The seat checks that today's `deposit_tokens` makes before it credits (code `trader.rs:541-570`) are the same ones, run in preflight form: `deposit_v4` keeps the failing form (it can fail the caller's own call), the inbox uses the waiting form.
 
-**What still fails the whole call** (the caller supplied something wrong, not the depositor): a wrong view address (5.2 rule 6), a wrong mint (rule 1), the gate or mode, an unreadable inbox. Vectors in 15.8: seq 1 with an empty `v`, the same owner appearing twice in one call, and a full home page.
+**What still fails the whole call** (the caller supplied something wrong, not the depositor): a wrong view address for a record bound for credit (5.2 rule 6), a wrong mint (rule 1), the gate or mode, an unreadable inbox. Vectors in 15.8: seq 1 with an empty `v`, the same owner appearing twice in one call, and a full home page.
 
-### 5.5 A cursor behind the base chain
+### 5.5 `inbox_skip_v4`: the way past a cursor that cannot go on
 
-There is no skip. If `cursor.next_seq <= inbox.credit_ack` the cursor is behind an acknowledgment the base chain already holds. This can only mean the rollup state went backwards (a restore) or the base chain is wrong; in both cases the credits between the two points may or may not have survived, and the program cannot tell. It fails closed with `InboxGap` and writes nothing. No program path credits a number the base chain already decided, so nothing can be credited twice. Recovery is an operator procedure outside the program (14.1 precondition 1): the route stays off, the restore is replayed forward to the missing credits, and the reconciliation of 13.3 is the check that custody and `booked` agree before the route is switched on again.
+Two states stop the cursor for good: a record bound for credit that can never be credited (its depositor never opens a view, or the seat minimum is never met), and a cursor behind the ring window (5.2 rule 3: the ring reused slots the cursor never decided, after a sweep that went further than the cursor, 4.5, or a rollup restore). `inbox_skip_v4` is the exchange admin's way past each, and it moves no token.
+
+Signer `exchange.admin`. Accounts: admin (s), exchange (r), root4 (r), meter (r), cursor (w), inbox (r), ledger (r), view (r, the account at `["view", depositor]` of the cursor's next record, whether or not one exists). No argument. No gate bit. Cursor mode 0 only, else `InboxModeInvalid`: the admin closes the route before skipping, so no credit call races the skip.
+
+1. Cursor behind the window (`cursor.next_seq < max(1, inbox.next_seq - 128)`): the cursor moves to the window start, and `cursor.credited_total` becomes `inbox.credited_total` less the amounts of the records marked bound for credit from the window start to `credit_ack`. The records bound for credit it never saw are thereby counted as passed into custody: their tokens reach custody by the sweep, no seat is credited and nothing is booked. A cursor that would count more than the base chain marked before the window is refused as corrupt.
+2. Otherwise the next record must be marked bound for credit (state 1), final on the rollup clock, and still not creditable as 5.4 finds it now (view, cap, seat). It is skipped: `disp = 3`, `cursor.credited_total += amount`, `cursor.next_seq += 1`; no seat is credited and nothing is booked.
+3. Anything else (no marked record, not final, refundable, or creditable now) is `InboxNotStuck` and writes nothing. A record that can be credited is credited, never skipped.
+
+What a skip does to the depositor: the deposit is not paid back. Its tokens go to custody, where they are custody surplus that no seat holds and no instruction pays out (13.2). That is the price of the rule that a record bound for credit is never refunded; it is why the operator marks 1 only a depositor it found creditable (4.4), and why skipping is an admin decision taken with the route closed. No skip pays any key.
+
+A cursor restored to an older rollup state is not detected: the cursor, the ledger and the meter are one rollup state, restored together, and the credits lost with the restore are credited again once, from the base marks, which never changed. A restore of the cursor alone, without the ledger, would credit twice; 14.1 precondition 1 is the control.
 
 ### 5.6 `acknowledge_sweep_v4`
 
@@ -265,6 +288,8 @@ Idempotent: a repeat writes nothing new.
 ### 5.7 `set_inbox_mode_v4`
 
 Signer `exchange.admin`. Accounts: admin (s, w), exchange (r), root4 (r), cursor (w). Argument: `mode` u8, 0 or 1; any other value, including 2, is `InboxModeInvalid`. W = 2; keys 5; no gate bit (it must be callable to turn the feature off). The cursor is the only deduplication ledger, so switching the mode off and on cannot repeat or lose a sequence number. This instruction is not behind gate bit 8, so the admin can always set mode 0.
+
+As built (`instructions/v4_inbox.rs`): none of the three has a payer account, and the admin of the two admin calls is (s), not (s, w). `inbox_credit_v4` lists exchange, root4, meter (w), cursor (w), inbox (r), ledger (w), then the views, 1 to 8 (any other count is `MalformedRemainingAccounts`): 6 + n accounts. A record bound for credit names its view writable; a refundable one names any account, read-only, which is not read (the SDK passes the depositor's view address): W 3 + the records bound for credit. It names no sidecar, since a credit or a seat take writes no sidecar row. It needs gate bit 8 (`inbox_credit`, which needs `core4`; `Root4Data::require_open`), and it is refused while the exchange is paused (`ExchangePaused`), as `deposit_v4` is. The inbox is checked by owner, tag, address from its stored bump, length and schema; the finalized read of rule 1 is the rollup's to provide, and the program cannot check it. A record bound for credit waits unless its view is a ready view whose owner is the depositor; there is no schema-0 view to tell apart, since a view carries no schema. A depositor credited earlier in the same call counts as seated, and a seat take counts the seats the call has already taken, so one depositor twice takes one seat and the free list never runs short mid-call. A call that has nothing to decide succeeds and writes only the cursor; a call that stops at a waiting record logs `record <seq> waits: <reason>`. `inbox_skip_v4` is as 5.5, reads the ledger and the meter without writing them, and refuses an inbox of another mint (`InboxWrongAccount`). `acknowledge_sweep_v4` lists admin (s), exchange, root4, meter, cursor (w), custody, then the inbox in mode 1 or nothing in mode 0, and refuses an inbox of another mint (`InboxWrongAccount`). The migration writes the cursor in the same call as the meter, `migrate_meter_v4` (file 06 9.6): mode 0, at `next_seq` 1 with zero totals, whether or not an inbox exists and whatever it has marked (`Cursor::starting_at`). No cursor decided a record before this one, so it decides every record from the first: a record the base chain marked bound for credit before the cursor existed is still credited to its seat once the mode is 1, and a refundable one is passed, so nothing marked early is forfeit. That holds only while every record is still in its slot, so an inbox that has released a record (a sweep or a refund advanced `released`) gives no cursor: the meter step and the switch both refuse with `InboxGap` (`crates/engine/tests/inbox.rs` and `crates/engine/tests/migration.rs`, the cursor start tests; `migration_v4_tests.rs`, `the_cursor_decides_every_record_the_inbox_still_holds_and_the_switch_refuses_once_one_is_released`). An inbox created before the migration therefore stays closed (`flags.open` clear) and is neither swept nor refunded until then (14.1 precondition 5). On a test network that did not migrate it exists only through `dev_cursor_v4()` (admin (s), exchange (w), cursor (w), vault (w), magic program), with the same bytes.
 
 ## 6. The launch path (route T) and the withdrawal path
 
@@ -290,7 +315,7 @@ Rules, in this order (the order is the security order of the code today: tokens 
 
 Loaded bytes (derived): ledger 10,485,616, sidecar 4,415,072, view 4,856, meter 88, root4 256, exchange 596, custody 165, from 165 = 14,906,814 (14.2 MiB).
 
-As built (`instructions/v4_seats.rs`), before the meter, the sidecar and the inbox exist: `deposit_v4` lists depositor (s), exchange, root4, ledger (w), view (w, the beneficiary's), custody authority, custody (w), from (w), token program, and takes the live `deposit` arguments (`asset u8`, `amount u64`), so a spot token deposits as live. It runs the live deposit (`deposit_core`, `instructions/trader.rs`): rules 2, 3, 4 and 6 in that order, with a zero amount refused at the credit (`ZeroAmount`); rules 5 and 7 wait for the meter. It is an `Admission` row of file 06 3.2: a clear `core4` refuses it with `FeatureGateClosed`, and a paused exchange with `ExchangePaused`.
+As built (`instructions/v4_seats.rs`), before the sidecar exists: `deposit_v4` lists depositor (s), exchange, root4, ledger (w), view (w, the beneficiary's), custody authority, custody (w), from (w), token program, meter (w), and takes the live `deposit` arguments (`asset u8`, `amount u64`), so a spot token deposits as live. It runs the live deposit (`deposit_core`, `instructions/trader.rs`): rules 2, 3, 4 and 6 in that order, with a zero amount refused at the credit (`ZeroAmount`); then, for the collateral token only, rules 5 and 7 in one step (`book_inflow`, `instructions/v4_reconcile.rs`): a deposit that would pass the cap is `CustodyCapReached` and rolls back with its transfer. A spot token is not metered. It is an `Admission` row of file 06 3.2: a clear `core4` refuses it with `FeatureGateClosed`, and a paused exchange with `ExchangePaused`.
 
 Tokens that reach custody any other way are `custody surplus`: reported by the reconciliation, never credited (7.1).
 
@@ -302,6 +327,8 @@ Tokens that reach custody any other way are `custody surplus`: reported by the r
 
 The meter writes are `booked -= amount`, `outflow_total += amount`, made **after the token transfer out**, in the order of the withdrawal part (debit walk and `debit_check`, the custody check above, the seat debit, the token transfer, then the meter), so a transfer that fails leaves the meter untouched and one instruction rolls back as a whole.
 
+As built (`instructions/v4_exits.rs`): `withdraw_v4` and `withdraw_by_key_v4` take the meter (w) after the token program and book the outflow of the collateral token after the payout (`book_outflow`); an outflow above `booked` is `InvariantBroken` and rolls the withdrawal back. `UnsweptFunds` is not built. Every other flow of the collateral token into or out of custody on the next layout books the meter the same way, so `booked` follows custody exactly (file 02 7.2).
+
 The tokens then move from the owner's rollup token account to the owner's wallet on the base chain through the rollup operator's relay (one shuttle, one delegation session, the relay's fee). That leg is the token program's, authorized by the owner's own key; this program holds no state about it.
 
 ### 6.4 What "final" means
@@ -310,20 +337,21 @@ The tokens then move from the owner's rollup token account to the owner's wallet
 
 **A rollup withdrawal, before the base chain pays it.** A withdrawal is final for this program when `withdraw_v4` returns: the debit, the meter write and the token payout to the owner's rollup token account are one atomic instruction. Nothing in the program waits for a base-chain event after a withdrawal, and no state of ours records a base payout, so there is nothing to replay and nothing that can be paid twice by us. Whether the owner's tokens have reached the base chain is the relay's and the token program's business, finalized when the relay's base transaction is.
 
-**A rollup credit, before the base chain is told (acknowledgment).** A credit is final in the rollup the moment `inbox_credit_v4` returns, and the liability to the depositor ends at that credit (13.1). The base chain learns of it only through `ack_inbox` (admin), and only then can the vault's tokens for it be swept. Until then the base state still shows the record pending, but the rollup's `credited_total` already counts it as backing, not liability. **No external effect before a committed state:** a restore must never go to a state before a credit whose acknowledgment, sweep or payout has been signed (14.1 precondition 1).
+**A base mark, before the rollup credits it.** The base chain marks a record first (`ack_inbox`, admin), and the mark is final when that base transaction is rooted. A record marked bound for credit is then owed to the depositor as a seat credit, its tokens free to be swept; one marked refundable is owed back as a refund. A credit is final in the rollup the moment `inbox_credit_v4` returns, and the liability to the depositor ends at that credit (13.1). **No external effect before a committed state:** a restore must never go to a state before a credit whose payout has been signed, and the cursor, ledger and meter are restored together or not at all (14.1 precondition 1).
 
 ### 6.5 Replay, both directions
 
 | Direction | Attempt | Why it fails |
 | --- | --- | --- |
 | base to rollup | credit a seq twice | the cursor decides `next_seq` once; a record below `next_seq` is not credited (5.2) |
-| base to rollup | credit a seq the base chain already decided (a restored cursor) | `cursor.next_seq <= credit_ack` fails closed with `InboxGap`, nothing credited (5.2 rule 3, 5.5) |
+| base to rollup | credit a record the base marked refundable, or one not yet marked | the cursor credits only state 1 at or below `credit_ack`; state 2 or 3 is passed, crediting nothing (5.2) |
+| base to rollup | credit again after a rollup restore | the cursor, ledger and meter are one rollup state; a credit lost with the restore is credited once more from the unchanged base mark, never on top of a surviving one (5.5, 14.1 precondition 1) |
 | base to rollup | replay a base deposit transaction | a signed base transaction cannot be re-sent past its blockhash; and a re-sent copy would be a new deposit with a new seq, paid for by the depositor's tokens again |
 | base to rollup | a record overwritten by a later lap | the ring reuses a slot only after the record is resolved (5.1) |
 | rollup to base | repeat an acknowledgment range | `to_seq <= credit_ack` fails `AckRange` and writes nothing (4.4) |
 | rollup to base | give one seq two dispositions | a state moves forward once; `DispositionInvalid` on any state not 0 |
 | rollup to base | sweep a range twice | `upto_seq <= swept_seq` fails `SweepRange`; the amount is computed from stored records, not supplied |
-| rollup to base | refund twice, or refund a credited record | state must be 2; it becomes 3; credited records are state 1 |
+| rollup to base | refund twice, or refund a record bound for credit | state must be 2; it becomes 3; records bound for credit are state 1, and nothing moves 1 to 2 |
 | rollup to base | acknowledge the sweep twice | `swept_total` is an absolute, monotone value; equal is a no-op (5.6) |
 | route T | deposit twice | one instruction moves tokens and credits; there is no pending record |
 | withdraw | pay twice | one instruction debits and pays; the debit fails the second time |
@@ -334,30 +362,32 @@ Every inbox sequence number ends in exactly one of these. Base state is the inbo
 
 | Outcome | Rollup `disp` | Base state | Tokens | Who moves them |
 | --- | --- | --- | --- | --- |
-| credited | 1 | 0 then 1 (`ack_inbox`) | vault, then sweep destination, then custody | admin sweeps (4.5); the relay or a plain transfer brings them to custody; `acknowledge_sweep_v4` |
-| parked (no view, cap, no seat, seat too small) | 2 | 0 then 2 (`ack_inbox`) | stay in the vault until refunded | anyone calls `refund_deposit`; the payee is the depositor |
+| credited | 1 | 0 then 1 (`ack_inbox`, before the credit) | vault, then an account of the sweep owner, then custody | admin sweeps (4.5); the relay or a plain transfer brings them to custody; `acknowledge_sweep_v4` |
+| skipped into custody (bound for credit, never creditable) | 3 | 0 then 1 | as credited; in custody they are surplus, held by no seat | exchange admin, `inbox_skip_v4` (5.5) |
+| passed as refundable | 2 | 0 then 2 (`ack_inbox`) | stay in the vault until refunded | anyone calls `refund_deposit`; the payee is an account of the depositor |
 | refunded | 2 (unchanged) | 3 | back to the depositor | `refund_deposit` |
 
-(`disp` 3 is reserved and never written: a number the base chain already decided makes the credit call fail with `InboxGap`, 5.5.) A parked record does not stall the cursor: it passes at once. It does not get overwritten: its ring slot is released only after the refund, and until then it blocks the append of later records (3.1). It does not need a ledger scan to be found: the record carries the depositor, and `refund_deposit` derives the payee from it.
+A refundable record does not stall the cursor: it passes at once. It does not get overwritten: its ring slot is released only after the refund, and until then it blocks the append of later records (3.1). It does not need a ledger scan to be found: the record carries the depositor, and `refund_deposit` pays only an account of that depositor. A record bound for credit that cannot be credited does stall the cursor (5.4), and the way past it is 5.5.
 
 ## 8. Rules, freshness and trust
 
 ### 8.1 Rules a test can check
 
 1. **One cursor.** `cursor.next_seq` only increases, by exactly 1 per decided record, and every number below it has `disp` 1, 2 or 3.
-2. **Credit needs a final, undecided record.** A record is credited only if `now >= time + FINAL_SECONDS`, the inbox is read at finalized commitment, and `cursor.next_seq > inbox.credit_ack` (the base chain has not decided it).
-3. **Park, never stall.** A record that cannot be credited is parked in the same call, the cursor advances, and no seat, view, meter or total changes.
+2. **Credit needs a final record the base chain bound for credit.** A record is credited only if `now >= time + FINAL_SECONDS`, the inbox is read at finalized commitment, `cursor.next_seq <= inbox.credit_ack`, and its base state is 1.
+3. **Pass the refundable, wait on the rest.** A refundable record is passed in the same call, crediting nothing. A record bound for credit that cannot be credited ends the call without error, the cursor stays on it, and no seat, view, meter or total changes. Only `inbox_skip_v4` passes it uncredited (5.5).
 4. **Ring.** An append needs `next_seq - released <= 128`; `released` is the contiguous resolved prefix and never exceeds `credit_ack`.
 5. **Acknowledgment.** An `ack_inbox` range starts at `credit_ack + 1`, ends at or below `next_seq - 1`, and every state in it was 0.
 6. **Sweep.** A sweep covers only records at or below `credit_ack`, pays the sum of the credited ones, and cannot be repeated for a range.
-7. **Refund.** A refund pays the recorded amount to the recorded depositor's associated token account, once, from state 2 only.
-8. **Cap.** An inbox credit that would pass `meter.cap` or `BALANCE_CAP` is parked; `deposit_v4` is refused with 150.
+7. **Refund.** A refund pays the recorded amount to a token account whose owner field is the recorded depositor and that has no delegate, once, from state 2 only.
+8. **Cap.** An inbox credit that would pass `meter.cap` or `BALANCE_CAP` waits; `deposit_v4` is refused with 150.
 9. **Mode and gates.** Mode 0, gate bit 8 clear: `inbox_credit_v4` refuses and writes nothing; `flags.open` clear: `base_deposit` returns `InboxClosed` (and only that instruction).
 10. **Withdraw floor.** A withdrawal above `custody.amount` is refused with `UnsweptFunds` and writes nothing.
+11. **No double pay.** No record is both credited (or skipped) in the rollup and refunded on the base chain: the first needs base state 1, the second base state 2, and no state moves between them.
 
 ### 8.2 Why freshness is not a safety property
 
-A stale read of the inbox shows an older `next_seq`, an older `credit_ack` and fewer records. Crediting from it credits records that were final and undecided when the snapshot was taken, in order; a newer read would credit the same ones. A stale `credit_ack` only makes the `disp` window check stricter. A record cannot be replaced under a stale reader because a slot is reused only after the record is resolved, which needs a disposition that the rollup itself wrote. So the only cost of staleness is latency, and E1 measures it. This argument holds only for reads of **finalized** state (14.1 precondition 3): a read of a state that is later rolled back on the base chain could show a record that never became final.
+A stale read of the inbox shows an older `next_seq`, an older `credit_ack` and fewer records. Crediting from it credits records that were final and marked bound for credit when the snapshot was taken, in order; a newer read would credit the same ones, because a mark never changes. A record the stale read shows pending is one the cursor waits for. A record cannot be replaced under a stale reader while the cursor has not passed it, because a slot is reused only after the record is resolved, and a sweep goes no further than the cursor (4.5). So the only cost of staleness is latency, and E1 measures it. This argument holds only for reads of **finalized** state (14.1 precondition 3): a read of a state that is later rolled back on the base chain could show a record that never became final.
 
 ### 8.3 What each route trusts
 
@@ -365,11 +395,19 @@ A stale read of the inbox shows an older `next_seq`, an older `credit_ack` and f
 | --- | --- | --- |
 | A credit with no deposit | impossible | impossible: the record is program-written, depositor-signed, and the base read is finalized |
 | Operator holds user tokens | in the relay's shuttle, minutes | in the program vault until swept; then the sweep destination |
-| Rollup to base disposition | none needed | admin-signed `ack_inbox`, **unverifiable by the program** (4.4); a second-party comparison is the control |
-| Tokens leave the vault | not applicable | only to `sweep_to`, fixed at `init_inbox`, never changeable |
-| Recovery without the operator | the deposit key's own return route | none for a pending record |
+| A credit and a refund of one deposit | impossible | impossible whatever any key signs: credit needs base state 1, refund base state 2, and a mark never changes (4.4) |
+| Base mark of a record | none needed | admin-signed `ack_inbox`, before the rollup credits; **the program cannot check it against the rollup** (4.4). A wrong mark refunds a creditable deposit, or holds one at the cursor |
+| Tokens leave the vault | not applicable | records bound for credit only to an account of the sweep owner, fixed at `init_inbox`, never changeable; refundable records only to an account of their depositor |
+| Recovery without the operator | the deposit key's own return route | a refundable record: anyone refunds it to the depositor. None for a pending record |
 
-The admin key controls `sweep_inbox` and `ack_inbox`, so route 1's rollup-side proof protects against a wrong credit, not against a malicious operator who signs a wrong acknowledgment (4.4). `inbox.admin` (base chain, also the key that can reconfigure the inbox) and `exchange.admin` (rollup: acknowledgment of sweeps, mode) are different authorities and may be held by different keys; neither is the program upgrade authority that `init_inbox` checks once. Route 1 becomes operator-free for custody only if the sweep can be signed by the deposit authority straight into the rollup (E4b); if not, the sweep goes through an operator-held token account (`sweep_to`) and the trust is the operator's for the minutes the tokens are there, as route T is for the relay's shuttle.
+**The trust model, plainly.** Who can lose a depositor's money, and how:
+
+- **`inbox.admin`** (base chain) marks records and sweeps. Alone it can refund a deposit that could have been credited (no loss), or bind for credit a deposit that cannot be credited, which then waits at the cursor. It cannot pay a record twice, cannot pay a refund to anyone but the depositor, and cannot sweep to anyone but the sweep owner.
+- **`exchange.admin`** (rollup: skip, mode, acknowledgment of sweeps, the custody cap) can skip a waiting record into custody (5.5). With a wrong mark from `inbox.admin` that forfeits the deposit into custody surplus: the depositor loses it, and no key gains it.
+- **The sweep owner** receives the tokens of every record bound for credit and must bring them to custody. As built it is an operator-held key, trusted with those tokens for the minutes they are in its account, as route T trusts the relay's shuttle; it can take them, and that is the one way a key can take deposits on route 1. Removing that trust needs the sweep to go straight into the rollup's custody (E4b), which the program does not build.
+- **The program upgrade authority** is checked once, by `init_inbox`, and can change the program; that trust is outside this part.
+
+`inbox.admin` and `exchange.admin` are different authorities and may be held by different keys; neither is the program upgrade authority. No single key, and no pair of them, can make one deposit pay twice; the sweep owner is the one key that can take tokens, and only those of records bound for credit.
 
 ## 9. Invariants
 
@@ -378,9 +416,9 @@ These hold after every instruction of this part, on a cut where the base state i
 - **DI1 Vault.** `vault.amount = deposited_total - refunded_total - swept_total + vault_surplus`, `vault_surplus >= 0` (tokens that reached the vault outside `base_deposit`; reported, never credited).
 - **DI2 Unswept.** `credited_total >= swept_acked_total`; `unswept = credited_total - swept_acked_total`.
 - **DI3 Liability.** `L = deposited_total - cursor.credited_total - refunded_total >= 0`. `L` is the amount owed back or not yet decided: pending, uncredited deposits and refundable ones. It is a liability, never backing.
-- **DI4 Ordering.** `released <= credit_ack <= cursor.next_seq - 1` and `swept_seq <= credit_ack` in honest operation; the first two are enforced on the base chain, the last by the operator and detected by the reconciliation.
+- **DI4 Ordering.** `released <= credit_ack`, `swept_seq <= credit_ack` and `cursor.next_seq - 1 <= credit_ack` (the cursor never passes the base mark) are enforced; `swept_seq <= cursor.next_seq - 1` (a sweep goes no further than the cursor, 4.5) is the operator's and detected by the reconciliation.
 - **DI5 Backing.** `vault.amount - L - vault_surplus = cursor.credited_total - swept_total` (credited, not yet swept, tokens that are in the vault).
-- **DI6 Exchange identity.** `custody.amount + (vault.amount - L - vault_surplus) + (swept_total - swept_acked_total) = booked + custody_surplus`, `custody_surplus >= 0` (13.2).
+- **DI6 Exchange identity.** `custody.amount + (vault.amount - L - vault_surplus) + (swept_total - swept_acked_total) = booked + custody_surplus`, `custody_surplus >= 0` (13.2). A skipped record (5.5) adds its amount to `cursor.credited_total` and nothing to `booked`, so from the skip on it is part of `custody_surplus`, wherever its tokens are on the way to custody.
 - **DI7 No credit without a record.** `cursor.credited_total <= deposited_total`.
 - **DI8 Cap.** `booked <= cap` after every credit; a cap lowered below `booked` is refused by the meter part (`CustodyCapBelowBooked`).
 
@@ -392,11 +430,13 @@ These hold after every instruction of this part, on a cut where the base state i
 | `configure_inbox` | not admin | nothing |
 | `base_deposit` | closed, too small, ring full, wrong account | nothing (token transfer is rolled back with the instruction) |
 | `ack_inbox` | range, disposition, state | nothing |
-| `sweep_inbox` | range, destination | nothing |
-| `refund_deposit` | state not 2, wrong payee | nothing |
-| `inbox_credit_v4` | gate, mode, wrong inbox or mint, window gap (including a cursor behind the base ack), view address mismatch | nothing from the failing call (a call that decided earlier records and then hits a mismatch fails as a whole) |
-| `inbox_credit_v4` | no records, not final, stale read | success, nothing written |
-| `inbox_credit_v4` | no view, malformed or schema-0 view, wrong owner, cap, no seat, seat too small | the record is parked (`disp` 2) and the loop continues |
+| `sweep_inbox` | range, destination not an account of the sweep owner | nothing |
+| `refund_deposit` | state not 2, payee not an account of the depositor | nothing |
+| `inbox_credit_v4` | gate, mode, wrong inbox or mint, cursor behind the ring window, view address mismatch for a record bound for credit | nothing from the failing call (a call that decided earlier records and then hits a mismatch fails as a whole) |
+| `inbox_credit_v4` | no marked record, not final, stale read | success, nothing written but `ack_seen` |
+| `inbox_credit_v4` | a refundable record | passed (`disp` 2) and the loop continues |
+| `inbox_credit_v4` | a record bound for credit with no view, a malformed view, a wrong owner, the cap, no seat, seat too small | the call ends with what it decided before; the record waits |
+| `inbox_skip_v4` | not admin, mode not 0, wrong inbox or mint, nothing stuck (`InboxNotStuck`) | nothing |
 | `acknowledge_sweep_v4` | not monotone, above credited, differs from base, custody short | nothing |
 | `deposit_v4` | gate, zero, wrong mint or owner, cap, seat | nothing |
 | withdrawal | `UnsweptFunds` and the rest of 5.6 | nothing |
@@ -405,10 +445,12 @@ These hold after every instruction of this part, on a cut where the base state i
 
 219 `InboxFull` and 221 `InboxGap` keep their numbers. 220 is unused. The others are (proposed) 240 to 250; the names are the contract.
 
+As built (`programs/noirwire-orderbook/src/errors.rs`), those numbers were in use, and the inbox's codes are 268 `InboxClosed`, 269 `DepositTooSmall`, 270 `InboxFull`, 271 `InboxWrongAccount`, 272 `AckRange`, 273 `DispositionInvalid`, 274 `SweepRange`, 275 `RefundNotDue`, 276 `InboxGap`, 277 `InboxViewMismatch`, 278 `SweepMismatch`, 279 `InboxModeInvalid`; `UnsweptFunds` is not built. Every refusal of the inbox and cursor machines maps to one of them (`inbox_code`, `instructions/v4_inbox.rs`), except a credit naming no view or more than eight (`MalformedRemainingAccounts`) and an arithmetic overflow (`MathOverflow`); a skip with nothing stuck is 303 `InboxNotStuck`. A sweep or refund payee of the wrong owner, with a delegate, of another mint or frozen is `InboxWrongAccount`. `FeatureGateClosed` is 194.
+
 | Code | Name | Raised when |
 | --- | --- | --- |
 | 219 | InboxFull | `next_seq - released > capacity` at a deposit |
-| 221 | InboxGap | the cursor is behind the ring window, or at or below `credit_ack` (a restored cursor) |
+| 221 | InboxGap | the cursor is behind the ring window |
 | 240 | InboxClosed | `base_deposit` while `flags` bit 0 is clear |
 | 241 | DepositTooSmall | `amount < min_deposit` |
 | 242 | InboxWrongAccount | any inbox, vault, authority, mint, token account, destination or program that is not the exact expected one |
@@ -420,8 +462,9 @@ These hold after every instruction of this part, on a cut where the base state i
 | 248 | SweepMismatch | the acknowledgment is not monotone, exceeds credited, differs from the base read, or custody does not hold the tokens |
 | 249 | UnsweptFunds | a withdrawal larger than the custody token balance |
 | 250 | InboxModeInvalid | a mode other than 0 or 1 (2 is reserved), or an instruction in the wrong mode |
+| 303 (as built) | InboxNotStuck | `inbox_skip_v4` with no record it may skip: none marked, not final, refundable, or creditable now (5.5) |
 
-Reused unchanged: 150 `CustodyCapReached`, 156 `SeatDepositTooSmall`, 13 `SeatTableFull`, 195 `FeatureGateClosed`, 215 `SchemaUnknown`.
+Reused unchanged: 150 `CustodyCapReached`, 156 `SeatDepositTooSmall`, 13 `SeatTableFull`, 194 `FeatureGateClosed`, 215 `SchemaUnknown` (proposed; not built).
 
 ## 12. What a deposit costs the user, and who is paid
 
@@ -461,7 +504,7 @@ Our cost per deposit `c(N)` with `N` deposits per sweep (derived): the deposit t
 
 Break-even is `N >= 5` (derived: `(0.05 - 0.001026) / 0.202793 = 0.2415` batches per deposit, so `N >= 1 / 0.2415 = 4.14`). If the sweep can be signed by the deposit authority straight into the rollup (E4b), the batch is the 3,000,000-lamport session charge plus the same signatures, 3,049,000 lamports = 0.174 USD, close to the relay figure. The rent of the base accounts, 17,481,675 lamports (1.00 USD), is paid once.
 
-A user also needs a view in the rollup first (route 1 only credits a seat the depositor can already reach, and a schema-0 view is parked until it is upgraded, file 06 section 8). Opening it costs the user nothing.
+A user also needs a view in the rollup first (route 1 only credits a seat the depositor can already reach; a deposit without one is marked refundable, 4.4). Opening it costs the user nothing.
 
 ### 12.3 Withdrawal
 
@@ -469,7 +512,7 @@ One relay fee of 0.20 USDC per withdrawal from the rollup to the base chain, the
 
 ### 12.4 Sweep policy (proposed)
 
-Sweep (and ack, and pay refunds) when any of: pending credited records reach 5; unswept exceeds 5,000 USDC; **ring occupancy `next_seq - 1 - released` reaches 64** (half the ring); a withdrawal has been refused with `UnsweptFunds`; 24 hours have passed. Keepers also watch the **oldest unresolved record** and its age: a record parked and unrefunded for more than one hour is paid first, because one such record stalls the ring (3.1). A sparse day costs at most one batch (0.20 USDC) per sweep.
+Sweep (no further than the cursor, 4.5; and ack, and pay refunds) when any of: credited records not yet swept reach 5; unswept exceeds 5,000 USDC; **ring occupancy `next_seq - 1 - released` reaches 64** (half the ring); a withdrawal has been refused with `UnsweptFunds`; 24 hours have passed. Keepers also watch the **oldest unresolved record** and its age: a refundable record unrefunded for more than one hour is paid first, because one such record stalls the ring (3.1), and a record bound for credit that waits at the cursor (5.4) is resolved, by a credit or a skip, before it stalls both. A sparse day costs at most one batch (0.20 USDC) per sweep.
 
 ## 13. Reconciliation
 
@@ -489,8 +532,8 @@ Terms: `vault.amount - L - vault_surplus = cursor.credited_total - swept_total` 
 
 | Observation | Meaning |
 | --- | --- |
-| `inbox.credited_total > cursor.credited_total` | the rollup lost state (a restore) after crediting; the operator repairs, nothing is credited twice |
-| `swept_total > cursor.credited_total` | an acknowledgment or sweep ran ahead of credit; refused by 5.6 rule 1 |
+| `inbox.credited_total > cursor.credited_total` | records are bound for credit that the cursor has not passed yet: normal while it catches up; persistent, a record waits (5.4) and the operator opens the depositor's way to a credit or skips it (5.5) |
+| `swept_total > cursor.credited_total` | a sweep ran ahead of the cursor (4.5); its acknowledgment is refused by 5.6 rule 1 until the cursor catches up, and the ring may lap the cursor |
 | `vault.amount < deposited_total - refunded_total - swept_total` | tokens left the vault by a path outside this part |
 | `custody_surplus` negative | custody is short: stop the sweep and open the shortfall procedure |
 
@@ -500,10 +543,11 @@ Terms: `vault.amount - L - vault_surplus = cursor.credited_total - swept_total` 
 | --- | --- | --- | --- |
 | `deposit_v4` | custody token account | `seat.collateral` of the beneficiary | `booked += a`, `inflow_total += a`, cap check |
 | `inbox_credit_v4` (credited) | base vault tokens, liability to backing | `seat.collateral` of the depositor | `booked += a`, `inflow_total += a`, cap check; `cursor.credited_total += a` |
-| inbox record parked | none | none | `disp = 2` |
+| inbox record passed as refundable | none | none | `disp = 2` |
+| `inbox_skip_v4` (a record) | base vault tokens, liability to custody surplus | none | `cursor.credited_total += a`, `disp = 3`; nothing booked |
 | `ack_inbox` | none | none | base states, `credited_total` |
-| `sweep_inbox` | vault | `sweep_to` | `swept_seq`, `swept_total` |
-| `refund_deposit` | vault | depositor token account | `refunded_total` |
+| `sweep_inbox` | vault | a token account of the sweep owner | `swept_seq`, `swept_total` |
+| `refund_deposit` | vault | a token account of the depositor | `refunded_total` |
 | `acknowledge_sweep_v4` | none | none | `cursor.swept_acked_total` |
 
 Summary table rows: Inbox `nwinbox_`, `["inbox"]`, public read, paid by the admin on the base chain, 6,368 bytes, base chain only; deposit vault, associated token account of `["deposit-authority"]`, 165 bytes, base chain only; InboxCursor `nwcursor`, `["inbox-cursor"]`, public, paid by the sponsor, 88 bytes, rollup only.
@@ -516,11 +560,11 @@ Run on a hosted devnet rollup of the same class as production, with the program 
 
 Each one is a statement the owner confirms in writing in the switch-on record; none is enforced by the program, and the route stays off if any is false.
 
-1. **Rollup restores.** No external effect (an acknowledgment, a sweep, a refund, a payout) is signed for a rollup instruction until that instruction's slot is committed on the base chain, and a restore of the rollup never goes to a state before a committed one. If the operator cannot promise this, the route stays off: otherwise a restore could un-credit a record whose acknowledgment and sweep already exist, and the depositor would have both a refund and a lost credit. Fence procedure before any maintenance that could restore state: clear `flags.open` (stop new deposits), wait until every pending record is decided and every refund paid (drain), switch the mode off, perform the maintenance, run the reconciliation of 13.3, then switch back on in the order below.
-2. **Acknowledgments are compared.** Every `ack_inbox` is compared by a second party, sequence by sequence, to the finalized cursor `disp` bits (4.4). The signing tool refuses an unseen range.
+1. **Rollup restores.** No external effect (a sweep acknowledgment, a payout) is signed for a rollup instruction until that instruction's slot is committed on the base chain, a restore of the rollup never goes to a state before a committed one, and the cursor, the ledger and the meter are restored together, never one without the others. If the operator cannot promise this, the route stays off: a cursor restored without its ledger would credit again records whose credits survived. A whole restore is safe for the inbox: the credits it loses are made again, once, from the base marks, which no restore changes (5.5). Fence procedure before any maintenance that could restore state: clear `flags.open` (stop new deposits), wait until every pending record is decided and every refund paid (drain), switch the mode off, perform the maintenance, run the reconciliation of 13.3, then switch back on in the order below.
+2. **Marks and sweeps follow the rollup.** The signing tool marks a record 1 only when it found the depositor, at finalized rollup commitment, with a usable view and a credit that 5.4 would accept, and 2 otherwise (4.4); and it sweeps no further than the finalized cursor's `next_seq - 1` (4.5). A wrong mark cannot pay twice; this rule keeps deposits from waiting at the cursor and the ring from lapping it.
 3. **Finalized read.** The rollup reads the inbox at finalized commitment (E1 measures and requires it; if the platform cannot give that, the route stays off).
-4. **The keys.** `inbox.admin` and `exchange.admin` are held on separate devices; `sweep_to` was verified at `init_inbox` to be an initialized token account of the collateral mint, not the vault (4.1).
-5. **Ordered switch.** On: `init_inbox`, `configure_inbox(open = 0)`, `set_inbox_mode_v4(1)`, gate bit 8 through `set_features_v4` (with the custody cap at or above stage 1; file 06 section 15 does this last, after cap stage 2), then `configure_inbox(open = 1)` last. Off: **close the base first** (`configure_inbox(open = 0)`), then finalize the high-water (read `next_seq`), then drain: keep the credit mode on and gate open until every record up to the high-water has a disposition and every parked record is refunded and every credited one swept and acknowledged, and only then clear gate bit 8 and set mode 0. Disabling credit before the drain leaves records the cursor never decides, which only the refund path can resolve.
+4. **The keys.** `inbox.admin` and `exchange.admin` are held on separate devices; the sweep owner is the key the owner chose to carry swept tokens to custody, verified at `init_inbox` not to be the deposit authority (4.1), and its trust is stated in 8.3.
+5. **Ordered switch.** No record is swept or refunded before the cursor exists (5.7: the cursor decides from record 1, so a record marked before it is still credited, but an inbox that released a record gives no cursor and the migration stops with `InboxGap`). On: `init_inbox`, `configure_inbox(open = 0)`, `set_inbox_mode_v4(1)`, gate bit 8 through `set_features_v4` (with the custody cap at or above stage 1; file 06 section 15 does this last, after cap stage 2), then `configure_inbox(open = 1)` last. Off: **close the base first** (`configure_inbox(open = 0)`), then finalize the high-water (read `next_seq`), then drain: mark every record up to the high-water, keep the credit mode on and gate open until the cursor has passed every one, every refundable record is refunded and every one bound for credit swept and acknowledged, and only then clear gate bit 8 and set mode 0. A record bound for credit that never becomes creditable is skipped (5.5) with the mode at 0, and the drain goes on.
 
 | Id | What | Pass |
 | --- | --- | --- |
@@ -528,17 +572,17 @@ Each one is a statement the owner confirms in writing in the switch-on record; n
 | E1 | After a `base_deposit` is rooted, time until a rollup instruction reads `next_seq` including that record; 100 deposits, spaced 5 to 120 seconds apart. The read is at finalized commitment (state the commitment used) | p99 at most 20 seconds, maximum at most 60 seconds, no read ever shows a smaller `next_seq` than an earlier read, and the commitment of every read is finalized (60 seconds of clock is not evidence of it) |
 | E2 | Signed difference between a record's `time` and the rollup clock at the instant the record becomes readable, 1,000 samples | absolute value at most 10 seconds at p99, so 60 seconds covers skew plus finality |
 | E3 | `inbox_credit_v4` with 8 views against a ledger of 34,492 seats: compute units and loaded bytes | at most 600,000 compute units (a third of the budget is spare), loaded bytes at most 15,000,000, no heap error at the default 32 KiB heap |
-| E4a | `sweep_inbox` to a token account owned by an operator key, on devnet | tokens arrive in `sweep_to` exactly equal to the sum of credited amounts, for 20 batches with mixed dispositions |
+| E4a | `sweep_inbox` to a token account owned by an operator key, on devnet | tokens arrive in the sweep owner's account exactly equal to the sum of the amounts bound for credit, for 20 batches with mixed marks |
 | E4b | The same sweep with the deposit authority signing a transfer into the rollup's delegation path (a program-signed shuttle) | tokens appear in the rollup custody account in 20 of 20 batches; if it fails, the sweep stays through an operator account and 8.3 says so |
 | E5 | Measured fees per sweep batch and per deposit on the real path | batch within 20 percent of 0.20 USDC + 49,000 lamports; `c(10)` at most 0.03 USDC |
 | E6 | Two keepers submit the same 500 records plus 100 random replays to route 1 (mode switched 0 and 1 every 10 seconds) | each record credited exactly once; `credited_total` equals the sum of credited deposits; DI1 to DI7 hold after every step |
-| E7 | Kill the keeper between a rollup credit and its `ack_inbox`; restart; also kill between `sweep_inbox` and `acknowledge_sweep_v4` | after restart no seq is credited twice, the acknowledgment and the sweep complete, and 13.2 holds with zero surplus |
-| E8 | Ring: 400 deposits (about three laps) with random sweeps and refunds, including the 128-parked-then-refunded run of 4.7 | no unresolved record is ever overwritten; `InboxFull` occurs exactly when `next_seq - released > 128`; `swept_seq >= released` after every instruction; no record is paid twice; DI1 to DI7 hold at every step |
-| E9 | Parked paths: depositor with no view, malformed view, cap exceeded, seat table full, below `min_seat_deposit`, seq 1 | each yields `disp` 2 and a refund of the exact amount to the exact depositor; no seat, view or meter changed by the parked credit; the following record is credited in the same call |
+| E7 | Kill the keeper between an `ack_inbox` and the rollup credit; restart; also kill between `sweep_inbox` and `acknowledge_sweep_v4` | after restart no seq is credited twice, the credit, the sweep and its acknowledgment complete, and 13.2 holds with zero surplus |
+| E8 | Ring: 400 deposits (about three laps) with random sweeps and refunds, including the 128-refundable-then-refunded run of 4.7 | no unresolved record is ever overwritten; `InboxFull` occurs exactly when `next_seq - released > 128`; `swept_seq >= released` after every instruction; no record is paid twice; DI1 to DI7 hold at every step |
+| E9 | Refund and wait paths: a record marked refundable; a record bound for credit whose depositor has no view, a malformed view, the cap exceeded, the seat table full, or less than `min_seat_deposit`; seq 1 | the refundable one yields `disp` 2, the following record is credited in the same call, and a refund of the exact amount reaches an account of the depositor; each one bound for credit waits with no seat, view or meter changed, is credited once its cause clears, and with the mode at 0 is skipped by `inbox_skip_v4` |
 | E10 | Withdrawal against unswept credit with **zero initial custody liquidity**, then a pooled case (two depositors, one withdrawing the other's share): credit 100 USDC through the inbox, withdraw 100 before the sweep | refused with `UnsweptFunds`, state unchanged; succeeds after sweep and acknowledgment; with a 5 USDC donation into custody the acknowledgment may pass early (5.6 rule 3) but a withdrawal above the real custody balance still fails |
-| E11 | Restore the rollup to a snapshot before several credits, then run route 1 | `inbox_credit_v4` fails closed with `InboxGap` (cursor at or below `credit_ack`) and credits nothing; the mismatch of 13.3 is reported; no record is credited twice and the route stays off until the operator procedure of 5.5 is done |
+| E11 | Restore the whole rollup to a snapshot before several credits, then run route 1 | the lost credits are made again, each once, from the unchanged base marks; no record is credited twice; 13.2 holds after the replay |
 
-Turning the gate on and off follows the ordered procedure of 14.1 precondition 5. After bit 8 is cleared, crediting stops; deposits already credited and acknowledged continue to sweep and refund, because `ack_inbox`, `sweep_inbox`, `refund_deposit` and `acknowledge_sweep_v4` are not behind the gate, only behind their own signer and range rules.
+Turning the gate on and off follows the ordered procedure of 14.1 precondition 5. After bit 8 is cleared, crediting stops; records already marked continue to sweep and refund, because `ack_inbox`, `sweep_inbox`, `refund_deposit`, `inbox_skip_v4` and `acknowledge_sweep_v4` are not behind the gate, only behind their own signer and range rules.
 
 ## 15. Test vectors
 
@@ -568,7 +612,7 @@ Records 1 to 5, amounts 10, 20, 30, 40, 50 (in units of 1,000,000 atoms), dispos
 
 ### 15.5 Cap and seat
 
-`cap` 1,000, `booked` 990: a credit of 10 succeeds (booked 1,000); a credit of 11 is parked. `min_seat_deposit` 5,000,000: an unseated depositor with 4,999,999 is parked; with 5,000,000 a seat is taken and credited; a seated depositor with 1 is credited.
+`cap` 1,000, `booked` 990: a credit of 10 succeeds (booked 1,000); a credit of 11 waits until the cap rises. `min_seat_deposit` 5,000,000: an unseated depositor with 4,999,999 waits (the operator marks such a record refundable, 4.4); with 5,000,000 a seat is taken and credited; a seated depositor with 1 is credited.
 
 ### 15.6 The identity, step by step (atoms in millions)
 
@@ -576,14 +620,14 @@ Records 1 to 5, amounts 10, 20, 30, 40, 50 (in units of 1,000,000 atoms), dispos
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | A deposits 10 | 10 | 0 | 0 | 0 | 0 | 0 | 10 | 0 | 0 | 0 + (10 - 10) + 0 = 0 | 0 |
 | B deposits 5 (no view) | 15 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 0 + (15 - 15) + 0 = 0 | 0 |
-| rollup credits A, parks B | 15 | 10 | 0 | 0 | 0 | 0 | 15 | 0 | 10 | 0 + (15 - 5) + 0 = 10 | 10 |
-| `ack_inbox(2)` | 15 | 10 | 10 | 0 | 0 | 0 | 15 | 0 | 10 | 10 | 10 |
+| `ack_inbox(2)`: A bound for credit, B refundable | 15 | 0 | 10 | 0 | 0 | 0 | 15 | 0 | 0 | 0 + (15 - 15) + 0 = 0 | 0 |
+| rollup credits A, passes B | 15 | 10 | 10 | 0 | 0 | 0 | 15 | 0 | 10 | 0 + (15 - 5) + 0 = 10 | 10 |
 | `sweep_inbox(2)` | 15 | 10 | 10 | 10 | 0 | 0 | 5 | 0 | 10 | 0 + (5 - 5) + 10 = 10 | 10 |
 | tokens land in custody | 15 | 10 | 10 | 10 | 0 | 0 | 5 | 10 | 10 | 10 + 0 + 10 = 20 | 10 + surplus 10 |
 | `acknowledge_sweep_v4(10)` | 15 | 10 | 10 | 10 | 10 | 0 | 5 | 10 | 10 | 10 + 0 + 0 = 10 | 10 |
 | refund B | 15 | 10 | 10 | 10 | 10 | 5 | 0 | 10 | 10 | 10 + (0 - 0) + 0 = 10 | 10 |
 
-`L` at each row: 10, 15, 5, 5, 5, 5, 5, 0. A deposit of 10 before its credit gives vault 10, `L` 10, booked 0: the identity holds at 0 = 0, where an identity that counted the whole vault as backing would give 10 against 0.
+`L` at each row: 10, 15, 15, 5, 5, 5, 5, 0. A deposit of 10 before its credit gives vault 10, `L` 10, booked 0: the identity holds at 0 = 0, where an identity that counted the whole vault as backing would give 10 against 0.
 
 ### 15.7 Cost
 
@@ -591,13 +635,14 @@ First deposit route T: 0.20 + 0.01 + 0.05 = 0.26 USDC. Repeat: 0.20 + 0.01 = 0.2
 
 ### 15.8 Added vectors
 
-- **Swapped acknowledgment (4.4).** A deposits 10 and is credited (disp 1), B deposits 10 with no view and is parked (disp 2). The operator signs `ack_inbox` with the two pairs swapped. All of DI1 to DI8 pass; `credited_total` 10 either way. Sweep pays 10 to custody for B's record, A's depositor is owed a refund of 10 (state 2) while A's seat holds 10, B's depositor has no refund. The pre-signature comparison against the finalized `disp` bits (`01` for seq 1, `10` for seq 2 against the signed `10`, `01`) catches it; no program check does.
+- **Swapped marks (4.4).** A deposits 10 with a view, B deposits 10 with no view. The operator signs `ack_inbox` with the marks swapped: A refundable, B bound for credit. The cursor passes A (`disp` 2) and A's depositor is refunded 10; B waits at the cursor. A is never also credited: the cursor credits only state 1. B is credited once its depositor opens a view, or, with the mode at 0, skipped into custody by the exchange admin (`disp` 3, 10 of custody surplus, B's depositor unpaid). No sequence of marks, credits on stale reads, sweeps, refunds and skips pays one record twice (`crates/engine/tests/inbox.rs`, `a_swapped_acknowledgment_pays_each_record_once` and the random runs).
 - **Coverage check (5.6 rule 3).** custody 100, `booked` 150, `credited_total` 60, `proposed_ack` 50: `100 + (60 - 50) = 110 < 150`, refused. With custody 140: `140 + 10 = 150 >= 150`, accepted. A donation of 10 into custody (custody 110) before the swept tokens land makes the first case pass early (`110 + 10 = 120 < 150` still refused, so the donation must cover the whole gap of 40 to pass); once it does, the acknowledgment is accepted ahead of delivery, which is harmless: withdrawals stay limited by the real balance (`UnsweptFunds`) and the surplus is never spendable.
-- **Parking, not failing (5.4).** Seq 1 of a fresh cursor with `v` empty: parked, `disp` slot 0 = 2, cursor `next_seq` 2, no error. The same owner twice in one call (records 1 and 2, one view each): the first takes a seat and credits 10, the second sees the seated view and credits 10 more. A full seat table (`SeatTableFull` in preflight): record parked, the call continues with the next record.
-- **Saturating window (5.2).** First lap, `h = 3`, `cursor.next_seq = 1`: `h.saturating_sub(128).max(1) = 1`, no underflow; the stop test `s > ack_seen + 128` is `1 > 0 + 128` false.
-- **Restored cursor (5.2 rule 3).** `credit_ack` 7, `cursor.next_seq` 5: the call fails with `InboxGap`. A skip rule would have advanced the cursor over seqs 5 to 7 to 8 and hidden a credit that may have been lost.
+- **Waiting, not failing (5.4).** Seq 1 of a fresh cursor, bound for credit, with `v` empty: the call succeeds, decides nothing, cursor `next_seq` stays 1. Marked refundable instead: passed, `disp` slot 0 = 2, cursor `next_seq` 2. The same owner twice in one call (records 1 and 2, one view each): the first takes a seat and credits 10, the second sees the seated view and credits 10 more. A full seat table (`SeatTableFull` in preflight): the record waits, the call ends there.
+- **Saturating window (5.2).** First lap, `h = 3`, `cursor.next_seq = 1`: `h.saturating_sub(128).max(1) = 1`, no underflow.
+- **Skip (5.5).** Records 1 to 128 deposited (10 each), marked bound for credit but record 2 refundable; record 2 refunded, all swept to 128; 3 more deposited, so the window starts at 4. A fresh cursor fails `InboxGap`; `inbox_skip_v4` with the mode at 0 moves it to 4 with `credited_total` 20: the base's `credited_total` 1,270 less the 1,250 of records 4 to 128, that is records 1 and 3, passed into custody. Crediting resumes at 4. A skip of a creditable record is `InboxNotStuck`.
 - **Mint (5.2 rule 1).** An inbox whose `mint` differs from the exchange's collateral mint: `InboxWrongAccount`, nothing credited.
-- **Ring blocking (3.1).** 128 records, one parked and unrefunded at seq 1, the rest credited and swept: `released` 0, `next_seq` 129: `129 - 0 > 128`, deposit refused (`InboxFull`) until seq 1 is refunded.
+- **Ring blocking (3.1).** 128 records, one refundable and unrefunded at seq 1, the rest bound for credit and swept: `released` 0, `next_seq` 129: `129 - 0 > 128`, deposit refused (`InboxFull`) until seq 1 is refunded.
+- **Payees (4.5, 4.6).** A sweep to an account of another owner, with a delegate, of another mint or frozen is `InboxWrongAccount`; to the sweep owner's associated account with a close authority set, accepted. A refund to the same four kinds of account is refused; to a non-associated account of the depositor with a close authority set, accepted.
 - **Sponsored sweep packet (4).** 447 bytes (8 keys); `init_inbox` with the associated-token-account create, about 491 bytes (10 keys); both under 1,232.
 
 ## 16. Open points
@@ -605,10 +650,11 @@ First deposit route T: 0.20 + 0.01 + 0.05 = 0.26 USDC. Repeat: 0.20 + 0.01 = 0.2
 Only what needs an owner choice or a measurement.
 
 1. **Does the rollup read a finalized base account (E1)?** Decides whether route 1 can ever be switched on. Recommendation: launch route T only; run E0 to E11 on devnet; switch route 1 on only when E1 and E4b pass and the preconditions of 14.1 hold. The operator relay route is not built.
-2. **Can the deposit authority sign the sweep into the rollup (E4b)?** If not, the sweep passes through an operator-held token account and route 1 is not operator-free for custody. Recommendation: accept the operator account (it is the same trust as the relay's shuttle today), and keep `sweep_to` a single address fixed at `init_inbox`.
+2. **Can the deposit authority sign the sweep into the rollup (E4b)?** If not, the sweep passes through an operator-held token account and route 1 is not operator-free for custody: the sweep owner can take the tokens of records bound for credit (8.3). Recommendation: accept the operator account (it is the same trust as the relay's shuttle today), with the sweep owner a single key fixed at `init_inbox`.
 3. **The flat user fee, 0.05 USDC.** Margin is positive from 5 deposits per sweep; below that we pay. Recommendation: 0.05 USDC, sweep policy 12.4, review after 100 real deposits.
 4. **`FINAL_SECONDS`, 60.** Fixed by E2. Recommendation: keep 60 unless skew exceeds 10 seconds.
 5. **Ring capacity 128.** 16.7 million lamports of rent against 169 million for 1,024. Recommendation: 128; a fuller ring sends users to route T, which costs 0.26 USDC instead of 0.05.
-6. **Unilateral exit for an undecided record.** None, because a depositor-triggered refund of a record the rollup may already have credited could pay twice. Recommendation: none; the operator-free path is route T.
+6. **Unilateral exit for an undecided record.** None, because only the base mark decides between a credit and a refund, and a depositor-triggered refund would need a mark the rollup has not acted on. Recommendation: none; the operator-free path is route T.
 7. **The meter's `unswept` field (offset 56).** Redundant with the cursor. Recommendation: the meter part reserves it.
-8. **Who is the second party for acknowledgments (14.1 precondition 2).** The comparison needs a person or a separate checker. Recommendation: a second script on a separate machine that reads the finalized cursor and prints a go or no-go that the signing tool requires.
+8. **Who checks the marks (14.1 precondition 2).** A wrong mark can no longer pay twice, but it can refund a creditable deposit or hold one at the cursor. Recommendation: a second script on a separate machine that reads the finalized rollup views and cursor and prints a go or no-go that the signing tool requires.
+9. **A skip forfeits the deposit to custody surplus (5.5).** A record bound for credit can never be refunded, so the only way past one that can never be credited pays its depositor nothing through the program. Recommendation: accept it, with the rule of 14.1 precondition 2 making it rare, and make a skipped depositor whole outside the program; the reconciliation reports the surplus the skip left in custody.

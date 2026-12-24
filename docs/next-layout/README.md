@@ -65,25 +65,26 @@ Retired at activation: old trigger book `["trigger", id]`, old `["stats"]`, `["l
 | 0 | `core4` | everything not listed below; set and cleared by `set_features_v4` |
 | 1 | `new_claims` | any instruction that claims a pool slot |
 | 2 | `attached_exits` | exits attached to orders or positions |
-| 3 | `stop_entries` | stop and stop-limit entries |
+| 3 | `new_funding` | the funding clock of 05 6.9 for every market with an extension; with bit 9, `attach_market_ext_v4` and `update_market_ext_v4`. The design named it `stop_entries`; stop entries are not built (07 3.4.2) |
 | 4 | `isolated_margin` | opening an isolated position or funding a bucket |
-| 5 | `shared_budget` | the shared-budget order flag and `enable_shared_budget_v4` |
-| 6 | `vault_deposits` | `vault_init_v4`, `vault_request_deposit_v4` |
-| 7 | `stock_markets` | stock, index and metal markets and their sessions |
+| 5 | unused | reserved, zero; shared budgets are bit 7 |
+| 6 | `vault` | `vault_init_v4`, `vault_request_deposit_v4` |
+| 7 | `shared_budget` | `enable_shared_budget_v4`, `place_shared_order_v4` |
 | 8 | `inbox_credit` | `inbox_credit_v4` |
-| 9 to 31 | reserved | must be zero |
+| 9 | `sessions` | as built: closing a stock or metal market (05 7.8) |
+| 10 to 31 | reserved | must be zero |
 
-A clear bit refuses with `FeatureGateClosed` (195). Clearing an optional bit never blocks a cancel, reduce, fire, reap, withdraw, release or liquidation.
+A clear bit refuses with `FeatureGateClosed` (194). Clearing an optional bit never blocks a cancel, reduce, fire, reap, withdraw, release or liquidation.
 
 ### Error ranges (owner: 06 section 12.3)
 
 | Range | Owner | Range | Owner |
 | --- | --- | --- | --- |
-| 13, 82 to 87, 94, 150, 156, 175, 176 | existing | 251 to 270 | 04 vault |
+| 13, 82 to 87, 94, 150, 156, 175, 176 | existing | 250 to 264 as built | 04 vault and 02 shared budget (06 12.3) |
 | 182 to 228 | 06 (carried table) | 271 to 295 | 05 markets |
 | 229 to 239 | 02 money (229 to 237 assigned, 238 and 239 spare) | 296 to 313 | 06 cutover |
 | 240 to 250 | 03 deposits | 314 to 324 | 01 seats and pool (316 only, 317 to 324 spare) |
-| | | 325 to 327 | 07 orders (327 `CancelLimitInvalid`, 325 and 326 unassigned) |
+| 220 to 234 as built | 05 funding and sessions (220 to 226 assigned, 06 12.3) | 325 to 327 | 07 orders (327 `CancelLimitInvalid`, 325 and 326 unassigned) |
 | | | 328 to 340 | unassigned |
 
 ### Constants with their owner
@@ -164,11 +165,62 @@ Against the limits:
 | Writable accounts including the fee payer | 37 (measured, local rollup) | 18 (`fire_triggers_v4`, `place_order_v4`, `liquidate_range_v4`, `backstop_reduce_v4`) | derived from the account lists |
 | Loaded account data | 67,108,864 bytes (measured, local rollup) | 49,055,236 in normal operation (`vault_place_v4`, maximum pages and heap); 56,058,172 in the migration only (`convert_triggers_v4`, maximum pages) | derived |
 | Heap | 32,768 bytes | scratch 22,432 bytes (68.5 percent, file 01 14.4), build fails above an allocator high water of 28,672 | derived, allocator high water not measured |
-| Compute per transaction | about 1,400,000 units | worst place about 950,000 (estimate), cancel-all 165,000, `release_empty_seats_v4` 819,200 | assumed, not measured |
+| Compute per transaction | 1,400,000 units | as built, 1,367,183 (`place_order_v4` filling 16 makers at twelve positions, section 5.1); every larger call measured is refused or split | measured, local rollup (5.1) |
 | Packet, base chain | 1,232 bytes | all base-chain instructions under it (file 03 4) | derived |
-| Packet, rollup | larger messages accepted | a call with two or more exits is 1,245 bytes and up (file 07 3.2) | measured on the local rollup only (section 8.3) |
+| Packet, rollup | larger messages accepted | a call with two or more exits is 1,245 bytes and up (file 07 3.2); as built the largest sent is 1,590 bytes (5.1) | measured on the local rollup only (section 8.3) |
 
 The 33-order apply step is about 500,000 compute units on top of matching, against about 1.4 million assumed (file 01 open point 3). The `freeze_v4` key count (14 at one market, three more per extra market) needs a lookup table above one market, which is why the migration covers exactly one market.
+
+### 5.1 Measured on the local network
+
+As built, measured by `make test-v4` and `make test-migration` on the local validator and rollup, with all eight pool pages named and the ledger at the seat count shown (the stories open about 100 to 150 seats, not the 34,492 of the tables above, so a per-seat cost is the figure to scale). "W" counts writable accounts with the fee payer, "bytes" is the legacy wire size, and "at twelve" is a seat holding a position on all twelve of its markets, eight of them in the pool. Every story asserts W at most 37 and loaded data under 64 MB.
+
+| Call | Case | Compute | W | Bytes |
+| --- | --- | --- | --- | --- |
+| `place_order_v4` | a taker filling one maker, 25 seats | 92,545 | | |
+| `place_order_v4` | the taker at 4, 8 and 12 positions (0, 4, 8 in the pool) | 148,751; 172,199; 195,495 | 17 | |
+| `place_order_v4` | an isolated taker filling one maker | 174,622 | | |
+| `place_order_v4` | filling at once with eight exits | 220,208 | 18 | 1,590 |
+| `place_order_v4` | filling 16 makers at twelve, each order the maker's last on the market | 1,367,183 | 17 | |
+| `place_order_v4` | 32 makers at twelve, on an exchange set to 32 steps | out of compute at 1,400,000 before the bound below; with it the call fills 16 and stops at the step limit, 1,366,903 | 17 | |
+| `place_order_v4` | reduce-only under a pause, walking 0, 16, 96 and 97 bids of makers at twelve | 258,777; 341,935; 757,256; 679,749 (the 97th ends the walk) | | |
+| `vault_place_v4` | a bid of the bot that rests | 151,641 | | |
+| `place_shared_order_v4` | a quote of the house seat that rests | 148,264 | | |
+| `set_trigger_v4` | one stop loss; one in the pool | 110,875; 116,647 | | |
+| `set_trigger_v4` | a take profit and a stop loss | 119,131 | | |
+| `set_trigger_v4` | eight whole exits on an open position | 153,052 | 18 | 1,514 |
+| `fire_triggers_v4` | one stop that fills; four that fill; four in the pool | 163,574; 285,582; 354,416 | | |
+| `fire_triggers_v4` | one stop at twelve whose order fills 10 bids of makers at twelve, inline; in the pool | 890,390; 968,781 | | |
+| `fire_triggers_v4` | the same on a reduce-only market at its retry, inline; in the pool | 935,197; 1,015,324 | | |
+| `fire_triggers_v4` | the worst pass: that stop in the pool, beside 4 retried take profits moved back and 8 stale stops of seats at twelve released | 1,152,987 (247,013 to spare) | | |
+| `fire_triggers_v4` | a stop that fills nothing goes to retry, the stop behind it fills | 186,766 | | |
+| `fire_triggers_v4` | a price sync and a pass in one transaction | 211,009 | | |
+| `cancel_trigger_v4` | a stop loss | 106,936 | | |
+| `reap_exits_v4` | a stop that protects its position; one that outlived it; a seat with no exit | 39,861; 44,490; 39,201 | 5 | |
+| `liquidate_v4` | valuing a target at 4, 8 and 12 positions, taking nothing | 137,156; 147,922; 158,708 | | |
+| `liquidate_v4` | inline; on a pool position; into the liquidator's pool (target at five) | 169,530; 169,961; 183,600 | | |
+| `liquidate_range_v4` | nothing to take: 8, 16, 32 seats (7, 14, 28 at twelve) | 420,205; 712,494; 1,297,072 | 17 | |
+| `liquidate_range_v4` | 16 seats, 14 at twelve, 4 takeovers | 935,938 | 17 | |
+| `liquidate_range_v4` | 32 seats with 4 takeovers; 64 seats | out of compute at 1,400,000 | | |
+| `withdraw_v4` | 4, 8 and 12 positions (0, 4, 8 in the pool), with the meter and the cursor | 98,329; 106,784; 115,220 | | |
+| `reconcile_scan_v4` | one call over the whole table of 2,048 seats, 166 open | 105,167 | 12 | 839 |
+| `reconcile_apply_v4` | not reached: the scan found nothing beyond what seats owe | | | |
+| `inbox_credit_v4` | 1 record; 3 records | 33,725; 44,985 (about 5,600 a record, so about 73,000 for the most of 8, derived) | 5 | 408; 442 |
+| `update_funding_v4` | with the extension, seconds behind | 35,657 to 36,221 | | |
+| `freeze_v4`; `abort_migration_v4` | the costliest call of each (`make test-migration`, on the order book story's set-up) | 52,334; 17,313 | 6; 2 | 442; 211 |
+| `clear_triggers_v4`; `migrate_root_v4` | | 36,573; 139,761 | 3; 7 | 278; 1,102 |
+| `migrate_risk_page_v4`; `migrate_pool_page_v4` | | 37,137; 57,521 | 5; 6 | 344; 413 |
+| `migrate_sidecar_v4`; `migrate_heap_v4`; `migrate_market_ext_v4` | | 67,173; 52,653; 57,915 | 7; 7; 7 | 739; 443; 497 |
+| `count_seats_v4`; `migrate_meter_v4`; `activate_layout_v4` | `count_seats_v4` at half its seats a call | 226,751; 49,501; 57,971 | 5; 6; 2 | 444; 450; 475 |
+| `deposit_v4`, `open_trader_v4`, `close_trader_v4` | | 31,827; 39,201; 47,890 (53,337 with the pool) | | |
+| `publish_pool_supply_v4` | eight pages | 34,309 | | |
+
+What this changes, as built:
+
+- **`place_order_v4` fills at most `NEXT_LAYOUT_MAX_STEPS` = 16 makers a call** on the next layout, whatever the exchange's `max_steps` (up to 32) allows (`Exchange::steps_per_call`, which `market::env` reads; the current layout is unchanged). A call that meets more ends with `remainderCancelledStepLimit`, as at any step limit. Thirty-two makers at twelve ran out of compute, so a larger bound made a large order fail whole instead of filling part. Sixteen leaves 2.3 percent of the compute: the bound is not raised without measuring again. Test: `a_next_layout_call_fills_at_most_sixteen_makers_whatever_the_exchange_allows`; the pool story sends an order across 32 makers on an exchange set to 32 steps and sees 16 fills.
+- **A liquidation range of 16 seats at twelve with takeovers fits; 32 does not.** The keeper (`ops/keeper.ts`) sends 64 seats, then halves a range that runs out of compute, down to one seat, so a sweep never stops; on a ledger of seats at twelve a range costs about 45,000 units a seat. A failed range changes nothing.
+- **Not measured on the local network**: the reconcile scan over 4,096 open seats (one call over the 2,048-seat table took 105,167, so a full one is far under the limit, but the cost per open seat is not separated) and its apply, a vault close with a full table of 64 (no story reaches an epoch past its cutoff), an inbox credit of the most of 8 records, `update_funding_v4` with a long catch-up (the clock would have to lag hours), and a liquidation of an isolated bucket (no story makes one). Section 8.2 items 15 and 16 stay open for these.
+- **No SBF stack frame warning** in the program's own code on this build; the 16 warnings the build prints are all in third-party crates (`crypto_common` and `hybrid_array`).
 
 ## 6. Storage and rent budget
 
@@ -203,7 +255,7 @@ What the contract promises a user, in plain words, and the stated conditions und
 | A reduce-only order never grows your position, never flips it, and never rests. | It can fill less than asked or not at all (the book may not cross; a fill that would leave your equity negative ends with status 7). | 07 R1, O6 |
 | Every fill is checked on both sides at the fill, with current marks, margin settings and all your positions; an order you can no longer afford is removed instead of filling. | A resting order is never a promise of a fill: its maker can be removed (maker failure, self-trade, expiry, a blocked seat, band breach, dust below the minimum). An order is also removed at its next partial fill if a raised minimum notional leaves it below the minimum. | 07 3.6, R2, R6 |
 | No fill can increase exposure while a market is reduce-only, closed, reopening or its funding is stale. | New orders in such a market are refused; only reductions run. Funding becomes stale 900 s after it is due, so a late keeper stops new exposure. | 07 R7, P8 to P10; 05 7.4, 7.6 |
-| One take profit and one stop loss per non-flat position are guaranteed: the two places are claimed with the position and no admission check applies to attaching them. | The gate `attached_exits` must be set and the mark must allow the call. Further exits, a second take profit and a stop entry beyond the two places are best effort and can be refused or not stored. An open can be refused with `HeapFull`, `PoolFull` or `PoolReserveOnly` when a market's heap or the seat's home page has no room: at launch a market's heap of 587 entries holds 293 positions. | 01 9.1 to 9.3, 9.6, 6.6 P1; 07 3.4.1, 3.10 item 5 |
+| One take profit and one stop loss per non-flat position are guaranteed wherever its places are held: the two places are claimed on the seat's home page with the market slot when the page has the room, no page check applies to setting them, and a heap of two entries per seat always has room for them. | The gate `attached_exits` must be set, the market must have a heap when the slot is claimed, and the mark must allow the call. A slot claimed while places were closed, or whose page could not give its places above the reserve, holds none until the seat's next order or takeover on the market claims them with the page's room: its exits are best effort meanwhile and can be refused. No order is refused for its places; an open can be refused with `PoolFull`, `PoolReserveOnly` or `PoolKindLimit` only when the home page cannot hold an overflow position's body; never for heap room. | 01 6.6 P1 to P7, 7.4, 9.1 to 9.4, 9.6; 07 3.4.1, 3.10 item 5 |
 | An armed exit fires at its trigger. | Only when a keeper runs `fire_triggers_v4` (the contract has no on-chain scheduler), the market is not paused, a usable mark exists and the needed pages are named; a fire result is not stored, and an exit that cannot fill is marked unfillable and retried. | 01 12.4, 13 (waiting bound), 18 point 8; 06 3.2 |
 | A liquidation always has a destination: a liquidator with the slot, else the insurance seat up to its room. | If the insurance seat cannot take (no room, collateral below zero, no valuation mark) the status is `NoDestination` and nothing changes; the market then goes reduce-only when insurance reaches its bound. A seat 1 loss is not absorbed automatically. | 02 10.2, 10.3, 10.5, 15.5 |
 | A recorded shortfall is spread over the socialised-loss scan, and no atom is credited twice. | Withdrawals pause while any shortfall is recorded, any market oracle is unhealthy, or the insurance seat is in distress (`InsuranceDistress`, 235); they reopen after the unwind and recapitalisation. Collateral withdrawals and fee collection are held, not lost. | 02 4.6 item 1, 10.6, 10.7, 15.5 |
@@ -230,13 +282,13 @@ Grouped by who can close them. Each carries its recommendation and where it come
 8. **Deposit economics.** Flat user fee 0.05 USDC; ring capacity 128; no unilateral exit for an undecided record; the meter's `unswept` field stays reserved; a second checker for acknowledgments. Recommendation: as written, review after 100 real deposits (03 16.3 to 16.8).
 9. **Vault policy.** Keep the withdrawal gate (not pro-rata); `floor` 100,000 atoms and bootstrap 1,000,000 atoms; placeholder caps (total 1,000 USDC, holder 400, minimum 50); mode 1 for the pilot; a public holder table; crypto markets only at first with a 24-hour impair grace. Recommendation: as written (04 15.1, 15.4 to 15.8).
 10. **Market policy.** Ids of the ten new markets are the lowest free ids in table order; session authority is the admin plus one keeper key at Root4 offset 96; stock thresholds start at the stated defaults; closed-market funding stays suspended; `FUNDING_GRACE` and `close_age_max` 900 s; stock leverage 5x only with a sized `open_interest_cap`; the vault stays stricter than ordinary seats in a closed market; the reopening valuation branch stays; a leverage change grandfathers existing positions and resting orders. Recommendation: as written (05 14.1, 14.3 to 14.10).
-11. **Cutover policy.** Wait for the old funding interval and settle it before the pause (F1); keep the new funding rule on (it cannot be gated); keep 56 market ids; the same-transaction rule for a cap change and a feature change is tooling, not program; the pool size at the freeze (one home page carries at most 2,168 migrated positions at launch size). Recommendation: as written (06 18.4, 18.6, 18.9 to 18.11).
+11. **Cutover policy.** Wait for the old funding interval and settle it before the pause (F1); keep the new funding rule on (it cannot be gated; as built it is bit 3, off by default, 05 6.9); keep 56 market ids; the same-transaction rule for a cap change and a feature change is tooling, not program; the pool size at the freeze (one home page carries at most 2,168 migrated positions at launch size). Recommendation: as written (06 18.4, 18.6, 18.9 to 18.11).
 12. **Order details.** A zero trigger expiry on a stop entry must be valid in file 01, or `expiry` must be required non-zero for stop entries (07 16.4); `InsufficientMargin` 24 for a too-small isolated fund with 191 kept for an empty bucket (07 16.5; 02 4.1). Recommendation: confirm both with the owner files as written.
 13. **Core gate latch.** Settled: `core4` is not latched. `set_features_v4` sets and clears it like any bit, clearing it stops admission and never an exit, and `set_paused` stays the second stop (06 3.2).
 
 ### 8.2 Needs a measurement on the local network
 
-14. **Compute.** `RESOLVE` 450, `CLAIM` and `RELEASE` 700, `HEAP_OP` 4,000; the 33-order apply (about 500,000); the fire pass; reap of 32; the valuation cache and one fill with a 56-position taker; a liquidation with three valuations; a worst `place_order_v4` of 32 fills (950,000 estimated); allocator high water under a 32-maker placement (22,432 bytes assumed). Recommendation: measure with all eight pages at maximum size, then lower `MAX_LIST_VISITS`, `max_heap_ops` or `max_visits` if the total passes 1.4 million (01 18 points 3 and 4; 02 15.1; 07 16.9).
+14. **Compute.** `RESOLVE` 450, `CLAIM` and `RELEASE` 700, `HEAP_OP` 4,000; the 33-order apply (about 500,000); the fire pass; reap of 32; the valuation cache and one fill with a 56-position taker; a liquidation with three valuations; a worst `place_order_v4` of 32 fills (950,000 estimated); allocator high water under a 32-maker placement (22,432 bytes assumed). Recommendation: measure with all eight pages at maximum size, then lower `MAX_LIST_VISITS`, `max_heap_ops` or `max_visits` if the total passes 1.4 million (01 18 points 3 and 4; 02 15.1; 07 16.9). As built, measured on the local network (5.1): the worst place is 1,367,183 at 16 fills of makers at twelve positions, and the fills a call makes are bounded at 16 on the next layout because 32 passed 1.4 million; the worst fire pass is 1,152,987; the allocator high water is still not measured.
 15. **Batch sizes.** `SCAN_SEATS_PER_CALL` 4,096 and `COVER_RANGE_MAX` 64 with every seat a debtor; `SEATS_PER_CALL` 256 and `TRIGGERS_PER_CALL` 32 at half of the measured limit; the frozen duration at 2,048 and at 34,492 seats (about 178 and 686 calls); about 440 pool grow calls to provision; `release_empty_seats_v4` at 2,048 seats per call (819,200 estimated; lower the constant to 1,024 if over 700,000) (02 15.3; 06 18.2, 18.3, R6, R7; 01 18.6; 07 16.6).
 16. **Vault close compute** with 64 entries and a 56-position vault seat; lower the table capacity if it passes 700,000 units (04 15.2).
 17. **House maker and vault bot quoting load.** 77 transactions per full refresh at 11 markets and 3 levels per side, each a single-writer slot. Recommendation: measure a resting-only place; quote two levels per side and refresh only markets whose mark moved if the sustained rate is too high (07 6, 16.7).
