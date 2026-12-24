@@ -106,8 +106,11 @@
  * (`ops/keeper-layout.ts`). There, before the reconcile and the liquidation
  * sweep, it also sends `sync_price_v4` for every perp market whose risk row
  * has passed half its max price age: one stale row would shield every seat
- * that holds a position on that market from liquidation on all of them. Each
- * sweep reads the layout afresh.
+ * that holds a position on that market from liquidation on all of them. With
+ * the pool on, it first reaps its own seat's exits that protect nothing on
+ * every market whose slot it holds flat with no order, once all four of its
+ * slots are tagged, so such a slot is free for a takeover. Each sweep reads
+ * the layout afresh.
  *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
@@ -135,6 +138,7 @@ import {
   positionOn,
   type OrderResult,
   type Root4,
+  type Seat,
 } from "../sdk/dist/index.js";
 import {
   errorLine,
@@ -782,6 +786,38 @@ async function refreshed(
 }
 
 /**
+ * On the next layout with the pool on, the reaps of the keeper's own seat that
+ * free a slot listing an exit that protects nothing (`ops/keeper-layout.ts`),
+ * sent before the liquidation sweep: a takeover never uses such a slot. A reap
+ * that fails is said and the sweep goes on; a takeover that then finds no slot
+ * ends that market's sweep at "slots full", which the keeper already alerts on.
+ */
+async function reapedOwn(
+  on: Target,
+  owner: Keypair,
+  calls: KeeperCalls,
+  seat: Seat,
+  seatIndex: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const reaps = calls.ownReaps(seat, seatIndex);
+  if (reaps.length === 0) return;
+  const sender = await sendingAs(on, owner);
+  for (const { marketId, reap } of reaps) {
+    signal.throwIfAborted();
+    await send(sender, reap, owner)
+      .then(() =>
+        console.log(`${at()} market ${marketId}: own stale exits reaped`),
+      )
+      .catch((error: Error) =>
+        console.log(
+          `${at()} market ${marketId}: reap of own exits failed, ${errorLine(error)}`,
+        ),
+      );
+  }
+}
+
+/**
  * RULES 8, step 6: covers every flat seat in debt on each market that records
  * a shortfall. Resolves to whether any of it failed.
  */
@@ -939,6 +975,9 @@ async function sweptAll(
     console.log(
       `${at()} keeper seat ${view.seat}, collateral ${collateral} quote atoms, seats below ${capacity}`,
     );
+    if (view.seatRecorded) {
+      await reapedOwn(on, owner, calls, view.snapshot.seat, view.seat, signal);
+    }
     let failed = unreadable.length > 0;
     for (const id of unreadable) {
       console.log(

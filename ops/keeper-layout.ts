@@ -20,7 +20,10 @@
  * every seat whole: the keeper's order, sweep and reconcile name the sidecar
  * and all eight pool pages, and so do its covers, without which a seat with a
  * position in the pool is not covered, and the sync of its own view, which may
- * hold a position it took over in the pool.
+ * hold a position it took over in the pool. Then, with all four of its inline
+ * slots tagged, the keeper also reaps before a sweep its own exits on each
+ * market whose slot it holds flat with no order (`ownReaps`), so a slot that
+ * still lists an exit that protects nothing is free again for a takeover.
  */
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
@@ -28,10 +31,14 @@ import {
   Instructions,
   InstructionsV4,
   POOL_PAGE_NUMBERS,
+  REAP_MAX,
   RISK_ROWS_PER_PAGE,
+  SEAT_SLOTS,
+  homePageOf,
   type LiquidationRange,
   type OrderInput,
   type OrderKeyCall,
+  type Seat,
 } from "../sdk/dist/index.js";
 
 /** A perp market's risk row as the keeper reads it, and the price account its feed is bound to (the default key when it is bound to none). */
@@ -183,7 +190,40 @@ export type KeeperCalls = {
    * layout, which names no page.
    */
   repage(perpIds: number[], poolOn: boolean): void;
+  /**
+   * The reaps the keeper sends for its own seat `seatIndex`, as `seat` reads,
+   * before a sweep (`ownReaps`); none but on the next layout with the pool on.
+   */
+  ownReaps(seat: Seat, seatIndex: number): OwnReap[];
 };
+
+/** One `reap_exits_v4` of the keeper's own seat, and the market it reaps. */
+export type OwnReap = { marketId: number; reap: TransactionInstruction };
+
+/**
+ * One `reap_exits_v4` of seat `seatIndex` for each market whose inline slot it
+ * holds flat with no resting order, when none of its `SEAT_SLOTS` slots is
+ * free. Such a slot may still list an exit that protects nothing, and a takeover
+ * never uses a slot that lists one, so a takeover on another market would need
+ * the pool or be `LiquidatorSlotsFull`. The reap releases those exits; one that
+ * finds none changes nothing.
+ */
+export function ownReaps(
+  next: InstructionsV4,
+  seat: Seat,
+  seatIndex: number,
+): OwnReap[] {
+  const tagged = seat.positions.filter(({ slot }) => slot !== null);
+  if (tagged.length < SEAT_SLOTS) return [];
+  return tagged
+    .filter(({ base, openOrders }) => base === 0n && openOrders === 0)
+    .map(({ marketId }) => ({
+      marketId,
+      reap: next.reapExits(seatIndex, marketId, REAP_MAX, [
+        homePageOf(seatIndex),
+      ]),
+    }));
+}
 
 /**
  * The keeper's instructions for an exchange whose layout word is `layout` and
@@ -209,6 +249,7 @@ export function keeperCalls(
       upkeep: true,
       refreshes: null,
       repage: () => {},
+      ownReaps: () => [],
     };
   }
   const riskPages = riskPagesOf(perpIds);
@@ -242,5 +283,7 @@ export function keeperCalls(
     upkeep: false,
     refreshes: (rows, now) => rowRefreshes(next, rows, now),
     repage: (ids, on) => client.repage(ids, on),
+    ownReaps: (seat, seatIndex) =>
+      poolOn ? ownReaps(next, seat, seatIndex) : [],
   };
 }

@@ -49,21 +49,28 @@ import {
   POOL_PAGE_NUMBERS,
   PROGRAM_ID,
   QUOTE_STATE,
+  REAP_MAX,
   RECONCILE_SEATS_PER_CALL,
   RESULT_STATUS,
   ROOT4_LEN,
   ROOT4_TAG,
+  SEAT_LEN,
   SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TraderClient,
+  decodeSeat,
   deriveOrderKey,
   discriminator as discriminatorOf,
+  homePageOf,
   ownerProofInstruction,
   magicblockPriceAccount,
   marketHoldsEarlierBytes,
+  positionOn,
   verifyOwnerSignature,
   type MarketLimits,
   type MarketParams,
+  type Position,
+  type Seat,
   type SourceBinding,
 } from "../sdk/dist/index.js";
 import {
@@ -2931,6 +2938,69 @@ describe("what the ops scripts decide and report, without a network", () => {
       const crank = readFileSync("ops/crank.ts", "utf8");
       expect(crank).to.include("priceSync(on.instructions, layout)");
       expect(crank).to.not.match(/on\.instructions\.syncPrice/);
+    });
+
+    it("reaps the keeper's own exits before a sweep, with the pool on and all four slots tagged, on each market whose slot it holds flat with no order, and nothing otherwise", () => {
+      const perps = [1, 3, 5, 7];
+      const seatIndex = 21;
+      const seat = (positions: Position[]): Seat => ({
+        ...decodeSeat(new Uint8Array(SEAT_LEN), 2),
+        positions,
+      });
+      const slot = (
+        marketId: number,
+        at: number,
+        base: bigint,
+        openOrders: number,
+      ): Position => ({
+        ...positionOn({ positions: [] }, marketId),
+        slot: at,
+        base,
+        openOrders,
+      });
+      const full = seat([
+        slot(1, 0, 5n, 0),
+        slot(3, 1, 0n, 0),
+        slot(5, 2, 0n, 2),
+        slot(7, 3, 0n, 0),
+      ]);
+      const on = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps, true);
+      const reaps = on.ownReaps(full, seatIndex);
+      expect(
+        reaps.map(({ marketId }) => marketId),
+        "the flat slots with no order",
+      ).to.deep.equal([3, 7]);
+      for (const { marketId, reap } of reaps) {
+        expect(flat(reap)).to.deep.equal(
+          flat(
+            next.reapExits(seatIndex, marketId, REAP_MAX, [
+              homePageOf(seatIndex),
+            ]),
+          ),
+        );
+        named(reap, "reap_exits_v4");
+      }
+      expect(
+        on.ownReaps(seat(full.positions.slice(0, 3)), seatIndex),
+        "a free slot",
+      ).to.deep.equal([]);
+      expect(
+        keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, perps).ownReaps(
+          full,
+          seatIndex,
+        ),
+        "the pool off",
+      ).to.deep.equal([]);
+      expect(
+        keeperCalls(instructions, EXCHANGE_LAYOUT, perps).ownReaps(
+          full,
+          seatIndex,
+        ),
+        "the current layout",
+      ).to.deep.equal([]);
+      expect(readFileSync("ops/keeper.ts", "utf8")).to.include(
+        "calls.ownReaps(seat, seatIndex)",
+      );
     });
 
     it("syncs, on the next layout only, each bound market whose row has passed half its max price age", () => {
