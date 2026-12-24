@@ -1555,7 +1555,7 @@ pub fn place_order_under(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     journal: &mut Journal<'_>,
-    mut overflow: Option<&mut OverflowStore<'_>>,
+    overflow: Option<&mut OverflowStore<'_>>,
     env: &Env<'_>,
     trader: Trader<'_>,
     order: &NewOrder,
@@ -1563,6 +1563,29 @@ pub fn place_order_under(
     trading: Trading,
     fills: &mut Fills,
 ) -> EngineResult<PlaceOutcome> {
+    attempt_place(
+        ledger, market, journal, overflow, env, trader, order, minimum, trading, fills,
+    )?
+}
+
+/// `place_order_under`, with its two kinds of failure apart. The inner `Err` is an order
+/// refused before the journal concluded, every seat and overflow position put back as it
+/// was and the book untouched; the outer one came once the journal concluded, from the
+/// commit of the seats and the pool or from writing the book, which may have left either
+/// part way and must fail the transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attempt_place(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    minimum: MinimumNotional,
+    trading: Trading,
+    fills: &mut Fills,
+) -> EngineResult<EngineResult<PlaceOutcome>> {
     fills.clear();
     journal.begin();
     let planned = {
@@ -1577,18 +1600,22 @@ pub fn place_order_under(
         Ok(Planned::Refused(outcome)) => {
             journal.undo(ledger.seats, overflow);
             fills.clear();
-            return Ok(outcome);
+            return Ok(Ok(outcome));
         }
-        Ok(Planned::Accepted(plan)) => Ok(plan),
-        Err(error) => Err(error),
+        Ok(Planned::Accepted(plan)) => plan,
+        Err(error) => {
+            journal.undo(ledger.seats, overflow);
+            fills.clear();
+            return Ok(Err(error));
+        }
     };
     let applied = journal
-        .conclude(ledger.seats, overflow, accepted)
+        .conclude(ledger.seats, overflow, Ok(accepted))
         .and_then(|plan| plan.apply(market, fills.as_slice()).map(|()| plan.outcome));
     if applied.is_err() {
         fills.clear();
     }
-    applied
+    applied.map(Ok)
 }
 
 /// RULES 5: cancels one resting order by its sequence number and returns what it had

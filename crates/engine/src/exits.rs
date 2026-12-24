@@ -21,7 +21,7 @@ use crate::journal::Journal;
 use crate::margin::MarketRisk;
 use crate::math::increment;
 use crate::orders::{
-    place_order_under, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome, Trading,
+    attempt_place, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome, Trading,
 };
 use crate::overflow::{
     read_handle, wide_of, write_handle, At, ExitList, OverflowStore, MAX_POSITIONS,
@@ -507,9 +507,11 @@ fn no_room(
 ///
 /// The outer error is one the call must fail on: a malformed list (`check_specs`), a
 /// market that is not a perp, a seat that is not the trader's, or bytes that contradict
-/// each other. The inner one is a refusal that depends on the seat (`ExitInvalid`,
-/// `ExitLimit`, `PoolFull`, `PoolReserveOnly`, `PoolKindLimit`, `HeapFull`), which
-/// nothing has been written for. On success the handles are in the order of `specs`.
+/// each other. The inner one is a refusal that depends on the seat. `ExitInvalid` and
+/// `ExitLimit` come before anything is written. A refusal for room (`PoolFull`,
+/// `PoolReserveOnly`, `PoolKindLimit`, `HeapFull`) comes after the release of the seat's
+/// own stale records on the market (`made_room`), which it keeps; nothing else is written
+/// for it. On success the handles are in the order of `specs`.
 #[allow(clippy::too_many_arguments)]
 pub fn set_exits(
     seats: &mut [Seat],
@@ -980,17 +982,17 @@ enum Lane {
     Depth,
 }
 
-/// The lanes step `step` of a pass tries, in order: the retry lane first when `window`
-/// (now over the retry delay) plus `step` is even, else the depth lane first. So each lane
-/// leads every other step, and while the depth lane has a record to give, retried records
-/// take at most `ceil(max / 2)` of a pass's steps.
-fn lanes(window: i64, step: usize) -> [Lane; 2] {
-    let window_even = window & 1 == 0;
-    let step_even = step & 1 == 0;
-    if window_even == step_even {
-        [Lane::Retry, Lane::Depth]
-    } else {
+/// The lanes a fire step tries, in order: the depth lane first when the heap says it leads
+/// (`TriggerHeap::depth_leads`), else the retry lane first. The lane a step takes its
+/// record from hands the lead to the other for the next step, of the same pass or of the
+/// next one, whoever sends it and whenever. So while both lanes have a record due they
+/// take steps in turn: retried records take at most `ceil(max / 2)` steps of a pass, and
+/// no sender, not even one that fires one step at a time, can keep either lane waiting.
+fn lanes(depth_leads: bool) -> [Lane; 2] {
+    if depth_leads {
         [Lane::Depth, Lane::Retry]
+    } else {
+        [Lane::Retry, Lane::Depth]
     }
 }
 
@@ -1012,14 +1014,12 @@ fn lane_root(
     }
 }
 
-/// What a pass fires at: the market, its mark, the time, and the time over the retry
-/// delay, which decides which lane leads each step (`lanes`).
+/// What a pass fires at: the market, its mark and the time.
 #[derive(Clone, Copy, Debug)]
 struct FireAt {
     market: u8,
     mark: u64,
     now: i64,
-    window: i64,
 }
 
 /// The record `lane` gives the next fire step, once the stale roots in front of it are
@@ -1042,7 +1042,7 @@ fn next_due(
             if *stale >= STALE_POPS_PER_PASS {
                 return Ok(None);
             }
-            retire(seats, store, heap, &due, pass)?;
+            retire_with_list(seats, store, heap, &due, at.now, pass)?;
             *stale = stale.checked_add(1).ok_or(EngineError::MathOverflow)?;
         } else if region == HeapRegion::Retry && !due.record.crossed_at(at.mark) {
             if usize::try_from(pass.promoted).map_or(true, |done| done >= PROMOTE_PER_PASS) {
@@ -1198,20 +1198,25 @@ pub fn cancel_exit(
 }
 
 /// The first record of the seat on `market` that no longer protects a position, and
-/// where it is listed.
+/// where it is listed, on its list `only` or else on any of its lists.
 fn first_stale(
     seats: &[Seat],
     store: &OverflowStore<'_>,
     seat_index: u32,
     market: u8,
     now: i64,
+    only: Option<ExitList>,
 ) -> EngineResult<Option<(ExitHandle, ExitRecord, Listed)>> {
     let seat = usize::try_from(seat_index)
         .ok()
         .and_then(|at| seats.get(at))
         .ok_or(EngineError::SeatOutOfRange)?;
     let position = held(seat, seat_index, store, market)?;
-    for walked in Lists::of(store, seat_index)? {
+    let lists = match only {
+        Some(list) => Lists::one(store, seat_index, list),
+        None => Lists::of(store, seat_index)?,
+    };
+    for walked in lists {
         let (place, handle, body) = walked?;
         let record = ExitRecord::read(body)?;
         let stale = protected(seat, position, &record, place.list, now).is_none();
@@ -1239,7 +1244,8 @@ pub fn reap_exits(
 ) -> EngineResult<u32> {
     let mut released: u32 = 0;
     while usize::try_from(released).is_ok_and(|done| done < max) {
-        let Some((handle, record, listed)) = first_stale(seats, store, seat, market, now)? else {
+        let Some((handle, record, listed)) = first_stale(seats, store, seat, market, now, None)?
+        else {
             break;
         };
         release(seats, store, heap, seat, handle, &record, listed)?;
@@ -1270,8 +1276,8 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
 /// region's root once its retry time has come, first in first out, and the depth lane,
 /// of the two exit regions' roots that are due the deeper crossing, then the older tie,
-/// then the lower seat. The lanes take turns leading, so while the depth lane has a
-/// record to give, retried records take at most `ceil(max / 2)` steps of a pass. A record
+/// then the lower seat. The lanes take turns leading from step to step and from pass to
+/// pass, so while both have a record due, neither waits more than one step. A record
 /// whose position ended or flipped, whose seat's epoch moved, that expired, or that is no
 /// longer on its position's list is released with no order, at most `STALE_POPS_PER_PASS`
 /// a pass; a retried record whose trigger the mark no longer crosses goes back to its exit
@@ -1280,8 +1286,11 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// The lots a fixed-size record's order fills are added to its `executed`. A record whose
 /// position is flat or of another generation after its order, or a fixed-size one that
 /// has closed all its lots, is spent and released; one refused for good (`is_permanent`, a
-/// band refusal, or no worst price inside the bands) is released. Any other outcome moves
-/// the record to the retry region to be tried again `rules.retry_delay` seconds later (at
+/// band refusal, or no worst price inside the bands) is released. Whenever a record goes
+/// because its position ended, the other records on that position's list that no longer
+/// protect a position go with it in the same step (`retire_with_list`), so a position's
+/// take profit dies with the position its stop loss closed. Any other outcome moves the
+/// record to the retry region to be tried again `rules.retry_delay` seconds later (at
 /// least one), so no record is tried twice in one pass and none holds up the records
 /// behind it: an order that left part of its lots standing, a part of the position below
 /// the market's smallest order, for which nothing is placed and the record is marked
@@ -1289,7 +1298,9 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// that may pass. An accepted order clears both marks. Nothing happens while the exchange
 /// or the market is paused, for a market that is not a perp, or without a usable mark.
 ///
-/// An error means the bytes contradict each other and the caller must discard the pass.
+/// An error fails the pass and the caller must discard it: bytes that contradict each
+/// other, or an order that failed in a way no retry mends (`after_refusal`), or after its
+/// journal concluded (`attempt_place`).
 #[allow(clippy::too_many_arguments)]
 pub fn fire_exits<A>(
     heap: &mut TriggerHeap<'_>,
@@ -1314,27 +1325,22 @@ where
             return Ok(pass);
         }
     };
-    let retry_delay = rules.retry_delay.max(1);
-    let window = env
-        .now
-        .checked_div(retry_delay)
-        .ok_or(EngineError::MathOverflow)?;
     let retry_at = env
         .now
-        .checked_add(retry_delay)
+        .checked_add(rules.retry_delay.max(1))
         .ok_or(EngineError::MathOverflow)?;
     let at = FireAt {
         market: market.params.market_id,
         mark,
         now: env.now,
-        window,
     };
     let mut stale = 0usize;
-    for step in 0..rules.max {
-        let Some(due) = take_due(heap, ledger.seats, store, at, step, &mut stale, &mut pass)?
+    for _ in 0..rules.max {
+        let Some((lane, due)) = take_due(heap, ledger.seats, store, at, &mut stale, &mut pass)?
         else {
             break;
         };
+        heap.set_depth_leads(lane == Lane::Retry)?;
         pass.fired = pass.fired.saturating_add(1);
         let order = match closing_order(market.params, &due, mark)? {
             Close::Order(order) => order,
@@ -1353,7 +1359,7 @@ where
             seat: due.seat,
             owner: &owner,
         };
-        let placed = place_order_under(
+        let placed = attempt_place(
             ledger,
             market,
             journal,
@@ -1364,7 +1370,7 @@ where
             MinimumNotional::ClosingExempt,
             trading,
             fills,
-        );
+        )?;
         let after = match placed {
             Ok(outcome) => {
                 pass.placed = pass.placed.saturating_add(1);
@@ -1372,21 +1378,62 @@ where
                 after_each(fills, &outcome);
                 Some(executed(&due.record, outcome.filled)?)
             }
-            Err(error) if is_permanent(error) || error == EngineError::PriceOutsideBand => None,
-            Err(error) => Some(marked(&due.record, refusal_mark(error))),
+            Err(error) => after_refusal(error)?.map(|mark| marked(&due.record, mark)),
         };
-        let again = match after {
-            Some(record) if !record.spent() && still_live(ledger.seats, store, &due)? => {
-                Some(record)
+        if !still_live(ledger.seats, store, &due)? {
+            retire_with_list(ledger.seats, store, heap, &due, env.now, &mut pass)?;
+            continue;
+        }
+        match after {
+            Some(record) if !record.spent() => {
+                retry(store, heap, &due, &record, retry_at, &mut pass)?;
             }
-            _ => None,
-        };
-        match again {
-            Some(record) => retry(store, heap, &due, &record, retry_at, &mut pass)?,
-            None => retire(ledger.seats, store, heap, &due, &mut pass)?,
+            _ => retire(ledger.seats, store, heap, &due, &mut pass)?,
         }
     }
     Ok(pass)
+}
+
+/// What a fired order's refusal does to its record: `Some` of the mark it is retried with
+/// (`refusal_mark`), or `None` when it is refused for good and released (`is_permanent`,
+/// or a band refusal). An error no retry can mend, because it is about the call or the
+/// bytes and not the record (`fails_the_pass`), is returned, and the pass fails with it.
+fn after_refusal(error: EngineError) -> EngineResult<Option<u8>> {
+    if fails_the_pass(error) {
+        return Err(error);
+    }
+    if is_permanent(error) || error == EngineError::PriceOutsideBand {
+        return Ok(None);
+    }
+    Ok(Some(refusal_mark(error)))
+}
+
+/// Errors a fired order may be refused with that say the call or the bytes are wrong and
+/// not the record: arithmetic that does not fit or an invariant that does not hold, a
+/// step budget or journal the program sized wrong, a market whose data the caller did not
+/// supply, and pool, list or risk bytes that contradict each other. Retrying the record
+/// would hide them, and a pass with a market's data left out would push every due record
+/// back by the retry delay, so they fail the pass, which changes nothing.
+fn fails_the_pass(error: EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::MathOverflow
+            | EngineError::InvariantBroken
+            | EngineError::InvalidMarketParams
+            | EngineError::MarketMismatch
+            | EngineError::JournalFull
+            | EngineError::StepLimitTooLarge
+            | EngineError::MarketDataMissing
+            | EngineError::PoolStaleHandle
+            | EngineError::PoolCorrupt
+            | EngineError::PoolCapacity
+            | EngineError::HeapCorrupt
+            | EngineError::HeapCapacity
+            | EngineError::ChainIncomplete
+            | EngineError::RiskPageCorrupt
+            | EngineError::RiskPageMismatch
+            | EngineError::RiskRowMissing
+    )
 }
 
 /// The record after an accepted order filled `filled` lots: a fixed-size record counts them
@@ -1426,20 +1473,19 @@ fn refusal_mark(error: EngineError) -> u8 {
     }
 }
 
-/// The record step `step` of a pass fires: from the lane that leads at that step, or from
-/// the other when the leading one has nothing due (`lanes`, `next_due`).
+/// The record the next step of a pass fires, and the lane it came from: the lane that
+/// leads, or the other when the leading one has nothing due (`lanes`, `next_due`).
 fn take_due(
     heap: &mut TriggerHeap<'_>,
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
     at: FireAt,
-    step: usize,
     stale: &mut usize,
     pass: &mut ExitPass,
-) -> EngineResult<Option<Due>> {
-    for lane in lanes(at.window, step) {
+) -> EngineResult<Option<(Lane, Due)>> {
+    for lane in lanes(heap.depth_leads()?) {
         if let Some(due) = next_due(lane, heap, seats, store, at, stale, pass)? {
-            return Ok(Some(due));
+            return Ok(Some((lane, due)));
         }
     }
     Ok(None)
@@ -1586,6 +1632,36 @@ fn retire(
         due.listed,
     )?;
     pass.released = pass.released.saturating_add(1);
+    Ok(())
+}
+
+/// Releases the due record, which no longer protects its position or whose position its
+/// order ended, and then the other records on its list that no longer protect a position
+/// either, so a position's exits go together in a call that names the heap. A list holds
+/// at most `EXITS_PER_POSITION` records as built, so this walks one short list; a list
+/// the due record was the last of is not walked again, as its pool body may be gone.
+fn retire_with_list(
+    seats: &mut [Seat],
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    due: &Due,
+    now: i64,
+    pass: &mut ExitPass,
+) -> EngineResult<()> {
+    let list = due.listed.list;
+    let (_, mut count) = store.exit_list(due.seat, list)?;
+    retire(seats, store, heap, due, pass)?;
+    while count > 1 {
+        let market = due.record.market;
+        let Some((handle, record, listed)) =
+            first_stale(seats, store, due.seat, market, now, Some(list))?
+        else {
+            break;
+        };
+        count = store.exit_list(due.seat, list)?.1;
+        release(seats, store, heap, due.seat, handle, &record, listed)?;
+        pass.released = pass.released.saturating_add(1);
+    }
     Ok(())
 }
 

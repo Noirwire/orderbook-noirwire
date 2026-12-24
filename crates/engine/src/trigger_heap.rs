@@ -34,6 +34,8 @@ const BUMP_AT: usize = 44;
 const FREE_HEAD_AT: usize = 48;
 const FREE_LEN_AT: usize = 52;
 const NEXT_TIE_AT: usize = 56;
+/// The bit of `next_tie` an exit fire pass keeps (`depth_leads`).
+const DEPTH_LEADS: u64 = 1 << 63;
 
 const KEY_AT: usize = 0;
 const TIE_AT: usize = 8;
@@ -280,12 +282,35 @@ impl<'a> TriggerHeap<'a> {
         read_u32(self.bytes, RECORDS_AT)
     }
 
-    /// Takes the next ordering number for a new record.
+    /// Takes the next ordering number for a new record, from bits 0 to 62 of `next_tie`;
+    /// bit 63 is the fire pass's (`depth_leads`) and a tie never reaches it.
     pub fn take_tie(&mut self) -> EngineResult<u64> {
-        let tie = read_u64(self.bytes, NEXT_TIE_AT)?;
-        let next = tie.checked_add(1).ok_or(EngineError::MathOverflow)?;
-        write_u64(self.bytes, NEXT_TIE_AT, next)?;
+        let word = read_u64(self.bytes, NEXT_TIE_AT)?;
+        let tie = word & !DEPTH_LEADS;
+        let next = tie
+            .checked_add(1)
+            .filter(|next| next & DEPTH_LEADS == 0)
+            .ok_or(EngineError::MathOverflow)?;
+        write_u64(self.bytes, NEXT_TIE_AT, next | (word & DEPTH_LEADS))?;
         Ok(tie)
+    }
+
+    /// Whether the next step of an exit fire pass takes its record from the depth lane
+    /// first, else from the retry lane first: bit 63 of `next_tie`, which only a pass
+    /// writes, so no record that is set or released moves it.
+    pub fn depth_leads(&self) -> EngineResult<bool> {
+        Ok(read_u64(self.bytes, NEXT_TIE_AT)? & DEPTH_LEADS != 0)
+    }
+
+    /// Records which lane leads the next fire step (`depth_leads`).
+    pub fn set_depth_leads(&mut self, leads: bool) -> EngineResult<()> {
+        let word = read_u64(self.bytes, NEXT_TIE_AT)?;
+        let word = if leads {
+            word | DEPTH_LEADS
+        } else {
+            word & !DEPTH_LEADS
+        };
+        write_u64(self.bytes, NEXT_TIE_AT, word)
     }
 
     /// Claims `places` heap places for records about to be created, or refuses with

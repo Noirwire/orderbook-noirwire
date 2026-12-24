@@ -367,7 +367,9 @@ fn exit_call_accounts<'a, 'info>(
 /// that contradicts itself, fails with `ExitInvalid`; a missing pool fails with
 /// `ChainIncomplete`. Every refusal that depends on the seat (`ExitInvalid`, `ExitLimit`,
 /// `PoolFull`, `PoolReserveOnly`, `PoolKindLimit`, `HeapFull`) is written to the view as
-/// one outcome and changes nothing else. On success the view gets one result a spec, in
+/// one outcome; `ExitInvalid` and `ExitLimit` change nothing else, and a refusal for room
+/// keeps only the release of the seat's own stale exits on the market that came before
+/// it. On success the view gets one result a spec, in
 /// the order of `specs`, each with the record's stored handle, `slot | generation << 32`,
 /// as its `order_seq`.
 #[allow(clippy::too_many_arguments)]
@@ -731,9 +733,11 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
 /// (`fire_alone`). A paused exchange or market, a mark that is not usable and nothing due
 /// all succeed and change nothing. An exit whose position ended,
 /// flipped or was opened again since, whose seat moved to a new epoch, or that expired is
-/// released with no order. A missing pool fails with `ChainIncomplete`, a heap entry that
-/// disagrees with its record with `HeapCorrupt`. The market's risk row is rewritten from
-/// its accounts in the same instruction.
+/// released with no order, and so are the other exits of a position a pass ends. A missing
+/// pool fails with `ChainIncomplete`, a heap entry that disagrees with its record with
+/// `HeapCorrupt`, and an order that fails for the call and not its record (a market's
+/// data missing, bytes that contradict each other) with that error, which changes nothing.
+/// The market's risk row is rewritten from its accounts in the same instruction.
 pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "fire_triggers_v4")?;

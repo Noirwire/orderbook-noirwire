@@ -618,9 +618,12 @@ export function decodeHeap(data: Uint8Array): Heap {
     capacity,
     lengths,
     records: new Reader(data).seek(HEAP_RECORDS_AT).u32(),
-    nextTie: new Reader(data).seek(HEAP_NEXT_TIE_AT).u64(),
+    nextTie: new Reader(data).seek(HEAP_NEXT_TIE_AT).u64() & ~HEAP_DEPTH_LEADS,
   };
 }
+
+/** The top bit of the word that holds `nextTie`, which the fire pass keeps and no tie reaches. */
+const HEAP_DEPTH_LEADS = 1n << 63n;
 
 /** A position's list of exits, as an inline slot's sidecar bucket or an overflow position's body heads it: its first record and how many it holds. */
 export type ExitBucket = { head: PoolHandle | null; count: number };
