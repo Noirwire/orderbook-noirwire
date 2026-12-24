@@ -15,6 +15,7 @@ use crate::instructions::setup::{
 };
 use crate::instructions::treasury::resume;
 use crate::instructions::v4_funding::settle_named;
+use crate::instructions::v4_sizing::check_created;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
@@ -419,7 +420,10 @@ pub struct CreateMarketV4<'info> {
 /// be created, once (`InvalidSettings` past it, `AccountExists` for an id already
 /// created), with no limit on the count of perps; its risk page must exist. It also marks
 /// the market created, and a perp a perp, in the root record, and writes the market's risk
-/// row.
+/// row. While the sizing check is on, a perp market's margins must pass its margin rule
+/// (`SizingMarginUnfit`) and its open interest cap is one lot at most
+/// (`SizingCapUnplaced`), since it has no mark yet
+/// (`docs/next-layout/08-loss-bounds.md`, 2.4).
 pub fn create_market_v4(
     ctx: Context<CreateMarketV4>,
     market_id: u8,
@@ -438,6 +442,7 @@ pub fn create_market_v4(
     )?;
     let bit = market_bit(market_id).ok_or(OrderbookError::InvalidSettings)?;
     require!(root.created_mask & bit == 0, OrderbookError::AccountExists);
+    check_created(&root, &params)?;
     let row = RiskRow::default()
         .mirrored(&params, &Price::zeroed(), &BookHeader::zeroed())
         .map_err(engine)?;

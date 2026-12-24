@@ -190,6 +190,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("dev_cursor_v4", Gate::NextOnly),
     ("inbox_skip_v4", Gate::NextOnly),
     ("update_market_ext_v4", Gate::NextOnly),
+    ("set_sizing_v4", Gate::NextOnly),
     ("freeze_v4", Gate::ActiveOnly),
     ("abort_migration_v4", Gate::Frozen),
     ("migrate_root_v4", Gate::Frozen),
@@ -326,6 +327,7 @@ mod tests {
         include_str!("instructions/v4_prices.rs"),
         include_str!("instructions/v4_seats.rs"),
         include_str!("instructions/v4_settings.rs"),
+        include_str!("instructions/v4_sizing.rs"),
         include_str!("instructions/v4_trading.rs"),
         include_str!("instructions/v4_treasury.rs"),
         include_str!("instructions/v4_triggers.rs"),
@@ -872,8 +874,9 @@ mod tests {
 
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
-    /// the margin ratios, the kind, the status and the health), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 74] = [
+    /// the margin ratios, the kind, the status, the health, the open interest cap and the
+    /// liquidation penalty), and why.
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 75] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -1147,6 +1150,10 @@ mod tests {
             "set_session_authority_v4",
             "it writes the root record's session authority, which no row holds",
         ),
+        (
+            "set_sizing_v4",
+            "it writes the root record's sizing settings, which no row holds",
+        ),
         ("extend_compute", "it takes no account and writes nothing"),
         (
             "reconcile_scan_v4",
@@ -1345,6 +1352,7 @@ mod tests {
                 "dev_cursor_v4",
                 "inbox_skip_v4",
                 "update_market_ext_v4",
+                "set_sizing_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

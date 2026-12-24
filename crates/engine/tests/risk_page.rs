@@ -30,6 +30,8 @@ fn sample(n: u8) -> RiskRow {
         session: n % 3,
         incident_open: u8::from(n % 3 != 0),
         asset_class: n % 4,
+        open_interest_cap: 4_000 + n64,
+        liq_penalty_bps: 100 + u16::from(n),
     }
 }
 
@@ -89,12 +91,14 @@ fn a_row_sits_at_the_fixed_offsets_and_widths() {
     assert_eq!(page[at + 61], row.session);
     assert_eq!(page[at + 62], row.incident_open);
     assert_eq!(page[at + 63], row.asset_class);
-    assert!(page[at + 64..at + 96].iter().all(|b| *b == 0));
+    assert_eq!(le64(&page, at + 64), row.open_interest_cap);
+    assert_eq!(le16(&page, at + 72), row.liq_penalty_bps);
+    assert!(page[at + 74..at + 96].iter().all(|b| *b == 0));
 }
 
 #[test]
 fn every_u64_and_i64_of_a_page_sits_at_a_multiple_of_eight() {
-    let u64_offsets_in_row = [0usize, 8, 16, 24, 32, 40];
+    let u64_offsets_in_row = [0usize, 8, 16, 24, 32, 40, 64];
     for r in 0..8usize {
         for offset in u64_offsets_in_row {
             assert_eq!((32 + 96 * r + offset) % 8, 0);
@@ -255,7 +259,7 @@ fn bad_page_bytes_are_corrupt_not_a_panic() {
 fn a_stored_row_that_breaks_the_layout_is_corrupt() {
     let mut page = empty_page(0);
     write_risk_row(&mut page, 0, &sample(2), 1).unwrap();
-    for (at, value) in [(58usize, 0u8), (58, 3), (61, 3), (62, 0), (64, 1), (80, 1)] {
+    for (at, value) in [(58usize, 0u8), (58, 3), (61, 3), (62, 0), (74, 1), (80, 1)] {
         let mut broken = page.clone();
         broken[32 + at] = value;
         assert_eq!(
@@ -326,7 +330,7 @@ fn a_row_that_is_not_96_bytes_does_not_decode_or_encode() {
 fn rewriting_a_row_replaces_it_and_clears_the_reserved_tail() {
     let mut page = empty_page(0);
     write_risk_row(&mut page, 5, &sample(1), 1).unwrap();
-    page[32 + 96 * 5 + 70] = 0xFF;
+    page[32 + 96 * 5 + 80] = 0xFF;
     write_risk_row(&mut page, 5, &sample(2), 2).unwrap();
     assert_eq!(risk_row(&page, 5).unwrap(), sample(2));
 }
@@ -520,6 +524,8 @@ fn a_row_mirrors_its_market_and_keeps_what_only_an_extension_holds() {
     params.uncovered_shortfall = 9;
     params.status = STATUS_REDUCE_ONLY;
     params.oracle_health = ORACLE_SETTLING;
+    params.open_interest_cap = 4_571;
+    params.liq_penalty_bps = 100;
     let price = Price {
         price: 150_000,
         publish_time: 77,
@@ -550,6 +556,8 @@ fn a_row_mirrors_its_market_and_keeps_what_only_an_extension_holds() {
             status: STATUS_REDUCE_ONLY,
             oracle_health: ORACLE_SETTLING,
             incident_open: 1,
+            open_interest_cap: 4_571,
+            liq_penalty_bps: 100,
             ..before
         }
     );
@@ -582,8 +590,9 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
         (any::<i64>(), any::<i64>(), any::<u32>()),
         (any::<u16>(), any::<u16>(), any::<u16>()),
         (1u8..=2, any::<u8>(), any::<u8>(), 0u8..=2, any::<u8>()),
+        (any::<u64>(), any::<u16>()),
     )
-        .prop_map(|(a, b, c, d)| RiskRow {
+        .prop_map(|(a, b, c, d, e)| RiskRow {
             mark: a.0,
             publish_time: a.1,
             uncovered_shortfall: a.2,
@@ -600,6 +609,8 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
             session: d.3,
             incident_open: u8::from(d.2 != HEALTHY),
             asset_class: d.4,
+            open_interest_cap: e.0,
+            liq_penalty_bps: e.1,
         })
 }
 

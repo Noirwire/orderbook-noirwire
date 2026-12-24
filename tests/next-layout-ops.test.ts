@@ -216,6 +216,44 @@ describe("the admin command of the next layout", () => {
     expect(
       nextAdminRequest({ ACTION: "inbox-skip", DEPOSITOR: depositor }),
     ).to.deep.equal({ action: "inbox-skip", apply: false, depositor });
+    expect(
+      nextAdminRequest({
+        ACTION: "sizing",
+        KEEPER_STEPS: "3",
+        GAPS: "2000, 1200, 1000",
+        SHARES: "4000,4000,2000",
+      }),
+    ).to.deep.equal({
+      action: "sizing",
+      apply: false,
+      settings: {
+        keeperSteps: 3,
+        gapBps: [2_000, 1_200, 1_000],
+        shareBps: [4_000, 4_000, 2_000],
+      },
+    });
+  });
+
+  it("refuses sizing settings the program would refuse, before anything is sent", () => {
+    const sizing = (over: Record<string, string>) =>
+      nextAdminRequest({
+        ACTION: "sizing",
+        KEEPER_STEPS: "3",
+        GAPS: "2000,1200,1000",
+        SHARES: "4000,4000,2000",
+        ...over,
+      });
+    expect(() => sizing({ KEEPER_STEPS: "7" })).to.throw(
+      /outside the program's bounds/,
+    );
+    expect(() => sizing({ GAPS: "499,1200,1000" })).to.throw(
+      /outside the program's bounds/,
+    );
+    expect(() => sizing({ SHARES: "4000,4000,2001" })).to.throw(
+      /outside the program's bounds/,
+    );
+    expect(() => sizing({ GAPS: "2000,1200" })).to.throw(/three numbers/);
+    expect(() => sizing({ SHARES: "4000,x,2000" })).to.throw(/SHARES is x/);
   });
 
   it("refuses an unknown step, a bit no feature uses, a missing figure and an APPLY that is not yes", () => {
@@ -275,5 +313,6 @@ describe("the admin command of the next layout", () => {
       "inbox_credit",
       "sessions",
     ]);
+    expect(gateNames(1 << 10)).to.deep.equal(["sizing"]);
   });
 });

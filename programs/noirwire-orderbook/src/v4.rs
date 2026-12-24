@@ -14,7 +14,7 @@ use core::cell::Ref;
 use noirwire_orderbook_engine::{
     each_risk_row, has_market, read_risk_rows, risk_location, risk_pages_of, risk_row,
     saw_last_pause_change, write_risk_row, EngineError, HouseSeat, RiskRow, RiskTable as PageRows,
-    HOME_PAGES, HOUSE_OWNER_PREFIX, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
+    SizingSettings, GROUPS, HOME_PAGES, HOUSE_OWNER_PREFIX, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
 };
 
 use crate::ephemeral;
@@ -63,7 +63,15 @@ pub struct Root4Data {
     /// Byte 64: bit `m` is set when market `m` has an extension (`attach_market_ext_v4`),
     /// which every call that moves its funding or its mark then names.
     pub market_ext_mask: u64,
-    pub reserved_mid: [u8; 24],
+    /// Byte 72: the sizing settings (`docs/next-layout/08-loss-bounds.md`, 2.1): the
+    /// keeper's planned latency in price steps, then at byte 74 each group's planned gap
+    /// and at byte 80 its share of the insurance fund, in basis points. Written by
+    /// `set_sizing_v4` only.
+    pub keeper_steps: u8,
+    pub reserved_sizing: u8,
+    pub gap_bps: [u16; GROUPS],
+    pub share_bps: [u16; GROUPS],
+    pub reserved_mid: [u8; 10],
     /// Byte 96: the key that may set a market's session besides the admin
     /// (`set_session_v4`); all zero for none. Set by `set_session_authority_v4`.
     pub session_authority: [u8; 32],
@@ -97,6 +105,10 @@ impl RollupAccount for Root4Data {
 const _: () = assert!(Root4Data::LEN == 256);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, home_pages) == 36);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, market_ext_mask) == 64);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, keeper_steps) == 72);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, gap_bps) == 74);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, share_bps) == 80);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, reserved_mid) == 86);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, session_authority) == 96);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, pool_supply) == 128);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, heap_steps) == 192);
@@ -129,6 +141,11 @@ pub const NEW_FUNDING: u32 = 1 << 3;
 /// Bit 9, `sessions`: a stock or metal market may be closed (`set_session_v4`). It needs
 /// no other bit. Opening is never gated, so clearing it never strands a closed market.
 pub const SESSIONS: u32 = 1 << 9;
+/// Bit 10, `sizing`: a perp market's settings are checked against the sizing settings
+/// when it is created, its limits change or its extension moves it to another group
+/// (`docs/next-layout/08-loss-bounds.md`, 2.4). It needs no other bit, and is set only
+/// while the stored sizing settings are within their bounds.
+pub const SIZING: u32 = 1 << 10;
 /// Every bit of `Root4Data::gates` this build defines.
 pub const FEATURES: u32 = CORE4
     | NEW_CLAIMS
@@ -138,7 +155,8 @@ pub const FEATURES: u32 = CORE4
     | VAULT
     | SHARED_BUDGET
     | NEW_FUNDING
-    | SESSIONS;
+    | SESSIONS
+    | SIZING;
 
 /// `bit` with every bit it depends on, directly or through another.
 pub const fn with_prerequisites(bit: u32) -> u32 {
@@ -165,6 +183,27 @@ impl Root4Data {
     pub fn set_house(&mut self, house: HouseSeat) {
         self.house_seat = house.seat_plus_one;
         self.house_owner = house.owner_prefix;
+    }
+
+    /// The stored sizing settings.
+    pub fn sizing(&self) -> SizingSettings {
+        SizingSettings {
+            keeper_steps: self.keeper_steps,
+            gap_bps: self.gap_bps,
+            share_bps: self.share_bps,
+        }
+    }
+
+    pub fn set_sizing(&mut self, settings: &SizingSettings) {
+        self.keeper_steps = settings.keeper_steps;
+        self.gap_bps = settings.gap_bps;
+        self.share_bps = settings.share_bps;
+    }
+
+    /// The sizing settings while bit 10 is set, which the sizing check then reads; none
+    /// while it is clear.
+    pub fn sizing_on(&self) -> Option<SizingSettings> {
+        self.require_open(SIZING).is_ok().then(|| self.sizing())
     }
 
     /// Refuses with `FeatureGateClosed` unless the core switch is on.

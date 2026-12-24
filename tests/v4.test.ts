@@ -16,8 +16,8 @@
  * crosses, then up to eight exits a position, some sent with the order; then a seat holds a market in isolated margin, funds and draws on its
  * bucket, and closes; then anyone sweeps the shortfall through the custody meter, an
  * order that would claim a slot waits for `new_claims`, and deposits paid into the inbox
- * on Solana are credited to their seats or refunded. It is one story, and no part runs
- * alone.
+ * on Solana are credited to their seats or refunded; then a market is sized against the
+ * insurance fund. It is one story, and no part runs alone.
  */
 import "./orderbook/exchange-on-solana";
 import "./orderbook/set-up";
@@ -35,3 +35,4 @@ import "./v4/margin";
 import "./v4/vault";
 import "./v4/funding";
 import "./v4/deposits";
+import "./v4/sizing";

@@ -22,6 +22,7 @@ use noirwire_orderbook_engine::{
 
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::funding::{apply_funding, require_schedulable, schedule_task, Schedule};
+use crate::instructions::v4_sizing::check_group_move;
 use crate::layout::require_gate;
 use crate::loader::{finalize_whole, load, load_mut, load_next_ledger, Scope};
 use crate::market::MarketAccounts;
@@ -565,7 +566,8 @@ pub struct AttachMarketExtV4<'info> {
 /// pages, needed only while the house seat keeps a position in the pool, which is
 /// `ChainIncomplete` without them. A second attach is `AccountExists`; settings
 /// `check_ext_settings` refuses are `FundingSettingsInvalid`; a market that is not a
-/// created perp is `MarketExtRefused`.
+/// created perp is `MarketExtRefused`. While the sizing check is on, a class outside the
+/// crypto group is `SizingCapUnplaced` for a market whose cap is above one lot.
 pub fn attach_market_ext_v4(
     ctx: Context<AttachMarketExtV4>,
     market_id: u8,
@@ -592,6 +594,7 @@ pub fn attach_market_ext_v4(
             OrderbookError::MarketExtRefused
         );
         check_ext_settings(&settings, &market.params)?;
+        check_group_move(&root, &market.params, 0, settings.asset_class)?;
         (
             market.params.funding_interval,
             book.book.header.funding_index,
@@ -676,8 +679,10 @@ pub struct UpdateMarketExtV4<'info> {
 /// is written with the settings it ended under, and the step in progress, like every step
 /// after it, is charged with the new ones. Settings `check_ext_settings` refuses are
 /// `FundingSettingsInvalid`; a class that never closes, given to a closed market, is
-/// `SessionNotAllowed`, so the market is opened first. The market's risk row takes the
-/// asset class. A market with no extension is refused by the loader.
+/// `SessionNotAllowed`, so the market is opened first. While the sizing check is on, a
+/// class of another group is `SizingCapUnplaced` for a market whose cap is above one lot.
+/// The market's risk row takes the asset class. A market with no extension is refused by
+/// the loader.
 pub fn update_market_ext_v4(
     ctx: Context<UpdateMarketExtV4>,
     market_id: u8,
@@ -722,6 +727,7 @@ pub(crate) fn update_market_ext(
         &settings.rate(&market.params),
     )
     .map_err(engine)?;
+    check_group_move(&root, &market.params, ext.asset_class, settings.asset_class)?;
     ext.asset_class = settings.asset_class;
     ext.base_micro_bp = settings.base_micro_bp;
     ext.skew_max_micro_bp = settings.skew_max_micro_bp;

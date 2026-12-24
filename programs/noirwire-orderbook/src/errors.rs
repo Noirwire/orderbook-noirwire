@@ -482,6 +482,14 @@ pub enum OrderbookError {
     HouseSeatNotFlat = 305,
     #[msg("A running funding clock has not settled since the exchange paused")]
     PauseNotSettled = 306,
+    #[msg("The sizing settings are outside their bounds, or an asset class has no group")]
+    SizingSettingsInvalid = 307,
+    #[msg("A seat at maintenance would not outlast the keeper's planned latency")]
+    SizingMarginUnfit = 308,
+    #[msg("The group's share of the insurance fund does not cover its open interest caps")]
+    SizingGroupUnfit = 309,
+    #[msg("The open interest cap is above one lot on a market the sizing check cannot place")]
+    SizingCapUnplaced = 310,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -632,6 +640,10 @@ engine_errors!(
     CustodyCapBelowBooked,
     CustodyCapInvalid,
     CustodyShort,
+    SizingSettingsInvalid,
+    SizingMarginUnfit,
+    SizingGroupUnfit,
+    SizingCapUnplaced,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -781,6 +793,11 @@ mod tests {
             (OrderbookError::InboxNotStuck, 303),
             (OrderbookError::HouseSeatBusy, 304),
             (OrderbookError::HouseSeatNotFlat, 305),
+            (OrderbookError::PauseNotSettled, 306),
+            (OrderbookError::SizingSettingsInvalid, 307),
+            (OrderbookError::SizingMarginUnfit, 308),
+            (OrderbookError::SizingGroupUnfit, 309),
+            (OrderbookError::SizingCapUnplaced, 310),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

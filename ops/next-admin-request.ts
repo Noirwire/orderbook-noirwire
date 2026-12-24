@@ -14,7 +14,10 @@ import {
   NEW_FUNDING,
   SESSIONS,
   SHARED_BUDGET,
+  SIZING,
   VAULT,
+  sizingInBounds,
+  type SizingSettings,
 } from "../sdk/dist/index.js";
 import {
   applyRequested,
@@ -33,6 +36,7 @@ export const NEXT_ADMIN_ACTIONS = [
   "market-ext",
   "custody-cap",
   "inbox-skip",
+  "sizing",
 ] as const;
 export type NextAdminAction = (typeof NEXT_ADMIN_ACTIONS)[number];
 
@@ -57,7 +61,43 @@ export type NextAdminRequest = { apply: boolean } & (
   | { action: "heap" | "market-ext"; marketId: number }
   | { action: "custody-cap"; cap: bigint; stage: number | null }
   | { action: "inbox-skip"; depositor: string }
+  | { action: "sizing"; settings: SizingSettings }
 );
+
+/** Three whole numbers, comma separated, each at most `most`: one a sizing group. */
+function perGroup(
+  name: string,
+  value: string | undefined,
+  most: bigint,
+): [number, number, number] {
+  const parts = (value ?? "").split(",");
+  if (parts.length !== 3) {
+    throw new Error(
+      `Set ${name} to three numbers, comma separated: crypto, stocks and index, metals. Nothing was sent.`,
+    );
+  }
+  const [crypto, stocks, metals] = parts.map((part) =>
+    Number(wholeNumber(name, part.trim(), most)),
+  );
+  return [crypto, stocks, metals];
+}
+
+/** The sizing settings `KEEPER_STEPS`, `GAPS` and `SHARES` ask for, refused unless within the program's bounds. */
+function sizingOf(settings: Settings): SizingSettings {
+  const sizing: SizingSettings = {
+    keeperSteps: Number(
+      wholeNumber("KEEPER_STEPS", settings.KEEPER_STEPS, 255n),
+    ),
+    gapBps: perGroup("GAPS", settings.GAPS, BPS_MAX),
+    shareBps: perGroup("SHARES", settings.SHARES, BPS_MAX),
+  };
+  if (!sizingInBounds(sizing)) {
+    throw new Error(
+      "The sizing settings are outside the program's bounds: KEEPER_STEPS 1 to 6, each gap 500 to 10,000 bp, shares summing to 10,000 bp at most. Nothing was sent.",
+    );
+  }
+  return sizing;
+}
 
 function wholeNumber(
   name: string,
@@ -101,6 +141,7 @@ export const FEATURE_BITS: Record<string, number> = {
   shared_budget: SHARED_BUDGET,
   inbox_credit: INBOX_CREDIT,
   sessions: SESSIONS,
+  sizing: SIZING,
 };
 
 /** Every bit `FEATURE_BITS` names; a request for any other is refused here, before the program refuses it. */
@@ -210,5 +251,7 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
       }
       return { action, apply, depositor };
     }
+    case "sizing":
+      return { action, apply, settings: sizingOf(settings) };
   }
 }

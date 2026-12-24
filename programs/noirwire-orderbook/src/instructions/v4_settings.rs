@@ -9,10 +9,11 @@ use crate::errors::engine;
 use crate::instructions::access::switch_next_access;
 use crate::instructions::setup::{MarketLimits, UpdateMarket};
 use crate::instructions::v4_markets::AdministerMarketV4;
+use crate::instructions::v4_sizing::check_limits_change;
 use crate::layout::require_gate;
-use crate::loader::{load_mut, Scope};
-use crate::state::MarketData;
-use crate::v4::mirror_market;
+use crate::loader::{load, load_mut, Scope};
+use crate::state::{MarketData, PriceData};
+use crate::v4::{mirror_market, Root4Data};
 
 /// `update_market_v2` on the next layout: the same limits under the same bounds, and a
 /// change of the margins only while the market is reduce-only or paused, with maintenance
@@ -22,7 +23,10 @@ use crate::v4::mirror_market;
 /// instruction, so the next order on any market is margined with them. A market with an
 /// extension names it writable, with its book writable, and its funding clock is settled
 /// before the change, so a step that ended is charged with the interval, the price age and
-/// the cap it ended under.
+/// the cap it ended under. While the sizing check is on, a perp market's new limits must
+/// pass the margin rule and the group rule (`docs/next-layout/08-loss-bounds.md`, 2.4),
+/// read from the ledger and the risk pages of every perp market named after the fixed
+/// accounts; with it off no account is named there.
 pub fn update_market_v4(
     ctx: Context<AdministerMarketV4>,
     market_id: u8,
@@ -40,12 +44,24 @@ pub fn update_market_v4(
         market_id,
     )?;
     {
-        let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
+        let scope = Scope::Market(market_id);
+        let mut market = load_mut::<MarketData>(&accounts.market, scope)?;
+        let before = market.params;
         market
             .params
             .change_leverage(limits.im_bps, limits.mm_bps)
             .map_err(engine)?;
         limits.apply_to(&mut market.params)?;
+        let mark = load::<PriceData>(&accounts.price_feed, scope)?.price.price;
+        check_limits_change(
+            &*load::<Root4Data>(&accounts.root4, Scope::Global)?,
+            &accounts.exchange,
+            ctx.remaining_accounts,
+            market_id,
+            mark,
+            &before,
+            &market.params,
+        )?;
     }
     mirror_market(
         &accounts.risk_page,

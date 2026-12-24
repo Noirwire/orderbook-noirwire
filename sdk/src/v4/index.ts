@@ -7,3 +7,4 @@ export * from "./meter.js";
 export * from "./inbox.js";
 export * from "./migration.js";
 export * from "./exits.js";
+export * from "./sizing.js";

@@ -1216,4 +1216,8 @@ pub mod noirwire_orderbook {
     ) -> Result<()> {
         instructions::update_market_ext_v4(ctx, market_id, settings)
     }
+
+    pub fn set_sizing_v4(ctx: Context<SetSizingV4>, settings: SizingSettingsV4) -> Result<()> {
+        instructions::set_sizing_v4(ctx, settings)
+    }
 }

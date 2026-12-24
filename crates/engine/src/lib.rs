@@ -40,6 +40,7 @@ mod risk_page;
 mod seats;
 mod session;
 mod shared_fill;
+mod sizing;
 mod snapshot;
 mod state;
 mod trigger_heap;
@@ -141,6 +142,10 @@ pub use session::{
 pub use shared_fill::{
     max_fill_interval, place_shared_order, shared_clip, shared_fill_passes, FillInterval,
     SharedFillState, SharedLimits,
+};
+pub use sizing::{
+    check_group_change, check_margin_change, group_losses, group_of, margin_deficit, Exposure,
+    SizingSettings, GROUPS, MAX_KEEPER_STEPS, MIN_GAP_BPS, UNPLACED_CAP,
 };
 pub use snapshot::{
     clear_trigger_status, snapshot_seat, write_trigger_status, BucketCashBlock, OrderView,

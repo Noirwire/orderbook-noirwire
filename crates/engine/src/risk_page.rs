@@ -15,6 +15,7 @@
 use crate::bytes::{get_array, put as put_bytes};
 use crate::error::{EngineError, EngineResult};
 use crate::margin::MarketRisk;
+use crate::sizing::{group_of, Exposure};
 use crate::state::{BookHeader, MarketParams, Price, MARKET_IDS};
 
 /// Pages that together cover every market id.
@@ -49,7 +50,9 @@ const HEALTH_AT: usize = 60;
 const SESSION_AT: usize = 61;
 const INCIDENT_AT: usize = 62;
 const ASSET_CLASS_AT: usize = 63;
-const RESERVED_AT: usize = 64;
+const OPEN_INTEREST_CAP_AT: usize = 64;
+const LIQ_PENALTY_AT: usize = 72;
+const RESERVED_AT: usize = 74;
 
 const KIND_SPOT_BYTE: u8 = 1;
 const KIND_PERP_BYTE: u8 = 2;
@@ -86,6 +89,11 @@ pub struct RiskRow {
     /// 1 exactly when `oracle_health` is not healthy.
     pub incident_open: u8,
     pub asset_class: u8,
+    /// The market's open interest cap in lots and its liquidation penalty, which the
+    /// sizing check of every other market reads (`docs/next-layout/08-loss-bounds.md`,
+    /// 2.5).
+    pub open_interest_cap: u64,
+    pub liq_penalty_bps: u16,
 }
 
 /// The page header, without the common rollup header.
@@ -127,6 +135,8 @@ impl RiskTable {
             session: 0,
             incident_open: 0,
             asset_class: 0,
+            open_interest_cap: 0,
+            liq_penalty_bps: 0,
         }; RISK_MARKETS],
     };
 
@@ -266,10 +276,27 @@ impl RiskRow {
             status: params.status,
             oracle_health: params.oracle_health,
             incident_open: u8::from(params.oracle_health != HEALTHY),
+            open_interest_cap: params.open_interest_cap,
+            liq_penalty_bps: params.liq_penalty_bps,
             ..self
         };
         row.check()?;
         Ok(row)
+    }
+
+    /// What the sizing check reads of this row: its group, mark, cap and penalty.
+    pub fn exposure(&self) -> EngineResult<Exposure> {
+        Ok(Exposure {
+            group: group_of(self.asset_class)?,
+            mark: self.mark,
+            open_interest_cap: self.open_interest_cap,
+            liq_penalty_bps: self.liq_penalty_bps,
+        })
+    }
+
+    /// Whether this row is a perp market's.
+    pub const fn is_perp(&self) -> bool {
+        self.kind == KIND_PERP_BYTE
     }
 
     /// What margin reads of this row.
@@ -322,6 +349,8 @@ impl RiskRow {
             session: read_u8(bytes, SESSION_AT)?,
             incident_open: read_u8(bytes, INCIDENT_AT)?,
             asset_class: read_u8(bytes, ASSET_CLASS_AT)?,
+            open_interest_cap: read_u64(bytes, OPEN_INTEREST_CAP_AT)?,
+            liq_penalty_bps: read_u16(bytes, LIQ_PENALTY_AT)?,
         };
         row.check()?;
         Ok(row)
@@ -360,6 +389,12 @@ impl RiskRow {
                 self.asset_class,
             ],
         )?;
+        put(
+            bytes,
+            OPEN_INTEREST_CAP_AT,
+            &self.open_interest_cap.to_le_bytes(),
+        )?;
+        put(bytes, LIQ_PENALTY_AT, &self.liq_penalty_bps.to_le_bytes())?;
         bytes
             .get_mut(RESERVED_AT..RISK_ROW_SIZE)
             .ok_or(EngineError::RiskPageCorrupt)?

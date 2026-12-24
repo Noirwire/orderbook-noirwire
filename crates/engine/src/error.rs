@@ -263,6 +263,15 @@ pub enum EngineError {
     CustodyCapInvalid = 301,
     /// A cap rise while custody and the unswept credit hold less than the meter books.
     CustodyShort = 302,
+
+    /// Sizing settings outside their bounds, or an asset class with no group.
+    SizingSettingsInvalid = 307,
+    /// Margins a seat at maintenance does not outlast the keeper's planned latency with.
+    SizingMarginUnfit = 308,
+    /// Open interest caps a group's share of the insurance fund does not cover.
+    SizingGroupUnfit = 309,
+    /// An open interest cap above one lot on a market the group rule cannot place.
+    SizingCapUnplaced = 310,
 }
 
 impl EngineError {

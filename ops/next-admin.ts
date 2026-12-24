@@ -10,6 +10,7 @@
  *   ACTION=market-ext MARKET=<launch market id>
  *   ACTION=custody-cap CAP=<atoms> [STAGE=<the meter's stage, or one above>]
  *   ACTION=inbox-skip DEPOSITOR=<public key>
+ *   ACTION=sizing KEEPER_STEPS=<steps> GAPS=<bp,bp,bp> SHARES=<bp,bp,bp>
  *   [APPLY=yes]
  *
  * `features` sets the root record's gates (`set_features_v4`: one newly set bit
@@ -23,7 +24,13 @@
  * `market-ext` gives a launch market its extension with the launch's funding
  * settings for its class (`attach_market_ext_v4`). `custody-cap` sets the custody meter's cap
  * (`set_custody_cap_v4`), and `inbox-skip` passes the stuck record of the
- * deposit inbox (`inbox_skip_v4`).
+ * deposit inbox (`inbox_skip_v4`). `sizing` writes the sizing settings
+ * (`set_sizing_v4`), one figure a group for the gaps and the shares: crypto,
+ * stocks and index, metals; first it prints every perp market against them, the
+ * margin its maintenance seat uses over the keeper's steps and what a gap of its
+ * group costs at its cap and mark, and each group's loss against its share of
+ * the insurance seat. While the sizing bit is set, `update-market` names the
+ * ledger and every perp market's risk page, which the check reads.
  *
  * The command shows the instruction it would send, and without APPLY=yes it
  * loads no key and sends nothing. With it, it loads the admin key, simulates the
@@ -38,20 +45,31 @@ import {
   AddressesV4,
   EXCHANGE_LAYOUT_NEXT,
   GROW_KIND,
+  INSURANCE_SEAT,
   InboxInstructionsV4,
   InstructionsV4,
   LAUNCH_MARKETS,
   MeterInstructionsV4,
   POOL_PAGE_NUMBERS,
+  RISK_ROWS_PER_PAGE,
+  SIZING,
+  SIZING_GROUPS,
+  decodeLedger,
   decodeMarket,
   decodeMeter,
+  decodeRiskPage,
   decodeRoot4,
+  exposureLoss,
+  groupAllowance,
+  groupOf,
   growToFullSize,
   launchExtSettings,
   launchLimits,
   launchMarketSettings,
+  marginUsedBps,
   marketsWithExt,
   type Exchange,
+  type SizingSettings,
 } from "../sdk/dist/index.js";
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { DRY_RUN_LINE, adminSigner, statusCode } from "./administering";
@@ -78,6 +96,70 @@ const collateralOf = (exchange: Exchange) => {
   const token = exchange.tokens[exchange.collateralToken];
   return { mint: token.mint, custodyNonce: token.custodyNonce };
 };
+
+/**
+ * Every perp market of `perps` against `settings`, and each group's loss against its
+ * share of the insurance seat, as label and line pairs. A ledger the rollup does not
+ * serve leaves the shares unread, and says so.
+ */
+async function sizingReport(
+  on: Target,
+  exchange: Exchange,
+  perps: number[],
+  settings: SizingSettings,
+): Promise<[string, string][]> {
+  const addresses = new AddressesV4(on.instructions.programId);
+  const lines: [string, string][] = [];
+  const losses: [bigint, bigint, bigint] = [0n, 0n, 0n];
+  for (const id of perps) {
+    const params = decodeMarket(
+      await accountData(
+        on,
+        on.instructions.addresses.market(id),
+        `Market ${id}`,
+      ),
+    ).params;
+    const page = decodeRiskPage(
+      await accountData(on, addresses.riskPageOf(id), `The risk page of ${id}`),
+    );
+    const row = page.rows[id % RISK_ROWS_PER_PAGE];
+    if (row === null || row === undefined) continue;
+    const group = groupOf(row.assetClass);
+    const loss = exposureLoss(
+      {
+        group,
+        mark: row.mark,
+        openInterestCap: params.openInterestCap,
+        liqPenaltyBps: params.liqPenaltyBps,
+      },
+      settings.gapBps[group],
+    );
+    losses[group] += loss;
+    const used = marginUsedBps(params, settings.keeperSteps);
+    lines.push([
+      `market ${id}`,
+      `${SIZING_GROUPS[group]}, mark ${row.mark}, cap ${params.openInterestCap} lots: a seat at maintenance uses ${used} of ${params.mmBps} bp over ${settings.keeperSteps} steps (${used < params.mmBps ? "fits" : "refused"}); a gap of ${settings.gapBps[group]} bp costs ${loss} atoms`,
+    ]);
+  }
+  const ledger = await on.rollup.getAccountInfo(
+    on.instructions.addresses.ledger,
+  );
+  const insurance =
+    ledger === null
+      ? null
+      : decodeLedger(ledger.data, exchange.layout).seats[INSURANCE_SEAT]
+          .collateral;
+  SIZING_GROUPS.forEach((name, group) => {
+    const loss = losses[group] ?? 0n;
+    lines.push([
+      name,
+      insurance === null
+        ? `loses ${loss} atoms at its gap; the ledger is not served here, so its share of insurance is not read`
+        : `loses ${loss} atoms at its gap against ${groupAllowance(settings, group, insurance > 0n ? insurance : 0n)} of insurance ${insurance}: ${loss <= groupAllowance(settings, group, insurance > 0n ? insurance : 0n) ? "fits" : "does not fit; lower its caps"}`,
+    ]);
+  });
+  return lines;
+}
 
 /** The instruction the request asks for, signed by `admin`. */
 async function built(
@@ -131,7 +213,19 @@ async function built(
         request.marketId,
         limits,
         withExt(request.marketId),
+        (root.gates & SIZING) === 0 ? undefined : riskPagesOf(perps),
       );
+    }
+    case "sizing": {
+      for (const [label, line] of await sizingReport(
+        on,
+        exchange,
+        perps,
+        request.settings,
+      )) {
+        shown(label, line);
+      }
+      return next.setSizing(admin, request.settings);
     }
     case "market-status": {
       const found = await marketParams(request.marketId);

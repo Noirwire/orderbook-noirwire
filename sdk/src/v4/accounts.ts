@@ -330,6 +330,9 @@ export type RiskRow = {
   session: number;
   incidentOpen: number;
   assetClass: number;
+  /** The market's open interest cap in lots and its liquidation penalty, which the sizing check reads. */
+  openInterestCap: bigint;
+  liqPenaltyBps: number;
 };
 
 export type RiskPage = {
@@ -360,6 +363,8 @@ function riskRow(reader: Reader): RiskRow {
     session: reader.u8(),
     incidentOpen: reader.u8(),
     assetClass: reader.u8(),
+    openInterestCap: reader.u64(),
+    liqPenaltyBps: reader.u16(),
   };
   return row;
 }

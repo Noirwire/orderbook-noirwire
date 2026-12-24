@@ -39,6 +39,7 @@ import {
 } from "./funding.js";
 import { CURSOR_SEED } from "./inbox.js";
 import { METER_SEED } from "./meter.js";
+import type { SizingSettings } from "./sizing.js";
 
 type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
 
@@ -222,6 +223,15 @@ export class InstructionsV4 {
         ? writable(this.next.riskPage(page))
         : readonly(this.next.riskPage(page)),
     );
+  }
+
+  /** The ledger and the risk pages `pages`, read only, that the sizing check reads; nothing when it is left out. */
+  private sizingMetas(pages?: number[]): Meta[] {
+    if (pages === undefined) return [];
+    return [
+      readonly(this.addresses.ledger),
+      ...pages.map((page) => readonly(this.next.riskPage(page))),
+    ];
   }
 
   /** The sidecar and the pool pages `poolPages` names, writable; nothing when it is left out. */
@@ -623,16 +633,22 @@ export class InstructionsV4 {
    * `updateMarket` on the next layout: the same limits under the same bounds, and the
    * market's risk row set from them in the same transaction. A change of `imBps` or
    * `mmBps` is refused unless the market is reduce-only or paused (`restrictMarket`),
-   * and `mmBps` rises by 100 at most in one call.
+   * and `mmBps` rises by 100 at most in one call. While the sizing check is on
+   * (`SIZING`), `sizingPages` are the risk pages of every perp market, which the check
+   * reads with the ledger.
    */
   updateMarket(
     admin: PublicKey,
     marketId: number,
     limits: MarketLimits,
     withExt = false,
+    sizingPages?: number[],
   ) {
     return this.instruction(
-      this.administerMarket(admin, marketId, withExt),
+      [
+        ...this.administerMarket(admin, marketId, withExt),
+        ...this.sizingMetas(sizingPages),
+      ],
       marketLimitsData(
         instructionData("update_market_v4").u8(marketId),
         limits,
@@ -1181,6 +1197,21 @@ export class InstructionsV4 {
         writable(this.next.riskPageOf(marketId)),
       ],
       instructionData("set_session_v4").u8(marketId).u8(session).build(),
+    );
+  }
+
+  /** `setSizing`: the admin writes the sizing settings the check reads while `SIZING` is set. */
+  setSizing(admin: PublicKey, settings: SizingSettings) {
+    const data = instructionData("set_sizing_v4").u8(settings.keeperSteps);
+    for (const gap of settings.gapBps) data.u16(gap);
+    for (const share of settings.shareBps) data.u16(share);
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.next.root4),
+      ],
+      data.build(),
     );
   }
 
