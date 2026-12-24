@@ -18,10 +18,14 @@ const SECRET: [u8; 16] = [7; 16];
 const BUCKET_LEN: usize = 24;
 const BUCKET_EXIT_HEAD: usize = 8;
 const BUCKET_EXIT_COUNT: usize = 16;
+const BUCKET_HELD: usize = 19;
 const ROW_COUNT: usize = 120;
 const BODY_EXIT_HEAD: usize = 56;
 const BODY_GENERATION: usize = 64;
 const BODY_EXIT_COUNT: usize = 72;
+const BODY_HELD: usize = 78;
+const RECORD_NEXT: usize = 64;
+const RECORD_SUBTYPE: usize = 111;
 /// Seconds before a record whose close left its position standing is tried again.
 const RETRY: i64 = 10;
 
@@ -37,6 +41,9 @@ struct Rig {
     pages: Vec<Vec<u64>>,
     undo: Vec<BodyUndo>,
     heap: Vec<u8>,
+    /// Whether order and liquidation calls open places (`OverflowStore::open_places`), as
+    /// the program does while attached exits are open.
+    places: bool,
 }
 
 /// A page of `slots` slots with no kind limit and no reserve.
@@ -111,7 +118,11 @@ impl Rig {
 
     /// A rig whose books hold `book` orders a side.
     fn with_book(markets: u8, page_slots: u32, heap_cap: u32, book: usize) -> Rig {
-        let seats = 24;
+        Rig::sized(24, markets, page_slots, heap_cap, book)
+    }
+
+    /// A rig of a ledger of `seats` seats.
+    fn sized(seats: usize, markets: u8, page_slots: u32, heap_cap: u32, book: usize) -> Rig {
         let mut w = World::new(seats, book);
         for id in 0..markets {
             w.add_market(perp(id));
@@ -124,6 +135,7 @@ impl Rig {
             pages: (0..HOME_PAGES).map(|_| page(page_slots)).collect(),
             undo: vec![BodyUndo::zeroed(); OVERFLOW_UNDO_ENTRIES],
             heap,
+            places: false,
         }
     }
 
@@ -173,6 +185,9 @@ impl Rig {
         let risks = risks_of(w);
         let env = env_of(w, &risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+        if self.places {
+            store.open_places();
+        }
         let mut view = w.markets[m].as_mut();
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         let mut journal = Journal::new(&mut w.journal);
@@ -192,6 +207,36 @@ impl Rig {
         placed
     }
 
+    /// Rests the seat's post-only `order` under its shared budget (`place_shared_order`).
+    fn place_shared(&mut self, m: usize, seat: u32, order: NewOrder) -> EngineResult<PlaceOutcome> {
+        let key = self.w.key(seat);
+        let w = &mut self.w;
+        let risks = risks_of(w);
+        let env = env_of(w, &risks);
+        let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+        let mut view = w.markets[m].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        let mut journal = Journal::new(&mut w.journal);
+        let placed = place_shared_order(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            Some(&mut store),
+            &env,
+            Trader { seat, owner: &key },
+            &NewOrder {
+                order_type: OrderType::PostOnly,
+                ..order
+            },
+            SharedLimits { show_cap: u64::MAX },
+            MinimumNotional::EveryOrderAtItsPrice,
+            Trading::Open,
+            &mut w.fills,
+        );
+        self.check();
+        placed
+    }
+
     /// `buyer` takes `lots` from `seller`'s ask at `price`.
     fn trade(&mut self, m: usize, buyer: u32, seller: u32, price: u64, lots: u64) {
         self.place(m, seller, limit(Side::Ask, price, lots))
@@ -203,6 +248,15 @@ impl Rig {
     /// `liquidator` takes over all it may of `target`'s position on market `m`, with the
     /// pool, at any price.
     fn liquidate(&mut self, m: usize, liquidator: u32, target: u32) -> LiquidationOutcome {
+        self.try_liquidate(m, liquidator, target).unwrap()
+    }
+
+    fn try_liquidate(
+        &mut self,
+        m: usize,
+        liquidator: u32,
+        target: u32,
+    ) -> EngineResult<LiquidationOutcome> {
         let key = self.w.key(liquidator);
         let short = self.base(target, m) < 0;
         let request = LiquidationRequest {
@@ -214,6 +268,9 @@ impl Rig {
         let risks = risks_of(w);
         let env = env_of(w, &risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+        if self.places {
+            store.open_places();
+        }
         let mut view = w.markets[m].as_mut();
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         let mut journal = Journal::new(&mut w.journal);
@@ -228,8 +285,7 @@ impl Rig {
                 owner: &key,
             },
             &request,
-        )
-        .unwrap();
+        );
         self.check();
         outcome
     }
@@ -258,25 +314,29 @@ impl Rig {
         let before = self.snapshot();
         let reaped = {
             let mut copy = self.clone();
-            copy.reap_on(seat, m as u8, SEAT_SLOTS * usize::from(EXITS_PER_POSITION));
+            copy.reap_on(seat, m as u8, usize::from(EXIT_LIMIT));
             copy.snapshot()
         };
         let mark = self.mark(m);
         let set = {
+            let now = self.w.now;
             let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
             let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
+            let view = self.w.markets[m].as_mut();
+            let parents = Parents::of(&view, now);
             set_exits(
                 &mut self.w.seats,
                 &mut store,
                 &mut heap,
-                &self.w.markets[m].params,
+                &*view.params,
                 mark,
-                self.w.now,
+                now,
                 Trader {
                     seat,
                     owner: &owner,
                 },
                 specs,
+                Some(&parents),
             )
         };
         match set {
@@ -285,6 +345,7 @@ impl Rig {
                 EngineError::PoolFull
                 | EngineError::PoolReserveOnly
                 | EngineError::PoolKindLimit
+                | EngineError::HeapBestEffortFull
                 | EngineError::HeapFull,
             )) => assert!(
                 reaped == self.snapshot(),
@@ -326,7 +387,7 @@ impl Rig {
     ) -> EngineResult<Result<[ExitHandle; 2], EngineError>> {
         let owner = self.w.key(seat);
         let set = self.set_all_as(m, seat, owner, &specs)?;
-        Ok(set.map(|handles| handles.map(Option::unwrap)))
+        Ok(set.map(|handles| [handles[0].unwrap(), handles[1].unwrap()]))
     }
 
     fn cancel_as(
@@ -372,16 +433,20 @@ impl Rig {
     /// Releases up to `max` of the seat's records on market `m` that no longer protect a
     /// position, unchecked, and says how many went.
     fn reap_on(&mut self, seat: u32, m: u8, max: usize) -> u32 {
+        let now = self.w.now;
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
+        let view = self.w.markets[usize::from(m)].as_mut();
+        let parents = Parents::of(&view, now);
         reap_exits(
             &mut self.w.seats,
             &mut store,
             &mut heap,
             seat,
             m,
-            self.w.now,
+            now,
             max,
+            Some(&parents),
         )
         .unwrap()
     }
@@ -540,24 +605,204 @@ impl Rig {
             .sum()
     }
 
-    /// Every record on the seat's lists, by walking each from its head.
+    /// Every record on the seat's lists, by walking each from its head, past its
+    /// placeholders.
     fn listed(&self, seat: u32) -> Vec<ExitRecord> {
-        let mut records = Vec::new();
+        self.nodes(seat)
+            .into_iter()
+            .filter(|body| body[RECORD_SUBTYPE] == SUBTYPE_EXIT)
+            .map(|body| ExitRecord::read(&body).unwrap())
+            .collect()
+    }
+
+    /// Every node on the seat's lists, exits and placeholders, by walking each from its
+    /// head.
+    fn nodes(&self, seat: u32) -> Vec<[u8; POOL_BODY_SIZE]> {
+        let mut nodes = Vec::new();
         for (head, _) in self.lists(seat) {
             let mut next = head;
             while let Some(handle) = next {
-                let record = self.record(seat, handle);
-                next = record.next;
-                records.push(record);
+                let body = self.body(seat, handle);
+                let stored = u64::from_le_bytes(body[RECORD_NEXT..][..8].try_into().unwrap());
+                next = handle_from_stored(stored);
+                nodes.push(body);
             }
         }
-        records
+        nodes
+    }
+
+    fn body(&self, seat: u32, handle: ExitHandle) -> [u8; POOL_BODY_SIZE] {
+        let mut bytes = self.pages[(home_page(seat).unwrap() - 1) as usize].clone();
+        let pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut bytes)).unwrap();
+        *pool.resolve_owned(handle, seat).unwrap()
     }
 
     fn record(&self, seat: u32, handle: ExitHandle) -> ExitRecord {
-        let mut bytes = self.pages[(home_page(seat).unwrap() - 1) as usize].clone();
-        let pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut bytes)).unwrap();
-        ExitRecord::read(pool.resolve_owned(handle, seat).unwrap()).unwrap()
+        ExitRecord::read(&self.body(seat, handle)).unwrap()
+    }
+
+    /// The `held` byte of each of the seat's lists, in `lists`' order.
+    fn helds(&self, seat: u32) -> Vec<u8> {
+        let row = &self.rows[seat as usize * SIDECAR_ROW_LEN..][..SIDECAR_ROW_LEN];
+        let inline = (0..SEAT_SLOTS).map(|slot| row[slot * BUCKET_LEN + BUCKET_HELD]);
+        let pooled = self
+            .pool_bodies(seat)
+            .into_iter()
+            .map(|body| body[BODY_HELD]);
+        inline.chain(pooled).collect()
+    }
+
+    /// The placeholders on the seat's lists.
+    fn placeholders_of(&self, seat: u32) -> u32 {
+        self.helds(seat).iter().map(|held| held.count_ones()).sum()
+    }
+
+    /// The `held` byte of the seat's list of market `m`.
+    fn held_on(&self, seat: u32, m: usize) -> u8 {
+        let tag = m as u8 + 1;
+        if let Some(slot) = self.w.seats[seat as usize]
+            .slot_markets
+            .iter()
+            .position(|t| *t == tag)
+        {
+            return self.helds(seat)[slot];
+        }
+        let wide = self.wide(seat);
+        let pooled = (0..OVERFLOW_SLOTS)
+            .filter(|entry| wide.overflow.stored & (1 << entry) != 0)
+            .position(|entry| wide.overflow.markets[entry] == tag);
+        pooled.map_or(0, |at| self.helds(seat)[SEAT_SLOTS + at])
+    }
+
+    /// The places the exits of the seat on market `m` hold (`RECORD_PLACE`), as `held`
+    /// bits.
+    fn taken_on(&self, seat: u32, m: u8) -> u8 {
+        self.listed(seat)
+            .iter()
+            .filter(|record| record.market == m && record.flags & RECORD_PLACE != 0)
+            .fold(0, |taken, record| taken | record.exit_kind)
+    }
+
+    /// The places of the seat's list of market `m`, held by a placeholder or by an exit.
+    fn places_on(&self, seat: u32, m: usize) -> u8 {
+        self.held_on(seat, m) | self.taken_on(seat, m as u8)
+    }
+
+    /// The kinds, as place bits, of which the seat's exits on market `m` hold a first
+    /// (`RECORD_PLACE` or `RECORD_GUARANTEED`).
+    fn firsts_on(&self, seat: u32, m: u8) -> Vec<u8> {
+        self.listed(seat)
+            .iter()
+            .filter(|record| {
+                record.market == m && record.flags & (RECORD_PLACE | RECORD_GUARANTEED) != 0
+            })
+            .map(|record| record.exit_kind)
+            .collect()
+    }
+
+    /// The kinds, as place bits, whose next exit on market `m` would take its place once
+    /// the seat's stale exits there were reaped: a placeholder holds it and no exit of the
+    /// kind is its first.
+    fn places_free(&self, seat: u32, m: usize) -> u8 {
+        let mut copy = self.clone();
+        copy.reap_on(seat, m as u8, usize::from(EXIT_LIMIT));
+        let firsts = copy
+            .firsts_on(seat, m as u8)
+            .iter()
+            .fold(0, |kinds, kind| kinds | kind);
+        copy.held_on(seat, m) & !firsts
+    }
+
+    /// The heap's records, its best-effort records and its capacity.
+    fn heap_counts(&mut self) -> (u32, u32, u32) {
+        let heap = TriggerHeap::open(&mut self.heap).unwrap();
+        (
+            heap.records().unwrap(),
+            heap.best_effort().unwrap(),
+            heap.capacity(),
+        )
+    }
+
+    /// The live slots of kind exit on the seat's home page: exits and placeholders.
+    fn live_exits(&self, seat: u32) -> u32 {
+        self.page_header(seat).live_exit
+    }
+
+    /// The handle of every placeholder on the seat's lists.
+    fn placeholder_handles(&self, seat: u32) -> Vec<ExitHandle> {
+        let mut found = Vec::new();
+        for (head, _) in self.lists(seat) {
+            let mut next = head;
+            while let Some(handle) = next {
+                let body = self.body(seat, handle);
+                if body[RECORD_SUBTYPE] == SUBTYPE_PLACE {
+                    found.push(handle);
+                }
+                let stored = u64::from_le_bytes(body[RECORD_NEXT..][..8].try_into().unwrap());
+                next = handle_from_stored(stored);
+            }
+        }
+        found
+    }
+
+    /// Grows home page `page` (1 to 8) to `slots` slots, as a page account grows.
+    fn grow_page(&mut self, page: u32, slots: u32) {
+        let old = &self.pages[(page - 1) as usize];
+        let mut grown = vec![0u64; Pool::byte_len(slots as usize).unwrap() / 8];
+        grown[..old.len()].copy_from_slice(old);
+        Pool::from_bytes(bytemuck::cast_slice_mut(&mut grown))
+            .unwrap()
+            .grow(slots)
+            .unwrap();
+        self.pages[(page - 1) as usize] = grown;
+        self.check();
+    }
+
+    /// Grows the heap by `entries`, as `grow_heap_v4` does.
+    fn grow_heap(&mut self, entries: u32) {
+        let cap = TriggerHeap::open(&mut self.heap).unwrap().capacity() + entries;
+        self.heap.resize(TriggerHeap::byte_len(cap).unwrap(), 0);
+        TriggerHeap::grow(&mut self.heap, cap).unwrap();
+        self.check();
+    }
+
+    /// Sets the reserve of the seat's home page.
+    fn reserve(&mut self, seat: u32, reserve: u32) {
+        let page = &mut self.pages[(home_page(seat).unwrap() - 1) as usize];
+        Pool::from_bytes(bytemuck::cast_slice_mut(page))
+            .unwrap()
+            .set_reserve(reserve);
+    }
+
+    /// Cancels the seat's resting order `order_seq` on market `m` in a call that names the
+    /// sidecar and every page but the seat's home page. Nothing is checked.
+    fn cancel_order_off_home(&mut self, m: usize, seat: u32, order_seq: u64) -> EngineResult<()> {
+        let key = self.w.key(seat);
+        let home = (home_page(seat).unwrap() - 1) as usize;
+        let mut supplied = self.pages.iter_mut().enumerate().map(|(at, page)| {
+            (at != home).then(|| bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice()))
+        });
+        let pages: [Option<&mut [u8]>; HOME_PAGES] =
+            core::array::from_fn(|_| supplied.next().flatten());
+        let mut store = OverflowStore::new(&mut self.rows, pages, &mut self.undo).unwrap();
+        let w = &mut self.w;
+        let mut view = w.markets[m].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        cancel_order(
+            &mut ledger,
+            &mut view,
+            Some(&mut store),
+            Trader { seat, owner: &key },
+            order_seq,
+        )
+    }
+
+    /// Sets the kind limit of exits on the seat's home page, positions left unlimited.
+    fn limit_exits(&mut self, seat: u32, exits: u32) {
+        let page = &mut self.pages[(home_page(seat).unwrap() - 1) as usize];
+        Pool::from_bytes(bytemuck::cast_slice_mut(page))
+            .unwrap()
+            .set_limits(u32::MAX, exits);
     }
 
     /// The heap's own audit, every record on a list armed in the heap where it says,
@@ -572,12 +817,30 @@ impl Rig {
         audit_exits(&heap, &store, &self.w.seats, 0).unwrap();
         let mut live = [0u32; HOME_PAGES];
         for at in 0..self.w.seats.len() as u32 {
-            live[(home_page(at).unwrap() - 1) as usize] += self.exits_of(at);
+            live[(home_page(at).unwrap() - 1) as usize] +=
+                self.exits_of(at) + self.placeholders_of(at);
+            self.check_no_husk(at);
         }
         for (at, held) in live.iter().enumerate() {
             let mut bytes = self.pages[at].clone();
             let pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut bytes)).unwrap();
             assert_eq!(pool.header().live_exit, *held, "live exits of page {at}");
+        }
+    }
+
+    /// No inline slot of the seat holds places once it is no longer in use: no position,
+    /// lots, orders, bucket cash or exit.
+    fn check_no_husk(&self, seat: u32) {
+        let stored = &self.w.seats[seat as usize];
+        let row = &self.rows[seat as usize * SIDECAR_ROW_LEN..][..SIDECAR_ROW_LEN];
+        for slot in 0..SEAT_SLOTS {
+            let bucket = &row[slot * BUCKET_LEN..][..BUCKET_LEN];
+            let cash = i64::from_le_bytes(bucket[..8].try_into().unwrap());
+            let idle = stored.slot_is_empty(slot) && cash == 0 && bucket[BUCKET_EXIT_COUNT] == 0;
+            assert!(
+                !idle || bucket[BUCKET_HELD] == 0,
+                "seat {seat} slot {slot} holds places it no longer uses"
+            );
         }
     }
 }
@@ -657,7 +920,11 @@ fn a_stop_loss_takes_one_exit_slot_and_one_heap_entry_and_changes_no_seat_byte()
         record.worst, 850,
         "the default is 10% past the trigger, on the tick"
     );
-    assert_eq!(record.flags, RECORD_WHOLE | RECORD_BELOW);
+    assert_eq!(
+        record.flags,
+        RECORD_WHOLE | RECORD_BELOW | RECORD_GUARANTEED,
+        "the first stop loss of a slot without places is not best effort"
+    );
     assert_eq!(record.region, HeapRegion::ExitBelow.number());
     assert_eq!(record.exit_kind, EXIT_STOP_LOSS);
     assert_eq!(record.market, 0);
@@ -706,9 +973,10 @@ fn a_spec_that_contradicts_itself_is_an_error_and_nothing_is_written() {
         Err(EngineError::NotSeatOwner)
     );
     let owner = r.w.key(a);
+    let nine = [stop(950); EXITS_PER_CALL + 1];
     for specs in [
         &[][..],
-        &[take_profit(1_050), stop(950), stop(940)][..],
+        &nine[..],
         &[
             take_profit(1_050),
             ExitSpec {
@@ -775,9 +1043,16 @@ fn an_exit_the_position_or_the_mark_does_not_allow_is_refused_and_nothing_is_wri
         r.set(0, a, stop(200)).unwrap().is_ok(),
         "80% of the mark away is allowed"
     );
-    assert_eq!(refused(&mut r, stop(950)), EngineError::ExitLimit);
+    assert_eq!(
+        refused(&mut r, stop(950)),
+        EngineError::HeapBestEffortFull,
+        "a second stop loss is best effort, and a heap of two entries a seat keeps no room for it"
+    );
     assert!(r.set(0, a, take_profit(1_800)).unwrap().is_ok());
-    assert_eq!(refused(&mut r, take_profit(1_050)), EngineError::ExitLimit);
+    assert_eq!(
+        refused(&mut r, take_profit(1_050)),
+        EngineError::HeapBestEffortFull
+    );
 }
 
 #[test]
@@ -1268,7 +1543,7 @@ fn a_short_stops_above_the_mark_and_buys_back() {
     let (mut r, a, b, c) = long_on_one_market();
     let handle = r.set(0, b, stop(1_050)).unwrap().unwrap();
     let record = r.record(b, handle);
-    assert_eq!(record.flags, RECORD_WHOLE);
+    assert_eq!(record.flags, RECORD_WHOLE | RECORD_GUARANTEED);
     assert_eq!(
         record.worst, 1_160,
         "10% past 1,050 rounded up onto the tick"
@@ -1398,8 +1673,8 @@ fn a_set_releases_the_owners_stale_exits_on_the_market_before_it_counts_the_limi
     assert_eq!((r.exits_of(a), r.records()), (1, 1));
     assert_eq!(
         r.set(0, a, stop(940)).unwrap(),
-        Err(EngineError::ExitLimit),
-        "a live stop still counts"
+        Err(EngineError::HeapBestEffortFull),
+        "a live stop is still the first of its kind"
     );
 }
 
@@ -1538,7 +1813,8 @@ fn a_take_profit_fires_only_once_the_mark_reaches_its_trigger_from_its_own_side(
     let record = r.record(a, handle);
     assert_eq!(record.exit_kind, EXIT_TAKE_PROFIT);
     assert_eq!(
-        record.flags, RECORD_WHOLE,
+        record.flags,
+        RECORD_WHOLE | RECORD_GUARANTEED,
         "a long's take profit fires above"
     );
     assert_eq!(record.region, HeapRegion::ExitAbove.number());
@@ -1574,7 +1850,10 @@ fn a_shorts_take_profit_fires_only_once_the_mark_falls_to_its_trigger() {
     let (mut r, a, b, c) = long_on_one_market();
     let handle = r.set(0, b, take_profit(950)).unwrap().unwrap();
     let record = r.record(b, handle);
-    assert_eq!(record.flags, RECORD_WHOLE | RECORD_BELOW);
+    assert_eq!(
+        record.flags,
+        RECORD_WHOLE | RECORD_BELOW | RECORD_GUARANTEED
+    );
     assert_eq!(record.region, HeapRegion::ExitBelow.number());
     assert_eq!(
         record.worst, 960,
@@ -1686,7 +1965,11 @@ fn fixed_size_exits_on_one_position_never_close_more_than_it_across_passes_and_p
 fn a_fixed_size_exit_larger_than_what_is_left_of_the_position_closes_only_the_position() {
     let (mut r, a, b, c) = long_on_one_market();
     let handle = r.set(0, a, sized(stop(950), 8)).unwrap().unwrap();
-    assert_eq!(r.record(a, handle).flags, RECORD_BELOW, "not whole");
+    assert_eq!(
+        r.record(a, handle).flags,
+        RECORD_BELOW | RECORD_GUARANTEED,
+        "not whole"
+    );
     r.trade(0, b, a, MARK, 6);
     assert_eq!(r.base(a, 0), 4);
     crossed_with_bids(&mut r, c, 2 * LOTS);
@@ -1734,7 +2017,10 @@ fn a_part_below_the_smallest_order_places_nothing_and_is_marked_unfillable_until
     assert!(fills.is_empty());
     assert_eq!(r.base(a, 0), LOTS as i64);
     let record = r.record(a, handle);
-    assert_eq!(record.flags, RECORD_BELOW | RECORD_UNFILLABLE);
+    assert_eq!(
+        record.flags,
+        RECORD_BELOW | RECORD_GUARANTEED | RECORD_UNFILLABLE
+    );
     assert_eq!(record.region, HeapRegion::Retry.number());
 
     r.w.markets[0].params.min_size = 1;
@@ -1744,7 +2030,7 @@ fn a_part_below_the_smallest_order_places_nothing_and_is_marked_unfillable_until
     let record = r.record(a, handle);
     assert_eq!(
         (record.flags, record.executed),
-        (RECORD_BELOW, 1),
+        (RECORD_BELOW | RECORD_GUARANTEED, 1),
         "an accepted order clears the mark"
     );
 }
@@ -1779,7 +2065,10 @@ fn a_close_refused_for_margin_is_marked_blocked() {
     assert_eq!((pass.fired, pass.placed, pass.retried), (1, 0, 1));
     assert_eq!(r.base(x, 0), LOTS as i64);
     let record = r.record(x, handle);
-    assert_eq!(record.flags, RECORD_WHOLE | RECORD_BELOW | RECORD_BLOCKED);
+    assert_eq!(
+        record.flags,
+        RECORD_WHOLE | RECORD_BELOW | RECORD_GUARANTEED | RECORD_BLOCKED
+    );
     assert_eq!(record.region, HeapRegion::Retry.number());
 }
 
@@ -1868,19 +2157,22 @@ fn a_take_profit_and_a_stop_loss_on_the_wrong_sides_of_each_other_are_refused() 
 }
 
 #[test]
-fn two_specs_in_one_call_pass_no_limit_two_calls_would_not() {
+fn the_second_exit_of_a_kind_needs_best_effort_room_in_one_call_or_in_two() {
     let (mut r, a, _, _) = long_on_one_market();
     for pair in [
         [stop(950), stop(940)],
         [take_profit(1_050), take_profit(1_060)],
     ] {
-        assert_eq!(r.set_pair(0, a, pair).unwrap(), Err(EngineError::ExitLimit));
+        assert_eq!(
+            r.set_pair(0, a, pair).unwrap(),
+            Err(EngineError::HeapBestEffortFull)
+        );
     }
     r.set(0, a, stop(950)).unwrap().unwrap();
     assert_eq!(
         r.set_pair(0, a, [take_profit(1_050), stop(940)]).unwrap(),
-        Err(EngineError::ExitLimit),
-        "the stop loss already set counts"
+        Err(EngineError::HeapBestEffortFull),
+        "the stop loss already set is the first of its kind"
     );
     assert_eq!((r.records(), r.exits_of(a)), (1, 1), "all or none");
     r.set(0, a, take_profit(1_050)).unwrap().unwrap();
@@ -2222,7 +2514,10 @@ fn an_order_refused_for_a_reason_that_may_pass_is_retried_with_no_mark_and_fires
     let record = r.record(a, handle);
     assert_eq!(
         (record.flags, record.region),
-        (RECORD_WHOLE | RECORD_BELOW, HeapRegion::Retry.number()),
+        (
+            RECORD_WHOLE | RECORD_BELOW | RECORD_GUARANTEED,
+            HeapRegion::Retry.number()
+        ),
         "another market of the owner is dislocated: retried, with no mark"
     );
 
@@ -2271,7 +2566,6 @@ fn passes_of_one_step_serve_retried_and_fresh_stops_in_turn_in_either_window() {
 
 /// The step limit the program gives a pass, as it gives the current layout's.
 const PROGRAM_STEPS: u32 = 16;
-const FIRED_SKIPS: usize = FIRED_ORDER_SKIPS;
 const FIRED_STEPS: usize = FIRED_ORDER_STEPS as usize;
 
 /// Seat `a` long `lots` on market 0 from the seat `short`, with a whole stop at 950 and
@@ -2299,34 +2593,154 @@ fn walled_stop(lots: u64, flat: usize, behind: usize) -> (Rig, u32, u32) {
     (r, a, short)
 }
 
-#[test]
-fn a_fired_order_under_a_stop_walks_past_its_own_budget_of_bids_and_no_further() {
-    let stopped = Call {
+/// The bids at `price` on market 0, and the lots their makers count as resting bids.
+fn bids_at(r: &Rig, price: u64) -> (usize, u64) {
+    let bids: Vec<Order> = r.w.markets[0]
+        .resting(Side::Bid)
+        .into_iter()
+        .filter(|bid| bid.price == price)
+        .collect();
+    let mut makers: Vec<u32> = bids.iter().map(|bid| bid.seat).collect();
+    makers.sort_unstable();
+    makers.dedup();
+    let open = makers
+        .iter()
+        .map(|maker| r.wide(*maker).slot(0).unwrap().open_bid_lots)
+        .sum();
+    (bids.len(), open)
+}
+
+fn stopped() -> Call {
+    Call {
         max_steps: PROGRAM_STEPS,
         trading: Trading::Stopped,
         ..Call::default()
+    }
+}
+
+#[test]
+fn under_a_stop_a_fired_order_removes_the_bids_it_cannot_fill_and_reaches_the_bids_behind_them() {
+    let (mut r, a, short) = walled_stop(2, FIRED_STEPS - 2, 2);
+    let walls: Vec<u32> = r.w.markets[0]
+        .resting(Side::Bid)
+        .into_iter()
+        .filter(|bid| bid.price == 950)
+        .map(|bid| bid.seat)
+        .collect();
+    let money = |r: &Rig, wall: u32| {
+        let seat = &r.w.seats[wall as usize];
+        (seat.collateral, seat.spot)
     };
-    for (flat, fills) in [(FIRED_SKIPS, true), (FIRED_SKIPS + 1, false)] {
-        let (mut r, a, short) = walled_stop(LOTS, flat, 1);
-        let mut made = Vec::new();
-        let pass = r.fire_as(1, stopped, &mut made).unwrap();
-        r.check();
-        let filled = u64::from(fills);
+    let before: Vec<_> = walls.iter().map(|wall| money(&r, *wall)).collect();
+    let mut made = Vec::new();
+    let pass = r.fire_as(1, stopped(), &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.placed, pass.filled_lots, made.len()),
+        (1, 2, 2),
+        "the one attempt reached the bids behind"
+    );
+    assert_eq!(
+        bids_at(&r, 950),
+        (0, 0),
+        "each blocking bid it met went, with its maker's open lots"
+    );
+    for (wall, before) in walls.iter().zip(before) {
         assert_eq!(
-            (pass.placed, pass.filled_lots, made.len() as u64),
-            (1, filled, filled),
-            "{flat} bids ahead"
-        );
-        assert_eq!(r.base(a, 0), (LOTS - filled) as i64);
-        assert_eq!(r.base(short, 0), -((LOTS - filled) as i64));
-        assert_eq!(
-            (r.exits_of(a), r.lengths()),
-            (1, [0, 0, 0, 0, 1]),
-            "a stop that stopped on its budget is retried, {flat} bids ahead"
+            money(&r, *wall),
+            before,
+            "a removed order's maker keeps its money as it was"
         );
     }
+    assert_eq!((r.base(a, 0), r.base(short, 0)), (0, 0));
+    assert_eq!((r.exits_of(a), r.records()), (0, 0));
+}
 
-    let (mut r, a, _) = walled_stop(LOTS, FIRED_SKIPS + 1, 1);
+#[test]
+fn a_fired_order_that_reaches_nothing_it_can_fill_removes_nothing() {
+    let (mut r, a, _) = walled_stop(LOTS, FIRED_STEPS + 1, 2);
+    let book = r.w.markets[0].resting(Side::Bid);
+    for attempt in 0..3 {
+        let mut made = Vec::new();
+        let pass = r.fire_as(1, stopped(), &mut made).unwrap();
+        r.check();
+        assert_eq!((pass.placed, pass.filled_lots), (1, 0), "attempt {attempt}");
+        assert_eq!(
+            r.w.markets[0].resting(Side::Bid),
+            book,
+            "a wall its step budget cannot cross stays whole, attempt {attempt}"
+        );
+        r.later(RETRY, 940);
+    }
+    assert_eq!(r.base(a, 0), LOTS as i64, "the stop waits behind the wall");
+    assert_eq!(r.exits_of(a), 1);
+}
+
+#[test]
+fn a_fired_order_walks_past_a_shared_budget_order_it_cannot_fill_and_never_removes_it() {
+    let (mut r, a, short) = walled_stop(2, 0, 2);
+    let house = r.funded(COUNTERPARTY);
+    let shared = r.place_shared(0, house, limit(Side::Bid, 950, 1)).unwrap();
+    assert_eq!(shared.rested, 1);
+    let mut made = Vec::new();
+    let pass = r.fire_as(1, stopped(), &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.filled_lots, r.base(a, 0), r.base(short, 0)),
+        (2, 0, 0)
+    );
+    let left: Vec<u32> = r.w.markets[0]
+        .resting(Side::Bid)
+        .into_iter()
+        .map(|bid| bid.seat)
+        .collect();
+    assert_eq!(left, vec![house], "the shared-budget order still rests");
+}
+
+#[test]
+fn on_a_reduce_only_market_a_fired_order_removes_the_bids_it_cannot_fill_and_none_rests_again() {
+    let (mut r, a, short) = walled_stop(LOTS, FIRED_STEPS - 2, 2);
+    r.w.markets[0].params.status = STATUS_REDUCE_ONLY;
+    let on_market = Call {
+        max_steps: PROGRAM_STEPS,
+        trading: Trading::Open.on_market(&r.w.markets[0].params),
+        ..Call::default()
+    };
+    let wall = r.w.markets[0]
+        .resting(Side::Bid)
+        .into_iter()
+        .find(|bid| bid.price == 950)
+        .unwrap()
+        .seat;
+    let mut made = Vec::new();
+    let pass = r.fire_as(1, on_market, &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.placed, pass.filled_lots, r.base(a, 0)),
+        (1, 2, LOTS as i64 - 2),
+        "the attempt reaches both bids behind"
+    );
+    assert_eq!(bids_at(&r, 950), (0, 0));
+    assert_eq!(
+        r.place_under(0, wall, limit(Side::Bid, 950, 1), on_market.trading),
+        Err(EngineError::MarketReduceOnly),
+        "no blocking bid may be posted again while the market is reduce-only"
+    );
+    let reduce = r
+        .place_under(
+            0,
+            short,
+            reduce_only(limit(Side::Bid, 950, 1)),
+            on_market.trading,
+        )
+        .unwrap();
+    assert_eq!(reduce.rested, 0, "a reduce-only order never rests");
+}
+
+#[test]
+fn under_a_stop_the_owners_own_order_still_walks_past_the_bids_it_cannot_fill_and_leaves_them() {
+    let (mut r, a, _) = walled_stop(LOTS, FIRED_STEPS + 1, 1);
+    let bids = r.w.markets[0].resting(Side::Bid);
     let sold = r
         .place_under(
             0,
@@ -2335,9 +2749,11 @@ fn a_fired_order_under_a_stop_walks_past_its_own_budget_of_bids_and_no_further()
             Trading::Stopped,
         )
         .unwrap();
+    assert_eq!(sold.filled, 1);
     assert_eq!(
-        sold.filled, 1,
-        "the owner's own order walks its larger budget past the same bids"
+        r.w.markets[0].resting(Side::Bid)[..FIRED_STEPS + 1],
+        bids[..FIRED_STEPS + 1],
+        "an order no fire placed removes none of them"
     );
 }
 
@@ -2404,7 +2820,10 @@ fn a_fixed_size_left_below_the_smallest_order_by_a_partial_fill_places_nothing_u
     let (pass, _) = r.fire(4);
     assert_eq!((pass.filled_lots, pass.retried), (3, 1));
     let record = r.record(a, handle);
-    assert_eq!((record.executed, record.flags), (3, RECORD_BELOW));
+    assert_eq!(
+        (record.executed, record.flags),
+        (3, RECORD_BELOW | RECORD_GUARANTEED)
+    );
 
     r.place(0, c, limit(Side::Bid, 940, 2 * LOTS)).unwrap();
     r.later(RETRY, 940);
@@ -2415,7 +2834,10 @@ fn a_fixed_size_left_below_the_smallest_order_by_a_partial_fill_places_nothing_u
         "two lots left, below the smallest order of three"
     );
     assert!(fills.is_empty());
-    assert_eq!(r.record(a, handle).flags, RECORD_BELOW | RECORD_UNFILLABLE);
+    assert_eq!(
+        r.record(a, handle).flags,
+        RECORD_BELOW | RECORD_GUARANTEED | RECORD_UNFILLABLE
+    );
     assert_eq!(r.base(a, 0), 7);
 
     r.place(0, a, ioc(Side::Ask, 940, 5)).unwrap();
@@ -2828,4 +3250,1650 @@ proptest! {
             prop_assert_eq!(cancelled, Err(EngineError::ExitNotFound));
         }
     }
+}
+
+/// A rig whose order and liquidation calls open places, as the program's do while
+/// attached exits are open.
+fn with_places(markets: u8, page_slots: u32, heap_cap: u32) -> Rig {
+    let mut r = Rig::new(markets, page_slots, heap_cap);
+    r.places = true;
+    r
+}
+
+/// The free slots of the seat's home page.
+fn free_on(r: &Rig, seat: u32) -> u32 {
+    let header = r.page_header(seat);
+    header.capacity - header.live_position - header.live_exit
+}
+
+fn refused_for_room<T>(set: &Result<T, EngineError>) -> bool {
+    matches!(
+        set,
+        Err(EngineError::PoolFull
+            | EngineError::PoolReserveOnly
+            | EngineError::PoolKindLimit
+            | EngineError::HeapBestEffortFull
+            | EngineError::HeapFull)
+    )
+}
+
+#[test]
+fn a_market_slot_claims_its_two_places_as_it_comes_into_use_and_gives_them_back_as_its_use_ends() {
+    let mut r = with_places(1, 8, HEAP_CAP);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.place(0, b, limit(Side::Ask, MARK, LOTS)).unwrap();
+    assert_eq!(
+        (r.held_on(b, 0), r.live_exits(b)),
+        (EXIT_TAKE_PROFIT | EXIT_STOP_LOSS, 2),
+        "a resting order brings its slot into use, with a take profit place and a stop loss place"
+    );
+    r.place(0, a, ioc(Side::Bid, MARK, LOTS)).unwrap();
+    assert_eq!((r.held_on(a, 0), r.live_exits(a)), (3, 2));
+    assert_eq!(r.records(), 0, "a place holds no heap entry");
+    r.trade(0, b, a, MARK, LOTS);
+    assert_eq!((r.base(a, 0), r.base(b, 0)), (0, 0));
+    for seat in [a, b] {
+        assert_eq!(
+            (r.held_on(seat, 0), r.live_exits(seat)),
+            (0, 0),
+            "the call that ended its use gave both places back"
+        );
+    }
+}
+
+#[test]
+fn an_order_whose_page_cannot_hold_its_places_goes_on_without_them_and_a_later_order_claims_them() {
+    for (slots, reserve) in [(1, 0), (3, 2)] {
+        let mut r = with_places(1, slots, HEAP_CAP);
+        let a = r.funded(10_000);
+        r.reserve(a, reserve);
+        let rested = r.place(0, a, limit(Side::Bid, 900, 1)).unwrap();
+        assert_eq!(
+            (rested.rested, r.held_on(a, 0), r.live_exits(a)),
+            (1, 0, 0),
+            "slots {slots}, reserve {reserve}: the order rests and its slot holds no places"
+        );
+        r.reserve(a, 0);
+        r.grow_page(home_page(a).unwrap(), 4);
+        r.place(0, a, limit(Side::Bid, 900, 1)).unwrap();
+        assert_eq!(
+            (r.held_on(a, 0), r.live_exits(a)),
+            (3, 2),
+            "slots {slots}, reserve {reserve}: the seat's next order on the market claims them once the page has room"
+        );
+    }
+}
+
+#[test]
+fn a_seat_whose_places_fill_its_page_never_blocks_another_seat_homed_there_from_opening_a_market() {
+    let mut r = with_places(4, 4, HEAP_CAP);
+    let hog = r.funded(10_000);
+    let other = loop {
+        let seat = r.funded(10_000);
+        if home_page(seat) == home_page(hog) {
+            break seat;
+        }
+    };
+    let first = r.place(0, hog, limit(Side::Bid, 900, 1)).unwrap();
+    r.place(1, hog, limit(Side::Bid, 900, 1)).unwrap();
+    assert_eq!(free_on(&r, other), 0, "the hog's places fill the page");
+    for m in 2..4 {
+        let rested = r.place(m, other, limit(Side::Bid, 900, 1)).unwrap();
+        assert_eq!((rested.rested, r.held_on(other, m)), (1, 0));
+    }
+    r.cancel_resting(0, hog, first.resting_order_seq.unwrap());
+    assert_eq!(free_on(&r, other), 2);
+    r.place(2, other, limit(Side::Bid, 900, 1)).unwrap();
+    assert_eq!(
+        r.held_on(other, 2),
+        3,
+        "once the page has room the seat's next order there claims its places"
+    );
+}
+
+/// Seat `holder` long on market 0, inline or, when `pooled`, in the pool after one lot on
+/// each of markets 1 to 4; then the two other seats of its home page bring market slots
+/// into use until the page refuses them, and set a pair on market 0 with whatever room is
+/// left. Returns the rig, the holder, and how many claims and sets the page refused.
+fn crowded(pooled: bool, places: bool) -> (Rig, u32, u32) {
+    let mut r = Rig::new(12, 12, HEAP_CAP);
+    r.places = places;
+    let maker = r.funded(COUNTERPARTY * 100);
+    r.grow_page(home_page(maker).unwrap(), 64);
+    let holder = r.funded(10_000);
+    let mut sharing = Vec::new();
+    while sharing.len() < 2 {
+        let seat = r.funded(COUNTERPARTY);
+        if home_page(seat) == home_page(holder) {
+            sharing.push(seat);
+        }
+    }
+    if pooled {
+        for m in 1..5 {
+            r.trade(m, holder, maker, MARK, 1);
+        }
+    }
+    r.trade(0, holder, maker, MARK, LOTS);
+    assert_eq!(r.w.seats[holder as usize].slot_index(0).is_none(), pooled);
+    let mut refused = 0;
+    for seat in sharing {
+        for m in 0..12 {
+            if r.place(m, seat, limit(Side::Bid, MARK, 1)).is_err() {
+                refused += 1;
+                break;
+            }
+            r.place(m, maker, ioc(Side::Ask, MARK, 1)).unwrap();
+        }
+        if r.base(seat, 0) > 0 {
+            let set = r
+                .set_pair(0, seat, [take_profit(1_050), stop(950)])
+                .unwrap();
+            refused += u32::from(refused_for_room(&set));
+        }
+    }
+    (r, holder, refused)
+}
+
+#[test]
+fn other_seats_filling_the_page_never_refuse_a_holders_pair_inline_or_in_the_pool() {
+    for pooled in [false, true] {
+        let (mut r, holder, refused) = crowded(pooled, true);
+        assert!(refused > 0, "the page refused the crowd, pooled {pooled}");
+        assert!(
+            free_on(&r, holder) < 3,
+            "no room is left for another market slot"
+        );
+        let records = r.records();
+        let page = r.live_exits(holder);
+        let set = r
+            .set_pair(0, holder, [take_profit(1_050), stop(950)])
+            .unwrap();
+        assert!(set.is_ok(), "pooled {pooled}: {set:?}");
+        assert_eq!(
+            (r.records(), r.live_exits(holder), r.places_on(holder, 0)),
+            (records + 2, page, 3),
+            "the pair took its two places and its two heap entries, and no new slot"
+        );
+    }
+}
+
+#[test]
+fn a_call_that_names_no_home_page_leaves_a_husks_places_to_the_next_call_that_does() {
+    let mut r = Rig::new(2, 8, HEAP_CAP);
+    r.places = true;
+    let a = r.funded(10_000);
+    let rested: Vec<u64> = (0..2)
+        .map(|m| {
+            let placed = r.place(m, a, limit(Side::Bid, 900, 1)).unwrap();
+            placed.resting_order_seq.unwrap()
+        })
+        .collect();
+    assert_eq!((r.held_on(a, 0), r.held_on(a, 1)), (3, 3));
+    let page = r.live_exits(a);
+    for (m, seq) in rested.into_iter().enumerate() {
+        r.cancel_order_off_home(m, a, seq).unwrap();
+    }
+    assert_eq!(
+        (r.held_on(a, 0), r.held_on(a, 1), r.live_exits(a)),
+        (3, 3, page),
+        "both husks keep their places, and the first did not stop the second cancel"
+    );
+    assert_eq!(
+        r.listing(a),
+        [true, true, false, false],
+        "nor are their slots retagged"
+    );
+    assert_eq!(r.reap_on(a, 0, 8), 0);
+    assert_eq!(
+        (r.held_on(a, 0), r.held_on(a, 1), r.live_exits(a)),
+        (0, 3, page - 2),
+        "a reap gives back the husk of its own market alone, so its work never depends on the seat's other markets"
+    );
+    assert_eq!(r.reap_on(a, 1, 8), 0);
+    assert_eq!((r.held_on(a, 1), r.live_exits(a)), (0, page - 4));
+    r.check();
+}
+
+#[test]
+fn a_pages_kind_limit_never_refuses_a_pair_into_its_places() {
+    for places in [true, false] {
+        let mut r = Rig::new(1, 8, HEAP_CAP);
+        r.places = places;
+        let a = r.funded(10_000);
+        let b = r.funded(COUNTERPARTY);
+        r.trade(0, a, b, MARK, LOTS);
+        r.limit_exits(a, 0);
+        let set = r.set_pair(0, a, [take_profit(1_050), stop(950)]).unwrap();
+        if places {
+            assert!(set.is_ok(), "a pair that claims no slot: {set:?}");
+        } else {
+            assert_eq!(set.err(), Some(EngineError::PoolKindLimit));
+        }
+    }
+}
+
+#[test]
+fn without_places_the_same_crowd_refuses_the_holders_pair() {
+    for pooled in [false, true] {
+        let (mut r, holder, refused) = crowded(pooled, false);
+        assert!(refused > 0);
+        let set = r
+            .set_pair(0, holder, [take_profit(1_050), stop(950)])
+            .unwrap();
+        assert!(refused_for_room(&set), "pooled {pooled}: {set:?}");
+    }
+}
+
+#[test]
+fn a_seat_spends_its_places_only_on_its_own_pair_of_a_position_it_holds() {
+    let mut r = with_places(1, 8, HEAP_CAP);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.place(0, c, limit(Side::Bid, 900, 1)).unwrap();
+    let page = r.live_exits(c);
+    assert_eq!((r.held_on(c, 0), page), (3, 2));
+    assert!(
+        r.set(0, c, stop(850)).unwrap().is_err(),
+        "a resting order is no position"
+    );
+    assert_eq!(
+        (r.held_on(c, 0), r.live_exits(c), r.records()),
+        (3, page, 0),
+        "its places stay placeholders"
+    );
+
+    r.trade(0, a, b, MARK, LOTS);
+    let page = r.live_exits(a);
+    r.set_pair(0, a, [take_profit(1_050), stop(950)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (r.held_on(a, 0), r.taken_on(a, 0), r.live_exits(a)),
+        (0, 3, page),
+        "the pair took both places and no new slot"
+    );
+    assert_eq!(
+        r.set(0, a, stop(940)).unwrap(),
+        Err(EngineError::HeapBestEffortFull),
+        "a third exit is best effort and takes none of anyone else's places or entries"
+    );
+    assert_eq!(r.held_on(b, 0), 3, "the counterparty's places are its own");
+
+    r.trade(0, b, a, MARK, LOTS);
+    assert_eq!(r.base(a, 0), 0);
+    assert_eq!(
+        r.places_on(a, 0),
+        3,
+        "its stale exits keep the places until they go"
+    );
+    assert!(
+        r.set(0, a, stop(950)).unwrap().is_err(),
+        "no exit once the position ended"
+    );
+    assert_eq!(r.reap(a, 8), 2);
+    assert_eq!(
+        (r.places_on(a, 0), r.placeholders_of(a), r.live_exits(a)),
+        (0, 0, page - 2),
+        "the reap gave the places back to placeholders, and the slot's end of use gave them up"
+    );
+}
+
+#[test]
+fn a_place_goes_back_to_a_placeholder_when_its_exit_is_cancelled_or_fired_and_its_handle_is_never_found_again(
+) {
+    let mut r = with_places(1, 8, HEAP_CAP);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    let page = r.live_exits(a);
+    let [take, part] = r
+        .set_pair(0, a, [take_profit(1_050), sized(stop(950), 4)])
+        .unwrap()
+        .unwrap();
+    r.cancel(0, a, take).unwrap().unwrap();
+    assert_eq!(
+        (
+            r.held_on(a, 0),
+            r.taken_on(a, 0),
+            r.records(),
+            r.live_exits(a)
+        ),
+        (EXIT_TAKE_PROFIT, EXIT_STOP_LOSS, 1, page)
+    );
+    assert_eq!(
+        r.cancel(0, a, take).unwrap(),
+        Err(EngineError::ExitNotFound),
+        "the cancelled handle names nothing, though its slot is the placeholder now"
+    );
+    let again = r.set(0, a, take_profit(1_060)).unwrap().unwrap();
+    assert_ne!(again, take, "the place is given out under a new handle");
+    assert_eq!(
+        r.cancel(0, a, take).unwrap(),
+        Err(EngineError::ExitNotFound)
+    );
+    assert_eq!((r.held_on(a, 0), r.live_exits(a)), (0, page));
+
+    crossed_with_bids(&mut r, c, 4);
+    r.fire(1);
+    assert_eq!(r.base(a, 0), (LOTS - 4) as i64);
+    assert_eq!(
+        (r.held_on(a, 0), r.taken_on(a, 0), r.live_exits(a)),
+        (EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, page),
+        "the fixed-size stop closed its lots and gave its place back"
+    );
+    assert_eq!(
+        r.cancel(0, a, part).unwrap(),
+        Err(EngineError::ExitNotFound)
+    );
+
+    r.set(0, a, stop(930)).unwrap().unwrap();
+    r.set_mark(0, 920);
+    r.place(0, c, limit(Side::Bid, 920, LOTS)).unwrap();
+    r.fire(1);
+    assert_eq!(r.base(a, 0), 0);
+    assert_eq!(
+        (r.places_on(a, 0), r.live_exits(a), r.records()),
+        (0, 0, 0),
+        "the stop closed the position, its stale take profit went, and the places went with the slot's use"
+    );
+}
+
+#[test]
+fn a_placeholder_is_never_found_as_an_exit_by_its_owner_or_anyone_else() {
+    let mut r = with_places(1, 8, HEAP_CAP);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    let placeholders = r.placeholder_handles(a);
+    assert_eq!(placeholders.len(), 2);
+    for handle in placeholders {
+        assert_eq!(
+            r.cancel(0, a, handle).unwrap(),
+            Err(EngineError::ExitNotFound)
+        );
+        assert_eq!(
+            r.cancel(0, b, handle).unwrap(),
+            Err(EngineError::ExitNotFound)
+        );
+    }
+    assert_eq!((r.held_on(a, 0), r.live_exits(a)), (3, 2));
+}
+
+#[test]
+fn a_takeover_takes_its_places_only_above_the_reserve_and_is_never_refused_for_them() {
+    for pooled in [false, true] {
+        for (reserve, places) in [(0, 3u8), (8, 0)] {
+            let mut r = Rig::new(6, 8, HEAP_CAP);
+            let a = r.funded(1_500);
+            let b = r.funded(COUNTERPARTY);
+            let l = r.funded(COUNTERPARTY);
+            r.trade(0, a, b, MARK, LOTS);
+            if pooled {
+                for m in 1..5 {
+                    r.trade(m, l, b, MARK, 1);
+                }
+            }
+            r.places = true;
+            r.reserve(l, reserve);
+            if reserve > 0 {
+                let rested = r.place(5, l, limit(Side::Bid, 900, 1));
+                if pooled {
+                    assert_eq!(
+                        rested.err(),
+                        Some(EngineError::PoolReserveOnly),
+                        "an order never takes the reserve for a pool slot"
+                    );
+                } else {
+                    rested.unwrap();
+                    assert_eq!(
+                        r.held_on(l, 5),
+                        0,
+                        "an order never takes the reserve for its places, nor is refused for them"
+                    );
+                }
+            }
+            r.set_mark(0, 800);
+            let taken = r.liquidate(0, l, a);
+            assert_eq!(
+                (taken.status, taken.liquidated),
+                (LiquidationStatus::Liquidated, LOTS),
+                "pooled {pooled}, reserve {reserve}"
+            );
+            assert_eq!(r.w.seats[l as usize].slot_index(0).is_none(), pooled);
+            assert_eq!(
+                (r.held_on(l, 0), r.live_exits(l)),
+                (places, places.count_ones()),
+                "pooled {pooled}, reserve {reserve}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_slot_in_use_before_places_opened_claims_them_with_its_next_order_while_its_list_is_empty() {
+    let mut r = Rig::new(1, 8, HEAP_CAP);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    r.places = true;
+    r.trade(0, a, b, MARK, 1);
+    assert_eq!(
+        (r.held_on(a, 0), r.live_exits(a)),
+        (3, 2),
+        "the seat's next order claimed the places of its slot already in use"
+    );
+
+    let mut r = Rig::new(1, 8, HEAP_CAP);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    r.set_pair(0, a, [take_profit(1_050), stop(950)])
+        .unwrap()
+        .unwrap();
+    r.places = true;
+    let page = r.live_exits(a);
+    r.trade(0, a, b, MARK, 1);
+    assert_eq!(
+        (r.held_on(a, 0), r.taken_on(a, 0), r.live_exits(a)),
+        (0, 0, page),
+        "a list that holds exits claims no places: they stay best effort"
+    );
+    r.trade(0, b, a, MARK, LOTS + 1);
+    assert_eq!(r.reap(a, 8), 2);
+    assert_eq!(r.live_exits(a), 0);
+    r.trade(0, a, b, MARK, LOTS);
+    assert_eq!(
+        r.held_on(a, 0),
+        3,
+        "it came into use again, with its places"
+    );
+}
+
+#[test]
+fn a_page_grow_and_a_heap_grow_keep_every_place_and_every_exit_where_it_is() {
+    let mut r = with_places(1, 4, 4);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    let [take, _] = r
+        .set_pair(0, a, [take_profit(1_050), stop(950)])
+        .unwrap()
+        .unwrap();
+    r.cancel(0, a, take).unwrap().unwrap();
+    r.grow_page(home_page(a).unwrap(), 12);
+    r.grow_heap(8);
+    assert_eq!(
+        (r.held_on(a, 0), r.taken_on(a, 0), r.records()),
+        (EXIT_TAKE_PROFIT, EXIT_STOP_LOSS, 1)
+    );
+    r.set(0, a, take_profit(1_060)).unwrap().unwrap();
+    assert_eq!(
+        (r.held_on(a, 0), r.taken_on(a, 0), r.live_exits(a)),
+        (0, 3, 2)
+    );
+    r.trade(0, b, a, MARK, LOTS);
+    assert_eq!(r.reap(a, 8), 2);
+    assert_eq!((r.places_on(a, 0), r.live_exits(a)), (0, 0));
+}
+
+/// A step of the crowd property: any seat trades on any market, sets, cancels or reaps
+/// its exits on market 0, sets a ladder of best-effort exits there or sends an order there
+/// that carries one, the mark moves, bids or asks rest, a pass fires, a seat takes over
+/// another's position, the heap or a page grows, or time passes.
+#[derive(Clone, Debug)]
+enum Crowd {
+    Trade {
+        seat: usize,
+        market: usize,
+        buy: bool,
+        lots: u64,
+    },
+    Pair {
+        seat: usize,
+        take: u64,
+        stop: u64,
+    },
+    Exit {
+        seat: usize,
+        take_profit: bool,
+        away: u64,
+    },
+    Ladder {
+        seat: usize,
+        count: usize,
+        away: u64,
+    },
+    Attached {
+        seat: usize,
+        buy: bool,
+        lots: u64,
+        count: usize,
+        away: u64,
+    },
+    Cancel {
+        seat: usize,
+        kind: usize,
+    },
+    Reap {
+        seat: usize,
+    },
+    Mark(u64),
+    Rest {
+        bids: bool,
+        lots: u64,
+    },
+    Fire(usize),
+    Liquidate {
+        liquidator: usize,
+        target: usize,
+    },
+    GrowHeap,
+    GrowPage(u32),
+    Wait,
+}
+
+const CROWD: usize = 15;
+const CROWD_SEATS: usize = CROWD + 3;
+const CROWD_MARKETS: usize = 6;
+
+/// A seat of the crowd, most often one of the four that share two home pages: seats 0 and
+/// 8 (thin, so a fall of the mark can liquidate them) and seats 1 and 9 (rich enough to
+/// take them over).
+fn crowd_seat() -> impl Strategy<Value = usize> {
+    prop_oneof![
+        3 => proptest::sample::select(vec![0usize, 8, 1, 9]),
+        1 => 0..CROWD,
+    ]
+}
+
+/// A market, most often market 0, the one with exits.
+fn crowd_market() -> impl Strategy<Value = usize> {
+    prop_oneof![2 => Just(0usize), 1 => 0..CROWD_MARKETS]
+}
+
+fn crowd_step() -> impl Strategy<Value = Crowd> {
+    prop_oneof![
+        6 => (crowd_seat(), crowd_market(), any::<bool>(), 1..12u64).prop_map(
+            |(seat, market, buy, lots)| Crowd::Trade { seat, market, buy, lots }
+        ),
+        3 => (crowd_seat(), 1..15u64, 1..15u64).prop_map(|(seat, take, stop)| Crowd::Pair {
+            seat,
+            take,
+            stop
+        }),
+        1 => (crowd_seat(), any::<bool>(), 1..15u64).prop_map(|(seat, take_profit, away)| {
+            Crowd::Exit { seat, take_profit, away }
+        }),
+        3 => (crowd_seat(), 1..=EXITS_PER_CALL, 1..15u64).prop_map(|(seat, count, away)| {
+            Crowd::Ladder { seat, count, away }
+        }),
+        2 => (crowd_seat(), any::<bool>(), 1..12u64, 1..=EXITS_PER_CALL, 1..15u64).prop_map(
+            |(seat, buy, lots, count, away)| Crowd::Attached { seat, buy, lots, count, away }
+        ),
+        1 => (crowd_seat(), 0..2usize).prop_map(|(seat, kind)| Crowd::Cancel { seat, kind }),
+        1 => crowd_seat().prop_map(|seat| Crowd::Reap { seat }),
+        2 => (70..130u64).prop_map(Crowd::Mark),
+        1 => (any::<bool>(), 1..30u64).prop_map(|(bids, lots)| Crowd::Rest { bids, lots }),
+        1 => (1..=MAX_FIRES_PER_PASS).prop_map(Crowd::Fire),
+        3 => (crowd_seat(), crowd_seat()).prop_map(|(liquidator, target)| Crowd::Liquidate {
+            liquidator,
+            target
+        }),
+        1 => Just(Crowd::GrowHeap),
+        1 => (1..=HOME_PAGES as u32).prop_map(Crowd::GrowPage),
+        1 => Just(Crowd::Wait),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// With places open and a heap of two entries a ledger seat, fifteen seats on pages
+    /// of four slots, two seats a page, trade on six markets, set, cancel and reap their
+    /// exits, set ladders of up to eight best-effort exits, send orders that carry up to
+    /// eight exits, fire, close, flip, and take
+    /// each other's positions over, while the heap and the pages grow. An order on market
+    /// 0 of a seat whose list there is empty, sent while its home page has the room, leaves
+    /// the slot in use holding both its places; a page too full gives none and refuses
+    /// nothing. A set of an exit whose place is free, or of a pair whose places both are,
+    /// is never refused for room, however many best-effort exits anyone holds. After every
+    /// step the heap and the records agree, each list
+    /// holds both places or none, every page counts its exits and placeholders, no slot
+    /// out of use keeps its places, a seat's list holds at most `EXIT_LIMIT` records and
+    /// at most one first of each kind, the heap never holds more than two records a seat
+    /// that are not best effort nor more best-effort records than its capacity leaves
+    /// beside them, and a handle once cancelled or released is never found again.
+    #[test]
+    fn with_a_heap_twice_the_ledger_a_holders_pair_is_never_refused_for_room(
+        steps in proptest::collection::vec(crowd_step(), 1..80),
+    ) {
+        let ledger_seats = CROWD_SEATS as u32;
+        let mut r = Rig::sized(CROWD_SEATS, CROWD_MARKETS as u8, 4, 2 * ledger_seats, 8);
+        r.places = true;
+        let maker = r.funded(COUNTERPARTY * 100);
+        r.grow_page(home_page(maker).unwrap(), 96);
+        let traders: Vec<u32> = (0..CROWD)
+            .map(|at| r.funded(if at % 2 == 0 { 2_000 } else { 1_000_000 }))
+            .collect();
+        let mut handles: Vec<[Option<ExitHandle>; 2]> = vec![[None; 2]; CROWD];
+        let mut gone: Vec<(u32, ExitHandle)> = Vec::new();
+        for step in steps {
+            match step {
+                Crowd::Trade { seat, market, buy, lots } => {
+                    let trader = traders[seat];
+                    let Some(price) = r.mark(market) else { continue };
+                    let (side, other) = if buy { (Side::Bid, Side::Ask) } else { (Side::Ask, Side::Bid) };
+                    let claimable = market == 0
+                        && r.places_on(trader, 0) == 0
+                        && !r.listed(trader).iter().any(|record| record.market == 0)
+                        && free_on(&r, trader) >= 3;
+                    if let Ok(placed) = r.place(market, trader, limit(side, price, lots)) {
+                        let in_use = r.base(trader, 0) != 0 || placed.rested > 0;
+                        prop_assert!(
+                            !claimable || !in_use || r.places_on(trader, 0) == 3,
+                            "an order claims the places its page can give"
+                        );
+                        if placed.rested > 0 {
+                            let _ = r.place(market, maker, ioc(other, price, placed.rested));
+                        }
+                    }
+                }
+                Crowd::Pair { seat, take, stop: away } => {
+                    let trader = traders[seat];
+                    let Some(mark) = r.mark(0) else { continue };
+                    let base = r.base(trader, 0);
+                    let (take_at, stop_at) = if base > 0 {
+                        (mark + take * 10, mark - away * 10)
+                    } else {
+                        (mark - take * 10, mark + away * 10)
+                    };
+                    let free = r.places_free(trader, 0);
+                    let set = r.set_pair(0, trader, [take_profit(take_at), stop(stop_at)]).unwrap();
+                    if base != 0 {
+                        prop_assert!(free != 3 || !refused_for_room(&set), "{set:?}");
+                    }
+                    if let Ok([one, two]) = set {
+                        handles[seat] = [Some(one), Some(two)];
+                    }
+                }
+                Crowd::Exit { seat, take_profit: profit, away } => {
+                    let trader = traders[seat];
+                    let Some(mark) = r.mark(0) else { continue };
+                    let base = r.base(trader, 0);
+                    let above = profit == (base > 0);
+                    let trigger = if above { mark + away * 10 } else { mark - away * 10 };
+                    let spec = if profit { take_profit(trigger) } else { stop(trigger) };
+                    let free = r.places_free(trader, 0);
+                    let set = r.set(0, trader, spec).unwrap();
+                    if base != 0 && free & spec.kind != 0 {
+                        prop_assert!(!refused_for_room(&set), "{set:?}");
+                    }
+                    if let Ok(handle) = set {
+                        handles[seat][usize::from(!profit)] = Some(handle);
+                    }
+                }
+                Crowd::Ladder { seat, count, away } => {
+                    let trader = traders[seat];
+                    let Some(mark) = r.mark(0) else { continue };
+                    let long = r.base(trader, 0) > 0;
+                    let specs: Vec<ExitSpec> = (0..count as u64)
+                        .map(|at| {
+                            let step = (away + at) * 10;
+                            let (above, below) = (mark + step, mark - step);
+                            if at % 2 == 0 {
+                                sized(take_profit(if long { above } else { below }), 1)
+                            } else {
+                                sized(stop(if long { below } else { above }), 1)
+                            }
+                        })
+                        .collect();
+                    let owner = r.w.key(trader);
+                    let set = r.set_all_as(0, trader, owner, &specs).unwrap();
+                    prop_assert!(set != Err(EngineError::InvariantBroken), "{set:?}");
+                }
+                Crowd::Attached { seat, buy, lots, count, away } => {
+                    let trader = traders[seat];
+                    let Some(price) = r.mark(0) else { continue };
+                    let side = if buy { Side::Bid } else { Side::Ask };
+                    let specs: Vec<ExitSpec> = (0..count as u64)
+                        .map(|at| {
+                            let step = (away + at) * 10;
+                            let (above, below) = (price + step, price - step);
+                            if at % 2 == 0 {
+                                take_share(if buy { above } else { below }, 2_000)
+                            } else {
+                                stop(if buy { below } else { above })
+                            }
+                        })
+                        .collect();
+                    let broken = EngineError::InvariantBroken;
+                    let sent = r.place_with_exits(0, trader, limit(side, price, lots), &specs);
+                    prop_assert!(sent != Err(broken) && sent != Ok(Err(broken)), "{sent:?}");
+                }
+                Crowd::Cancel { seat, kind } => {
+                    let trader = traders[seat];
+                    if let Some(handle) = handles[seat][kind].take() {
+                        let cancelled = r.cancel(0, trader, handle).unwrap();
+                        prop_assert!(cancelled.is_ok() || cancelled == Err(EngineError::ExitNotFound));
+                        gone.push((trader, handle));
+                    }
+                }
+                Crowd::Reap { seat } => {
+                    let _ = r.reap(traders[seat], 32);
+                }
+                Crowd::Mark(tens) => r.set_mark(0, tens * 10),
+                Crowd::Rest { bids, lots } => {
+                    let Some(price) = r.mark(0) else { continue };
+                    let side = if bids { Side::Bid } else { Side::Ask };
+                    let _ = r.place(0, maker, limit(side, price, lots));
+                }
+                Crowd::Fire(max) => {
+                    let _ = r.fire(max);
+                }
+                Crowd::Liquidate { liquidator, target } => {
+                    let (l, t) = (traders[liquidator], traders[target]);
+                    if l == t {
+                        continue;
+                    }
+                    let held = r.base(t, 0);
+                    if held != 0 {
+                        r.set_mark(0, if held > 0 { 700 } else { 1_300 });
+                    }
+                    let _ = r.try_liquidate(0, l, t);
+                }
+                Crowd::GrowHeap => r.grow_heap(4),
+                Crowd::GrowPage(page) => {
+                    let slots = r.pages[(page - 1) as usize].len();
+                    let capacity = ((slots * 8 - Pool::byte_len(0).unwrap()) / POOL_SLOT_SIZE) as u32;
+                    r.grow_page(page, capacity + 4);
+                }
+                Crowd::Wait => {
+                    let Some(mark) = r.mark(0) else { continue };
+                    r.later(RETRY, mark);
+                }
+            }
+            let (records, best_effort, capacity) = r.heap_counts();
+            prop_assert!(records - best_effort <= 2 * ledger_seats);
+            prop_assert!(best_effort <= capacity.saturating_sub(2 * ledger_seats));
+            for trader in traders.iter().chain([&maker]) {
+                let (counted, chained) = r.pooled(*trader);
+                prop_assert_eq!(counted, chained);
+                let on_zero = r.listed(*trader).iter().filter(|record| record.market == 0).count();
+                prop_assert!(on_zero <= usize::from(EXIT_LIMIT));
+                let firsts = r.firsts_on(*trader, 0);
+                for kind in [EXIT_TAKE_PROFIT, EXIT_STOP_LOSS] {
+                    prop_assert!(firsts.iter().filter(|first| **first == kind).count() <= 1);
+                }
+            }
+        }
+        for (trader, handle) in gone {
+            let cancelled = r.cancel(0, trader, handle).unwrap();
+            prop_assert_eq!(cancelled, Err(EngineError::ExitNotFound));
+        }
+    }
+}
+
+const LEDGER_SEATS: u32 = 24;
+const RECORD_MARKET: usize = 110;
+
+/// Seat 2 long `LOTS` on market 0, with pages of 32 slots and a heap that leaves
+/// `best_effort` entries beyond two a ledger seat; its counterparty; and the bidder.
+fn long_with_room(best_effort: u32) -> (Rig, u32, u32, u32) {
+    let mut r = Rig::new(1, 32, 2 * LEDGER_SEATS + best_effort);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    (r, a, b, c)
+}
+
+/// A take profit on `share_bps` of what its order fills.
+fn take_share(trigger: u64, share_bps: u16) -> ExitSpec {
+    ExitSpec {
+        flags: 0,
+        share_bps,
+        ..take_profit(trigger)
+    }
+}
+
+type Attached = (PlaceOutcome, [Option<ExitHandle>; EXITS_PER_CALL]);
+type Seen = (PlaceOutcome, [AttachedExit; EXITS_PER_CALL]);
+
+impl Rig {
+    fn set_all(&mut self, seat: u32, specs: &[ExitSpec]) -> [Option<ExitHandle>; EXITS_PER_CALL] {
+        let owner = self.w.key(seat);
+        self.set_all_as(0, seat, owner, specs).unwrap().unwrap()
+    }
+
+    /// The seat's order on market `m` with the exits `specs` riding on it, as one call:
+    /// judged before the order runs, given to what it did once it has. A refusal before
+    /// the order runs places nothing.
+    fn place_with_exits(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: NewOrder,
+        specs: &[ExitSpec],
+    ) -> EngineResult<Result<Attached, EngineError>> {
+        let placed = self.place_with_exits_seen(m, seat, order, specs)?;
+        Ok(placed.map(|(placed, outcomes)| (placed, outcomes.map(|seen| seen.ok().flatten()))))
+    }
+
+    /// `place_with_exits`, with what became of each spec, refusals included.
+    fn place_with_exits_seen(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: NewOrder,
+        specs: &[ExitSpec],
+    ) -> EngineResult<Result<Seen, EngineError>> {
+        let plan = match self.check_exits(m, seat, &order, specs)? {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let placed = self.place(m, seat, order)?;
+        let outcomes = self.attach(m, seat, specs, &plan, placed.resting_order_seq)?;
+        Ok(Ok((placed, outcomes)))
+    }
+
+    /// Judges the exits `specs` of the seat's `order` before it runs.
+    fn check_exits(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: &NewOrder,
+        specs: &[ExitSpec],
+    ) -> EngineResult<Result<AttachPlan, EngineError>> {
+        let key = self.w.key(seat);
+        let mark = self.mark(m);
+        let now = self.w.now;
+        let plan = {
+            let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            if self.places {
+                store.open_places();
+            }
+            let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
+            let view = self.w.markets[m].as_mut();
+            let parents = Parents::of(&view, now);
+            check_attached(
+                &mut self.w.seats,
+                &mut store,
+                &mut heap,
+                &*view.params,
+                mark,
+                now,
+                Trader { seat, owner: &key },
+                order,
+                specs,
+                Some(&parents),
+            )?
+        };
+        self.check();
+        Ok(plan)
+    }
+
+    /// Gives the exits `specs`, judged as `plan`, to what the seat's order did.
+    fn attach(
+        &mut self,
+        m: usize,
+        seat: u32,
+        specs: &[ExitSpec],
+        plan: &AttachPlan,
+        resting: Option<u64>,
+    ) -> EngineResult<[AttachedExit; EXITS_PER_CALL]> {
+        let key = self.w.key(seat);
+        let outcomes = {
+            let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            if self.places {
+                store.open_places();
+            }
+            let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
+            let mut view = self.w.markets[m].as_mut();
+            attach_exits(
+                &mut self.w.seats,
+                &mut store,
+                &mut heap,
+                &mut view,
+                Trader { seat, owner: &key },
+                specs,
+                plan,
+                resting,
+            )?
+        };
+        self.check();
+        Ok(outcomes)
+    }
+
+    fn cancel_resting(&mut self, m: usize, seat: u32, order_seq: u64) {
+        let key = self.w.key(seat);
+        let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+        if self.places {
+            store.open_places();
+        }
+        let w = &mut self.w;
+        let mut view = w.markets[m].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        cancel_order(
+            &mut ledger,
+            &mut view,
+            Some(&mut store),
+            Trader { seat, owner: &key },
+            order_seq,
+        )
+        .unwrap();
+        self.check();
+    }
+
+    /// `audit_heap_range` over the heap of market 0, with the bodies of the pages.
+    fn audit_range(
+        &mut self,
+        region: HeapRegion,
+        cursor: u32,
+        count: u16,
+    ) -> EngineResult<HeapAudited> {
+        let pages = &self.pages;
+        let heap = HeapReader::open(&self.heap).unwrap();
+        audit_heap_range(&heap, region, cursor, count, 0, |seat, handle| {
+            let page = &pages[(home_page(seat)? - 1) as usize];
+            exit_body_of(bytemuck::cast_slice(page), handle, seat)
+        })
+    }
+}
+
+#[test]
+fn a_position_holds_eight_exits_of_any_mix_and_a_ninth_is_refused() {
+    let (mut r, a, _, _) = long_with_room(16);
+    let eight = [
+        take_profit(1_050),
+        stop(950),
+        sized(take_profit(1_100), 3),
+        sized(take_profit(1_150), 3),
+        sized(stop(930), 2),
+        sized(stop(900), 2),
+        sized(take_profit(1_200), 1),
+        sized(stop(850), 1),
+    ];
+    let set = r.set_all(a, &eight);
+    assert!(set.iter().all(Option::is_some));
+    assert_eq!(
+        (r.records(), r.exits_of(a), r.heap_counts().1),
+        (8, 8, 6),
+        "the first take profit and the first stop loss are not best effort"
+    );
+    for spec in [take_profit(1_300), stop(800)] {
+        assert_eq!(r.set(0, a, spec).unwrap(), Err(EngineError::ExitLimit));
+    }
+    r.cancel(0, a, set[7].unwrap()).unwrap().unwrap();
+    r.set(0, a, stop(800)).unwrap().unwrap();
+    assert_eq!(
+        r.set(0, a, take_profit(1_300)).unwrap(),
+        Err(EngineError::ExitLimit)
+    );
+}
+
+#[test]
+fn take_profits_at_different_prices_ladder_out_on_their_own_and_the_last_clips_to_what_is_left() {
+    let (mut r, a, _, c) = long_with_room(8);
+    r.set_all(
+        a,
+        &[
+            sized(take_profit(1_050), 4),
+            sized(take_profit(1_100), 4),
+            sized(take_profit(1_150), 4),
+            stop(900),
+        ],
+    );
+    for (price, left) in [(1_050, 6), (1_100, 2), (1_150, 0)] {
+        r.place(0, c, limit(Side::Bid, price, LOTS)).unwrap();
+        r.set_mark(0, price + 10);
+        let (pass, _) = r.fire(4);
+        assert_eq!(pass.fired, 1, "one rung at {price}");
+        assert_eq!(r.base(a, 0), left);
+    }
+    assert_eq!(
+        (r.records(), r.exits_of(a), r.heap_counts().1),
+        (0, 0, 0),
+        "the last rung closed the position and took the stop with it"
+    );
+}
+
+#[test]
+fn several_stop_losses_fire_on_their_own_and_the_one_that_closes_takes_every_other_exit_with_it() {
+    let (mut r, a, _, c) = long_with_room(8);
+    r.set_all(
+        a,
+        &[
+            sized(stop(950), 3),
+            sized(stop(930), 3),
+            stop(900),
+            take_profit(1_100),
+            sized(take_profit(1_200), 2),
+        ],
+    );
+    crossed_with_bids(&mut r, c, 3);
+    let (pass, _) = r.fire(4);
+    assert_eq!((pass.fired, pass.filled_lots, r.base(a, 0)), (1, 3, 7));
+    r.place(0, c, limit(Side::Bid, 880, LOTS)).unwrap();
+    r.set_mark(0, 890);
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        pass.filled_lots, 7,
+        "the stops at 930 and 900 sold the rest"
+    );
+    assert_eq!(r.base(a, 0), 0);
+    assert_eq!((r.records(), r.exits_of(a), r.heap_counts().1), (0, 0, 0));
+}
+
+#[test]
+fn best_effort_exits_never_take_the_heap_room_that_keeps_every_seats_pair() {
+    let (mut r, a, b, _) = long_with_room(2);
+    r.set_all(
+        a,
+        &[
+            take_profit(1_050),
+            stop(950),
+            sized(take_profit(1_100), 1),
+            sized(stop(900), 1),
+        ],
+    );
+    assert_eq!(r.heap_counts(), (4, 2, 2 * LEDGER_SEATS + 2));
+    assert_eq!(
+        r.set(0, a, sized(stop(920), 1)).unwrap(),
+        Err(EngineError::HeapBestEffortFull),
+        "the best-effort room is spent"
+    );
+    r.set_pair(0, b, [take_profit(950), stop(1_050)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.set(0, b, sized(stop(1_100), 1)).unwrap(),
+        Err(EngineError::HeapBestEffortFull)
+    );
+    let mut holders = 0;
+    while r.w.header.free_head < LEDGER_SEATS {
+        let d = r.funded(10_000);
+        r.trade(0, d, b, MARK, 1);
+        r.set_pair(0, d, [take_profit(1_050), stop(950)])
+            .unwrap()
+            .unwrap();
+        holders += 1;
+    }
+    assert_eq!(
+        r.heap_counts().0,
+        6 + 2 * holders,
+        "every seat of the ledger set its pair beside the best-effort exits"
+    );
+}
+
+#[test]
+fn a_best_effort_exit_never_takes_the_reserve_of_its_page_and_a_pair_into_places_needs_none() {
+    let mut r = with_places(1, 8, 2 * LEDGER_SEATS + 8);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    let free = free_on(&r, a);
+    r.reserve(a, free);
+    r.set_pair(0, a, [take_profit(1_050), stop(950)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.set(0, a, sized(stop(900), 1)).unwrap(),
+        Err(EngineError::PoolReserveOnly),
+        "the reserve keeps its slots for takeovers"
+    );
+    r.reserve(a, 0);
+    r.set(0, a, sized(stop(900), 1)).unwrap().unwrap();
+    assert_eq!(r.heap_counts().1, 1);
+}
+
+#[test]
+fn closes_in_one_pass_release_at_most_their_budget_of_other_exits_and_the_rest_wait_to_be_reaped() {
+    let mut r = Rig::new(1, 32, 2 * LEDGER_SEATS + 16);
+    let x = r.funded(10_000);
+    let y = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, x, b, MARK, LOTS);
+    r.trade(0, y, b, MARK, LOTS);
+    let mut ladder = vec![stop(950), take_profit(1_050)];
+    ladder.extend((0..6).map(|at| sized(take_profit(1_100 + 50 * at), 1)));
+    for seat in [x, y] {
+        r.set_all(seat, &ladder);
+    }
+    assert_eq!(r.records(), 16);
+    crossed_with_bids(&mut r, c, 2 * LOTS);
+    let (pass, _) = r.fire(4);
+    assert_eq!((pass.fired, pass.filled_lots), (2, 2 * LOTS));
+    assert_eq!(pass.released, 2 + COMPANIONS_PER_PASS as u32);
+    assert_eq!(r.records(), 14 - COMPANIONS_PER_PASS as u32);
+    assert_eq!(r.reap(x, 8) + r.reap(y, 8), 14 - COMPANIONS_PER_PASS as u32);
+    assert_eq!(r.heap_counts(), (0, 0, 2 * LEDGER_SEATS + 16));
+}
+
+#[test]
+fn an_exit_a_close_left_behind_never_fires_on_the_next_position_of_its_seat() {
+    let mut r = Rig::new(1, 32, 2 * LEDGER_SEATS + 16);
+    let x = r.funded(10_000);
+    let y = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, x, b, MARK, LOTS);
+    r.trade(0, y, b, MARK, LOTS);
+    let mut ladder = vec![stop(950), take_profit(1_050)];
+    ladder.extend((0..6).map(|at| sized(take_profit(1_100 + 50 * at), 1)));
+    for seat in [x, y] {
+        r.set_all(seat, &ladder);
+    }
+    crossed_with_bids(&mut r, c, 2 * LOTS);
+    r.fire(4);
+    let left = r.records();
+    assert_eq!(left, 14 - COMPANIONS_PER_PASS as u32);
+    for seat in [x, y] {
+        r.trade(0, seat, b, 940, LOTS);
+    }
+    r.set_mark(0, 1_400);
+    r.place(0, c, limit(Side::Bid, 1_400, 2 * LOTS)).unwrap();
+    let (pass, fills) = r.fire(4);
+    assert_eq!((pass.placed, pass.released), (0, left));
+    assert!(
+        fills.is_empty(),
+        "the take profits died with the position they were set on"
+    );
+    assert_eq!((r.base(x, 0), r.base(y, 0)), (LOTS as i64, LOTS as i64));
+    assert_eq!(r.heap_counts(), (0, 0, 2 * LEDGER_SEATS + 16));
+}
+
+#[test]
+fn a_fired_exit_never_fills_against_its_owners_own_resting_order_and_takes_that_orders_exits_with_it(
+) {
+    let (mut r, a, _, c) = long_with_room(8);
+    r.set(0, a, stop(950)).unwrap().unwrap();
+    let (placed, _) = r
+        .place_with_exits(0, a, limit(Side::Bid, 950, 1), &[stop(900)])
+        .unwrap()
+        .unwrap();
+    assert!(placed.resting_order_seq.is_some());
+    crossed_with_bids(&mut r, c, LOTS);
+    let (pass, fills) = r.fire(4);
+    assert!(fills.iter().all(|fill| fill.maker_seat == c), "{fills:?}");
+    assert_eq!((pass.placed, pass.filled_lots, r.base(a, 0)), (1, LOTS, 0));
+    assert_eq!(
+        r.records(),
+        0,
+        "the order the stop removed took its exit with it"
+    );
+}
+
+#[test]
+fn exits_sent_with_an_order_cover_what_it_filled_at_once() {
+    let (mut r, a, b, c) = long_with_room(8);
+    r.place(0, b, limit(Side::Ask, MARK, LOTS)).unwrap();
+    let specs = [
+        stop(950),
+        take_share(1_050, 5_000),
+        take_share(1_100, 5_000),
+    ];
+    let (placed, handles) = r
+        .place_with_exits(0, a, ioc(Side::Bid, MARK, LOTS), &specs)
+        .unwrap()
+        .unwrap();
+    assert_eq!((placed.filled, r.base(a, 0)), (LOTS, 2 * LOTS as i64));
+    let stop_record = r.record(a, handles[0].unwrap());
+    assert_eq!(
+        (stop_record.share_bps, stop_record.cum),
+        (10_000, LOTS as u32),
+        "a whole exit sent with an order covers what the order filled, not the position"
+    );
+    assert_ne!(stop_record.flags & RECORD_PARENT_DONE, 0);
+    assert_eq!(r.records(), 3);
+
+    r.place(0, c, limit(Side::Bid, 1_050, LOTS)).unwrap();
+    r.set_mark(0, 1_060);
+    let (pass, _) = r.fire(4);
+    assert_eq!(pass.filled_lots, 5, "half of what the order filled");
+    assert_eq!(r.base(a, 0), 15);
+    crossed_with_bids(&mut r, c, LOTS);
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        pass.filled_lots, LOTS,
+        "the stop sells what its order filled, never the lots held before it"
+    );
+    assert_eq!(r.base(a, 0), 5);
+}
+
+#[test]
+fn exits_sent_with_an_order_that_rests_arm_only_as_it_fills_and_cover_the_part_filled() {
+    let (mut r, a, b, c) = long_with_room(8);
+    r.place(0, b, limit(Side::Ask, MARK, 4)).unwrap();
+    let (placed, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, MARK, LOTS), &[stop(950)])
+        .unwrap()
+        .unwrap();
+    assert_eq!((placed.filled, placed.rested), (4, 6));
+    let handle = handles[0].unwrap();
+    let record = r.record(a, handle);
+    assert_eq!((record.cum, record.flags & RECORD_PARENT_DONE), (4, 0));
+
+    let d = r.funded(COUNTERPARTY);
+    r.place(0, d, ioc(Side::Ask, MARK, 3)).unwrap();
+    assert_eq!(r.record(a, handle).cum, 7, "a maker fill arms its part");
+    r.cancel_resting(0, a, placed.resting_order_seq.unwrap());
+
+    crossed_with_bids(&mut r, c, 3 * LOTS);
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        pass.filled_lots, 7,
+        "the part filled, of the order that is gone"
+    );
+    assert_eq!(r.base(a, 0), LOTS as i64);
+    assert_eq!((r.records(), r.heap_counts().1), (0, 0));
+}
+
+#[test]
+fn exits_sent_with_an_order_that_never_fills_hold_nothing_once_the_order_is_gone() {
+    for way in ["cancel", "expiry", "self-trade", "liquidation"] {
+        let (mut r, _, b, _) = long_with_room(8);
+        let a = r.funded(2_000);
+        r.trade(0, a, b, MARK, LOTS);
+        let before = (r.records(), r.live_exits(a), r.heap_counts().1);
+        let order = NewOrder {
+            expiry: r.w.now + 5,
+            ..limit(Side::Bid, 990, 1)
+        };
+        let (placed, _) = r
+            .place_with_exits(0, a, order, &[stop(850), take_profit(1_100)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(placed.filled, 0);
+        assert_eq!(r.records(), 2, "{way}: armed, waiting for a fill");
+        let seq = placed.resting_order_seq.unwrap();
+        match way {
+            "cancel" => r.cancel_resting(0, a, seq),
+            "expiry" => r.later(10, MARK),
+            "self-trade" => {
+                r.place(0, a, limit(Side::Ask, 990, 1)).unwrap();
+            }
+            _ => {
+                r.set_mark(0, 700);
+                let l = r.funded(COUNTERPARTY);
+                let taken = r.liquidate(0, l, a);
+                assert_eq!(
+                    (taken.status, taken.orders_cancelled),
+                    (LiquidationStatus::Liquidated, 1)
+                );
+            }
+        }
+        assert_eq!(r.reap(a, 8), 2, "{way}");
+        assert_eq!(
+            (r.records(), r.live_exits(a), r.heap_counts().1),
+            before,
+            "{way}: nothing lasting"
+        );
+    }
+}
+
+#[test]
+fn exits_sent_with_an_order_that_has_not_filled_never_fire() {
+    let (mut r, a, _, c) = long_with_room(8);
+    let (placed, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, 900, 1), &[stop(850)])
+        .unwrap()
+        .unwrap();
+    let handle = handles[0].unwrap();
+    r.place(0, c, limit(Side::Bid, 800, LOTS)).unwrap();
+    r.set_mark(0, 840);
+    let (pass, fills) = r.fire(4);
+    assert!(fills.is_empty(), "nothing filled, so nothing is sold");
+    assert_eq!((pass.filled_lots, r.base(a, 0)), (0, LOTS as i64));
+    assert_eq!(r.record(a, handle).executed, 0);
+    r.cancel_resting(0, a, placed.resting_order_seq.unwrap());
+    assert_eq!(r.reap(a, 8), 1);
+}
+
+/// Seat `a` long with a stop at 950 behind `waiting` flat seats, each resting a bid at 900
+/// that carries a stop at 990, so once the mark falls to 940 the waiting stops are the
+/// deeper roots; and the bidder at 940.
+fn live_stop_behind_waiting(waiting: usize) -> (Rig, u32, u32) {
+    let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 8, 16);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    r.set(0, a, stop(950)).unwrap().unwrap();
+    for _ in 0..waiting {
+        let w = r.funded(10_000);
+        r.place_with_exits(0, w, limit(Side::Bid, 900, 1), &[stop(990)])
+            .unwrap()
+            .unwrap();
+    }
+    crossed_with_bids(&mut r, c, LOTS);
+    (r, a, c)
+}
+
+#[test]
+fn exits_waiting_for_their_order_take_no_fire_step_from_a_live_stop_behind_them() {
+    let (mut r, a, _) = live_stop_behind_waiting(3);
+    let (pass, fills) = r.fire(1);
+    assert_eq!(
+        (pass.fired, pass.waited, pass.retried, r.base(a, 0)),
+        (1, 3, 0, 0),
+        "the waiting stops went to the retry region beside the one step, which closed the live stop"
+    );
+    assert_eq!(fills.len(), 1);
+    assert!(pass.saturated, "the pass took every step it was given");
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        pass,
+        ExitPass::default(),
+        "nothing is due until the retry time"
+    );
+    r.later(RETRY, 940);
+    let (pass, fills) = r.fire(4);
+    assert!(fills.is_empty());
+    assert_eq!((pass.fired, pass.waited, pass.saturated), (0, 3, false));
+}
+
+#[test]
+fn waiting_pops_have_their_own_budget_and_a_pass_that_spends_it_says_so() {
+    let (mut r, a, _) = live_stop_behind_waiting(WAITING_POPS_PER_PASS + 1);
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        (pass.fired, pass.waited as usize, r.base(a, 0)),
+        (0, WAITING_POPS_PER_PASS, LOTS as i64)
+    );
+    assert!(
+        pass.saturated,
+        "a waiting root was still due when the budget ran out"
+    );
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        (pass.fired, pass.waited, r.base(a, 0)),
+        (1, 1, 0),
+        "the pass that follows reaches the live stop"
+    );
+    assert!(!pass.saturated);
+}
+
+#[test]
+fn an_order_that_rests_with_nothing_filled_holds_no_best_effort_room_for_its_exits() {
+    let ladder = [
+        take_share(1_100, 5_000),
+        take_share(1_200, 5_000),
+        stop(900),
+        stop(850),
+    ];
+    let (mut r, _, b, _) = long_with_room(8);
+    let a = r.funded(10_000);
+    let (placed, seen) = r
+        .place_with_exits_seen(0, a, limit(Side::Bid, 990, LOTS), &ladder)
+        .unwrap()
+        .unwrap();
+    assert_eq!((placed.filled, placed.rested), (0, LOTS));
+    assert!(seen[0].unwrap().is_some() && seen[2].unwrap().is_some());
+    assert_eq!(
+        (seen[1], seen[3]),
+        (
+            Err(EngineError::HeapBestEffortFull),
+            Err(EngineError::HeapBestEffortFull)
+        ),
+        "a record that waits for fills holds only its seat's own two heap entries"
+    );
+    assert_eq!((r.records(), r.heap_counts().1), (2, 0));
+
+    let d = r.funded(10_000);
+    r.place(0, b, limit(Side::Ask, MARK, LOTS)).unwrap();
+    let (placed, seen) = r
+        .place_with_exits_seen(0, d, limit(Side::Bid, MARK, LOTS), &ladder)
+        .unwrap()
+        .unwrap();
+    assert_eq!(placed.filled, LOTS);
+    assert!(seen.iter().take(4).all(|seen| seen.unwrap().is_some()));
+    assert_eq!(
+        r.heap_counts().1,
+        2,
+        "exits of an order that filled protect a position"
+    );
+}
+
+#[test]
+fn claims_that_land_on_the_page_after_the_check_refuse_an_exit_never_the_order_that_ran() {
+    let mut r = Rig::new(1, 8, 2 * LEDGER_SEATS + 8);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let other = loop {
+        let seat = r.funded(10_000);
+        if home_page(seat) == home_page(a) {
+            break seat;
+        }
+    };
+    r.trade(0, other, b, MARK, LOTS);
+    r.place(0, b, limit(Side::Ask, MARK, LOTS)).unwrap();
+    let order = ioc(Side::Bid, MARK, LOTS);
+    let specs = [take_profit(1_050), stop(950)];
+    let plan = r.check_exits(0, a, &order, &specs).unwrap().unwrap();
+    r.set_all_as(
+        0,
+        other,
+        r.w.key(other),
+        &[
+            take_profit(1_050),
+            stop(950),
+            sized(take_profit(1_100), 1),
+            sized(take_profit(1_150), 1),
+            sized(take_profit(1_200), 1),
+            sized(stop(930), 1),
+            sized(stop(920), 1),
+            sized(stop(910), 1),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(free_on(&r, a), 0);
+    let placed = r.place(0, a, order).unwrap();
+    let seen = r
+        .attach(0, a, &specs, &plan, placed.resting_order_seq)
+        .unwrap();
+    assert_eq!(
+        (seen[0], seen[1]),
+        (Err(EngineError::PoolFull), Err(EngineError::PoolFull))
+    );
+    assert_eq!(
+        (placed.filled, r.base(a, 0), r.records()),
+        (LOTS, LOTS as i64, 8),
+        "the order's fills stand"
+    );
+}
+
+#[test]
+fn a_position_that_ends_while_its_add_order_rests_takes_that_orders_exits_with_it() {
+    let (mut r, a, b, _) = long_with_room(8);
+    let (placed, _) = r
+        .place_with_exits(0, a, limit(Side::Bid, 990, 4), &[stop(850)])
+        .unwrap()
+        .unwrap();
+    assert_eq!((placed.filled, r.records()), (0, 1));
+    r.place(0, b, limit(Side::Bid, MARK, LOTS)).unwrap();
+    r.place(0, a, ioc(Side::Ask, MARK, LOTS)).unwrap();
+    assert_eq!(r.base(a, 0), 0);
+    assert_eq!(r.reap(a, 8), 1, "the order's stop went with the position");
+    let d = r.funded(COUNTERPARTY);
+    r.place(0, d, ioc(Side::Ask, 990, 4)).unwrap();
+    assert_eq!(r.base(a, 0), 4);
+    assert_eq!(
+        (r.records(), r.exits_of(a)),
+        (0, 0),
+        "the order's later fills open a position with no exits"
+    );
+}
+
+#[test]
+fn a_parent_that_fills_again_after_its_position_closed_opens_a_position_with_no_exits() {
+    let (mut r, _, b, c) = long_with_room(8);
+    let a = r.funded(10_000);
+    r.place(0, b, limit(Side::Ask, MARK, 4)).unwrap();
+    let (placed, _) = r
+        .place_with_exits(
+            0,
+            a,
+            limit(Side::Bid, MARK, LOTS),
+            &[take_profit(1_050), stop(950)],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((placed.filled, placed.rested), (4, 6));
+    r.place(0, c, limit(Side::Bid, 1_050, 4)).unwrap();
+    r.set_mark(0, 1_060);
+    let (pass, _) = r.fire(4);
+    assert_eq!((pass.filled_lots, pass.released, r.base(a, 0)), (4, 2, 0));
+    r.set_mark(0, MARK);
+    let d = r.funded(COUNTERPARTY);
+    r.place(0, d, ioc(Side::Ask, MARK, 6)).unwrap();
+    assert_eq!(r.base(a, 0), 6);
+    assert_eq!(
+        (r.records(), r.exits_of(a)),
+        (0, 0),
+        "the order still rested, and its later fills open a position with no exits"
+    );
+}
+
+#[test]
+fn exits_ride_only_on_an_order_that_opens_or_adds_and_are_judged_before_it_runs() {
+    let (mut r, a, _, _) = long_with_room(8);
+    let reduce = NewOrder {
+        reduce_only: true,
+        ..limit(Side::Bid, 900, 1)
+    };
+    assert_eq!(
+        r.place_with_exits(0, a, reduce, &[stop(850)]).unwrap_err(),
+        EngineError::InvalidOrderFlags,
+        "a reduce-only order carries no exits"
+    );
+    assert_eq!(
+        r.place_with_exits(0, a, limit(Side::Ask, 1_100, 1), &[stop(1_150)])
+            .unwrap()
+            .unwrap_err(),
+        EngineError::ExitOnClosingOrder,
+        "an order against the position closes it"
+    );
+    assert_eq!(
+        r.place_with_exits(
+            0,
+            a,
+            limit(Side::Bid, 900, 1),
+            &[stop(950); EXITS_PER_CALL + 1]
+        )
+        .unwrap_err(),
+        EngineError::ExitLimit,
+        "a ninth exit rides on no order"
+    );
+    for specs in [
+        &[take_share(1_050, 6_000), take_share(1_100, 5_000)][..],
+        &[sized(stop(950), 1)][..],
+        &[take_share(1_050, 0)][..],
+        &[][..],
+    ] {
+        assert_eq!(
+            r.place_with_exits(0, a, limit(Side::Bid, 900, 1), specs)
+                .unwrap_err(),
+            EngineError::ExitInvalid,
+            "{specs:?}"
+        );
+    }
+    assert_eq!(
+        r.place_with_exits(0, a, limit(Side::Bid, 900, 1), &[stop(1_010)])
+            .unwrap()
+            .unwrap_err(),
+        EngineError::ExitInvalid,
+        "a stop the mark has crossed would fire at once"
+    );
+    assert_eq!(r.records(), 0, "nothing was written");
+}
+
+#[test]
+fn a_position_flip_leaves_the_exits_its_order_bought_stale_for_the_reap() {
+    let (mut r, a, b, _) = long_with_room(8);
+    r.place(0, b, limit(Side::Ask, MARK, LOTS)).unwrap();
+    r.place_with_exits(0, a, ioc(Side::Bid, MARK, LOTS), &[stop(950)])
+        .unwrap()
+        .unwrap();
+    r.place(0, b, limit(Side::Bid, MARK, 4 * LOTS)).unwrap();
+    r.place(0, a, ioc(Side::Ask, MARK, 4 * LOTS)).unwrap();
+    assert_eq!(r.base(a, 0), -2 * LOTS as i64);
+    assert_eq!(r.reap(a, 8), 1);
+    assert_eq!(r.records(), 0);
+}
+
+#[test]
+fn a_heap_range_audit_checks_each_entry_against_its_record_and_names_the_next_cursor() {
+    let (mut r, a, b, _) = long_with_room(8);
+    r.set_all(a, &[stop(950), sized(stop(900), 1), sized(stop(850), 1)]);
+    r.set_pair(0, b, [take_profit(950), stop(1_050)])
+        .unwrap()
+        .unwrap();
+    let below = HeapRegion::ExitBelow;
+    let at = HeapRegion::ALL
+        .iter()
+        .position(|region| *region == below)
+        .unwrap();
+    assert_eq!(r.lengths()[at], 4);
+    assert_eq!(
+        r.audit_range(below, 0, 3),
+        Ok(HeapAudited {
+            next: 3,
+            checked: 3
+        })
+    );
+    assert_eq!(
+        r.audit_range(below, 3, AUDIT_RANGE_MAX),
+        Ok(HeapAudited {
+            next: 4,
+            checked: 1
+        })
+    );
+    assert_eq!(
+        r.audit_range(below, 4, 1),
+        Ok(HeapAudited {
+            next: 4,
+            checked: 0
+        })
+    );
+    for (cursor, count) in [(0, 0), (0, AUDIT_RANGE_MAX + 1), (5, 1)] {
+        assert_eq!(
+            r.audit_range(below, cursor, count),
+            Err(EngineError::HeapAuditRange)
+        );
+    }
+    let handle = r.set(0, a, sized(stop(800), 1)).unwrap().unwrap();
+    let page = (home_page(a).unwrap() - 1) as usize;
+    let read = |seat, handle| exit_body_of(bytemuck::cast_slice(&r.pages[page]), handle, seat);
+    assert!(read(a, handle).unwrap().is_some());
+    assert_eq!(
+        read(a + 8, handle),
+        Ok(None),
+        "a slot of another seat names nothing"
+    );
+    let stale = ExitHandle::new(handle.index, handle.generation + 1);
+    assert_eq!(
+        read(a, stale),
+        Ok(None),
+        "nor does an earlier or later generation"
+    );
+    let past = ExitHandle::new(u32::MAX, handle.generation);
+    assert_eq!(read(a, past), Ok(None));
+    assert_eq!(
+        exit_body_of(&[0; 4], handle, a),
+        Err(EngineError::PoolCorrupt)
+    );
+    let mut bytes = r.pages[page].clone();
+    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut bytes)).unwrap();
+    pool.resolve_owned_mut(handle, a).unwrap()[RECORD_MARKET] = 1;
+    r.pages[page] = bytes;
+    assert_eq!(
+        r.audit_range(below, 0, AUDIT_RANGE_MAX),
+        Err(EngineError::HeapCorrupt),
+        "a record of another market"
+    );
 }

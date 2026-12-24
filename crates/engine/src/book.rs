@@ -3,6 +3,7 @@ use bytemuck::Zeroable;
 use crate::error::{EngineError, EngineResult};
 use crate::math::{base_atoms, credit, debit};
 use crate::overflow::Wide;
+use crate::shared_fill::end_shared_order;
 use crate::state::{MarketKind, MarketParams, Order, Side};
 
 /// RULES 4: whether a taker with this limit price trades against a resting price.
@@ -156,6 +157,9 @@ pub(crate) fn release_order(
     order: &Order,
 ) -> EngineResult<()> {
     let market = usize::from(params.market_id);
+    if order.is_shared() {
+        return end_shared_order(seat, market);
+    }
     match (params.kind()?, side) {
         (MarketKind::Spot, Side::Bid) => {
             let quote = seat.seat.token_mut(params.quote_token)?;

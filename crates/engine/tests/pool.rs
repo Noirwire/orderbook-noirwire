@@ -385,6 +385,65 @@ fn grow_never_shrinks_and_never_passes_the_slice() {
     assert_eq!(storage.header().capacity, 4);
 }
 
+/// Claims of both kinds weighed together: each kind against its own limit, all of them
+/// against the free slots, and the reserve left untouched by the ordinary ones, the
+/// exit claims included. With no exit claim it answers as `admits` for positions.
+#[test]
+fn admits_both_weighs_position_and_exit_claims_together() {
+    let mut storage = Storage::with_capacity(6, 6, (8, 8), 2);
+    let mut pool = storage.pool();
+    position(&mut pool, 1);
+    assert_eq!(pool.admits_both(1, 0, 2), Ok(()));
+    assert_eq!(pool.admits_both(0, 0, 4), Err(E::PoolReserveOnly));
+    assert_eq!(pool.admits_both(1, 1, 2), Err(E::PoolReserveOnly));
+    assert_eq!(pool.admits_both(0, 1, 2), Ok(()));
+    assert_eq!(pool.admits_both(0, 4, 2), Err(E::PoolFull));
+    for (ordinary, privileged) in [(1, 0), (2, 0), (0, 3), (0, 6), (1, 1)] {
+        assert_eq!(
+            pool.admits_both(ordinary, privileged, 0),
+            pool.admits::<PositionKind>(ordinary, privileged)
+        );
+    }
+    pool.set_limits(8, 1);
+    assert_eq!(pool.admits_both(0, 0, 2), Err(E::PoolKindLimit));
+    assert_eq!(
+        pool.admits_both(1, 0, 0),
+        Ok(()),
+        "no exit claim, no exit limit"
+    );
+    exit(&mut pool, 1);
+    pool.set_limits(8, 0);
+    assert_eq!(
+        pool.admits_both(1, 0, 0),
+        Ok(()),
+        "an exit limit below its live count stops only exit claims"
+    );
+}
+
+/// A slot given a new handle keeps its body, owner and kind; its old handle names
+/// nothing, and the new one releases it as usual.
+#[test]
+fn reissue_gives_a_live_slot_a_new_handle_and_the_old_one_names_nothing() {
+    let mut storage = Storage::of_size(2);
+    let mut pool = storage.pool();
+    let old = exit(&mut pool, 3);
+    pool.resolve_mut(old).unwrap().fill(0xAB);
+    let new = pool.reissue(old).unwrap();
+    assert_eq!((new.index, new.generation), (old.index, old.generation + 1));
+    assert!(pool.resolve(old).is_none());
+    assert_eq!(pool.resolve_owned(new, 3), Some(&[0xAB; POOL_BODY_SIZE]));
+    assert_eq!(pool.header().live_exit, 1);
+    assert_eq!(pool.reissue(old), Err(E::PoolStaleHandle));
+    let other: PositionHandle = Handle::new(new.index, new.generation);
+    assert_eq!(pool.reissue(other), Err(E::PoolStaleHandle));
+    pool.release(new).unwrap();
+    assert!(pool.resolve(new).is_none());
+    assert_eq!(pool.reissue(new), Err(E::PoolStaleHandle));
+    let again = exit(&mut pool, 3);
+    assert_eq!(again.generation, new.generation + 1);
+    storage.check().unwrap();
+}
+
 #[test]
 fn release_raises_the_generation_and_only_the_new_handle_resolves() {
     let mut storage = Storage::of_size(2);

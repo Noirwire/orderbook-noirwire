@@ -57,12 +57,13 @@ fn the_heap_byte_length_follows_the_per_capacity_figures() {
 }
 
 #[test]
-fn init_writes_the_header_and_leaves_the_common_header_alone() {
+fn init_writes_the_header_and_leaves_the_common_header_alone_but_its_best_effort_count() {
     let mut bytes = bytes_for(10);
     bytes[..16].copy_from_slice(b"nwheap__\x01\x02\x03\x04\x05\x06\x07\x08");
-    let before = bytes[..16].to_vec();
+    let before = bytes[..12].to_vec();
     heap_over(&mut bytes, 10);
-    assert_eq!(&bytes[..16], &before[..]);
+    assert_eq!(&bytes[..12], &before[..]);
+    assert_eq!(le32(&bytes, 12), 0, "the best-effort count starts at zero");
     assert_eq!(le32(&bytes, 16), 10);
     assert!(bytes[20..56].iter().all(|byte| *byte == 0));
     assert_eq!(le64(&bytes, 56), 1 << 50);
@@ -960,7 +961,13 @@ fn poke_everything(bytes: &mut [u8]) {
         let _ = heap.take_tie();
         let _ = heap.reserve(2);
         let _ = heap.release(2);
+        let _ = heap.reserve_best_effort(1, 2);
+        let _ = heap.release_best_effort(1);
+        let _ = heap.best_effort();
         for region in HeapRegion::ALL {
+            let _ = heap
+                .reader()
+                .audit_range(region, 0, AUDIT_RANGE_MAX, |_| Ok(()));
             let _ = heap.len(region);
             let _ = heap.is_empty(region);
             let _ = heap.peek(region);
@@ -982,10 +989,10 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(3_000))]
 
     #[test]
-    fn arbitrary_bytes_never_panic_or_change_the_common_header(
+    fn arbitrary_bytes_never_panic_or_change_the_common_header_but_its_best_effort_count(
         mut bytes in proptest::collection::vec(any::<u8>(), 0..700),
     ) {
-        let head: Vec<u8> = bytes.iter().take(16).copied().collect();
+        let head: Vec<u8> = bytes.iter().take(12).copied().collect();
         let length = bytes.len();
         poke_everything(&mut bytes);
         prop_assert_eq!(bytes.len(), length);
@@ -1005,9 +1012,146 @@ proptest! {
         for (n, value) in counters.iter().enumerate() {
             put32(&mut bytes, 20 + 4 * n, *value % (cap + 1));
         }
-        let head: Vec<u8> = bytes[..16].to_vec();
+        let head: Vec<u8> = bytes[..12].to_vec();
         poke_everything(&mut bytes);
         prop_assert_eq!(bytes.len(), length);
-        prop_assert_eq!(&bytes[..16], &head[..]);
+        prop_assert_eq!(&bytes[..12], &head[..]);
     }
+}
+
+fn counts(heap: &TriggerHeap<'_>) -> (u32, u32) {
+    (heap.records().unwrap(), heap.best_effort().unwrap())
+}
+
+fn audited(next: u32, checked: u32) -> HeapAudited {
+    HeapAudited { next, checked }
+}
+
+#[test]
+fn best_effort_records_never_take_the_entries_two_a_ledger_seat_keeps() {
+    let mut bytes = bytes_for(10);
+    let mut heap = heap_over(&mut bytes, 10);
+    assert_eq!(heap.best_effort_room(4), 2);
+    assert_eq!(heap.best_effort_room(5), 0);
+    assert_eq!(heap.best_effort_room(u32::MAX), 0);
+    heap.reserve_best_effort(1, 4).unwrap();
+    heap.reserve_best_effort(1, 4).unwrap();
+    assert_eq!(heap.reserve_best_effort(1, 4), Err(E::HeapBestEffortFull));
+    assert_eq!(counts(&heap), (2, 2));
+    heap.reserve(8).unwrap();
+    assert_eq!(
+        heap.records().unwrap(),
+        10,
+        "the eight entries of four seats' places were still free"
+    );
+    heap.release_best_effort(1).unwrap();
+    assert_eq!(counts(&heap), (9, 1));
+    assert_eq!(
+        heap.release(9),
+        Err(E::HeapCorrupt),
+        "a best-effort record is a record"
+    );
+    assert_eq!(heap.release_best_effort(2), Err(E::HeapCorrupt));
+    assert_eq!(counts(&heap), (9, 1));
+}
+
+#[test]
+fn a_ledger_grows_only_while_every_heap_keeps_two_entries_a_seat_of_it_beside_its_best_effort_records(
+) {
+    let mut bytes = bytes_for(4);
+    let mut heap = heap_over(&mut bytes, 4);
+    heap.reserve(1).unwrap();
+    heap.reserve_best_effort(2, 1).unwrap();
+    assert!(heap.holds_ledger_of(1).unwrap());
+    assert!(
+        !heap.holds_ledger_of(2).unwrap(),
+        "four entries are two a seat for two seats, but two of them hold best-effort stops"
+    );
+    heap.reserve(1).unwrap();
+    assert!(
+        heap.reserve(1).is_err(),
+        "a growth to two seats on two entries a seat alone: the second seat's first stop \
+         loss finds an entry and its first take profit none"
+    );
+
+    let mut bytes = bytes_for(4);
+    let mut heap = heap_over(&mut bytes, 4);
+    heap.reserve(2).unwrap();
+    assert!(heap.holds_ledger_of(2).unwrap());
+    assert!(!heap.holds_ledger_of(3).unwrap());
+    assert!(!heap.holds_ledger_of(u32::MAX).unwrap());
+    let reader = HeapReader::open(&bytes).unwrap();
+    assert!(reader.holds_ledger_of(2).unwrap());
+}
+
+#[test]
+fn a_best_effort_count_above_the_records_is_corruption() {
+    let mut bytes = bytes_for(10);
+    heap_over(&mut bytes, 10).reserve(1).unwrap();
+    put32(&mut bytes, 12, 2);
+    assert_eq!(TriggerHeap::open(&mut bytes).err(), Some(E::HeapCorrupt));
+    assert_eq!(HeapReader::open(&bytes).err(), Some(E::HeapCorrupt));
+    put32(&mut bytes, 12, 1);
+    assert!(TriggerHeap::open(&mut bytes).is_ok());
+}
+
+#[test]
+fn a_range_audit_checks_its_positions_and_names_the_next_cursor() {
+    let mut bytes = bytes_for(10);
+    let mut heap = heap_over(&mut bytes, 10);
+    heap.reserve(5).unwrap();
+    fill(&mut heap, HeapRegion::ExitAbove, &[50, 10, 40, 20, 30]);
+    let reader = heap.reader();
+    let mut seen = Vec::new();
+    let first = reader
+        .audit_range(HeapRegion::ExitAbove, 0, 3, |entry| {
+            seen.push(entry.key);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(first, audited(3, 3));
+    assert_eq!(seen[0], 10, "position 0 is the root");
+    let rest = reader
+        .audit_range(HeapRegion::ExitAbove, 3, AUDIT_RANGE_MAX, |_| Ok(()))
+        .unwrap();
+    assert_eq!(rest, audited(5, 2));
+    let done = reader
+        .audit_range(HeapRegion::ExitAbove, 5, 1, |_| Ok(()))
+        .unwrap();
+    assert_eq!(done, audited(5, 0));
+    for (cursor, count) in [(0, 0), (0, AUDIT_RANGE_MAX + 1), (6, 1)] {
+        assert_eq!(
+            reader.audit_range(HeapRegion::ExitAbove, cursor, count, |_| Ok(())),
+            Err(E::HeapAuditRange)
+        );
+    }
+    assert_eq!(
+        reader.audit_range(HeapRegion::ExitAbove, 0, 5, |_| Err(E::ChainIncomplete)),
+        Err(E::ChainIncomplete),
+        "what the record check says is the answer"
+    );
+    let empty = reader
+        .audit_range(HeapRegion::Retry, 0, 1, |_| Ok(()))
+        .unwrap();
+    assert_eq!(empty, audited(0, 0));
+}
+
+#[test]
+fn a_range_audit_finds_a_child_above_its_parent() {
+    let mut bytes = bytes_for(10);
+    let mut heap = heap_over(&mut bytes, 10);
+    heap.reserve(3).unwrap();
+    let ids = fill(&mut heap, HeapRegion::ExitAbove, &[10, 20, 30]);
+    let root_key = 64 + 32 * ids[0] as usize;
+    put64(&mut bytes, root_key, 99);
+    let reader = HeapReader::open(&bytes).unwrap();
+    assert_eq!(
+        reader.audit_range(HeapRegion::ExitAbove, 0, 1, |_| Ok(())),
+        Ok(audited(1, 1)),
+        "the root has no parent"
+    );
+    assert_eq!(
+        reader.audit_range(HeapRegion::ExitAbove, 1, 2, |_| Ok(())),
+        Err(E::HeapCorrupt)
+    );
 }

@@ -2,10 +2,172 @@
 //! meeting its initial margin, and what the matching loop does with them.
 //! `docs/next-layout/02-money-margin-and-liquidation.md`.
 
+use crate::book::close_order_slot;
 use crate::error::{EngineError, EngineResult};
-use crate::margin::signed_lots;
-use crate::math::{add, mul, sub, BPS_DENOMINATOR_SIGNED};
-use crate::state::Side;
+use crate::journal::Journal;
+use crate::margin::{
+    equity_of, margin_times_bps, positions_are_fresh, signed_lots, MarginKind, Risk,
+};
+use crate::math::{add, mul, notional, sub, BPS_DENOMINATOR_SIGNED};
+use crate::orders::{
+    attempt_place_with, Blocked, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome, Trading,
+};
+use crate::overflow::{OverflowStore, Wide};
+use crate::seats::Env;
+use crate::state::{LedgerMut, MarketKind, MarketMut, Order, Side, Trader, MAX_SKIPS};
+
+/// A seat's shared budget, as the admin set it: the largest notional of one shared order,
+/// in quote atoms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedLimits {
+    pub show_cap: u64,
+}
+
+/// Rests a shared-budget order (`docs/next-layout/02-money-margin-and-liquidation.md`,
+/// 6.1): post-only and not reduce-only, on a perp market, of a notional at most the
+/// budget's `show_cap` (`SharedOrderInvalid` otherwise). It locks nothing and its lots are
+/// not counted in the seat's open lots, so it needs no margin for its whole size: only a
+/// market the seat does not hold in isolated margin (`SharedBudgetIsolated`), a usable mark
+/// on it (`StalePrice`) and equity for a fill of the market's smallest size at the order's
+/// price (`InsufficientMargin`). It counts toward the seat's orders on the market like any
+/// order. Every other check of `place_order_under` applies as it does to a post-only
+/// order, which this is: one that would match is refused and changes nothing. Each fill is
+/// margined then, strictly, and the order ends at its first fill.
+#[allow(clippy::too_many_arguments)]
+pub fn place_shared_order(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    limits: SharedLimits,
+    minimum: MinimumNotional,
+    trading: Trading,
+    fills: &mut Fills,
+) -> EngineResult<PlaceOutcome> {
+    let shape_ok = order.order_type == OrderType::PostOnly
+        && !order.reduce_only
+        && notional(order.price, order.size)? <= u128::from(limits.show_cap);
+    if !shape_ok {
+        return Err(EngineError::SharedOrderInvalid);
+    }
+    if market.checked_kind()? != MarketKind::Perp {
+        return Err(EngineError::NotPerpMarket);
+    }
+    attempt_place_with(
+        ledger,
+        market,
+        journal,
+        overflow,
+        env,
+        trader,
+        order,
+        minimum,
+        trading,
+        Blocked::WalkPast(MAX_SKIPS),
+        Some(limits),
+        fills,
+    )?
+}
+
+/// The placement check of a shared order: a market the seat holds in cross margin
+/// (`SharedBudgetIsolated`), a usable mark on `market`, and a fill of `min_size` lots of
+/// `order` that the maker check would pass now. A seat that could fill nothing would only
+/// spend the steps of the takers that reach it.
+pub(crate) fn accept_shared(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    market: usize,
+    order: &NewOrder,
+    min_size: u64,
+    now: i64,
+) -> EngineResult<()> {
+    if seat.isolated_slot(market)?.is_some() {
+        return Err(EngineError::SharedBudgetIsolated);
+    }
+    if risk.priced(market)?.usable_mark(now).is_none() {
+        return Err(EngineError::StalePrice);
+    }
+    let state = fill_state_of(seat, risk, market, order.price, order.side)?;
+    if !shared_fill_passes(&state, min_size.max(1))? {
+        return Err(EngineError::InsufficientMargin);
+    }
+    Ok(())
+}
+
+/// A shared order comes to rest: one more order of the seat on the market. Its lots stay
+/// out of the open lots.
+pub(crate) fn rest_shared(seat: &mut Wide, market: usize) -> EngineResult<()> {
+    let open = seat.open_order_count_mut(market)?;
+    *open = open.checked_add(1).ok_or(EngineError::MathOverflow)?;
+    Ok(())
+}
+
+/// Every end of a shared order, by a fill, a cancel, an expiry, an eviction or any other
+/// removal: the order leaves the seat's count on the market, and no open lots, which it
+/// never added.
+pub(crate) fn end_shared_order(seat: &mut Wide, market: usize) -> EngineResult<()> {
+    close_order_slot(seat, market)
+}
+
+/// The maker's state around a fill at `price` of its shared order on `market`, read from
+/// its seat at the marks of `risk`. `R` is the initial requirement of the seat with this
+/// market's slot emptied, which is the requirement of every other position.
+fn fill_state_of(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    market: usize,
+    price: u64,
+    side: Side,
+) -> EngineResult<SharedFillState> {
+    let priced = risk.priced(market)?;
+    let slot = *seat.slot(market)?;
+    let mut others = *seat;
+    let emptied = others.slot_mut(market)?;
+    emptied.base = 0;
+    emptied.quote = 0;
+    emptied.open_bid_lots = 0;
+    emptied.open_ask_lots = 0;
+    Ok(SharedFillState {
+        equity: equity_of(seat, risk)?,
+        other_requirement_times_bps: margin_times_bps(&others, risk, MarginKind::Initial, None)?,
+        base: slot.base,
+        locked_bids: slot.open_bid_lots,
+        locked_asks: slot.open_ask_lots,
+        mark: priced.mark,
+        price,
+        side,
+        im_bps: priced.im_bps,
+    })
+}
+
+/// The size the matching loop fills of the shared order `maker` when it would otherwise
+/// fill `size`: the clip of `shared_clip`, or 0 when no size up to `size` leaves the maker
+/// meeting initial margin. A fill is margined only at marks that may act at `now`: 0 unless
+/// the traded market's mark is usable and every market the maker holds a position on has
+/// a fresh mark. A state that cannot be valued is 0 too: it is the maker's, so it is a
+/// verdict on the order and never an error of the call.
+pub(crate) fn shared_fill_size(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    market: usize,
+    maker: &Order,
+    side: Side,
+    size: u64,
+    now: i64,
+) -> u64 {
+    let traded = risk
+        .priced(market)
+        .is_ok_and(|priced| priced.usable_mark(now).is_some());
+    if !traded || !positions_are_fresh(seat, risk, now).unwrap_or(false) {
+        return 0;
+    }
+    fill_state_of(seat, risk, market, maker.price, side)
+        .and_then(|state| shared_clip(&state, maker.remaining, size, size))
+        .unwrap_or(0)
+}
 
 /// The maker's cross state around one fill, as plain numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +189,7 @@ pub struct SharedFillState {
     pub price: u64,
     /// The maker's side: `Bid` when the maker buys.
     pub side: Side,
-    /// The market's initial margin in basis points, with any close guard already added.
+    /// The market's initial margin in basis points.
     pub im_bps: u16,
 }
 

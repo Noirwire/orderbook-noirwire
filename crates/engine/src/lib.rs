@@ -18,15 +18,20 @@
 
 mod book;
 mod bytes;
+mod claims;
 mod error;
 mod exits;
 mod funding;
+mod funding_clock;
 mod funding_rate;
 mod inbox;
+mod isolated;
 mod journal;
 mod liquidation;
 mod margin;
 mod math;
+mod meter;
+mod migration;
 mod orders;
 mod overflow;
 mod pool;
@@ -40,16 +45,30 @@ mod state;
 mod trigger_heap;
 mod triggers;
 mod vault;
+mod vault_account;
 
+pub use claims::order_may_claim;
 pub use error::{EngineError, EngineResult};
+pub use exits::{
+    attach_exits, audit_heap_range, check_attached, check_attached_specs, exit_body_of, AttachPlan,
+    AttachedExit, Parents, COMPANIONS_PER_PASS, EXIT_LIMIT, ORDER_FLAG_ATTACHED, RECORD_GUARANTEED,
+    RECORD_PARENT_DONE,
+};
 pub use exits::{
     audit_exits, cancel_exit, check_specs, fire_exits, handle_from_stored, reap_exits, set_exits,
     stored_handle, ExitIdle, ExitPass, ExitRecord, ExitSpec, EXITS_PER_CALL, EXITS_PER_POSITION,
-    EXIT_SPEC_LEN, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, FIRED_ORDER_SKIPS, FIRED_ORDER_STEPS,
-    MAX_LIST, PROMOTE_PER_PASS, RECORD_BELOW, RECORD_BLOCKED, RECORD_UNFILLABLE, RECORD_WHOLE,
-    SPEC_WHOLE, STALE_POPS_PER_PASS, SUBTYPE_EXIT,
+    EXIT_SPEC_LEN, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, FIRED_ORDER_STEPS, MAX_LIST, PROMOTE_PER_PASS,
+    RECORD_BELOW, RECORD_BLOCKED, RECORD_PLACE, RECORD_UNFILLABLE, RECORD_WHOLE, SPEC_WHOLE,
+    STALE_POPS_PER_PASS, SUBTYPE_EXIT, SUBTYPE_PLACE, WAITING_POPS_PER_PASS,
 };
 pub use funding::update_funding;
+pub use funding_clock::{
+    apply_steps, change_session, check_rate_settings, check_settings_change, holds_house_position,
+    house_lots, house_moved, may_close, saw_last_pause_change, session_trading, settle_clock,
+    start_clock, step_units, stop_clock, touch_clock, FundingClock, HouseSeat, PauseRecord,
+    StepInputs, ASSET_INDEX, CLOCK_IDLE, CLOCK_RUNNING, HOUSE_OWNER_PREFIX, MULT_PPM_MAX,
+    STEP_DENOMINATOR,
+};
 pub use funding_rate::{
     funding_rate_micro_bp, hourly_index_step, hourly_rate_micro_bp, FundingRateParams,
     FUNDING_MICRO, FUNDING_STEPS_PER_PERIOD,
@@ -59,6 +78,9 @@ pub use inbox::{
     InboxView, ParkReason, SeatLookup, CURSOR_LEN, FINAL_SECONDS, INBOX_CAPACITY, INBOX_LEN,
     INBOX_RECORD_LEN, MAX_CREDITS_PER_CALL,
 };
+pub use isolated::{
+    isolating_may_claim, move_isolated, order_needs_isolated_margin, set_margin_mode,
+};
 pub use journal::{
     Journal, JournalEntry, LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
 };
@@ -67,6 +89,17 @@ pub use liquidation::{
     RangeOutcome, RangeRequest,
 };
 pub use margin::MarketRisk;
+pub use meter::{
+    apply_sweep, page_markets, scan_shortfall, Meter, Scan, BOOKED_CEILING, LAST_STAGE,
+    MAX_CUSTODY_CAP, METER_BODY_LEN, RECAP_HEADROOM, SCAN_SEATS_PER_CALL,
+};
+pub use migration::{
+    clear_triggers, heap_entries_needed, homed_seats, meter_at_switch, require_convertible,
+    require_no_trigger, require_stats_carried, Census, Counters, FundingIndices, Migration,
+    OpenInterest, Switch, CENSUS_LEN, CLEAR_SEATS_PER_CALL, COUNT_SEATS_PER_CALL, MIGRATION_LEN,
+    POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_CURSOR, STEP_METER, STEP_ROOT4, STEP_SIDECAR,
+    STEP_STATS4,
+};
 pub use orders::{
     cancel_all, cancel_order, place_order, place_order_under, receipt, Fill, Fills,
     MinimumNotional, NewOrder, OrderType, PlaceOutcome, PlaceStatus, Trading, ROLE_MAKER,
@@ -86,10 +119,10 @@ pub use price::{
     QuoteRules, QuoteVerdict, MAX_PRICE_SCALE,
 };
 pub use risk_page::{
-    has_market, init_page as init_risk_page, market_bit, page_header as risk_page_header,
-    read_risk_rows, risk_location, risk_pages_of, row as risk_row, write_row as write_risk_row,
-    RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES, RISK_PAGE_SIZE,
-    RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
+    each_risk_row, has_market, init_page as init_risk_page, market_bit,
+    page_header as risk_page_header, read_risk_rows, risk_location, risk_pages_of, row as risk_row,
+    write_row as write_risk_row, RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES,
+    RISK_PAGE_SIZE, RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
 pub use seats::{
     close_seat, close_seat_listing, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
@@ -106,15 +139,18 @@ pub use session::{
     SESSION_REOPENING,
 };
 pub use shared_fill::{
-    max_fill_interval, shared_clip, shared_fill_passes, FillInterval, SharedFillState,
+    max_fill_interval, place_shared_order, shared_clip, shared_fill_passes, FillInterval,
+    SharedFillState, SharedLimits,
 };
 pub use snapshot::{
-    clear_trigger_status, snapshot_seat, write_trigger_status, OrderView, OverflowPositionBlock,
-    SeatSnapshot, TriggerStatusBlock, OVERFLOW_POSITION_TAG, SNAPSHOT_LAYOUT_IDENTITY,
-    SNAPSHOT_LAYOUT_SLOTS, TRIGGER_STATUS_ARMED, TRIGGER_STATUS_BLOCKED_BY_RESTING_ORDERS,
-    TRIGGER_STATUS_GONE, TRIGGER_STATUS_TAG, TRIGGER_STATUS_UNFILLABLE,
+    clear_trigger_status, snapshot_seat, write_trigger_status, BucketCashBlock, OrderView,
+    OverflowPositionBlock, SeatSnapshot, TriggerStatusBlock, BUCKET_CASH_AT, BUCKET_CASH_TAG,
+    OVERFLOW_POSITION_TAG, SNAPSHOT_LAYOUT_IDENTITY, SNAPSHOT_LAYOUT_SLOTS, TRIGGER_STATUS_ARMED,
+    TRIGGER_STATUS_BLOCKED_BY_RESTING_ORDERS, TRIGGER_STATUS_GONE, TRIGGER_STATUS_TAG,
+    TRIGGER_STATUS_UNFILLABLE,
 };
 pub use state::*;
+pub use trigger_heap::{HeapAudited, HeapReader, AUDIT_RANGE_MAX, PLACES_PER_SEAT};
 pub use trigger_heap::{
     HeapEntry, HeapOwner, HeapRegion, TriggerHeap, HEAP_BYTES_PER_CAP, HEAP_ENTRY_SIZE,
     HEAP_HEADER_SIZE, HEAP_REGIONS, TIE_NEW_BASE,
@@ -123,4 +159,9 @@ pub use triggers::*;
 pub use vault::{
     Vault, VaultHolder, VaultMode, VaultOutcome, VaultRefusal, VaultSeal, VAULT_HOLDERS,
     VAULT_SHARE_MAX,
+};
+pub use vault_account::{
+    mode_byte, next_cutoff, open_vault_seats, vault_error, VaultClose, VaultEntry, VaultLimits,
+    VaultState, VAULT_ALLOWED, VAULT_CAP_MAX, VAULT_ENTRY_LEN, VAULT_EPOCH_MIN, VAULT_MARK_AGE_MAX,
+    VAULT_MODE_ALLOWLIST, VAULT_MODE_CLOSED, VAULT_MODE_OPEN, VAULT_STATE_LEN, VAULT_WINDOW_MAX,
 };

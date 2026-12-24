@@ -137,6 +137,132 @@ pub enum EngineError {
     /// No exit of the seat on the market answers to the handle: it never existed, was
     /// released, or belongs to another seat or market.
     ExitNotFound = 205,
+
+    /// The market's heap holds as many exits beyond the two places of each position as its
+    /// capacity less two entries a ledger seat allows.
+    HeapBestEffortFull = 208,
+    /// Exits ride only on an order that opens or adds to a position: never on a
+    /// reduce-only order, one against the position the seat holds, or a shared-budget one.
+    ExitOnClosingOrder = 209,
+    /// A heap audit range names no region, no entry or more than 256 of them.
+    HeapAuditRange = 210,
+
+    /// An order that is not reduce-only in a market whose session is closed.
+    SessionClosed = 220,
+    /// A close of a market whose asset class is always open: crypto or index.
+    SessionNotAllowed = 221,
+    /// A session change to the session the market already has, or to one that is neither
+    /// open nor closed.
+    SessionTransitionInvalid = 222,
+    /// A market extension's settings: an unknown asset class, or a funding scale of zero.
+    FundingSettingsInvalid = 223,
+
+    /// The margin mode of a market where the seat holds a position, an open lot, a
+    /// resting order or an exit, or of a market it holds in the pool.
+    MarginModeLocked = 235,
+    /// Isolated margin needs an inline slot, and all four hold something.
+    IsolatedNeedsInlineSlot = 236,
+    /// More taken from a bucket than its cash, or so much that it falls below initial
+    /// margin.
+    IsolatedBucketShort = 237,
+    /// A bucket in debt cannot return to cross margin until the debt is repaid.
+    IsolatedDebtOutstanding = 238,
+    /// A bucket move on a market the seat does not hold in isolated margin.
+    NotIsolated = 239,
+    /// While isolated margin is switched off, money goes into a bucket only to repay its
+    /// debt.
+    IsolatedInflowClosed = 240,
+    /// A shared-budget order on a market the seat holds in isolated margin.
+    SharedBudgetIsolated = 241,
+
+    /// A vault request or close before the vault is bootstrapped.
+    VaultNotBootstrapped = 250,
+    /// A second bootstrap of the vault.
+    VaultAlreadyBootstrapped = 251,
+    /// A bootstrap with no shares, no equity, equity below the floor or shares above the
+    /// ceiling.
+    VaultBadBootstrap = 252,
+    /// A deposit request while the vault's door is closed.
+    VaultClosed = 253,
+    /// A deposit request in allowlist mode from an owner the admin has not allowed.
+    VaultNotAllowed = 254,
+    /// A deposit request of nothing, or of less than the vault's minimum.
+    VaultBelowMin = 255,
+    /// A deposit request that would take the vault past its total cap.
+    VaultCapTotal = 256,
+    /// A deposit request that would take one holder past its cap.
+    VaultCapHolder = 257,
+    /// A cancel with no pending deposit, or a claim with nothing owed.
+    VaultNothingPending = 258,
+    /// A withdrawal request of more shares than the holder holds free.
+    VaultInsufficientShares = 259,
+    /// A vault seat or the vault's escrow seat where neither may be named.
+    VaultSeat = 260,
+    /// A request, cancel or withdrawal request at or after the cutoff, or a close
+    /// before it.
+    VaultCutoff = 261,
+    /// An all-zero owner, which marks a free holder entry.
+    VaultOwnerInvalid = 262,
+    /// A shared-budget order that is not post-only, is reduce-only, is above the budget's
+    /// largest notional, or comes from a seat whose owner the budget is not bound to.
+    SharedOrderInvalid = 263,
+    /// A deposit request that would leave the requester's seat with no collateral.
+    VaultSeatWouldEmpty = 264,
+
+    /// A shortfall scan reads 1 to `SCAN_SEATS_PER_CALL` seats a call.
+    ScanRange = 265,
+    /// A scan finished a sweep that is still being applied at the current debt epoch, so
+    /// no scan runs until the apply calls end it.
+    SweepPending = 266,
+    /// An apply names a risk page other than the next one the pending sweep goes to, or no
+    /// sweep is pending.
+    ApplyOutOfOrder = 267,
+
+    /// The exchange is not paused, which the move to the next layout needs from its freeze
+    /// to its switch.
+    MigrationNotPaused = 280,
+    /// A step of the move ran before a step it needs, or after the step that ends it.
+    MigrationStepOrder = 281,
+    /// The switch to the next layout is missing an account, or one is not ready or not
+    /// checked since the freeze.
+    MigrationIncomplete = 282,
+    /// A seat holds a byte or a position the next layout would read differently.
+    MigrationSeatUnconvertible = 283,
+    /// A take profit or stop loss of the current layout is still set; none is carried.
+    MigrationTriggersLive = 284,
+    /// The seats' sums disagree with a market's open interest, the statistics or the meter.
+    MigrationSumMismatch = 285,
+    /// Custody holds less than what the seats are owed.
+    MigrationCustodyShort = 286,
+    /// A perp market's heap holds, or can grow to, fewer than two entries a ledger seat.
+    MigrationHeapShort = 287,
+    /// A pool page's reserve is not one slot for each seat it is home to, or its capacity
+    /// is below that reserve.
+    MigrationReserveShort = 288,
+    /// A shortfall sweep of the current layout is under way.
+    MigrationLedgerBusy = 289,
+    /// The markets or seats named disagree with the exchange, the root record or the
+    /// freeze.
+    MigrationMarketMismatch = 290,
+    /// The meter's cap is below what the seats are owed.
+    MigrationCapBelowBooked = 291,
+    /// A count call reads 1 to `COUNT_SEATS_PER_CALL` seats.
+    MigrationCountRange = 292,
+
+    /// A vault trading call signed by a key other than the vault's bot key, or while the
+    /// vault has none.
+    VaultBotKey = 295,
+    /// A vault door other than closed or an allowlist: open, any owner could fill the table.
+    VaultModeRefused = 296,
+
+    /// An inflow would book more than the custody meter's cap.
+    CustodyCapReached = 150,
+    /// A custody cap below what the meter books.
+    CustodyCapBelowBooked = 300,
+    /// A custody cap above the largest, or a stage that is not the meter's or the next one.
+    CustodyCapInvalid = 301,
+    /// A cap rise while custody and the unswept credit hold less than the meter books.
+    CustodyShort = 302,
 }
 
 impl EngineError {

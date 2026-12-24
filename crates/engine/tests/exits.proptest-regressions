@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 918ffdec8bc3506855c788a90ea52f4e1b398483477a58c1a34830a07892aff2 # shrinks to steps = [Mark(104), Stop { seat: 2, below: 1 }, Bids(10), Trade { seat: 2, buy: false, lots: 10 }, Mark(92), Bids(1), Fire(1)]
+cc 7182496975bf8e468adb1af40a5c504533e417a81599cc0bbf1f43376954a70b # shrinks to steps = [Trade { seat: 0, market: 0, buy: false, lots: 1 }, Pair { seat: 0, take: 1, stop: 1 }]
+cc a24d2df1705c5f2d9aef3b5625bb29f97e6ab0de0a6aa40781d5c13d6da891a0 # shrinks to steps = [Trade { seat: 2, market: 1, buy: false, lots: 1 }, Trade { seat: 2, market: 0, buy: false, lots: 1 }, Exit { seat: 2, take_profit: false, away: 1 }]

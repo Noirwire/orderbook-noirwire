@@ -1,9 +1,9 @@
 //! The indexed trigger heap of one market, over one byte slice.
 //!
 //! `docs/next-layout/01-seats-pool-and-conditional-orders.md`. The slice is
-//! the whole account: 16 bytes of common header that this module never touches, a
-//! 48-byte heap header, `cap` entries of 32 bytes, and five arrays of `cap` entry ids,
-//! one per region. Every integer is little-endian and every u64 sits at an offset
+//! the whole account: 16 bytes of common header, of which this module keeps only bytes 12
+//! to 16, the count of best-effort records (`best_effort`), a 48-byte heap header, `cap`
+//! entries of 32 bytes, and five arrays of `cap` entry ids, one per region. Every integer is little-endian and every u64 sits at an offset
 //! that is a multiple of 8 from the start of the slice.
 //!
 //! Each region is a binary min-heap on `(key, tie)` with its root at array position 0.
@@ -27,6 +27,20 @@ pub const HEAP_REGIONS: usize = 5;
 /// The first `next_tie` of every heap. Ties below it belong to converted records.
 pub const TIE_NEW_BASE: u64 = 1 << 50;
 
+/// The most positions one `audit_range` checks.
+pub const AUDIT_RANGE_MAX: u16 = 256;
+
+/// What `audit_range` checked: the position after the last one, and how many entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapAudited {
+    pub next: u32,
+    pub checked: u32,
+}
+
+/// In the common header's padding: the records `records` counts that hold no place.
+const BEST_EFFORT_AT: usize = 12;
+/// The heap entries every ledger seat keeps for its position's two places.
+pub const PLACES_PER_SEAT: u32 = 2;
 const CAP_AT: usize = 16;
 const LEN_AT: usize = 20;
 const RECORDS_AT: usize = 40;
@@ -118,6 +132,161 @@ pub struct HeapEntry {
     pub owner: HeapOwner,
 }
 
+/// The heap over shared `bytes`, for a call that only reads it.
+#[derive(Clone, Copy)]
+pub struct HeapReader<'a> {
+    bytes: &'a [u8],
+    cap: u32,
+}
+
+impl<'a> HeapReader<'a> {
+    /// `TriggerHeap::open`, for reading.
+    pub fn open(bytes: &'a [u8]) -> EngineResult<Self> {
+        let cap = read_u32(bytes, CAP_AT)?;
+        if bytes.len() < HEAP_HEADER_SIZE || !fits(bytes.len(), cap)? {
+            return Err(EngineError::HeapCorrupt);
+        }
+        let heap = Self { bytes, cap };
+        heap.check_counters()?;
+        Ok(heap)
+    }
+
+    fn records(&self) -> EngineResult<u32> {
+        read_u32(self.bytes, RECORDS_AT)
+    }
+
+    fn best_effort(&self) -> EngineResult<u32> {
+        read_u32(self.bytes, BEST_EFFORT_AT)
+    }
+
+    /// Whether the ledger may grow to `seats` seats beside this heap: it keeps
+    /// `PLACES_PER_SEAT` entries for every one of them and its best-effort records still
+    /// fit in what is left, so the pair of every seat of the grown ledger finds its
+    /// entries. Two entries a seat alone is not enough: best-effort records reserved beside
+    /// the smaller ledger keep their room. A path that grows the ledger under the next
+    /// layout asks every perp market's heap first.
+    pub fn holds_ledger_of(&self, seats: u32) -> EngineResult<bool> {
+        let best_effort = self.best_effort()?;
+        Ok(seats
+            .checked_mul(PLACES_PER_SEAT)
+            .and_then(|places| self.cap.checked_sub(places))
+            .is_some_and(|room| best_effort <= room))
+    }
+
+    /// Checks positions `cursor..cursor + count` of `region`, or up to its end, writing
+    /// nothing (7.7, locally): each names a live entry below `ent_bump` whose `link` is its
+    /// position and that does not come before the entry at its parent's position, and
+    /// `each` accepts it. Returns the position after the last one, which is the region's
+    /// length once it is done, and the entries checked. A count of 0 or above
+    /// `AUDIT_RANGE_MAX`, or a cursor past the region's length, is `HeapAuditRange`; a
+    /// check that fails is `HeapCorrupt`, or what `each` returns.
+    pub fn audit_range<F>(
+        &self,
+        region: HeapRegion,
+        cursor: u32,
+        count: u16,
+        mut each: F,
+    ) -> EngineResult<HeapAudited>
+    where
+        F: FnMut(&HeapEntry) -> EngineResult<()>,
+    {
+        let slot = region.slot();
+        let len = self.region_len(slot)?;
+        if count == 0 || count > AUDIT_RANGE_MAX || cursor > len {
+            return Err(EngineError::HeapAuditRange);
+        }
+        let end = cursor.saturating_add(u32::from(count)).min(len);
+        let bump = read_u32(self.bytes, BUMP_AT)?;
+        for pos in cursor..end {
+            let id = self.id_at(slot, pos)?;
+            if id >= bump
+                || self.entry_u32(id, SLOT_AT)? == 0
+                || self.entry_u32(id, LINK_AT)? != pos
+            {
+                return Err(EngineError::HeapCorrupt);
+            }
+            if let Some(above) = pos.checked_sub(1) {
+                if self.before(id, self.id_at(slot, above / 2)?)? {
+                    return Err(EngineError::HeapCorrupt);
+                }
+            }
+            each(&self.entry(slot, id)?)?;
+        }
+        Ok(HeapAudited {
+            next: end,
+            checked: end.saturating_sub(cursor),
+        })
+    }
+
+    fn check_counters(&self) -> EngineResult<()> {
+        let bump = read_u32(self.bytes, BUMP_AT)?;
+        let free_len = read_u32(self.bytes, FREE_LEN_AT)?;
+        for slot in 0..HEAP_REGIONS {
+            self.region_len(slot)?;
+        }
+        let records = self.records()?;
+        if bump > self.cap || free_len > bump || records > self.cap || self.best_effort()? > records
+        {
+            return Err(EngineError::HeapCorrupt);
+        }
+        Ok(())
+    }
+
+    fn region_len(&self, slot: usize) -> EngineResult<u32> {
+        let len = read_u32(self.bytes, plus(LEN_AT, times(4, slot)?)?)?;
+        if len > self.cap {
+            return Err(EngineError::HeapCorrupt);
+        }
+        Ok(len)
+    }
+
+    fn entry_start(&self, id: u32) -> EngineResult<usize> {
+        if id >= self.cap {
+            return Err(EngineError::HeapCorrupt);
+        }
+        plus(HEAP_HEADER_SIZE, times(HEAP_ENTRY_SIZE, index(id)?)?)
+    }
+
+    fn entry_u32(&self, id: u32, field: usize) -> EngineResult<u32> {
+        read_u32(self.bytes, plus(self.entry_start(id)?, field)?)
+    }
+
+    fn entry_u64(&self, id: u32, field: usize) -> EngineResult<u64> {
+        read_u64(self.bytes, plus(self.entry_start(id)?, field)?)
+    }
+
+    fn entry(&self, slot: usize, id: u32) -> EngineResult<HeapEntry> {
+        let owner = HeapOwner {
+            seat: self.entry_u32(id, SEAT_AT)?,
+            slot: self.entry_u32(id, SLOT_AT)?,
+            generation: self.entry_u32(id, GENERATION_AT)?,
+        };
+        if owner.slot == 0 || self.entry_u32(id, LINK_AT)? >= self.region_len(slot)? {
+            return Err(EngineError::HeapCorrupt);
+        }
+        Ok(HeapEntry {
+            id,
+            key: self.entry_u64(id, KEY_AT)?,
+            tie: self.entry_u64(id, TIE_AT)?,
+            owner,
+        })
+    }
+
+    fn id_at(&self, slot: usize, pos: u32) -> EngineResult<u32> {
+        if pos >= self.cap {
+            return Err(EngineError::HeapCorrupt);
+        }
+        let at = plus(array_start(index(self.cap)?, slot)?, times(4, index(pos)?)?)?;
+        read_u32(self.bytes, at)
+    }
+
+    fn before(&self, a: u32, b: u32) -> EngineResult<bool> {
+        let left = (self.entry_u64(a, KEY_AT)?, self.entry_u64(a, TIE_AT)?);
+        let right = (self.entry_u64(b, KEY_AT)?, self.entry_u64(b, TIE_AT)?);
+        Ok(left < right)
+    }
+}
+
 /// The heap over `bytes`. `cap` is checked against the slice length when the heap is
 /// opened and again whenever it changes.
 pub struct TriggerHeap<'a> {
@@ -193,14 +362,15 @@ impl<'a> TriggerHeap<'a> {
         needed_len(cap)
     }
 
-    /// Writes an empty heap of `cap` entries over `bytes`: every byte from 16 on is
-    /// zeroed, then `cap` and `next_tie` are set. The slice must be
+    /// Writes an empty heap of `cap` entries over `bytes`: the best-effort count and every
+    /// byte from 16 on are zeroed, then `cap` and `next_tie` are set. The slice must be
     /// `64 + 52 * cap + tail` bytes with `tail` below 52, else `HeapCapacity`.
     pub fn init(bytes: &'a mut [u8], cap: u32) -> EngineResult<Self> {
         if !fits(bytes.len(), cap)? {
             return Err(EngineError::HeapCapacity);
         }
         let end = bytes.len();
+        write_u32(bytes, BEST_EFFORT_AT, 0)?;
         zero(bytes, CAP_AT, end)?;
         write_u32(bytes, CAP_AT, cap)?;
         write_u64(bytes, NEXT_TIE_AT, TIE_NEW_BASE)?;
@@ -277,9 +447,9 @@ impl<'a> TriggerHeap<'a> {
         Ok(self.len(region)? == 0)
     }
 
-    /// Conditional records of the market that hold a heap place, placeholders included.
+    /// Conditional records of the market that hold a heap entry. A placeholder holds none.
     pub fn records(&self) -> EngineResult<u32> {
-        read_u32(self.bytes, RECORDS_AT)
+        self.reader().records()
     }
 
     /// Takes the next ordering number for a new record, from bits 0 to 62 of `next_tie`;
@@ -333,7 +503,56 @@ impl<'a> TriggerHeap<'a> {
             .records()?
             .checked_sub(places)
             .ok_or(EngineError::HeapCorrupt)?;
+        if after < self.best_effort()? {
+            return Err(EngineError::HeapCorrupt);
+        }
         write_u32(self.bytes, RECORDS_AT, after)
+    }
+
+    /// The records `records` counts that hold no protection place: every exit beyond a
+    /// position's first take profit and first stop loss.
+    pub fn best_effort(&self) -> EngineResult<u32> {
+        self.reader().best_effort()
+    }
+
+    /// `HeapReader::holds_ledger_of`.
+    pub fn holds_ledger_of(&self, seats: u32) -> EngineResult<bool> {
+        self.reader().holds_ledger_of(seats)
+    }
+
+    /// The best-effort records the heap may hold beside a ledger of `seats` seats: its
+    /// capacity less `PLACES_PER_SEAT` entries for every seat, which only the places of
+    /// the seats' positions may use, and zero when that is all of it.
+    pub fn best_effort_room(&self, seats: u32) -> u32 {
+        self.cap
+            .saturating_sub(seats.saturating_mul(PLACES_PER_SEAT))
+    }
+
+    /// `reserve` for `places` records that hold no protection place, refused with
+    /// `HeapBestEffortFull` when the best-effort count would pass `best_effort_room`, so
+    /// that the places of every seat of the ledger always find their entries. Nothing is
+    /// written for a refusal.
+    pub fn reserve_best_effort(&mut self, places: u32, seats: u32) -> EngineResult<()> {
+        let after = self
+            .best_effort()?
+            .checked_add(places)
+            .ok_or(EngineError::MathOverflow)?;
+        if after > self.best_effort_room(seats) {
+            return Err(EngineError::HeapBestEffortFull);
+        }
+        self.reserve(places)?;
+        write_u32(self.bytes, BEST_EFFORT_AT, after)
+    }
+
+    /// Gives back `places` best-effort records with their heap places. Releasing more than
+    /// are counted is `HeapCorrupt`.
+    pub fn release_best_effort(&mut self, places: u32) -> EngineResult<()> {
+        let after = self
+            .best_effort()?
+            .checked_sub(places)
+            .ok_or(EngineError::HeapCorrupt)?;
+        write_u32(self.bytes, BEST_EFFORT_AT, after)?;
+        self.release(places)
     }
 
     /// Adds an entry to `region` and returns its stable id. `value` is the trigger
@@ -414,6 +633,14 @@ impl<'a> TriggerHeap<'a> {
         let slot = region.slot();
         self.locate(slot, id, owner)?;
         self.entry(slot, id)
+    }
+
+    /// The heap, read through shared bytes.
+    pub fn reader(&self) -> HeapReader<'_> {
+        HeapReader {
+            bytes: self.bytes,
+            cap: self.cap,
+        }
     }
 
     /// The entry that fires first in `region`, if any.
@@ -520,23 +747,11 @@ impl<'a> TriggerHeap<'a> {
     }
 
     fn check_counters(&self) -> EngineResult<()> {
-        let bump = read_u32(self.bytes, BUMP_AT)?;
-        let free_len = read_u32(self.bytes, FREE_LEN_AT)?;
-        for slot in 0..HEAP_REGIONS {
-            self.region_len(slot)?;
-        }
-        if bump > self.cap || free_len > bump || self.records()? > self.cap {
-            return Err(EngineError::HeapCorrupt);
-        }
-        Ok(())
+        self.reader().check_counters()
     }
 
     fn region_len(&self, slot: usize) -> EngineResult<u32> {
-        let len = read_u32(self.bytes, plus(LEN_AT, times(4, slot)?)?)?;
-        if len > self.cap {
-            return Err(EngineError::HeapCorrupt);
-        }
-        Ok(len)
+        self.reader().region_len(slot)
     }
 
     fn set_region_len(&mut self, slot: usize, len: u32) -> EngineResult<()> {
@@ -544,18 +759,11 @@ impl<'a> TriggerHeap<'a> {
     }
 
     fn entry_start(&self, id: u32) -> EngineResult<usize> {
-        if id >= self.cap {
-            return Err(EngineError::HeapCorrupt);
-        }
-        plus(HEAP_HEADER_SIZE, times(HEAP_ENTRY_SIZE, index(id)?)?)
+        self.reader().entry_start(id)
     }
 
     fn entry_u32(&self, id: u32, field: usize) -> EngineResult<u32> {
-        read_u32(self.bytes, plus(self.entry_start(id)?, field)?)
-    }
-
-    fn entry_u64(&self, id: u32, field: usize) -> EngineResult<u64> {
-        read_u64(self.bytes, plus(self.entry_start(id)?, field)?)
+        self.reader().entry_u32(id, field)
     }
 
     fn set_entry_u32(&mut self, id: u32, field: usize, value: u32) -> EngineResult<()> {
@@ -569,28 +777,11 @@ impl<'a> TriggerHeap<'a> {
     }
 
     fn entry(&self, slot: usize, id: u32) -> EngineResult<HeapEntry> {
-        let owner = HeapOwner {
-            seat: self.entry_u32(id, SEAT_AT)?,
-            slot: self.entry_u32(id, SLOT_AT)?,
-            generation: self.entry_u32(id, GENERATION_AT)?,
-        };
-        if owner.slot == 0 || self.entry_u32(id, LINK_AT)? >= self.region_len(slot)? {
-            return Err(EngineError::HeapCorrupt);
-        }
-        Ok(HeapEntry {
-            id,
-            key: self.entry_u64(id, KEY_AT)?,
-            tie: self.entry_u64(id, TIE_AT)?,
-            owner,
-        })
+        self.reader().entry(slot, id)
     }
 
     fn id_at(&self, slot: usize, pos: u32) -> EngineResult<u32> {
-        if pos >= self.cap {
-            return Err(EngineError::HeapCorrupt);
-        }
-        let at = plus(array_start(index(self.cap)?, slot)?, times(4, index(pos)?)?)?;
-        read_u32(self.bytes, at)
+        self.reader().id_at(slot, pos)
     }
 
     fn set_id_at(&mut self, slot: usize, pos: u32, id: u32) -> EngineResult<()> {
@@ -602,9 +793,7 @@ impl<'a> TriggerHeap<'a> {
     }
 
     fn before(&self, a: u32, b: u32) -> EngineResult<bool> {
-        let left = (self.entry_u64(a, KEY_AT)?, self.entry_u64(a, TIE_AT)?);
-        let right = (self.entry_u64(b, KEY_AT)?, self.entry_u64(b, TIE_AT)?);
-        Ok(left < right)
+        self.reader().before(a, b)
     }
 
     fn swap(&mut self, slot: usize, i: u32, j: u32) -> EngineResult<()> {

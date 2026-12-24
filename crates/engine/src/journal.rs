@@ -2,8 +2,9 @@ use bytemuck::{Pod, Zeroable};
 use core::mem::size_of;
 
 use crate::error::{EngineError, EngineResult};
+use crate::isolated::close_buckets;
 use crate::math::{increment, index};
-use crate::overflow::{wide_of, OverflowStore, Wide, NO_OVERFLOW};
+use crate::overflow::{wide_of, At, ExitList, OverflowStore, Wide, NO_OVERFLOW};
 use crate::seats::{seat_if_open, seat_if_open_mut};
 use crate::state::{Seat, SEAT_SLOTS};
 
@@ -122,7 +123,10 @@ impl<'a> Journal<'a> {
     ) -> EngineResult<T> {
         let mut outcome = planned.and_then(|plan| self.bump_versions(seats).map(|()| plan));
         if let Some(store) = overflow {
-            outcome = outcome.and_then(|plan| store.commit().map(|()| plan));
+            outcome = outcome.and_then(|plan| {
+                self.settle_slots(seats, store)?;
+                Ok(plan)
+            });
             if outcome.is_err() {
                 store.rollback();
             }
@@ -132,6 +136,21 @@ impl<'a> Journal<'a> {
         }
         self.len = 0;
         outcome
+    }
+
+    /// The call succeeded: the places of every inline slot of a seat it touched that is no
+    /// longer in use are released, the overflow positions are settled
+    /// (`OverflowStore::commit`, which releases the places of an overflow position with
+    /// its slot), and the slots that came into use claim their places.
+    fn settle_slots(&self, seats: &[Seat], store: &mut OverflowStore<'_>) -> EngineResult<()> {
+        for entry in self.entries.iter().take(self.len) {
+            let seat = seats
+                .get(index(entry.index)?)
+                .ok_or(EngineError::InvariantBroken)?;
+            store.release_husks(entry.index, seat)?;
+        }
+        store.commit()?;
+        store.settle_places(seats)
     }
 
     /// Restores every seat and overflow position the call touched.
@@ -168,8 +187,12 @@ impl Tx<'_, '_, '_, '_> {
         wide_of(seat_index, self.seat(seat_index)?, self.overflow.as_deref())
     }
 
-    /// Writes `wide` back as the seat and its overflow positions.
+    /// Writes `wide` back as the seat and its overflow positions, a bucket closed by the
+    /// write returning its cash first (`isolated::close_buckets`).
     pub(crate) fn put(&mut self, seat_index: u32, wide: &Wide) -> EngineResult<()> {
+        let mut closed = *wide;
+        close_buckets(self.seat(seat_index)?, &mut closed)?;
+        let wide = &closed;
         let counted = wide.counted_seat()?;
         *self.seat_mut(seat_index)? = counted;
         let changed = match self.overflow.as_deref_mut() {
@@ -190,6 +213,13 @@ impl Tx<'_, '_, '_, '_> {
     /// may go on into the page's reserve when it finds no free slot above it, and only
     /// while the seat holds no other reserve slot; a second one meets `PoolReserveOnly`.
     /// Without the pool, or with `MAX_POSITIONS` markets held, `SlotsFull`.
+    ///
+    /// A slot whose list holds nothing, neither an exit nor a place, while the call has
+    /// opened places (`OverflowStore::open_places`), also claims its two places when the
+    /// call succeeds, whether it comes into use here or is in use already, when the seat's
+    /// home page can grant them above its reserve. When it cannot, the claim goes on without
+    /// them: no order and no takeover is ever refused for its places, and the position's
+    /// pair is then best effort until a later call claims them.
     pub(crate) fn claim_slot(
         &mut self,
         seat_index: u32,
@@ -201,6 +231,7 @@ impl Tx<'_, '_, '_, '_> {
             None => [false; SEAT_SLOTS],
         };
         let mut wide = self.wide(seat_index)?;
+        let bare = self.lists_nothing(seat_index, &wide, market)?;
         let pooled = !wide.claim_inline(market, &kept)?;
         let mut from_reserve = false;
         if pooled {
@@ -209,10 +240,48 @@ impl Tx<'_, '_, '_, '_> {
             from_reserve = store.admit(seat_index, takeover)?;
         }
         self.put(seat_index, &wide)?;
-        match self.overflow.as_deref_mut() {
-            Some(store) if from_reserve => store.privilege(seat_index, market),
-            _ => Ok(()),
+        let Some(store) = self.overflow.as_deref_mut() else {
+            return Ok(());
+        };
+        if from_reserve {
+            store.privilege(seat_index, market)?;
         }
+        if bare && store.places_wanted(seat_index, market)? {
+            match store.admit_places(seat_index) {
+                Ok(()) => store.pend_places(seat_index, market)?,
+                Err(
+                    EngineError::PoolFull
+                    | EngineError::PoolReserveOnly
+                    | EngineError::PoolKindLimit,
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the seat's slot of `market` lists nothing, neither an exit nor a place: the
+    /// seat holds none, or holds one, in use or not, whose list is empty. An isolated slot
+    /// is judged the same way, so its position gets the places a cross one gets; its
+    /// bucket's cash keeps the slot in use, and the places with it, until the cash goes
+    /// back to collateral.
+    fn lists_nothing(&self, seat_index: u32, wide: &Wide, market: usize) -> EngineResult<bool> {
+        let Some(store) = self.overflow.as_deref() else {
+            return Ok(false);
+        };
+        let list = match wide.locate(market)? {
+            None => return Ok(true),
+            Some(At::Inline(slot)) => ExitList::Inline(slot),
+            Some(At::Overflow(entry)) if wide.overflow.is_stored(entry) => ExitList::Pool(
+                *wide
+                    .overflow
+                    .handles
+                    .get(entry)
+                    .ok_or(EngineError::InvariantBroken)?,
+            ),
+            Some(At::Overflow(_)) => return Ok(false),
+        };
+        Ok(store.exit_list(seat_index, list)?.is_empty())
     }
 
     /// Edits the seat with its overflow positions in one step.
@@ -245,13 +314,17 @@ pub(crate) fn commit_wide(
     overflow: Option<&mut OverflowStore<'_>>,
     mut working: Wide,
 ) -> EngineResult<()> {
+    close_buckets(stored, &mut working)?;
     working.seat = working.counted_seat()?;
     working.seat.version = increment(stored.version)?;
     let changed = match overflow {
         Some(store) => {
             let written = store
                 .write(seat_index, &working.overflow)
-                .and_then(|changed| store.commit().map(|()| changed));
+                .and_then(|changed| {
+                    store.release_husks(seat_index, &working.seat)?;
+                    store.commit().map(|()| changed)
+                });
             if written.is_err() {
                 store.rollback();
             }

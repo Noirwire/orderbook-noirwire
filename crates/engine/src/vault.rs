@@ -164,6 +164,30 @@ impl Vault {
         })
     }
 
+    /// Empties the table, so the vault account can hand its entries to the model one at a
+    /// time with `push_holder`, in place, for one operation.
+    pub(crate) fn clear_holders(&mut self) {
+        for entry in self.holders.iter_mut() {
+            *entry = VaultHolder::default();
+        }
+        self.holder_count = 0;
+    }
+
+    /// Adds `holder` after the entries the table holds. `VaultTableFull` past
+    /// `VAULT_HOLDERS` entries.
+    pub(crate) fn push_holder(&mut self, holder: VaultHolder) -> EngineResult<()> {
+        let entry = self
+            .holders
+            .get_mut(self.holder_count)
+            .ok_or(EngineError::VaultTableFull)?;
+        *entry = holder;
+        self.holder_count = self
+            .holder_count
+            .checked_add(1)
+            .ok_or(EngineError::MathOverflow)?;
+        Ok(())
+    }
+
     /// The holders that have an entry, in the order they first appeared.
     pub fn holders(&self) -> &[VaultHolder] {
         self.holders.get(..self.holder_count).unwrap_or(&[])

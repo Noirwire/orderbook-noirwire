@@ -101,6 +101,31 @@ pub struct OverflowPositionBlock {
 const _: () = assert!(size_of::<OverflowPositionBlock>() == 48);
 const _: () = assert!(size_of::<OverflowPositionBlock>() <= 144);
 
+/// `BucketCashBlock::tag` of a block that holds the cash of the snapshot's market's
+/// bucket.
+pub const BUCKET_CASH_TAG: u8 = 3;
+
+/// Where a `BucketCashBlock` lies in `SeatSnapshot::_seat_reserved`: just after the
+/// overflow position block.
+pub const BUCKET_CASH_AT: usize = size_of::<OverflowPositionBlock>();
+
+/// The cash of the snapshot's market's bucket, the margin of a position held in isolated
+/// margin, laid at `BUCKET_CASH_AT` of `SeatSnapshot::_seat_reserved` by the next layout
+/// whenever the seat holds the market in isolated margin. Zero when the market is cross
+/// or not held, or the call named no pool. The sidecar that keeps the bucket is sealed,
+/// so this is how the trader reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct BucketCashBlock {
+    pub tag: u8,
+    pub market_id: u8,
+    pub _padding: [u8; 6],
+    pub cash: i64,
+}
+
+const _: () = assert!(size_of::<BucketCashBlock>() == 16);
+const _: () = assert!(BUCKET_CASH_AT + size_of::<BucketCashBlock>() <= 144);
+
 impl TriggerStatusBlock {
     pub fn new(market_id: u8, status: &SeatTriggerStatus) -> TriggerStatusBlock {
         let (take_profit, take_profit_retry) = coded(status.take_profit);
@@ -175,7 +200,8 @@ fn view(order: &Order, side: Side) -> OrderView {
 /// RULES 13.10: fills `out` with the caller's own seat and open orders. Read-only. With
 /// the pool, `overflow`, a seat that holds the snapshot's market there has that position
 /// laid in an `OverflowPositionBlock`, so the view shows the seat's position on the market
-/// it is synced on wherever it is kept.
+/// it is synced on wherever it is kept, and a seat that holds the market in isolated
+/// margin has its bucket's cash laid in a `BucketCashBlock`.
 pub fn snapshot_seat(
     seats: &[Seat],
     market: &MarketMut<'_>,
@@ -201,6 +227,20 @@ pub fn snapshot_seat(
         let bytes = bytemuck::bytes_of(&block);
         out._seat_reserved
             .get_mut(..bytes.len())
+            .ok_or(EngineError::InvariantBroken)?
+            .copy_from_slice(bytes);
+    }
+    if wide.holds_isolated(at) {
+        let block = BucketCashBlock {
+            tag: BUCKET_CASH_TAG,
+            market_id,
+            _padding: [0; 6],
+            cash: wide.bucket_cash(at)?,
+        };
+        let bytes = bytemuck::bytes_of(&block);
+        out._seat_reserved
+            .get_mut(BUCKET_CASH_AT..)
+            .and_then(|rest| rest.get_mut(..bytes.len()))
             .ok_or(EngineError::InvariantBroken)?
             .copy_from_slice(bytes);
     }

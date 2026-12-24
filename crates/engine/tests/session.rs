@@ -394,13 +394,22 @@ fn only_a_closed_market_of_a_class_with_sessions_can_reopen() {
         unknown.plan_reopen(&req),
         Err(SessionRefusal::SessionNotAllowed)
     );
-    for class in 1..=3 {
+    for class in [1, 3] {
         let fields = SessionFields {
             asset_class: class,
             ..closed_at(500)
         };
         assert!(fields.plan_reopen(&req).is_ok());
     }
+    let index = SessionFields {
+        asset_class: 2,
+        ..closed_at(500)
+    };
+    assert_eq!(
+        index.plan_reopen(&req),
+        Err(SessionRefusal::SessionNotAllowed),
+        "an index market is always open, as the funding clock's sessions say"
+    );
 }
 
 #[test]
@@ -1172,7 +1181,7 @@ proptest! {
             oracle_health: health,
             incident_open: flagged,
         };
-        let expected = if !(1..=3).contains(&class) {
+        let expected = if ![1, 3].contains(&class) {
             Err(SessionRefusal::SessionNotAllowed)
         } else if stored != Session::Closed
             && (0..=900).contains(&age)

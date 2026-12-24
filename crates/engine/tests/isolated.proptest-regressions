@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c080da977608a0bf7fa0c5b84cb883521a0adecddb8ba9c9751bed33eb76d51a # shrinks to lots = 0, resting = true
+cc c32783060a52cfb767d7be8ba87a11211b5273b01cb9196c50988ac044df1499 # shrinks to fund = 101, lots = 1, marks = [5]
+cc 7b28f02d03e4bc1e4ec550e677c3b55e3ccc006aefc78704442fbbf864679346 # shrinks to fund = 101, lots = 1, mark = 9
+cc 994be7bcbc50db80d899e865e0f53078244e74c294233930a40a529e4d21008a # shrinks to fund = 101, lots = 1, long = false, exit = 5
+cc 77aead20bc003a0c042f97e664be40e859745daa8c536a2824dcc1bc9820cfd8 # shrinks to steps = [CrossTrade(1)]

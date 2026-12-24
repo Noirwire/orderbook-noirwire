@@ -174,7 +174,7 @@ impl SessionFields {
     }
 
     fn can_change_session(&self) -> bool {
-        self.asset_class > ASSET_CRYPTO && self.asset_class <= ASSET_CLASS_MAX
+        crate::funding_clock::may_close(self.asset_class) == Ok(true)
     }
 
     /// RULES 7.1: open or reopening to closed. The market must be of a class that has

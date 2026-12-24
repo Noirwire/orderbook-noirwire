@@ -463,6 +463,29 @@ pub fn read_risk_rows(
     out: &mut RiskTable,
 ) -> EngineResult<()> {
     out.present = 0;
+    let read = each_risk_row(pages, created_mask, needed, |market, decoded| {
+        if let Some(slot) = out.rows.get_mut(usize::from(market)) {
+            *slot = decoded;
+            out.present |= 1u64 << market;
+        }
+        Ok(())
+    });
+    if read.is_err() {
+        out.present = 0;
+    }
+    read
+}
+
+/// `read_risk_rows` with no table: each row of a market in `needed` is handed to `take`
+/// as it is read, in market order, so a caller that keeps a few rows holds no table of
+/// 56. The checks are `read_risk_rows`'s; a refusal may come after `take` was handed
+/// rows of earlier pages, which the caller then drops with the call.
+pub fn each_risk_row(
+    pages: &[Option<&[u8]>],
+    created_mask: u64,
+    needed: u64,
+    mut take: impl FnMut(u8, RiskRow) -> EngineResult<()>,
+) -> EngineResult<()> {
     if pages.len() > RISK_PAGES || created_mask >> RISK_MARKETS != 0 {
         return Err(EngineError::RiskPageMismatch);
     }
@@ -494,11 +517,7 @@ pub fn read_risk_rows(
             }
             let market =
                 u8::try_from((page << 3) | row_index).map_err(|_| EngineError::RiskPageMismatch)?;
-            let decoded = row(bytes, market)?;
-            if let Some(slot) = out.rows.get_mut(usize::from(market)) {
-                *slot = decoded;
-                out.present |= 1u64 << market;
-            }
+            take(market, row(bytes, market)?)?;
         }
     }
     Ok(())

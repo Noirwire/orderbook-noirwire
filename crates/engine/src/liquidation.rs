@@ -1,10 +1,11 @@
 use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
+use crate::isolated::settle_bucket_shortfall;
 use crate::journal::{Journal, Tx, LIQUIDATION_JOURNAL_ENTRIES};
 use crate::margin::{
     apply_trade, below_maintenance, equity_of, liquidator_markets_are_usable, margin_times_bps,
-    meets_initial_margin, positions_are_usable_for_liquidation, settle_positions, settle_slot,
-    signed_lots, MarginKind, MarketRisk, Risk,
+    meets_initial_margin, positions_are_usable_for_liquidation, settle_in_focus, settle_positions,
+    settle_slot, signed_lots, MarginKind, MarketRisk, Risk,
 };
 use crate::math::{
     add, bps_ceil, count, credit_signed, index, mul, notional, signed, sub, u64_from,
@@ -187,8 +188,22 @@ fn pay_from(tx: &mut Tx<'_, '_, '_, '_>, payer: u32, target: u32, owed: u64) -> 
 }
 
 /// RULES 8.5: a target left with no position and negative equity is made whole from
-/// the insurance seat's collateral, then from the fee seat's, as far as they reach.
-fn settle_shortfall(tx: &mut Tx<'_, '_, '_, '_>, target: u32) -> EngineResult<ShortfallPaid> {
+/// the insurance seat's collateral, then from the fee seat's, as far as they reach. A
+/// target liquidated on a market it holds in isolated margin is judged on that bucket
+/// alone (`isolated::settle_bucket_shortfall`).
+fn settle_shortfall(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    target: u32,
+    market: usize,
+) -> EngineResult<ShortfallPaid> {
+    if let Some(slot) = tx.wide(target)?.isolated_slot(market)? {
+        let (insurance, fee_seat, uncovered) = settle_bucket_shortfall(tx, target, slot)?;
+        return Ok(ShortfallPaid {
+            insurance,
+            fee_seat,
+            uncovered,
+        });
+    }
     let flat = tx.wide(target)?.is_flat();
     let seat = tx.seat(target)?;
     if !flat || seat.collateral >= 0 {
@@ -288,8 +303,11 @@ fn liquidation_size(
     }
 }
 
-/// RULES 8.1 to 8.3 on the target's seat alone. `Ok(Err(status))` is a target that is
-/// not to be liquidated; the seat may have been touched and the caller rolls it back.
+/// RULES 8.1 to 8.3 on the target's seat alone, on the account that carries the market:
+/// its bucket when the market is held in isolated margin, else the cross account. Only
+/// that account's markets are read, so a market of the other one that cannot be priced
+/// never shields it. `Ok(Err(status))` is a target that is not to be liquidated; the seat
+/// may have been touched and the caller rolls it back.
 fn take_from_target(
     seat: &mut Wide,
     market: &MarketMut<'_>,
@@ -300,7 +318,8 @@ fn take_from_target(
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let target = request.target;
-    settle_positions(seat, risk)?;
+    seat.focus(market_index)?;
+    settle_in_focus(seat, risk)?;
     let position = seat.slot(market_index)?.base;
     if position == 0 {
         return Ok(Err(LiquidationStatus::NoPosition));
@@ -389,6 +408,9 @@ fn take_as_liquidator(
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let active = risk.priced(market_index)?;
+    if tx.wide(liquidator)?.holds_isolated(market_index) {
+        return Ok(Err(LiquidationStatus::LiquidatorSlotsFull));
+    }
     match tx.claim_slot(liquidator, market_index, true) {
         Ok(()) => {}
         Err(
@@ -505,7 +527,7 @@ fn plan_liquidation(
             Err(status) => return Ok(Planned::NothingDone(status)),
         };
 
-    let Ok(paid) = settle_shortfall(tx, target) else {
+    let Ok(paid) = settle_shortfall(tx, target, market_index) else {
         return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable));
     };
     let uncovered_shortfall = params.uncovered_shortfall.saturating_add(paid.uncovered);

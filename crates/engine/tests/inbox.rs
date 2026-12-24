@@ -1,7 +1,9 @@
 //! The deposit inbox: every rule and refusal of the base-chain ring and the rollup cursor,
 //! the worked vectors of `docs/next-layout/03-deposits.md`, and a plain-struct model run
-//! against both machines on random interleavings that include replays and out-of-range
-//! calls.
+//! against both machines on random interleavings that include replays, out-of-range
+//! calls, stale reads and an admin who marks records without regard to the rollup. The
+//! model checks after every step that no record is both credited in the rollup and
+//! refunded, and at the end that every record was either swept to custody or refunded.
 
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -542,6 +544,7 @@ fn a_new_cursor_is_closed_and_decides_from_one() {
 fn the_cursor_codec_round_trips_and_leaves_the_header_alone() {
     let mut bytes = fresh_inbox();
     fill(&mut bytes, 3, 10 * UNIT, 0);
+    ack_all(&mut bytes, 3, 1);
     let mut cursor = open_cursor();
     cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 3, seated)
@@ -572,8 +575,8 @@ fn a_cursor_with_contradicting_bytes_is_not_read() {
     assert_eq!(mutate(50, 1), Some(InboxRefusal::Corrupt), "reserved bytes");
     assert_eq!(
         mutate(56, 0b11),
-        Some(InboxRefusal::Corrupt),
-        "disposition 3 is never written"
+        None,
+        "disposition 3 is a record skipped into custody"
     );
     assert_eq!(
         mutate(16, 0),
@@ -622,6 +625,7 @@ fn credit_refuses_a_closed_cursor_and_a_bad_call_size() {
 fn a_record_is_final_sixty_seconds_after_its_time() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 10 * UNIT, 1_000).unwrap();
+    ack_all(&mut bytes, 1, 1);
     let mut cursor = open_cursor();
     let early = cursor
         .credit(&view(&bytes), ctx(1_059, 0, u64::MAX), 8, seated)
@@ -644,6 +648,7 @@ fn a_call_stops_at_the_first_record_that_is_not_final() {
     deposit(&mut bytes, 1, UNIT, 0).unwrap();
     deposit(&mut bytes, 1, UNIT, 500).unwrap();
     deposit(&mut bytes, 1, UNIT, 0).unwrap();
+    ack_all(&mut bytes, 3, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
@@ -660,6 +665,7 @@ fn a_call_stops_at_the_first_record_that_is_not_final() {
 fn a_call_decides_at_most_the_records_it_names_and_at_most_eight() {
     let mut bytes = fresh_inbox();
     fill(&mut bytes, 20, UNIT, 0);
+    ack_all(&mut bytes, 20, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 3, seated)
@@ -683,6 +689,7 @@ fn an_empty_or_stale_read_succeeds_and_writes_nothing() {
     assert!(batch.steps().is_empty());
     assert_eq!(cursor, open_cursor());
     fill(&mut bytes, 2, UNIT, 0);
+    ack_all(&mut bytes, 2, 1);
     cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
         .unwrap();
@@ -694,41 +701,84 @@ fn an_empty_or_stale_read_succeeds_and_writes_nothing() {
     assert_eq!(cursor, before);
 }
 
+/// The one decision a call made on a single record: a step, or the reason it waits.
+fn outcome(batch: &CreditBatch) -> Decision {
+    match (batch.steps(), batch.stalled) {
+        ([step], None) => step.decision,
+        ([], Some(reason)) => Decision::Park(reason),
+        other => panic!("one record, decided or waiting: {other:?}"),
+    }
+}
+
 #[test]
-fn parking_instead_of_failing_on_a_missing_view() {
+fn a_record_bound_for_credit_with_no_view_waits_and_is_credited_once_one_exists() {
     let mut bytes = fresh_inbox();
     fill(&mut bytes, 2, 10 * UNIT, 0);
+    ack_all(&mut bytes, 2, 1);
     let mut cursor = open_cursor();
+    let no_view = |record: &InboxRecord, _: &[CreditStep]| {
+        Ok(if record.depositor == who(0) {
+            SeatLookup::Unusable
+        } else {
+            SeatLookup::Seated
+        })
+    };
+    let waiting = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, no_view)
+        .unwrap();
+    assert!(waiting.steps().is_empty(), "record 2 waits behind record 1");
+    assert_eq!(waiting.stalled, Some(ParkReason::NoView));
+    assert_eq!(
+        (cursor.next_seq(), cursor.credited_total(), waiting.booked),
+        (1, 0, 0)
+    );
     let batch = cursor
-        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, |record, _| {
-            Ok(if record.depositor == who(0) {
-                SeatLookup::Unusable
-            } else {
-                SeatLookup::Seated
-            })
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
+        .unwrap();
+    assert_eq!(
+        kinds(&batch),
+        vec![
+            (1, Decision::Credit { takes_seat: false }),
+            (2, Decision::Credit { takes_seat: false })
+        ]
+    );
+    assert_eq!((cursor.disposition(1), cursor.disposition(2)), (1, 1));
+    assert_eq!(cursor.credited_total(), 20 * UNIT);
+    assert_eq!(batch.stalled, None);
+}
+
+#[test]
+fn a_refundable_record_is_passed_without_a_lookup_and_credits_nothing() {
+    let mut bytes = fresh_inbox();
+    fill(&mut bytes, 3, 10 * UNIT, 0);
+    open(&mut bytes).acknowledge(3, &pack(&[1, 2, 1])).unwrap();
+    open(&mut bytes).refund(2).unwrap();
+    let mut cursor = open_cursor();
+    let mut looked_up = Vec::new();
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 3, |record, _| {
+            looked_up.push(record.depositor);
+            Ok(SeatLookup::Seated)
         })
         .unwrap();
     assert_eq!(
         kinds(&batch),
         vec![
-            (1, Decision::Park(ParkReason::NoView)),
-            (2, Decision::Credit { takes_seat: false })
+            (1, Decision::Credit { takes_seat: false }),
+            (2, Decision::Park(ParkReason::Refundable)),
+            (3, Decision::Credit { takes_seat: false })
         ]
     );
+    assert_eq!(looked_up, vec![who(0), who(2)]);
+    assert_eq!(cursor.disposition(2), 2);
     assert_eq!(
-        (
-            cursor.next_seq(),
-            cursor.disposition(1),
-            cursor.disposition(2)
-        ),
-        (3, 2, 1)
+        (cursor.credited_total(), batch.booked),
+        (20 * UNIT, 20 * UNIT)
     );
-    assert_eq!(cursor.credited_total(), 10 * UNIT);
-    assert_eq!(batch.booked, 10 * UNIT, "a parked record changes no total");
 }
 
 #[test]
-fn the_cap_vector_credits_to_the_cap_and_parks_past_it() {
+fn the_cap_vector_credits_to_the_cap_and_waits_past_it() {
     for (amount, expected) in [
         (10, Decision::Credit { takes_seat: false }),
         (11, Decision::Park(ParkReason::Cap)),
@@ -736,18 +786,20 @@ fn the_cap_vector_credits_to_the_cap_and_parks_past_it() {
         let mut single = fresh_inbox();
         open(&mut single).configure(true, 1).unwrap();
         deposit(&mut single, 1, amount, 0).unwrap();
+        ack_all(&mut single, 1, 1);
         let mut cursor = open_cursor();
         let batch = cursor
             .credit(&view(&single), ctx(100, 990, 1_000), 1, seated)
             .unwrap();
-        assert_eq!(batch.steps()[0].decision, expected);
+        assert_eq!(outcome(&batch), expected);
     }
 }
 
 #[test]
-fn the_balance_cap_parks_even_with_a_huge_meter_cap() {
+fn the_balance_cap_holds_a_record_even_with_a_huge_meter_cap() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 2 * UNIT, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(
@@ -757,22 +809,24 @@ fn the_balance_cap_parks_even_with_a_huge_meter_cap() {
             seated,
         )
         .unwrap();
-    assert_eq!(batch.steps()[0].decision, Decision::Park(ParkReason::Cap));
+    assert_eq!(outcome(&batch), Decision::Park(ParkReason::Cap));
+    assert_eq!(cursor.next_seq(), 1, "it waits");
     let batch = cursor
-        .credit(&view(&bytes), ctx(100, u64::MAX, u64::MAX), 1, seated)
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
         .unwrap();
-    assert!(batch.steps().is_empty(), "already decided");
+    assert_eq!(outcome(&batch), Decision::Credit { takes_seat: false });
 }
 
 #[test]
-fn a_sum_that_overflows_u64_is_parked_not_wrapped() {
+fn a_sum_that_overflows_u64_waits_and_never_wraps() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 2 * UNIT, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(&view(&bytes), ctx(100, u64::MAX, u64::MAX), 1, seated)
         .unwrap();
-    assert_eq!(batch.steps()[0].decision, Decision::Park(ParkReason::Cap));
+    assert_eq!(outcome(&batch), Decision::Park(ParkReason::Cap));
 }
 
 #[test]
@@ -790,16 +844,18 @@ fn the_seat_vector_takes_a_seat_only_at_the_minimum_and_with_room() {
     for (amount, seat_free, expected) in cases {
         let mut bytes = fresh_inbox();
         deposit(&mut bytes, 1, amount, 0).unwrap();
+        ack_all(&mut bytes, 1, 1);
         let mut cursor = open_cursor();
         let batch = cursor
             .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, |_, _| {
                 Ok(SeatLookup::Unseated { seat_free })
             })
             .unwrap();
-        assert_eq!(batch.steps()[0].decision, expected, "{amount} {seat_free}");
+        assert_eq!(outcome(&batch), expected, "{amount} {seat_free}");
     }
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 1_000_000, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
@@ -814,13 +870,14 @@ fn the_seat_vector_takes_a_seat_only_at_the_minimum_and_with_room() {
 fn cap_is_tested_before_the_seat() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(&view(&bytes), ctx(100, 0, UNIT), 1, |_, _| {
             Ok(SeatLookup::Unseated { seat_free: false })
         })
         .unwrap();
-    assert_eq!(batch.steps()[0].decision, Decision::Park(ParkReason::Cap));
+    assert_eq!(outcome(&batch), Decision::Park(ParkReason::Cap));
 }
 
 #[test]
@@ -828,6 +885,7 @@ fn the_same_owner_twice_sees_the_first_credit() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
     deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    ack_all(&mut bytes, 2, 1);
     let mut cursor = open_cursor();
     let batch = cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 2, |record, prior| {
@@ -856,6 +914,7 @@ fn the_same_owner_twice_sees_the_first_credit() {
 fn a_wrong_view_fails_the_whole_call_and_writes_nothing() {
     let mut bytes = fresh_inbox();
     fill(&mut bytes, 3, UNIT, 0);
+    ack_all(&mut bytes, 3, 1);
     let mut cursor = open_cursor();
     let before = cursor;
     let result = cursor.credit(&view(&bytes), ctx(100, 0, u64::MAX), 3, |_, prior| {
@@ -884,6 +943,7 @@ fn a_wrong_view_fails_the_whole_call_and_writes_nothing() {
 fn the_saturating_window_vector() {
     let mut bytes = fresh_inbox();
     fill(&mut bytes, 2, UNIT, 0);
+    ack_all(&mut bytes, 2, 1);
     assert_eq!(view(&bytes).next_seq(), 3);
     let mut cursor = open_cursor();
     assert_eq!(cursor.next_seq(), 1);
@@ -894,45 +954,55 @@ fn the_saturating_window_vector() {
 }
 
 #[test]
-fn a_restored_cursor_fails_closed_with_a_gap() {
+fn the_cursor_decides_up_to_the_acknowledgment_and_never_past_it() {
     let mut bytes = fresh_inbox();
     open(&mut bytes).configure(true, 1).unwrap();
     fill(&mut bytes, 8, 10, 0);
     ack_all(&mut bytes, 7, 1);
     let mut cursor = open_cursor();
-    let snapshot = cursor;
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
+        .unwrap();
+    assert_eq!(batch.steps().len(), 7, "record 8 is not marked");
+    assert_eq!((cursor.next_seq(), cursor.credited_total()), (8, 70));
+    let mut midway = Cursor::read(&{
+        let mut raw = [0u8; CURSOR_LEN];
+        raw[16..24].copy_from_slice(&5u64.to_le_bytes());
+        raw[24..32].copy_from_slice(&40u64.to_le_bytes());
+        raw[48] = 1;
+        raw
+    })
+    .unwrap();
+    let batch = midway
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
+        .unwrap();
+    assert_eq!(
+        kinds(&batch).first().map(|step| step.0),
+        Some(5),
+        "a cursor decides from where it stands"
+    );
+    assert_eq!(
+        (midway.next_seq(), midway.credited_total()),
+        (cursor.next_seq(), cursor.credited_total())
+    );
+}
+
+#[test]
+fn a_cursor_behind_the_ring_window_is_a_gap() {
+    let mut bytes = fresh_inbox();
+    open(&mut bytes).configure(true, 1).unwrap();
+    fill(&mut bytes, 128, 10, 0);
+    ack_all(&mut bytes, 128, 1);
+    open(&mut bytes).sweep(128).unwrap();
+    fill(&mut bytes, 3, 10, 0);
+    let mut cursor = open_cursor();
     let before = cursor;
     assert_eq!(
         cursor.credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated),
         Err(InboxRefusal::Gap),
-        "credit_ack 7 while the cursor is at 1"
+        "records 1 to 3 were swept and overwritten before the cursor decided them"
     );
     assert_eq!(cursor, before);
-    assert_eq!(cursor, snapshot);
-    let mut restored = Cursor::read(&{
-        let mut raw = [0u8; CURSOR_LEN];
-        raw[16..24].copy_from_slice(&5u64.to_le_bytes());
-        raw[48] = 1;
-        raw
-    })
-    .unwrap();
-    assert_eq!(
-        restored.credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated),
-        Err(InboxRefusal::Gap),
-        "credit_ack 7, cursor at 5"
-    );
-    let mut at_ack = Cursor::read(&{
-        let mut raw = [0u8; CURSOR_LEN];
-        raw[16..24].copy_from_slice(&7u64.to_le_bytes());
-        raw[48] = 1;
-        raw
-    })
-    .unwrap();
-    assert_eq!(
-        at_ack.credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated),
-        Err(InboxRefusal::Gap),
-        "at the acknowledged point is already decided"
-    );
 }
 
 #[test]
@@ -978,10 +1048,11 @@ fn ack_seen_only_rises_and_is_written_only_by_a_read() {
 }
 
 #[test]
-fn a_cursor_lap_overwrites_its_disposition_slot_only_after_the_ack() {
+fn a_cursor_lap_reuses_a_disposition_slot_only_for_a_marked_record() {
     let mut bytes = fresh_inbox();
     open(&mut bytes).configure(true, 1).unwrap();
     fill(&mut bytes, 128, 10, 0);
+    ack_all(&mut bytes, 128, 1);
     let mut cursor = open_cursor();
     for _ in 0..16 {
         cursor
@@ -989,40 +1060,54 @@ fn a_cursor_lap_overwrites_its_disposition_slot_only_after_the_ack() {
             .unwrap();
     }
     assert_eq!(cursor.next_seq(), 129);
-    ack_all(&mut bytes, 128, 1);
     open(&mut bytes).sweep(128).unwrap();
     deposit(&mut bytes, 7, 10, 0).unwrap();
+    let unmarked = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
+        .unwrap();
+    assert!(unmarked.steps().is_empty());
+    assert_eq!(cursor.disposition(1), 1, "slot 0 still describes seq 1");
+    ack_all(&mut bytes, 129, 2);
     cursor
-        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, |_, _| {
-            Ok(SeatLookup::Unusable)
-        })
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
         .unwrap();
     assert_eq!(cursor.disposition(129), 2);
     assert_eq!(cursor.disposition(1), 2, "slot 0 now describes seq 129");
 }
 
 #[test]
-fn the_swapped_acknowledgment_passes_every_check_as_written() {
+fn a_swapped_acknowledgment_pays_each_record_once() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
     deposit(&mut bytes, 2, 10 * UNIT, 0).unwrap();
-    let mut cursor = open_cursor();
-    cursor
-        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 2, |record, _| {
-            Ok(if record.depositor == who(1) {
-                SeatLookup::Seated
-            } else {
-                SeatLookup::Unusable
-            })
-        })
-        .unwrap();
-    assert_eq!((cursor.disposition(1), cursor.disposition(2)), (1, 2));
     assert_eq!(
         open(&mut bytes).acknowledge(2, &pack(&[2, 1])).unwrap(),
         10 * UNIT
     );
+    let mut cursor = open_cursor();
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 2, seated)
+        .unwrap();
+    assert_eq!(
+        kinds(&batch),
+        vec![
+            (1, Decision::Park(ParkReason::Refundable)),
+            (2, Decision::Credit { takes_seat: false })
+        ]
+    );
+    assert_eq!(batch.steps()[1].depositor, who(2));
     assert_eq!(open(&mut bytes).sweep(2).unwrap(), 10 * UNIT);
     assert_eq!(open(&mut bytes).refund(1).unwrap().depositor, who(1));
+    assert_eq!(
+        open(&mut bytes).refund(2).err(),
+        Some(InboxRefusal::RefundNotDue),
+        "the credited record is never refundable"
+    );
+    let v = view(&bytes);
+    assert_eq!(
+        (cursor.credited_total(), v.refunded_total(), v.swept_total()),
+        (10 * UNIT, 10 * UNIT, 10 * UNIT)
+    );
 }
 
 #[test]
@@ -1031,6 +1116,7 @@ fn the_coverage_vector_of_the_sweep_acknowledgment() {
         let mut bytes = fresh_inbox();
         open(&mut bytes).configure(true, 1).unwrap();
         deposit(&mut bytes, 1, 60, 0).unwrap();
+        ack_all(&mut bytes, 1, 1);
         cursor
             .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
             .unwrap();
@@ -1059,6 +1145,7 @@ fn the_sweep_acknowledgment_rules_in_order() {
     let mut bytes = fresh_inbox();
     open(&mut bytes).configure(true, 1).unwrap();
     deposit(&mut bytes, 1, 100, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
     cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
         .unwrap();
@@ -1092,6 +1179,7 @@ fn coverage_is_computed_without_overflow() {
     let mut cursor = open_cursor();
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, UNIT, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
     cursor
         .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
         .unwrap();
@@ -1101,11 +1189,150 @@ fn coverage_is_computed_without_overflow() {
     assert_eq!(cursor.swept_acked_total(), UNIT);
 }
 
+fn unusable(_: &InboxRecord) -> Result<SeatLookup, InboxRefusal> {
+    Ok(SeatLookup::Unusable)
+}
+
+#[test]
+fn a_skip_needs_mode_zero_and_a_marked_final_record_that_cannot_be_credited_now() {
+    let mut bytes = fresh_inbox();
+    deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    deposit(&mut bytes, 2, 10 * UNIT, 500).unwrap();
+    deposit(&mut bytes, 3, 10 * UNIT, 0).unwrap();
+    open(&mut bytes).acknowledge(2, &pack(&[1, 1])).unwrap();
+    let mut cursor = open_cursor();
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable),
+        Err(InboxRefusal::ModeInvalid)
+    );
+    cursor.set_mode(0).unwrap();
+    let before = cursor;
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(100, 0, u64::MAX), |_| Ok(
+            SeatLookup::Seated
+        )),
+        Err(InboxRefusal::NotStuck),
+        "a record that can be credited is credited, never skipped"
+    );
+    assert_eq!(cursor, before);
+    let skipped = cursor
+        .skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable)
+        .unwrap();
+    assert_eq!(skipped.map(|record| record.depositor), Some(who(1)));
+    assert_eq!(
+        (
+            cursor.next_seq(),
+            cursor.credited_total(),
+            cursor.disposition(1)
+        ),
+        (2, 10 * UNIT, 3)
+    );
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable),
+        Err(InboxRefusal::NotStuck),
+        "record 2 is not final"
+    );
+    cursor
+        .skip(&view(&bytes), ctx(600, 0, u64::MAX), |_| {
+            Ok(SeatLookup::Unseated { seat_free: false })
+        })
+        .unwrap();
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(600, 0, u64::MAX), unusable),
+        Err(InboxRefusal::NotStuck),
+        "record 3 is not marked"
+    );
+    open(&mut bytes).acknowledge(3, &pack(&[2])).unwrap();
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(600, 0, u64::MAX), unusable),
+        Err(InboxRefusal::NotStuck),
+        "a refundable record is passed by a credit call, never skipped"
+    );
+    assert_eq!(cursor.credited_total(), 20 * UNIT);
+}
+
+#[test]
+fn a_skip_moves_a_cursor_behind_the_window_to_its_start() {
+    let mut bytes = fresh_inbox();
+    open(&mut bytes).configure(true, 1).unwrap();
+    fill(&mut bytes, 128, 10, 0);
+    let mut marks = vec![1u8; 128];
+    marks[1] = 2;
+    open(&mut bytes).acknowledge(128, &pack(&marks)).unwrap();
+    open(&mut bytes).refund(2).unwrap();
+    open(&mut bytes).sweep(128).unwrap();
+    fill(&mut bytes, 3, 10, 0);
+    assert_eq!(view(&bytes).window_start(), 4);
+    let mut cursor = Cursor::new();
+    let skipped = cursor
+        .skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable)
+        .unwrap();
+    assert_eq!(skipped, None);
+    assert_eq!(
+        (
+            cursor.next_seq(),
+            cursor.credited_total(),
+            cursor.ack_seen()
+        ),
+        (4, 20, 128),
+        "records 1 and 3 were bound for credit and are skipped into custody"
+    );
+    cursor.set_mode(1).unwrap();
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
+        .unwrap();
+    assert_eq!(batch.steps().first().map(|step| step.seq), Some(4));
+
+    let mut ahead = Cursor::read(&{
+        let mut raw = [0u8; CURSOR_LEN];
+        raw[16..24].copy_from_slice(&2u64.to_le_bytes());
+        raw[24..32].copy_from_slice(&30u64.to_le_bytes());
+        raw
+    })
+    .unwrap();
+    assert_eq!(
+        ahead.skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable),
+        Err(InboxRefusal::Corrupt),
+        "a cursor that counts more than the base chain marked before the window"
+    );
+}
+
+#[test]
+fn a_cursor_started_after_the_base_chain_marked_a_record_still_credits_it() {
+    let mut bytes = fresh_inbox();
+    deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
+    let mut cursor = Cursor::starting_at(&view(&bytes)).unwrap();
+    cursor.set_mode(1).unwrap();
+    assert_eq!((cursor.next_seq(), cursor.credited_total()), (1, 0));
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
+        .unwrap();
+    assert_eq!(batch.steps().len(), 1, "record 1 is credited to its seat");
+    assert_eq!(cursor.credited_total(), 10 * UNIT);
+    assert_eq!(open(&mut bytes).sweep(1).unwrap(), 10 * UNIT);
+    assert_eq!(
+        open(&mut bytes).refund(1).err(),
+        Some(InboxRefusal::RefundNotDue)
+    );
+}
+
+#[test]
+fn no_cursor_starts_on_an_inbox_that_released_a_record_it_never_decided() {
+    let mut bytes = fresh_inbox();
+    deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    ack_all(&mut bytes, 1, 1);
+    assert_eq!(open(&mut bytes).sweep(1).unwrap(), 10 * UNIT);
+    assert_eq!(view(&bytes).released(), 1);
+    assert_eq!(Cursor::starting_at(&view(&bytes)), Err(InboxRefusal::Gap));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fate {
     Undecided,
     Credited,
     Parked,
+    Skipped,
 }
 
 #[derive(Clone)]
@@ -1118,6 +1345,24 @@ struct Dep {
     swept: bool,
     refunded: bool,
     credit_steps: u32,
+    resynced: bool,
+}
+
+fn window_start(height: u64) -> u64 {
+    height.saturating_sub(128).max(1)
+}
+
+/// The admin's mark for record `index` in an acknowledgment drawn from `pick`: mostly
+/// bound for credit, one in four refundable, chosen without regard to the rollup.
+fn mark_of(pick: u16, index: usize) -> u8 {
+    let mixed = (u32::from(pick) ^ (index as u32).wrapping_mul(0x9E37_79B9))
+        .wrapping_mul(0x85EB_CA6B)
+        >> 30;
+    if mixed == 0 {
+        2
+    } else {
+        1
+    }
 }
 
 const USERS: usize = 6;
@@ -1205,17 +1450,25 @@ impl Model {
         self.sweep_ptr = self.sweep_ptr.max(self.released_mark);
     }
 
-    fn credited_by_cursor(&self) -> u64 {
+    fn passed_bound(&self) -> u64 {
         self.deps
             .iter()
-            .filter(|d| d.rollup == Fate::Credited)
+            .filter(|d| matches!(d.rollup, Fate::Credited | Fate::Skipped))
+            .map(|d| d.amount)
+            .sum()
+    }
+
+    fn skipped(&self) -> u64 {
+        self.deps
+            .iter()
+            .filter(|d| d.rollup == Fate::Skipped)
             .map(|d| d.amount)
             .sum()
     }
 
     fn base_state(dep: &Dep) -> u8 {
         match (dep.acked, dep.refunded) {
-            (Fate::Undecided, _) => 0,
+            (Fate::Undecided | Fate::Skipped, _) => 0,
             (Fate::Credited, _) => 1,
             (Fate::Parked, false) => 2,
             (Fate::Parked, true) => 3,
@@ -1257,7 +1510,8 @@ impl Model {
     }
 
     fn csur(&self) -> i128 {
-        i128::from(self.donated) + i128::from(self.landed) - i128::from(self.acked_sweep)
+        i128::from(self.donated) + i128::from(self.landed) + i128::from(self.skipped())
+            - i128::from(self.acked_sweep)
     }
 }
 
@@ -1305,9 +1559,13 @@ enum Op {
         units: u8,
     },
     Mode(u8),
+    Skip {
+        stale: bool,
+        close: bool,
+    },
 }
 
-const OP_WEIGHTS: [u32; 16] = [22, 9, 26, 3, 18, 16, 14, 6, 4, 2, 3, 4, 2, 2, 2, 3];
+const OP_WEIGHTS: [u32; 17] = [22, 9, 26, 3, 18, 16, 14, 6, 4, 2, 3, 4, 2, 2, 2, 3, 3];
 
 fn op_from(word: u32) -> Op {
     let total: u32 = OP_WEIGHTS.iter().sum();
@@ -1352,7 +1610,11 @@ fn op_from(word: u32) -> Op {
             open: b % 8 != 0,
             units: a % 4,
         },
-        _ => Op::Mode([0, 1, 1, 1, 1, 1, 1, 2][usize::from(a % 8)]),
+        15 => Op::Mode([0, 1, 1, 1, 1, 1, 1, 2][usize::from(a % 8)]),
+        _ => Op::Skip {
+            stale: b % 4 == 0,
+            close: (b >> 2) % 4 != 0,
+        },
     }
 }
 
@@ -1366,7 +1628,11 @@ struct Tally {
     parks: u32,
     stale_reads: u32,
     refused_calls: u32,
-    cap_parks: u32,
+    cap_stalls: u32,
+    stalls: u32,
+    gaps: u32,
+    skips: u32,
+    resyncs: u32,
 }
 
 impl Tally {
@@ -1379,7 +1645,11 @@ impl Tally {
         self.parks += other.parks;
         self.stale_reads += other.stale_reads;
         self.refused_calls += other.refused_calls;
-        self.cap_parks += other.cap_parks;
+        self.cap_stalls += other.cap_stalls;
+        self.stalls += other.stalls;
+        self.gaps += other.gaps;
+        self.skips += other.skips;
+        self.resyncs += other.resyncs;
     }
 }
 
@@ -1447,29 +1717,35 @@ impl Rig {
             swept: false,
             refunded: false,
             credit_steps: 0,
+            resynced: false,
         });
         self.model.vault += amount;
         self.model.total_in += amount;
     }
 
-    fn credit(&mut self, count: usize, stale: bool, bad_view: usize) {
-        let m = &self.model;
-        let (height, ack, bytes) = if stale {
+    fn read(&self, stale: bool) -> (u64, u64, Vec<u8>) {
+        if stale {
             (self.stale_next, self.stale_ack, self.stale.clone())
         } else {
             (
-                m.deps.len() as u64 + 1,
-                m.acked_to as u64,
+                self.model.deps.len() as u64 + 1,
+                self.model.acked_to as u64,
                 self.inbox.clone(),
             )
-        };
+        }
+    }
+
+    fn credit(&mut self, count: usize, stale: bool, bad_view: usize) {
+        let (height, ack, bytes) = self.read(stale);
+        let m = &self.model;
         let next = m.cursor_to as u64 + 1;
         let mut steps: Vec<(u64, Decision, usize)> = Vec::new();
+        let mut stall = None;
         let expected: Result<(), InboxRefusal> = if m.mode != 1 {
             Err(InboxRefusal::ModeInvalid)
         } else if count == 0 || count > 8 {
             Err(InboxRefusal::CallSize)
-        } else if next <= ack || next < height.saturating_sub(128).max(1) {
+        } else if next < window_start(height) {
             Err(InboxRefusal::Gap)
         } else {
             let mut booked = m.booked;
@@ -1477,22 +1753,34 @@ impl Rig {
             let mut s = next;
             let mut outcome = Ok(());
             for _ in 0..count {
-                if s >= height {
+                if s > ack {
                     break;
                 }
                 let dep = &m.deps[(s - 1) as usize];
+                assert_ne!(dep.acked, Fate::Undecided);
                 if m.now < dep.time + 60 {
                     break;
                 }
-                if steps.len() == bad_view {
-                    outcome = Err(InboxRefusal::ViewMismatch);
-                    break;
-                }
-                let seat = m.seat_of(dep.who, &seated_now);
-                let decision = m.expected_decision(dep.amount, seat, booked);
-                if matches!(decision, Decision::Credit { .. }) {
-                    booked += dep.amount;
-                    seated_now.push(dep.who);
+                let decision = if dep.acked == Fate::Credited {
+                    if steps.len() == bad_view {
+                        outcome = Err(InboxRefusal::ViewMismatch);
+                        break;
+                    }
+                    let seat = m.seat_of(dep.who, &seated_now);
+                    m.expected_decision(dep.amount, seat, booked)
+                } else {
+                    Decision::Park(ParkReason::Refundable)
+                };
+                match decision {
+                    Decision::Credit { .. } => {
+                        booked += dep.amount;
+                        seated_now.push(dep.who);
+                    }
+                    Decision::Park(ParkReason::Refundable) => {}
+                    Decision::Park(reason) => {
+                        stall = Some(reason);
+                        break;
+                    }
                 }
                 steps.push((s, decision, dep.who));
                 s += 1;
@@ -1524,18 +1812,19 @@ impl Rig {
                 assert_eq!(*want, have);
                 assert_eq!(self.cursor, cursor_before);
                 self.tally.refused_calls += 1;
+                self.tally.gaps += u32::from(have == InboxRefusal::Gap);
             }
             (Ok(()), Ok(batch)) => {
                 self.tally.stale_reads += u32::from(stale);
                 for step in batch.steps() {
                     match step.decision {
                         Decision::Credit { .. } => self.tally.credits += 1,
-                        Decision::Park(reason) => {
-                            self.tally.parks += 1;
-                            self.tally.cap_parks += u32::from(reason == ParkReason::Cap);
-                        }
+                        Decision::Park(_) => self.tally.parks += 1,
                     }
                 }
+                assert_eq!(batch.stalled, stall);
+                self.tally.stalls += u32::from(stall.is_some());
+                self.tally.cap_stalls += u32::from(stall == Some(ParkReason::Cap));
                 let have: Vec<(u64, Decision)> = kinds(&batch);
                 let want: Vec<(u64, Decision)> = steps.iter().map(|s| (s.0, s.1)).collect();
                 assert_eq!(have, want);
@@ -1546,6 +1835,7 @@ impl Rig {
                     assert_eq!(dep.rollup, Fate::Undecided, "a sequence decided twice");
                     match decision {
                         Decision::Credit { takes_seat } => {
+                            assert_eq!(dep.acked, Fate::Credited);
                             dep.rollup = Fate::Credited;
                             dep.credit_steps += 1;
                             booked += dep.amount;
@@ -1553,7 +1843,10 @@ impl Rig {
                                 self.model.seated[*user] = true;
                             }
                         }
-                        Decision::Park(_) => dep.rollup = Fate::Parked,
+                        Decision::Park(_) => {
+                            assert_eq!(dep.acked, Fate::Parked);
+                            dep.rollup = Fate::Parked;
+                        }
                     }
                 }
                 assert_eq!(batch.booked, booked);
@@ -1565,28 +1858,113 @@ impl Rig {
         }
     }
 
+    fn skip(&mut self, stale: bool) {
+        enum Want {
+            Resync(u64, usize),
+            One(usize),
+        }
+        let (height, ack, bytes) = self.read(stale);
+        let m = &self.model;
+        let next = m.cursor_to as u64 + 1;
+        let start = window_start(height);
+        let expected = if m.mode != 0 {
+            Err(InboxRefusal::ModeInvalid)
+        } else if next < start {
+            let before_window: u64 = m.deps[..(start - 1) as usize]
+                .iter()
+                .filter(|d| d.acked == Fate::Credited)
+                .map(|d| d.amount)
+                .sum();
+            assert!(before_window >= m.passed_bound());
+            Ok(Want::Resync(before_window, (start - 1) as usize))
+        } else if next > ack {
+            Err(InboxRefusal::NotStuck)
+        } else {
+            let dep = &m.deps[(next - 1) as usize];
+            let seat = m.seat_of(dep.who, &[]);
+            let creditable = matches!(
+                m.expected_decision(dep.amount, seat, m.booked),
+                Decision::Credit { .. }
+            );
+            if m.now < dep.time + 60 || dep.acked != Fate::Credited || creditable {
+                Err(InboxRefusal::NotStuck)
+            } else {
+                Ok(Want::One(dep.who))
+            }
+        };
+        let before = self.cursor.clone();
+        let mut cursor = Cursor::read(&self.cursor).unwrap();
+        let got = cursor.skip(
+            &InboxView::new(&bytes).unwrap(),
+            ctx(m.now, m.booked, m.cap),
+            |record| Ok(m.seat_of(usize::from(record.depositor[0]), &[])),
+        );
+        match (expected, got) {
+            (Err(want), Err(have)) => {
+                assert_eq!(want, have);
+                assert_eq!(self.cursor, before);
+                self.tally.refused_calls += 1;
+                return;
+            }
+            (Ok(Want::Resync(credited, to)), Ok(None)) => {
+                assert_eq!(cursor.credited_total(), credited);
+                let m = &mut self.model;
+                for dep in &mut m.deps[m.cursor_to..to] {
+                    assert_eq!(dep.rollup, Fate::Undecided);
+                    assert!(
+                        Model::resolved(dep),
+                        "only a resolved record leaves the window"
+                    );
+                    dep.rollup = if dep.acked == Fate::Credited {
+                        Fate::Skipped
+                    } else {
+                        Fate::Parked
+                    };
+                    dep.resynced = true;
+                }
+                m.cursor_to = to;
+                self.tally.resyncs += 1;
+            }
+            (Ok(Want::One(user)), Ok(Some(record))) => {
+                assert_eq!(record.depositor, Model::user_bytes(user));
+                let m = &mut self.model;
+                m.deps[m.cursor_to].rollup = Fate::Skipped;
+                m.cursor_to += 1;
+                self.tally.skips += 1;
+            }
+            (Ok(_), have) => panic!("unexpected skip {have:?}"),
+            (Err(want), Ok(have)) => panic!("expected {want:?}, got {have:?}"),
+        }
+        cursor.write(&mut self.cursor).unwrap();
+        self.model.ack_seen = self.model.ack_seen.max(ack);
+    }
+
+    /// An acknowledgment of a span of pending records. Kind 0 marks them as the admin
+    /// likes, kind 1 as an honest admin would (refundable when the depositor has no view),
+    /// kind 4 is malformed, and the rest are out of range.
     fn ack(&mut self, kind: u8, pick: u16) {
         let m = &self.model;
         let len = m.deps.len();
-        let decided = m.cursor_to - m.acked_to;
-        let honest_to = if decided > 0 {
-            Some(m.acked_to + 1 + usize::from(pick) % decided)
-        } else {
-            None
-        };
-        let fates = |from: usize, to: usize| -> Vec<u8> {
+        let pending = len - m.acked_to;
+        let span_to = (pending > 0).then(|| m.acked_to + 1 + usize::from(pick) % pending);
+        let honest = kind % 5 == 1;
+        let marks = |from: usize, to: usize| -> Vec<u8> {
             (from..to)
-                .map(|i| match m.deps[i].rollup {
-                    Fate::Credited => 1,
-                    Fate::Parked => 2,
-                    Fate::Undecided => unreachable!(),
+                .map(|i| {
+                    if !honest {
+                        mark_of(pick, i)
+                    } else if m.usable[m.deps[i].who] {
+                        1
+                    } else {
+                        2
+                    }
                 })
                 .collect()
         };
-        let (to, data, expect_invalid) = match (kind % 5, honest_to) {
-            (0 | 1, Some(to)) => (to, pack(&fates(m.acked_to, to)), false),
+        let (to, data, expect_invalid) = match (kind % 5, span_to) {
+            (0 | 1, Some(to)) => (to, pack(&marks(m.acked_to, to)), false),
             (4, Some(to)) => {
-                let mut values = fates(m.acked_to, to);
+                let mut values = marks(m.acked_to, to);
                 let mut data = pack(&values);
                 match (pick / 8) % 4 {
                     0 => data.push(0),
@@ -1615,22 +1993,25 @@ impl Rig {
             _ => (m.acked_to, Vec::new(), false),
         };
         let in_range = to > m.acked_to && to <= len;
+        let values = if in_range {
+            marks(m.acked_to, to)
+        } else {
+            Vec::new()
+        };
         let expected: Result<u64, InboxRefusal> = if !in_range {
             Err(InboxRefusal::AckRange)
         } else if expect_invalid || data.len() != (to - m.acked_to).div_ceil(4) {
             Err(InboxRefusal::DispositionInvalid)
         } else {
             let sum = (m.acked_to..to)
-                .filter(|i| m.deps[*i].rollup == Fate::Credited)
-                .map(|i| m.deps[i].amount)
+                .zip(&values)
+                .filter(|(_, value)| **value == 1)
+                .map(|(i, _)| m.deps[i].amount)
                 .sum();
             Ok(sum)
         };
         if expect_invalid && in_range {
-            assert!(
-                data != pack(&fates(m.acked_to, to)),
-                "the malformed ack must differ"
-            );
+            assert!(data != pack(&values), "the malformed ack must differ");
         }
         let before = self.inbox.clone();
         let got = open(&mut self.inbox).acknowledge(to as u64, &data);
@@ -1640,8 +2021,13 @@ impl Rig {
             self.tally.refused_calls += 1;
             return;
         }
-        for i in self.model.acked_to..to {
-            self.model.deps[i].acked = self.model.deps[i].rollup;
+        let from = self.model.acked_to;
+        for (dep, value) in self.model.deps[from..to].iter_mut().zip(&values) {
+            dep.acked = if *value == 1 {
+                Fate::Credited
+            } else {
+                Fate::Parked
+            };
         }
         self.model.acked_to = to;
     }
@@ -1728,7 +2114,7 @@ impl Rig {
 
     fn ack_sweep(&mut self, kind: u8, pick: u16) {
         let m = &self.model;
-        let credited = m.credited_by_cursor();
+        let credited = m.passed_bound();
         let proposed = match kind % 5 {
             0 | 1 => m.base_swept,
             2 => m.acked_sweep,
@@ -1835,6 +2221,16 @@ impl Rig {
                     self.model.mode = mode;
                 }
             }
+            Op::Skip { stale, close } => {
+                if close {
+                    let mode = self.model.mode;
+                    self.apply(&Op::Mode(0));
+                    self.skip(stale);
+                    self.apply(&Op::Mode(mode));
+                } else {
+                    self.skip(stale);
+                }
+            }
         }
     }
 
@@ -1855,22 +2251,36 @@ impl Rig {
                     0
                 };
                 refunded_sum += if d.refunded { d.amount } else { 0 };
-                cursor_credited += if d.rollup == Fate::Credited {
+                cursor_credited += if matches!(d.rollup, Fate::Credited | Fate::Skipped) {
                     d.amount
                 } else {
                     0
                 };
                 assert!(d.credit_steps <= 1);
-                assert!(!(d.rollup == Fate::Credited && d.refunded));
-                assert!(!(d.acked == Fate::Credited && d.refunded));
+                assert!(
+                    !(d.rollup == Fate::Credited && d.refunded),
+                    "credited in the rollup and refunded"
+                );
+                match d.rollup {
+                    Fate::Credited | Fate::Skipped => assert_eq!(d.acked, Fate::Credited),
+                    Fate::Parked => assert_eq!(d.acked, Fate::Parked),
+                    Fate::Undecided => {}
+                }
+                assert!(!d.refunded || d.acked == Fate::Parked);
                 assert!(!d.swept || d.acked == Fate::Credited);
             }
+            let bound_below_cursor: u64 = m.deps[..m.cursor_to]
+                .iter()
+                .filter(|d| d.acked == Fate::Credited)
+                .map(|d| d.amount)
+                .sum();
             assert_eq!(released, m.released_from_scratch() as u64);
             assert_eq!(m.released(), m.released_from_scratch());
             assert_eq!(v.deposited_total(), deposited_sum);
             assert_eq!(v.credited_total(), base_credited);
             assert_eq!(v.refunded_total(), refunded_sum);
             assert_eq!(c.credited_total(), cursor_credited);
+            assert_eq!(c.credited_total(), bound_below_cursor);
         }
         assert_eq!(v.next_seq(), len + 1);
         assert_eq!(v.credit_ack(), m.acked_to as u64);
@@ -1882,7 +2292,7 @@ impl Rig {
         assert_eq!(c.mode(), m.mode);
         assert_eq!(v.is_open(), m.open);
 
-        assert!(released <= v.credit_ack() && v.credit_ack() < c.next_seq());
+        assert!(released <= v.credit_ack() && c.next_seq() <= v.credit_ack() + 1);
         assert!(v.swept_seq() >= released && v.swept_seq() <= v.credit_ack());
         assert!(len + 1 - released <= 129, "ring bound");
 
@@ -1934,9 +2344,14 @@ impl Rig {
         }
         let decided_from = (m.cursor_to as u64 + 1).saturating_sub(128).max(1);
         for seq in decided_from..=m.cursor_to as u64 {
-            let want = match m.deps[(seq - 1) as usize].rollup {
+            let dep = &m.deps[(seq - 1) as usize];
+            if dep.resynced {
+                continue;
+            }
+            let want = match dep.rollup {
                 Fate::Credited => 1,
                 Fate::Parked => 2,
+                Fate::Skipped => 3,
                 Fate::Undecided => panic!("decided {seq} has no fate"),
             };
             assert_eq!(c.disposition(seq), want, "disposition of {seq}");
@@ -1944,24 +2359,32 @@ impl Rig {
     }
 
     fn drain(&mut self) {
-        self.model.mode = 1;
-        let mut cursor = Cursor::read(&self.cursor).unwrap();
-        cursor.set_mode(1).unwrap();
-        cursor.write(&mut self.cursor).unwrap();
         self.model.cap = BALANCE_CAP;
         self.model.now += 1_000;
         self.model.seats_free = true;
         self.model.usable = [true; USERS];
-        let mut guard = 0;
-        while self.model.cursor_to < self.model.deps.len() {
-            self.credit(8, false, 99);
-            guard += 1;
-            assert!(guard < 5_000, "the cursor stalled");
+        self.apply(&Op::Mode(0));
+        if (self.model.cursor_to as u64 + 1) < window_start(self.model.deps.len() as u64 + 1) {
+            self.skip(false);
         }
+        self.apply(&Op::Mode(1));
         while self.model.acked_to < self.model.deps.len() {
             let before = self.model.acked_to;
-            self.ack(0, u16::MAX);
+            self.ack(1, u16::MAX);
             assert!(self.model.acked_to > before);
+        }
+        let mut guard = 0;
+        while self.model.cursor_to < self.model.deps.len() {
+            let before = self.model.cursor_to;
+            self.credit(8, false, 99);
+            if self.model.cursor_to == before {
+                self.apply(&Op::Mode(0));
+                self.skip(false);
+                self.apply(&Op::Mode(1));
+                assert!(self.model.cursor_to > before, "the cursor stalled");
+            }
+            guard += 1;
+            assert!(guard < 5_000, "the cursor stalled");
         }
         self.sweep(1, 0);
         self.model.in_transit = 0;
@@ -1981,13 +2404,16 @@ impl Rig {
         self.check(true);
         let m = &self.model;
         for (i, dep) in m.deps.iter().enumerate() {
-            let credited_paid = dep.rollup == Fate::Credited
+            let swept_to_custody = matches!(dep.rollup, Fate::Credited | Fate::Skipped)
                 && dep.acked == Fate::Credited
                 && dep.swept
                 && !dep.refunded;
-            let refunded = dep.rollup == Fate::Parked && dep.refunded && !dep.swept;
+            let refunded = dep.rollup == Fate::Parked
+                && dep.acked == Fate::Parked
+                && dep.refunded
+                && !dep.swept;
             assert!(
-                credited_paid || refunded,
+                swept_to_custody || refunded,
                 "deposit {} has no terminal fate",
                 i + 1
             );
@@ -1995,9 +2421,9 @@ impl Rig {
         assert_eq!(m.released(), m.deps.len());
         assert_eq!(m.vault, 0);
         assert_eq!(m.in_transit, 0);
-        assert_eq!(m.acked_sweep, m.credited_by_cursor());
-        assert_eq!(m.base_swept, m.credited_by_cursor());
-        assert_eq!(m.csur(), i128::from(m.donated));
+        assert_eq!(m.acked_sweep, m.passed_bound());
+        assert_eq!(m.base_swept, m.passed_bound());
+        assert_eq!(m.csur(), i128::from(m.donated) + i128::from(m.skipped()));
     }
 }
 
@@ -2031,12 +2457,16 @@ fn the_random_runs_reach_the_hard_cases_often() {
     }
     assert!(total.laps >= cases / 5, "{total:?}");
     assert!(total.full_refusals >= cases, "{total:?}");
-    assert!(total.refunds >= cases / 2, "{total:?}");
-    assert!(total.paid_sweeps >= cases / 3, "{total:?}");
-    assert!(total.credits >= 5 * cases, "{total:?}");
-    assert!(total.parks >= 5 * cases, "{total:?}");
-    assert!(total.cap_parks >= cases / 3, "{total:?}");
-    assert!(total.stale_reads >= cases / 2, "{total:?}");
+    assert!(total.refunds >= cases, "{total:?}");
+    assert!(total.paid_sweeps >= cases, "{total:?}");
+    assert!(total.credits >= 3 * cases, "{total:?}");
+    assert!(total.parks >= cases / 2, "{total:?}");
+    assert!(total.stalls >= cases, "{total:?}");
+    assert!(total.cap_stalls >= cases / 10, "{total:?}");
+    assert!(total.gaps >= cases / 2, "{total:?}");
+    assert!(total.skips >= cases / 6, "{total:?}");
+    assert!(total.resyncs >= cases / 20, "{total:?}");
+    assert!(total.stale_reads >= cases, "{total:?}");
     assert!(total.refused_calls >= 10 * cases, "{total:?}");
 }
 
@@ -2052,7 +2482,10 @@ proptest! {
 #[test]
 fn a_hand_driven_run_fills_the_ring_laps_it_and_drains() {
     let mut rig = Rig::new();
-    let mut ops = Vec::new();
+    let mut ops = vec![Op::View {
+        who: 2,
+        usable: false,
+    }];
     for _ in 0..4 {
         ops.push(Op::Deposit {
             who: 1,
@@ -2060,6 +2493,12 @@ fn a_hand_driven_run_fills_the_ring_laps_it_and_drains() {
             repeat: 23,
         });
         ops.push(Op::Tick(100));
+        for _ in 0..3 {
+            ops.push(Op::Ack {
+                kind: 1,
+                pick: u16::MAX,
+            });
+        }
         for _ in 0..6 {
             ops.push(Op::Credit {
                 count: 8,
@@ -2067,12 +2506,10 @@ fn a_hand_driven_run_fills_the_ring_laps_it_and_drains() {
                 bad_view: 99,
             });
         }
-        ops.push(Op::Ack {
-            kind: 0,
-            pick: u16::MAX,
-        });
         ops.push(Op::Sweep { kind: 1, pick: 0 });
-        ops.push(Op::Refund { kind: 0, pick: 0 });
+        for _ in 0..24 {
+            ops.push(Op::Refund { kind: 0, pick: 0 });
+        }
         ops.push(Op::Deposit {
             who: 2,
             units: 6,
@@ -2085,4 +2522,26 @@ fn a_hand_driven_run_fills_the_ring_laps_it_and_drains() {
     }
     assert!(rig.model.deps.len() > 128, "the ring went around");
     rig.drain();
+}
+
+#[test]
+fn a_record_the_base_chain_has_not_decided_is_never_credited_and_a_refundable_one_never() {
+    let mut bytes = fresh_inbox();
+    deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    let mut cursor = open_cursor();
+    let early = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
+        .unwrap();
+    assert!(early.steps().is_empty(), "record 1 is still pending");
+    assert_eq!(cursor.next_seq(), 1);
+    ack_all(&mut bytes, 1, 2);
+    let parked = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 1, seated)
+        .unwrap();
+    assert_eq!(
+        kinds(&parked),
+        vec![(1, Decision::Park(ParkReason::Refundable))]
+    );
+    assert_eq!((cursor.credited_total(), parked.booked), (0, 0));
+    assert_eq!(open(&mut bytes).refund(1).unwrap().depositor, who(1));
 }

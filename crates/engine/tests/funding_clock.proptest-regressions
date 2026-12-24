@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fa21e8e483915598885a473321070dee13cb55e5d2afe38d2b5d56503f7ee0ea # shrinks to interval = 1, users = 1, flips = [0], calls = []
+cc 8e5367ed4e06b0883728a726e3edb0c1e4387cc57a1c12571840a563e8957692 # shrinks to h = History { interval: 3600, max_age: 1, rate: FundingRateParams { base_micro_bp: 2626022, skew_max_micro_bp: 25149088, scale_atoms: 158470553969, mult_ppm: 129717, cap_bps: 70 }, start: 5, end: 16039, changes: [(7833, House(-26)), (8126, ExchangePause)], calls: [8601] }
+cc e69e0dbf9e1b7e5f127344a6a877228fdd2ed409d8b7c2355e2e476c3fe4565d # shrinks to h = History { interval: 1, max_age: 1, rate: FundingRateParams { base_micro_bp: 20786, skew_max_micro_bp: 9241673, scale_atoms: 85319274162, mult_ppm: 936349, cap_bps: 104 }, start: 19, end: 24, changes: [(19, Mark { price: 225801, age: 0 }), (19, MarketPause)], calls: [19, 19, 19, 19, 19, 20, 20, 20, 20, 21, 21, 21, 22, 22, 23, 23, 23, 23, 24, 24] }
+cc 73066ab6fb6d72d859d270bef705444b2a1ca490666814d8a04d02d3adb2cbb9 # shrinks to h = History { interval: 2, max_age: 2, rate: FundingRateParams { base_micro_bp: 1958071, skew_max_micro_bp: 10797277, scale_atoms: 8225139772, mult_ppm: 504173, cap_bps: 60 }, start: 9, end: 54, changes: [(19, Mark { price: 2226, age: 0 }), (19, ExchangePause), (20, ExchangePause)], calls: [] }

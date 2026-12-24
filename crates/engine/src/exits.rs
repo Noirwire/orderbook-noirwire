@@ -7,10 +7,13 @@
 //! The heap names a record by its handle and never owns it, so every heap entry is checked
 //! against its record before it is acted on.
 //!
-//! As built a position, inline or in the pool, carries at most one take profit and one
-//! stop loss (`EXITS_PER_KIND`), each on the whole position or on a fixed number of its
-//! lots. An overflow position that lists an exit keeps its pool slot however empty it is,
-//! and gives it back with its last record.
+//! A position, inline or in the pool, carries at most `EXIT_LIMIT` exits of any mix of
+//! kinds, each on the whole position, on a fixed number of its lots, or on a share of
+//! what an order it rode on fills. Its first take profit and its first stop loss take the
+//! position's two places, which are always there for them; every other exit is best
+//! effort, and needs a free slot on the home page and a heap entry beyond the two each
+//! ledger seat keeps (`TriggerHeap::best_effort_room`). An overflow position that lists an
+//! exit keeps its pool slot however empty it is, and gives it back with its last record.
 //! Everything that depends on the seat's position or records is a refusal the caller
 //! reports privately; only a spec that contradicts itself, or bytes that contradict each
 //! other, are errors.
@@ -21,18 +24,24 @@ use crate::journal::Journal;
 use crate::margin::MarketRisk;
 use crate::math::increment;
 use crate::orders::{
-    attempt_place, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome, Trading,
+    attempt_place, Blocked, Fill, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome,
+    Trading,
 };
 use crate::overflow::{
-    read_handle, wide_of, write_handle, At, ExitList, OverflowStore, MAX_POSITIONS,
+    read_handle, wide_of, write_handle, At, ExitList, ListHead, OverflowStore, MAX_POSITIONS,
 };
-use crate::pool::{ExitHandle, ExitKind, Handle, POOL_BODY_SIZE};
+use crate::pool::{
+    ExitHandle, ExitKind, Handle, PoolHeader, PoolSlot, POOL_BODY_SIZE, POOL_HEADER_SIZE,
+    POOL_KIND_EXIT, POOL_SLOT_SIZE, SLOT_LIVE,
+};
 use crate::seats::{owned_seat, Env};
 use crate::state::{
-    LedgerMut, MarketKind, MarketMut, MarketParams, Seat, Side, Trader, MAX_FILLS, MAX_PRICE,
-    SEAT_SLOTS, STATUS_PAUSED,
+    Book, BookHeader, LedgerMut, MarketKind, MarketMut, MarketParams, Order, Seat, Side, Trader,
+    MAX_FILLS, MAX_PRICE, STATUS_PAUSED,
 };
-use crate::trigger_heap::{HeapEntry, HeapOwner, HeapRegion, TriggerHeap};
+use crate::trigger_heap::{
+    HeapAudited, HeapEntry, HeapOwner, HeapReader, HeapRegion, TriggerHeap, PLACES_PER_SEAT,
+};
 use crate::triggers::fire::{
     clip_worst, is_permanent, smallest_order, FireRules, MAX_FIRES_PER_PASS,
 };
@@ -44,30 +53,62 @@ pub const EXIT_TAKE_PROFIT: u8 = 1;
 pub const EXIT_STOP_LOSS: u8 = 2;
 /// `ExitSpec::flags` bit 0: the exit closes the whole position.
 pub const SPEC_WHOLE: u8 = 1;
-/// The exits of one kind one position may carry, as built, and so of both kinds.
-pub const EXITS_PER_KIND: u8 = 1;
+/// The protection places of a market slot in use, a take profit's and a stop loss's, and
+/// so the heap entries each ledger seat keeps for them (`PLACES_PER_SEAT`).
 pub const EXITS_PER_POSITION: u8 = 2;
-/// The specs one set may carry: a take profit and a stop loss together.
-pub const EXITS_PER_CALL: usize = 2;
+/// The most exits one position carries at once, of any mix of kinds, those that wait for
+/// their order's fills counted.
+pub const EXIT_LIMIT: u8 = 8;
+/// The specs one set, or one order, may carry.
+pub const EXITS_PER_CALL: usize = 8;
 /// The most nodes one position's list is walked over.
 pub const MAX_LIST: usize = 66;
+/// The records a pass releases at most beside those its steps fire or pop: the others on
+/// a position's list that no longer protect it once the position ended. The rest stay,
+/// dead by their generation, until a reap or until they come due and are popped.
+pub const COMPANIONS_PER_PASS: usize = 12;
+/// `Order.flags` bit 1: exits name the resting order as the parent whose fills they
+/// cover.
+pub const ORDER_FLAG_ATTACHED: u8 = 2;
+
+const _: () = assert!(EXITS_PER_CALL == EXIT_LIMIT as usize);
+const _: () = assert!(EXIT_LIMIT as usize + EXITS_PER_POSITION as usize <= MAX_LIST);
+const _: () = assert!(EXITS_PER_POSITION as u32 == PLACES_PER_SEAT);
 /// Stale records a pass releases at most, on top of the ones it fires.
 pub const STALE_POPS_PER_PASS: usize = 8;
 /// Retried records a pass moves back to their exit region at most, on top of the ones it
 /// fires: those whose trigger the mark no longer crosses once their retry time comes.
 pub const PROMOTE_PER_PASS: usize = 4;
-/// The most fills and removals an order a fire places may take, below the step limit the
-/// caller gives, and under a stop the most resting orders it may walk past (its walk
-/// budget, below an order's `MAX_SKIPS`): so the costliest single fire, every step a fill
-/// against a maker at twelve positions behind a whole walk of such makers, fits one
-/// transaction with room to spare. A fire that stops on either is a partial fill.
+/// Due records a pass moves to the retry region at most, on top of the ones it fires,
+/// because they wait for fills of the order they ride on and have nothing to close yet.
+/// Such a record takes no fire step.
+pub const WAITING_POPS_PER_PASS: usize = 8;
+/// The most resting orders an order a fire places may meet, below the step limit the caller
+/// gives. Under a stop each one whose maker a fill could only grow is met as a step and
+/// removed once the order fills behind it (`Blocked::Remove`), so an attempt removes only
+/// what stood between it and a fill, one that fills nothing removes nothing, and an order
+/// resting under a shared budget is never removed. The costliest single fire, every step a
+/// fill against a maker at twelve positions, fits one transaction with room to spare. A
+/// fire that stops on it is a partial fill.
 pub const FIRED_ORDER_STEPS: u32 = 10;
-pub const FIRED_ORDER_SKIPS: usize = 32;
+
+const _: () = assert!(FIRED_ORDER_STEPS as usize <= MAX_FILLS);
 
 /// The record's subtype at body byte 111, and its flag bits at byte 108.
 pub const SUBTYPE_EXIT: u8 = 1;
+/// A placeholder: a slot that keeps a position's place for an exit of its kind.
+pub const SUBTYPE_PLACE: u8 = 3;
 pub const RECORD_WHOLE: u8 = 1;
 pub const RECORD_BELOW: u8 = 2;
+/// The exit holds its kind's place on its position's list, and gives it back to a
+/// placeholder when it goes.
+pub const RECORD_PLACE: u8 = 4;
+/// The exit is its position's first of its kind on a slot that holds no place: it claimed
+/// a slot of its own, and its heap record is one of the two its seat keeps, not best
+/// effort. An exit with `RECORD_PLACE` is its kind's first as well.
+pub const RECORD_GUARANTEED: u8 = 8;
+/// A parent-bound record's order has left the book: its entitlement is final.
+pub const RECORD_PARENT_DONE: u8 = 32;
 /// The last attempt placed nothing for want of size.
 pub const RECORD_UNFILLABLE: u8 = 64;
 /// The last attempt was refused for want of margin.
@@ -84,10 +125,12 @@ const TRIGGER_AT: usize = 0;
 const WORST_AT: usize = 8;
 const EXPIRY_AT: usize = 16;
 const NEXT_ATTEMPT_AT: usize = 24;
+const PARENT_AT: usize = 32;
 const TIE_AT: usize = 40;
 const SECRET_AT: usize = 48;
 const NEXT_AT: usize = 64;
 const SIZE_AT: usize = 72;
+const CUM_AT: usize = 76;
 const EXECUTED_AT: usize = 80;
 const ECONOMIC_GEN_AT: usize = 84;
 const KEY_EPOCH_AT: usize = 88;
@@ -129,8 +172,34 @@ impl ExitSpec {
         Ok(())
     }
 
+    /// `check_form` for a spec that rides on an order (12.2): it covers a share of what the
+    /// order fills, `share_bps` of 1 to 10,000, or all of it when whole, and carries no
+    /// size of its own.
+    pub fn check_attached_form(&self) -> EngineResult<()> {
+        let kind_known = matches!(self.kind, EXIT_TAKE_PROFIT | EXIT_STOP_LOSS);
+        let flags_known = self.flags & !SPEC_WHOLE == 0;
+        let share_ok = if self.is_whole() {
+            self.share_bps == 0
+        } else {
+            (1..=BPS).contains(&u64::from(self.share_bps))
+        };
+        if !kind_known || !flags_known || self.size != 0 || !share_ok {
+            return Err(EngineError::ExitInvalid);
+        }
+        Ok(())
+    }
+
     fn is_whole(&self) -> bool {
         self.flags & SPEC_WHOLE != 0
+    }
+
+    /// The share of its order's fills an attached spec covers, in basis points.
+    fn attached_share(&self) -> u16 {
+        if self.is_whole() {
+            10_000
+        } else {
+            self.share_bps
+        }
     }
 
     /// Whether the exit fires when the mark falls to its trigger: a stop loss of a long or
@@ -149,6 +218,31 @@ pub fn check_specs(specs: &[ExitSpec]) -> EngineResult<()> {
     specs.iter().try_for_each(ExitSpec::check_form)
 }
 
+/// `check_specs` for the specs an order carries (`ExitSpec::check_attached_form`), whose
+/// take profits together cover at most all of what the order fills. Stop losses are each
+/// judged alone: any one of them may close it all. A list longer than `EXITS_PER_CALL` is
+/// `ExitLimit` (file 07 3.3, P5).
+pub fn check_attached_specs(specs: &[ExitSpec]) -> EngineResult<()> {
+    if specs.len() > EXITS_PER_CALL {
+        return Err(EngineError::ExitLimit);
+    }
+    if specs.is_empty() {
+        return Err(EngineError::ExitInvalid);
+    }
+    specs.iter().try_for_each(ExitSpec::check_attached_form)?;
+    let taken = specs
+        .iter()
+        .filter(|spec| spec.kind == EXIT_TAKE_PROFIT)
+        .try_fold(0u64, |sum, spec| {
+            sum.checked_add(u64::from(spec.attached_share()))
+        })
+        .ok_or(EngineError::MathOverflow)?;
+    if taken > BPS {
+        return Err(EngineError::ExitInvalid);
+    }
+    Ok(())
+}
+
 /// A record's body as stored (section 6.3). `next` is the next record of the same list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExitRecord {
@@ -157,10 +251,15 @@ pub struct ExitRecord {
     pub expiry: i64,
     /// When a record in the retry region is tried again; zero in an exit region.
     pub next_attempt: i64,
+    /// The sequence of the resting order a parent-bound record covers the fills of; zero
+    /// for any other record.
+    pub parent_seq: u64,
     pub tie: u64,
     pub secret: [u8; 16],
     pub next: Option<ExitHandle>,
     pub size: u32,
+    /// A parent-bound record's opening fills of its order since it was bound.
+    pub cum: u32,
     pub executed: u32,
     /// The generation of the position the record protects.
     pub economic_gen: u32,
@@ -189,10 +288,12 @@ impl ExitRecord {
             worst: u64_at(body, WORST_AT)?,
             expiry: i64::from_le_bytes(array_at(body, EXPIRY_AT)?),
             next_attempt: i64::from_le_bytes(array_at(body, NEXT_ATTEMPT_AT)?),
+            parent_seq: u64_at(body, PARENT_AT)?,
             tie: u64_at(body, TIE_AT)?,
             secret: array_at(body, SECRET_AT)?,
             next: read_handle(body, NEXT_AT)?,
             size: u32_at(body, SIZE_AT)?,
+            cum: u32_at(body, CUM_AT)?,
             executed: u32_at(body, EXECUTED_AT)?,
             economic_gen: u32_at(body, ECONOMIC_GEN_AT)?,
             key_epoch: u32_at(body, KEY_EPOCH_AT)?,
@@ -213,10 +314,12 @@ impl ExitRecord {
         put(body, WORST_AT, &self.worst.to_le_bytes()).ok_or_else(fail)?;
         put(body, EXPIRY_AT, &self.expiry.to_le_bytes()).ok_or_else(fail)?;
         put(body, NEXT_ATTEMPT_AT, &self.next_attempt.to_le_bytes()).ok_or_else(fail)?;
+        put(body, PARENT_AT, &self.parent_seq.to_le_bytes()).ok_or_else(fail)?;
         put(body, TIE_AT, &self.tie.to_le_bytes()).ok_or_else(fail)?;
         put(body, SECRET_AT, &self.secret).ok_or_else(fail)?;
         write_handle(body, NEXT_AT, self.next)?;
         put(body, SIZE_AT, &self.size.to_le_bytes()).ok_or_else(fail)?;
+        put(body, CUM_AT, &self.cum.to_le_bytes()).ok_or_else(fail)?;
         put(body, EXECUTED_AT, &self.executed.to_le_bytes()).ok_or_else(fail)?;
         put(body, ECONOMIC_GEN_AT, &self.economic_gen.to_le_bytes()).ok_or_else(fail)?;
         put(body, KEY_EPOCH_AT, &self.key_epoch.to_le_bytes()).ok_or_else(fail)?;
@@ -245,18 +348,50 @@ impl ExitRecord {
         (self.exit_kind == EXIT_STOP_LOSS) == self.fires_below()
     }
 
-    /// A fixed-size record that has closed all its lots (10.2). A whole one never is.
+    /// A record that covers a share of a resting order's fills (`share_bps` set).
+    fn is_parent_bound(&self) -> bool {
+        self.share_bps != 0
+    }
+
+    fn parent_done(&self) -> bool {
+        self.flags & RECORD_PARENT_DONE != 0
+    }
+
+    /// The lots a record that is not whole may close in all (10.1): its size, or for a
+    /// parent-bound one its share of the opening fills, rounded down on the total.
+    fn entitlement(&self) -> u64 {
+        if self.is_parent_bound() {
+            u64::from(self.cum)
+                .saturating_mul(u64::from(self.share_bps))
+                .checked_div(BPS)
+                .unwrap_or(0)
+        } else {
+            u64::from(self.size)
+        }
+    }
+
+    /// A record that is not whole and has closed all the lots it ever may (10.2): a
+    /// parent-bound one only once its order has left the book. A whole one never is.
     fn spent(&self) -> bool {
-        !self.is_whole() && self.executed >= self.size
+        let closed = !self.is_whole() && u64::from(self.executed) >= self.entitlement();
+        closed && (!self.is_parent_bound() || self.parent_done())
+    }
+
+    /// A parent-bound record with nothing left to close while its order still rests: it
+    /// waits for more fills.
+    fn waiting(&self) -> bool {
+        self.is_parent_bound()
+            && !self.parent_done()
+            && u64::from(self.executed) >= self.entitlement()
     }
 
     /// The lots the record closes of a live position of `live` lots (10.1): all of them
-    /// for a whole record, else what is left of its size, at most `live`.
+    /// for a whole record, else what is left of its entitlement, at most `live`.
     fn armed(&self, live: u64) -> u64 {
         if self.is_whole() {
             live
         } else {
-            live.min(u64::from(self.size.saturating_sub(self.executed)))
+            live.min(self.entitlement().saturating_sub(u64::from(self.executed)))
         }
     }
 
@@ -276,6 +411,61 @@ impl ExitRecord {
             generation: handle.generation,
         })
     }
+}
+
+/// A list's `held` byte with both places held by placeholders.
+pub(crate) const BOTH_PLACES: u8 = 3;
+
+/// The `held` bit of the place of an exit of `kind`: bit 0 a take profit's, bit 1 a stop
+/// loss's.
+pub(crate) fn place_bit(kind: u8) -> EngineResult<u8> {
+    match kind {
+        EXIT_TAKE_PROFIT => Ok(1),
+        EXIT_STOP_LOSS => Ok(2),
+        _ => Err(EngineError::ChainIncomplete),
+    }
+}
+
+/// The nodes a list holds: its exits and its placeholders.
+pub(crate) fn nodes_of(count: u8, held: u8) -> usize {
+    usize::from(count).saturating_add(usize::try_from(held.count_ones()).unwrap_or(0))
+}
+
+/// A placeholder's body: zero but its link to the next node of its list, its kind, its
+/// market and its subtype.
+pub(crate) fn placeholder(
+    kind: u8,
+    market: u8,
+    next: Option<ExitHandle>,
+) -> EngineResult<[u8; POOL_BODY_SIZE]> {
+    place_bit(kind)?;
+    let mut body = [0; POOL_BODY_SIZE];
+    write_handle(&mut body, NEXT_AT, next)?;
+    put(&mut body, EXIT_KIND_AT, &[kind]).ok_or(EngineError::ChainIncomplete)?;
+    put(&mut body, MARKET_AT, &[market, SUBTYPE_PLACE]).ok_or(EngineError::ChainIncomplete)?;
+    Ok(body)
+}
+
+/// The kind of the placeholder whose body this is, or `None` for an exit. Any other
+/// subtype is `ChainIncomplete`.
+pub(crate) fn placeholder_kind(body: &[u8; POOL_BODY_SIZE]) -> EngineResult<Option<u8>> {
+    match body.get(SUBTYPE_AT).copied() {
+        Some(SUBTYPE_EXIT) => Ok(None),
+        Some(SUBTYPE_PLACE) => {
+            let kind = body
+                .get(EXIT_KIND_AT)
+                .copied()
+                .ok_or(EngineError::ChainIncomplete)?;
+            place_bit(kind)?;
+            Ok(Some(kind))
+        }
+        _ => Err(EngineError::ChainIncomplete),
+    }
+}
+
+/// The node after this one on its list.
+pub(crate) fn next_node(body: &[u8; POOL_BODY_SIZE]) -> EngineResult<Option<ExitHandle>> {
+    read_handle(body, NEXT_AT)
 }
 
 fn array_at<const N: usize>(body: &[u8], at: usize) -> EngineResult<[u8; N]> {
@@ -362,6 +552,24 @@ fn checked_exit(
     mark: u64,
     now: i64,
 ) -> Result<u64, EngineError> {
+    let worst = checked_price(spec, params, long, mark, now)?;
+    if !spec.is_whole() {
+        let size = u64::from(spec.size);
+        if size == 0 || size > live || below_minimum(params, spec.trigger, worst, size, live)? {
+            return Err(EngineError::ExitInvalid);
+        }
+    }
+    Ok(worst)
+}
+
+/// `checked_exit` without the size: the trigger, the worst price and the expiry.
+fn checked_price(
+    spec: &ExitSpec,
+    params: &MarketParams,
+    long: bool,
+    mark: u64,
+    now: i64,
+) -> Result<u64, EngineError> {
     let refused = Err(EngineError::ExitInvalid);
     if !on_tick(spec.trigger, params.tick) {
         return refused;
@@ -400,12 +608,6 @@ fn checked_exit(
     if !on_tick(worst, params.tick) || !adverse || spec.expiry < 0 || !expiry_open {
         return refused;
     }
-    if !spec.is_whole() {
-        let size = u64::from(spec.size);
-        if size == 0 || size > live || below_minimum(params, spec.trigger, worst, size, live)? {
-            return refused;
-        }
-    }
     Ok(worst)
 }
 
@@ -440,53 +642,152 @@ fn crossed(long: bool, take_profit: u64, stop_loss: u64) -> bool {
     }
 }
 
-/// Of a position's exits, per kind (take profit, then stop loss), how many still protect
-/// it and the trigger of the last one counted.
+/// Of a position's exits that still protect it or wait for their order's fills: how many,
+/// and the lowest and highest trigger of each kind.
 #[derive(Clone, Copy, Default)]
 struct Standing {
-    count: [u8; 2],
-    trigger: [Option<u64>; 2],
+    count: u8,
+    take_profits: Option<(u64, u64)>,
+    stop_losses: Option<(u64, u64)>,
 }
 
 impl Standing {
     fn add(&mut self, kind: u8, trigger: u64) -> EngineResult<()> {
-        let at = match kind {
-            EXIT_TAKE_PROFIT => 0,
-            EXIT_STOP_LOSS => 1,
+        self.count = self.count.checked_add(1).ok_or(EngineError::MathOverflow)?;
+        let range = match kind {
+            EXIT_TAKE_PROFIT => &mut self.take_profits,
+            EXIT_STOP_LOSS => &mut self.stop_losses,
             _ => return Err(EngineError::ChainIncomplete),
         };
-        let count = self.count.get_mut(at).ok_or(EngineError::InvariantBroken)?;
-        *count = count.checked_add(1).ok_or(EngineError::MathOverflow)?;
-        *self
-            .trigger
-            .get_mut(at)
-            .ok_or(EngineError::InvariantBroken)? = Some(trigger);
+        *range = Some(range.map_or((trigger, trigger), |(low, high)| {
+            (low.min(trigger), high.max(trigger))
+        }));
         Ok(())
     }
 
-    /// `ExitLimit` past `EXITS_PER_KIND` of a kind, else `ExitInvalid` for a crossed pair.
+    /// `ExitLimit` past `EXIT_LIMIT` exits, else `ExitInvalid` when any take profit and any
+    /// stop loss sit on the wrong sides of each other: every take profit of a long above
+    /// every one of its stop losses, every one of a short below.
     fn refusal(&self, long: bool) -> Option<EngineError> {
-        if self.count.iter().any(|count| *count > EXITS_PER_KIND) {
+        if self.count > EXIT_LIMIT {
             return Some(EngineError::ExitLimit);
         }
-        match self.trigger {
-            [Some(take_profit), Some(stop_loss)] if crossed(long, take_profit, stop_loss) => {
-                Some(EngineError::ExitInvalid)
-            }
-            _ => None,
-        }
+        let (Some((tp_low, tp_high)), Some((sl_low, sl_high))) =
+            (self.take_profits, self.stop_losses)
+        else {
+            return None;
+        };
+        let wrong = if long {
+            crossed(true, tp_low, sl_high)
+        } else {
+            crossed(false, tp_high, sl_low)
+        };
+        wrong.then_some(EngineError::ExitInvalid)
     }
 }
 
-/// The refusal `wanted` new records of `seat` meet for want of room: its home page, or
-/// the heap.
+/// Where a new record goes and what heap room it counts against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    /// Its kind's place, held by a placeholder: no new slot, one of the seat's two heap
+    /// records.
+    Place,
+    /// Its kind's first on a slot that holds no place of it: a new slot, and one of the
+    /// seat's two heap records.
+    Guaranteed,
+    /// Any other: a new slot and a best-effort heap record.
+    BestEffort,
+}
+
+/// Where each of `specs` goes on a list whose places `held` names and whose exits hold
+/// the kinds `guaranteed` names as their kind's first: the first spec of a kind no exit
+/// is first of takes the kind's place when a placeholder holds it, or else is the kind's
+/// first on its own slot; every other spec is best effort. So a seat holds at most one
+/// first of each kind on a market, and so at most two heap records that are not best
+/// effort in each market's heap.
+fn rooms(specs: &[ExitSpec], held: u8, mut guaranteed: u8) -> EngineResult<[Room; EXITS_PER_CALL]> {
+    let mut rooms = [Room::BestEffort; EXITS_PER_CALL];
+    for (spec, room) in specs.iter().zip(rooms.iter_mut()) {
+        let bit = place_bit(spec.kind)?;
+        if guaranteed & bit == 0 {
+            guaranteed |= bit;
+            *room = if held & bit != 0 {
+                Room::Place
+            } else {
+                Room::Guaranteed
+            };
+        }
+    }
+    Ok(rooms)
+}
+
+/// The kinds of which an exit on the seat's list `list` is its kind's first
+/// (`RECORD_PLACE` or `RECORD_GUARANTEED`), as place bits.
+fn guaranteed_kinds(store: &OverflowStore<'_>, seat: u32, list: ExitList) -> EngineResult<u8> {
+    let mut kinds = 0u8;
+    for walked in Lists::one(store, seat, list) {
+        let (_, _, body) = walked?;
+        let record = ExitRecord::read(body)?;
+        if record.flags & (RECORD_PLACE | RECORD_GUARANTEED) != 0 {
+            kinds |= place_bit(record.exit_kind)?;
+        }
+    }
+    Ok(kinds)
+}
+
+/// The new records of a call: how many, how many need a new slot on the seat's home page,
+/// and how many of those are best effort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Wanted {
+    records: u32,
+    claimed: u32,
+    best_effort: u32,
+}
+
+/// What the first `count` of `rooms` want.
+fn wanted(rooms: &[Room], count: usize) -> EngineResult<Wanted> {
+    let mut wanted = Wanted::default();
+    for room in rooms.iter().take(count) {
+        let one = |sum: u32| sum.checked_add(1).ok_or(EngineError::MathOverflow);
+        wanted.records = one(wanted.records)?;
+        if *room != Room::Place {
+            wanted.claimed = one(wanted.claimed)?;
+        }
+        if *room == Room::BestEffort {
+            wanted.best_effort = one(wanted.best_effort)?;
+        }
+    }
+    Ok(wanted)
+}
+
+/// The number of seats of a ledger, which `TriggerHeap::best_effort_room` keeps the two
+/// places of.
+fn ledger_seats(seats: &[Seat]) -> EngineResult<u32> {
+    u32::try_from(seats.len()).map_err(|_| EngineError::MathOverflow)
+}
+
+/// The refusal new records of `seat` meet for want of room: `wanted.claimed` new slots on
+/// its home page, `wanted.best_effort` best-effort records in the heap beside a ledger of
+/// `ledger` seats, or `wanted.records` new heap records. Records that all go into places
+/// claim no slot and no best-effort room, so neither the page nor the best-effort count
+/// has a say in them.
 fn no_room(
     store: &OverflowStore<'_>,
     heap: &TriggerHeap<'_>,
     seat: u32,
-    wanted: u32,
+    wanted: Wanted,
+    ledger: u32,
 ) -> EngineResult<Option<EngineError>> {
-    match store.home(seat)?.admits::<ExitKind>(wanted, 0) {
+    let Wanted {
+        records: armed,
+        claimed,
+        best_effort: extra,
+    } = wanted;
+    let page = match claimed {
+        0 => Ok(()),
+        _ => store.home(seat)?.admits::<ExitKind>(claimed, 0),
+    };
+    match page {
         Ok(()) => {}
         Err(
             refusal @ (EngineError::PoolFull
@@ -495,30 +796,42 @@ fn no_room(
         ) => return Ok(Some(refusal)),
         Err(error) => return Err(error),
     }
+    let best_effort = heap
+        .best_effort()?
+        .checked_add(extra)
+        .ok_or(EngineError::MathOverflow)?;
+    if extra != 0 && best_effort > heap.best_effort_room(ledger) {
+        return Ok(Some(EngineError::HeapBestEffortFull));
+    }
     let after = heap
         .records()?
-        .checked_add(wanted)
+        .checked_add(armed)
         .ok_or(EngineError::MathOverflow)?;
     Ok((after > heap.capacity()).then_some(EngineError::HeapFull))
 }
 
-/// Sets one exit, or a take profit and a stop loss together, on the trader's position on
-/// `params`' market, inline or in the pool, all or none: each record takes one slot of
-/// kind exit on the seat's home page, goes to the head of the position's list in the order
-/// of `specs`, binds the position's generation (an inline slot's, or the overflow body's)
-/// and the seat's epoch, and is armed in the market's heap. No byte of the seat changes. A position carries at most `EXITS_PER_KIND` exits of each kind
-/// that still protect it, counted with the specs of the call, so two specs in one call
-/// pass no limit two calls would not. Before it claims, the set releases the seat's own
-/// records on the market that no longer protect a position (`reap_exits`), so a stale
-/// exit never takes the room of a new one.
+/// Sets one to `EXITS_PER_CALL` exits, of any mix of kinds, on the trader's position on
+/// `params`' market, inline or in the pool, all or none: each record goes on the
+/// position's list, binds the position's generation (an inline slot's, or the overflow
+/// body's) and the seat's epoch, and is armed in the market's heap. The first spec of each
+/// kind takes that kind's place when a placeholder holds it, which needs no slot and no
+/// best-effort room; every other spec claims a slot of kind exit on the seat's home page,
+/// at the head of the list, and one of the heap's best-effort records. No byte of the seat
+/// changes. A position carries at most `EXIT_LIMIT` exits that still protect it or wait
+/// for their order's fills, counted with the specs of the call, so specs in one call pass
+/// no limit several calls would not, and every take profit of a long sits above every one
+/// of its stop losses (below, of a short). Before it claims, the set releases the seat's
+/// own records on the market that no longer protect a position (`reap_exits`, judging the
+/// orders of parent-bound ones against `parents`), so a stale exit never takes the room of
+/// a new one.
 ///
 /// The outer error is one the call must fail on: a malformed list (`check_specs`), a
 /// market that is not a perp, a seat that is not the trader's, or bytes that contradict
 /// each other. The inner one is a refusal that depends on the seat. `ExitInvalid` and
 /// `ExitLimit` come before anything is written. A refusal for room (`PoolFull`,
-/// `PoolReserveOnly`, `PoolKindLimit`, `HeapFull`) comes after the release of the seat's
-/// own stale records on the market (`made_room`), which it keeps; nothing else is written
-/// for it. On success the handles are in the order of `specs`.
+/// `PoolReserveOnly`, `PoolKindLimit`, `HeapBestEffortFull`, `HeapFull`) comes after the
+/// release of the seat's own stale records on the market (`made_room`), which it keeps;
+/// nothing else is written for it. On success the handles are in the order of `specs`.
 #[allow(clippy::too_many_arguments)]
 pub fn set_exits(
     seats: &mut [Seat],
@@ -529,6 +842,7 @@ pub fn set_exits(
     now: i64,
     trader: Trader<'_>,
     specs: &[ExitSpec],
+    parents: Option<&Parents<'_>>,
 ) -> EngineResult<Result<[Option<ExitHandle>; EXITS_PER_CALL], EngineError>> {
     check_specs(specs)?;
     if params.kind()? != MarketKind::Perp {
@@ -551,15 +865,15 @@ pub fn set_exits(
             Err(error) => return Err(error),
         };
     }
-    let mut standing = standing(&seat, store, trader.seat, target, market, now)?;
+    let mut standing = standing(&seat, store, trader.seat, target, market, now, parents)?;
     for spec in specs {
         standing.add(spec.kind, spec.trigger)?;
     }
     if let Some(refusal) = standing.refusal(long) {
         return Ok(Err(refusal));
     }
-    let wanted = u32::try_from(specs.len()).map_err(|_| EngineError::MathOverflow)?;
-    let (mut head, mut count) = match made_room(
+    let ledger = ledger_seats(seats)?;
+    let rooms = match made_room(
         seats,
         store,
         heap,
@@ -567,26 +881,429 @@ pub fn set_exits(
         target.list,
         market,
         now,
-        wanted,
+        specs,
+        parents,
     )? {
-        Ok(list) => list,
+        Ok(rooms) => rooms,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let mut handles = [None; EXITS_PER_CALL];
-    for ((spec, worst), handle) in specs.iter().zip(worst).zip(handles.iter_mut()) {
+    let planned = specs.iter().zip(worst).zip(rooms);
+    for (((spec, worst), room), handle) in planned.zip(handles.iter_mut()) {
         let exit = NewExit {
             spec,
             worst,
             long,
             market,
-            target,
+            list: target.list,
+            economic_gen: target.generation,
+            parent: Parent::STANDALONE,
+            room,
+            ledger,
         };
-        let armed = arm(store, heap, &seat, trader.seat, &exit, head, count)?;
-        head = Some(armed);
-        count = count.checked_add(1).ok_or(EngineError::MathOverflow)?;
-        *handle = Some(armed);
+        *handle = Some(arm(store, heap, &seat, trader.seat, &exit)?);
     }
     Ok(Ok(handles))
+}
+
+/// What `check_attached` found before an order ran, for `attach_exits` once it has: the
+/// side the order opens, the seat's lots on the market before it, and each spec's worst
+/// price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachPlan {
+    long: bool,
+    before: i64,
+    worst: [u64; EXITS_PER_CALL],
+}
+
+/// Judges the exits `specs` that ride on the trader's order `order` on `params`' market,
+/// before the order runs (`docs/next-layout/01-seats-pool-and-conditional-orders.md`,
+/// 12.2a), so that once it has run nothing they need can be refused: every trigger, worst
+/// price and expiry as a set judges them for the side the order opens at `mark`; the
+/// position's exits that still protect it or wait for their orders, with the specs, within
+/// `EXIT_LIMIT` and uncrossed; and room for them, after the seat's own stale records on
+/// the market are released (`reap_exits`), for the specs that take no place: a slot each
+/// on the home page above whatever the order's own market slot may claim there, and a
+/// best-effort heap record each. The first spec of each kind takes that kind's place, held
+/// now by a placeholder or claimed by the order's slot as it comes into use, so a pair
+/// alone is never refused for room.
+///
+/// The outer error is one the call must fail on: a malformed list
+/// (`check_attached_specs`), a reduce-only order (`InvalidOrderFlags`, file 07 R1), a
+/// market that is not a perp, a seat that is not the trader's, or bytes that contradict
+/// each other. The
+/// inner one is a refusal that depends on the seat and comes before the order runs:
+/// `ExitOnClosingOrder` for an order against the position the seat holds, `ExitInvalid`,
+/// `ExitLimit`, or a refusal for room, which keeps the release of stale records.
+#[allow(clippy::too_many_arguments)]
+pub fn check_attached(
+    seats: &mut [Seat],
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    params: &MarketParams,
+    mark: Option<u64>,
+    now: i64,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    specs: &[ExitSpec],
+    parents: Option<&Parents<'_>>,
+) -> EngineResult<Result<AttachPlan, EngineError>> {
+    check_attached_specs(specs)?;
+    if params.kind()? != MarketKind::Perp {
+        return Err(EngineError::NotPerpMarket);
+    }
+    if order.reduce_only {
+        return Err(EngineError::InvalidOrderFlags);
+    }
+    let seat = *owned_seat(seats, trader)?;
+    let market = params.market_id;
+    let long = order.side == Side::Bid;
+    let position = held(&seat, trader.seat, store, market)?;
+    let before = position.map_or(0, |held| held.base);
+    if before != 0 && (before > 0) != long {
+        return Ok(Err(EngineError::ExitOnClosingOrder));
+    }
+    let Some(mark) = mark.filter(|mark| *mark != 0) else {
+        return Ok(Err(EngineError::ExitInvalid));
+    };
+    let mut worst = [0u64; EXITS_PER_CALL];
+    for (spec, worst) in specs.iter().zip(worst.iter_mut()) {
+        *worst = match checked_price(spec, params, long, mark, now) {
+            Ok(checked) => checked,
+            Err(EngineError::ExitInvalid) => return Ok(Err(EngineError::ExitInvalid)),
+            Err(error) => return Err(error),
+        };
+    }
+    let mut standing = match position {
+        Some(target) => standing(&seat, store, trader.seat, target, market, now, parents)?,
+        None => Standing::default(),
+    };
+    for spec in specs {
+        standing.add(spec.kind, spec.trigger)?;
+    }
+    if let Some(refusal) = standing.refusal(long) {
+        return Ok(Err(refusal));
+    }
+    let (planned, slot_claims) = match position {
+        Some(target) => {
+            let max = usize::from(EXIT_LIMIT);
+            reap_exits(seats, store, heap, trader.seat, market, now, max, parents)?;
+            (list_rooms(store, trader.seat, target.list, specs)?, 0)
+        }
+        None if store.places_wanted(trader.seat, usize::from(market))? => {
+            (rooms(specs, BOTH_PLACES, 0)?, NEW_SLOT_CLAIMS)
+        }
+        None => (rooms(specs, 0, 0)?, NEW_SLOT_CLAIMS),
+    };
+    let wanted = wanted(&planned, specs.len())?;
+    let ledger = ledger_seats(seats)?;
+    if let Some(refusal) = no_room_beside(store, heap, trader.seat, wanted, ledger, slot_claims)? {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(AttachPlan {
+        long,
+        before,
+        worst,
+    }))
+}
+
+/// The most slots an order's market slot claims on its home page as it comes into use:
+/// an overflow position's body and its two places.
+const NEW_SLOT_CLAIMS: u32 = 3;
+
+/// `no_room`, with `slot_claims` more slots the call may claim on the home page counted
+/// before the best-effort records' own, when those records claim any.
+fn no_room_beside(
+    store: &OverflowStore<'_>,
+    heap: &TriggerHeap<'_>,
+    seat: u32,
+    wanted: Wanted,
+    ledger: u32,
+    slot_claims: u32,
+) -> EngineResult<Option<EngineError>> {
+    if wanted.claimed != 0 {
+        let page = slot_claims
+            .checked_add(wanted.claimed)
+            .ok_or(EngineError::MathOverflow)?;
+        match store.home(seat)?.admits::<ExitKind>(page, 0) {
+            Ok(()) => {}
+            Err(
+                refusal @ (EngineError::PoolFull
+                | EngineError::PoolReserveOnly
+                | EngineError::PoolKindLimit),
+            ) => return Ok(Some(refusal)),
+            Err(error) => return Err(error),
+        }
+    }
+    no_room(store, heap, seat, wanted, ledger)
+}
+
+/// The lots an order opened that took the seat's position from `before` to `after` on the
+/// side it opens: none of those that only closed the other side.
+fn opening(long: bool, before: i64, after: i64) -> EngineResult<u32> {
+    let (before, after) = if long {
+        (before, after)
+    } else {
+        (
+            before.checked_neg().ok_or(EngineError::MathOverflow)?,
+            after.checked_neg().ok_or(EngineError::MathOverflow)?,
+        )
+    };
+    let opened = after
+        .max(0)
+        .checked_sub(before.max(0))
+        .ok_or(EngineError::MathOverflow)?
+        .max(0);
+    u32::try_from(opened).map_err(|_| EngineError::MathOverflow)
+}
+
+/// What became of one spec an order carried: `Ok(Some)` with its record's handle,
+/// `Ok(None)` when it got no record because it had nothing to cover, or the refusal it met
+/// for room once the order had run.
+pub type AttachedExit = Result<Option<ExitHandle>, EngineError>;
+
+/// Gives the exits `specs`, judged by `check_attached` before the trader's order ran, to
+/// what it did: each covers its share (`share_bps`, or all when whole) of the lots the
+/// order opened, and, while the order rests as `resting`, of the lots it opens as it fills
+/// later (`credit_parent_fills`), bound to the generation of the order's slot, so a
+/// position that ends or flips while the order rests takes them with it. An order that
+/// opened nothing and rests not gets none, and of one that rests not, a spec whose share
+/// rounds to no lot gets none. Each is armed in the market's heap at once, so a fill never
+/// needs the heap; a resting order that got any is marked `ORDER_FLAG_ATTACHED`.
+///
+/// Room was judged before the order ran, but the order's own fills may have claimed on the
+/// same page since, so each spec is judged again for its own room (`no_room`) and one that
+/// no longer has it gets no record and its refusal, never failing the order. Of an order
+/// that rests having opened nothing, a spec that would be best effort gets no record and
+/// `HeapBestEffortFull`: a record that waits for fills holds only its seat's own two heap
+/// entries. Returns what became of each spec in the order of `specs`; an error is one the
+/// call must fail on: a seat that is not the trader's or bytes that contradict each other.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_exits(
+    seats: &mut [Seat],
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    market: &mut MarketMut<'_>,
+    trader: Trader<'_>,
+    specs: &[ExitSpec],
+    plan: &AttachPlan,
+    resting: Option<u64>,
+) -> EngineResult<[AttachedExit; EXITS_PER_CALL]> {
+    let seat = *owned_seat(seats, trader)?;
+    let market_id = market.params.market_id;
+    let mut attached = [Ok(None); EXITS_PER_CALL];
+    let Some(target) = held(&seat, trader.seat, store, market_id)? else {
+        return Ok(attached);
+    };
+    let opened = opening(plan.long, plan.before, target.base)?;
+    if opened == 0 && resting.is_none() {
+        return Ok(attached);
+    }
+    let economic_gen = target.generation;
+    let ledger = ledger_seats(seats)?;
+    let parent_of = |spec: &ExitSpec| Parent {
+        seq: resting.unwrap_or(0),
+        share: spec.attached_share(),
+        cum: opened,
+        done: resting.is_none(),
+    };
+    let mut made = [(ExitSpec::default(), 0u64, 0usize); EXITS_PER_CALL];
+    let mut count = 0usize;
+    for (at, (spec, worst)) in specs.iter().zip(plan.worst).enumerate() {
+        let parent = parent_of(spec);
+        let covers = u64::from(opened)
+            .saturating_mul(u64::from(parent.share))
+            .checked_div(BPS)
+            .unwrap_or(0);
+        if parent.done && covers == 0 {
+            continue;
+        }
+        *made.get_mut(count).ok_or(EngineError::InvariantBroken)? = (*spec, worst, at);
+        count = count.checked_add(1).ok_or(EngineError::MathOverflow)?;
+    }
+    let made = made.get(..count).ok_or(EngineError::InvariantBroken)?;
+    let kept = made.iter().map(|(spec, _, _)| *spec);
+    let mut chosen = [ExitSpec::default(); EXITS_PER_CALL];
+    for (slot, spec) in chosen.iter_mut().zip(kept) {
+        *slot = spec;
+    }
+    let chosen = chosen.get(..count).ok_or(EngineError::InvariantBroken)?;
+    let rooms = list_rooms(store, trader.seat, target.list, chosen)?;
+    let mut armed = false;
+    for ((spec, worst, at), room) in made.iter().zip(rooms) {
+        let outcome = attached.get_mut(*at).ok_or(EngineError::InvariantBroken)?;
+        if opened == 0 && room == Room::BestEffort {
+            *outcome = Err(EngineError::HeapBestEffortFull);
+            continue;
+        }
+        let one = wanted(&[room], 1)?;
+        if let Some(refusal) = no_room(store, heap, trader.seat, one, ledger)? {
+            *outcome = Err(refusal);
+            continue;
+        }
+        let exit = NewExit {
+            spec,
+            worst: *worst,
+            long: plan.long,
+            market: market_id,
+            list: target.list,
+            economic_gen,
+            parent: parent_of(spec),
+            room,
+            ledger,
+        };
+        *outcome = Ok(Some(arm(store, heap, &seat, trader.seat, &exit)?));
+        armed = true;
+    }
+    if let (Some(seq), true) = (resting, armed) {
+        mark_attached(market, plan.long, trader.seat, seq)?;
+    }
+    Ok(attached)
+}
+
+/// Marks the trader's resting order `seq` as carrying exits.
+fn mark_attached(market: &mut MarketMut<'_>, bid: bool, seat: u32, seq: u64) -> EngineResult<()> {
+    let (orders, count) = if bid {
+        (&mut *market.bids, market.book.bid_count)
+    } else {
+        (&mut *market.asks, market.book.ask_count)
+    };
+    let live = usize::try_from(count).map_err(|_| EngineError::MathOverflow)?;
+    let order = orders
+        .get_mut(..live)
+        .and_then(|live| live.iter_mut().find(|order| order.sequence == seq))
+        .filter(|order| order.seat == seat)
+        .ok_or(EngineError::InvariantBroken)?;
+    order.flags |= ORDER_FLAG_ATTACHED;
+    Ok(())
+}
+
+/// After an order's fills: every maker whose filled order carried exits
+/// (`ORDER_FLAG_ATTACHED`) has the lots those fills opened counted on its parent-bound
+/// records of the order; a record of an earlier generation, whose position ended or
+/// flipped while the order rested, is stale and counts nothing, so the order's later
+/// fills open a position with no exits. The lots a fill
+/// opened are those beyond flat on the maker's side, its fills in the call taken in
+/// order, so lots that only closed the other side count nothing. Each such maker's list
+/// on the market is walked once. No heap entry moves: the records are armed since they
+/// were made. A fill of such an order without the pool, `store`, is `ChainIncomplete`.
+/// Never inlined: the place call's frame has no room for its walk.
+#[inline(never)]
+pub(crate) fn credit_parent_fills(
+    store: Option<&mut OverflowStore<'_>>,
+    seats: &[Seat],
+    market: u8,
+    fills: &[Fill],
+) -> EngineResult<()> {
+    let carries = |fill: &Fill| fill.maker_flags & ORDER_FLAG_ATTACHED != 0;
+    if !fills.iter().any(carries) {
+        return Ok(());
+    }
+    let store = store.ok_or(EngineError::ChainIncomplete)?;
+    for (at, fill) in fills.iter().enumerate() {
+        let seen = fills.get(..at).is_some_and(|earlier| {
+            earlier
+                .iter()
+                .any(|other| other.maker_seat == fill.maker_seat && carries(other))
+        });
+        if carries(fill) && !seen {
+            credit_seat(store, seats, fill.maker_seat, market, fills)?;
+        }
+    }
+    Ok(())
+}
+
+/// `credit_parent_fills` for one maker seat.
+fn credit_seat(
+    store: &mut OverflowStore<'_>,
+    seats: &[Seat],
+    seat_index: u32,
+    market: u8,
+    fills: &[Fill],
+) -> EngineResult<()> {
+    let seat = usize::try_from(seat_index)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .ok_or(EngineError::SeatOutOfRange)?;
+    let Some(target) = held(seat, seat_index, store, market)? else {
+        return Ok(());
+    };
+    let mut credits = [(0u64, 0u32); MAX_FILLS];
+    let mut credited = 0usize;
+    let mut running: Option<i64> = None;
+    let theirs = fills.iter().filter(|fill| fill.maker_seat == seat_index);
+    let total = theirs.clone().try_fold(0i64, |sum, fill| {
+        i64::try_from(fill.size)
+            .ok()
+            .and_then(|size| sum.checked_add(size))
+    });
+    for fill in theirs {
+        let buys = fill.taker_side == Side::Ask;
+        let size = i64::try_from(fill.size).map_err(|_| EngineError::MathOverflow)?;
+        let side_lots = |base: i64| if buys { Some(base) } else { base.checked_neg() };
+        let from = match running {
+            Some(lots) => lots,
+            None => side_lots(target.base)
+                .zip(total)
+                .and_then(|(now, total)| now.checked_sub(total))
+                .ok_or(EngineError::MathOverflow)?,
+        };
+        let to = from.checked_add(size).ok_or(EngineError::MathOverflow)?;
+        running = Some(to);
+        let opened = to
+            .max(0)
+            .checked_sub(from.max(0))
+            .ok_or(EngineError::MathOverflow)?;
+        if fill.maker_flags & ORDER_FLAG_ATTACHED == 0 || opened <= 0 {
+            continue;
+        }
+        let opened = u32::try_from(opened).map_err(|_| EngineError::MathOverflow)?;
+        let known = credits
+            .iter_mut()
+            .take(credited)
+            .find(|(seq, _)| *seq == fill.maker_sequence);
+        match known {
+            Some((_, lots)) => *lots = lots.checked_add(opened).ok_or(EngineError::MathOverflow)?,
+            None => {
+                *credits
+                    .get_mut(credited)
+                    .ok_or(EngineError::InvariantBroken)? = (fill.maker_sequence, opened);
+                credited = credited.checked_add(1).ok_or(EngineError::MathOverflow)?;
+            }
+        }
+    }
+    let credits = credits.get(..credited).unwrap_or(&[]);
+    if credits.is_empty() {
+        return Ok(());
+    }
+    let mut members = [None; MAX_LIST];
+    for (walked, member) in Lists::one(store, seat_index, target.list).zip(members.iter_mut()) {
+        let (_, handle, _) = walked?;
+        *member = Some(handle);
+    }
+    for handle in members.into_iter().flatten() {
+        let body = store
+            .home_mut(seat_index)?
+            .resolve_owned_mut(handle, seat_index)
+            .ok_or(EngineError::ChainIncomplete)?;
+        let mut record = ExitRecord::read(body)?;
+        let lots = credits
+            .iter()
+            .find(|(seq, _)| record.is_parent_bound() && *seq == record.parent_seq)
+            .map(|(_, lots)| *lots);
+        let Some(lots) = lots.filter(|_| record.market == market && !record.parent_done()) else {
+            continue;
+        };
+        if record.economic_gen != target.generation {
+            continue;
+        }
+        record.cum = record
+            .cum
+            .checked_add(lots)
+            .ok_or(EngineError::MathOverflow)?;
+        record.write(body)?;
+    }
+    Ok(())
 }
 
 /// The seat's position on a market, inline or in the pool: where its list of exits is
@@ -599,23 +1316,30 @@ struct Held {
 }
 
 /// The position `seat` holds on `market`, found as every call finds it (`Wide::locate`),
-/// or `None` when it holds no slot of the market. A chain that does not hold together is
-/// an error (`OverflowStore::load`).
+/// or `None` when it holds no slot of the market. A market held inline is read from the
+/// seat alone, so finding it never reads the seat's positions in the pool; for any other
+/// a chain that does not hold together is an error (`OverflowStore::load`).
 fn held(
     seat: &Seat,
     seat_index: u32,
     store: &OverflowStore<'_>,
     market: u8,
 ) -> EngineResult<Option<Held>> {
-    let wide = wide_of(seat_index, seat, Some(store))?;
     let broken = EngineError::InvariantBroken;
-    let held = match wide.locate(usize::from(market))? {
-        None => return Ok(None),
-        Some(At::Inline(slot)) => Held {
+    let inline = |slot: usize| -> EngineResult<Held> {
+        Ok(Held {
             list: ExitList::Inline(slot),
             base: seat.perp.get(slot).ok_or(broken)?.base,
             generation: seat.generation(slot),
-        },
+        })
+    };
+    if let Some(slot) = seat.slot_index(usize::from(market)) {
+        return inline(slot).map(Some);
+    }
+    let wide = wide_of(seat_index, seat, Some(store))?;
+    let held = match wide.locate(usize::from(market))? {
+        None => return Ok(None),
+        Some(At::Inline(slot)) => inline(slot)?,
         Some(At::Overflow(entry)) => {
             let overflow = &wide.overflow;
             if !overflow.is_stored(entry) {
@@ -632,7 +1356,7 @@ fn held(
 }
 
 /// The exits on the list of the seat's position `target` that are of `market` and still
-/// protect it, by kind.
+/// protect it or wait for their order's fills, by kind.
 fn standing(
     seat: &Seat,
     store: &OverflowStore<'_>,
@@ -640,23 +1364,33 @@ fn standing(
     target: Held,
     market: u8,
     now: i64,
+    parents: Option<&Parents<'_>>,
 ) -> EngineResult<Standing> {
     let mut standing = Standing::default();
     for walked in Lists::one(store, seat_index, target.list) {
         let (_, _, body) = walked?;
-        let record = ExitRecord::read(body)?;
-        let protects = protected(seat, Some(target), &record, target.list, now).is_some();
-        if record.market == market && protects {
+        let mut record = ExitRecord::read(body)?;
+        let judged = judge(
+            seat,
+            seat_index,
+            Some(target),
+            &mut record,
+            target.list,
+            now,
+            parents,
+        );
+        if record.market == market && judged != Judged::Stale {
             standing.add(record.exit_kind, record.trigger)?;
         }
     }
     Ok(standing)
 }
 
-/// Makes room for `wanted` more records of `market` on the seat's list `list`: the seat's
+/// Makes room for the records of `specs` on the seat's list `list` of `market`: the seat's
 /// records on the market that no longer protect a position are released first
-/// (`reap_exits`), then `no_room` is asked. Returns the list's head and count once there
-/// is room; a refusal of `no_room` keeps the release.
+/// (`reap_exits`), which gives a place they held back to a placeholder, then `no_room` is
+/// asked for what the specs want where they go (`rooms`, `wanted`), which it returns. A
+/// refusal of `no_room` keeps the release.
 #[allow(clippy::too_many_arguments)]
 fn made_room(
     seats: &mut [Seat],
@@ -666,8 +1400,9 @@ fn made_room(
     list: ExitList,
     market: u8,
     now: i64,
-    wanted: u32,
-) -> EngineResult<Result<(Option<ExitHandle>, u8), EngineError>> {
+    specs: &[ExitSpec],
+    parents: Option<&Parents<'_>>,
+) -> EngineResult<Result<[Room; EXITS_PER_CALL], EngineError>> {
     reap_exits(
         seats,
         store,
@@ -675,52 +1410,219 @@ fn made_room(
         seat_index,
         market,
         now,
-        SEAT_SLOTS.saturating_mul(usize::from(EXITS_PER_POSITION)),
+        usize::from(EXIT_LIMIT),
+        parents,
     )?;
-    let (head, count) = store.exit_list(seat_index, list)?;
-    Ok(match no_room(store, heap, seat_index, wanted)? {
+    let rooms = list_rooms(store, seat_index, list, specs)?;
+    let ledger = ledger_seats(seats)?;
+    let wanted = wanted(&rooms, specs.len())?;
+    Ok(match no_room(store, heap, seat_index, wanted, ledger)? {
         Some(refusal) => Err(refusal),
-        None => Ok((head, count)),
+        None => Ok(rooms),
     })
 }
 
+/// `rooms` for `specs` on the seat's list `list` as it stands.
+fn list_rooms(
+    store: &OverflowStore<'_>,
+    seat: u32,
+    list: ExitList,
+    specs: &[ExitSpec],
+) -> EngineResult<[Room; EXITS_PER_CALL]> {
+    let held = store.exit_list(seat, list)?.held;
+    rooms(specs, held, guaranteed_kinds(store, seat, list)?)
+}
+
+/// The placeholder of `kind` on the seat's list `list`, when one holds that place, with
+/// the node before it.
+fn placeholder_on(
+    store: &OverflowStore<'_>,
+    seat: u32,
+    list: ExitList,
+    kind: u8,
+) -> EngineResult<Option<Listed>> {
+    let listed = store.exit_list(seat, list)?;
+    if listed.held & place_bit(kind)? == 0 {
+        return Ok(None);
+    }
+    let mut at = listed.head;
+    let mut before = None;
+    for _ in 0..nodes_of(listed.count, listed.held).min(MAX_LIST) {
+        let handle = at.ok_or(EngineError::ChainIncomplete)?;
+        let body = store
+            .home(seat)?
+            .resolve_owned(handle, seat)
+            .ok_or(EngineError::ChainIncomplete)?;
+        if placeholder_kind(body)? == Some(kind) {
+            return Ok(Some(Listed { list, before }));
+        }
+        before = Some(handle);
+        at = next_node(body)?;
+    }
+    Err(EngineError::ChainIncomplete)
+}
+
+/// Gives the node `old`, which follows `place.before` on the seat's list (or heads it when
+/// `None`), a new handle (`Pool::reissue`), so no handle it had before names it again, and
+/// links the node before it to the new handle. Returns the new handle and the list's head
+/// after; the caller writes the head.
+fn reissued(
+    store: &mut OverflowStore<'_>,
+    seat: u32,
+    place: Listed,
+    old: ExitHandle,
+) -> EngineResult<(ExitHandle, Option<ExitHandle>)> {
+    let head = store.exit_list(seat, place.list)?.head;
+    let page = store.home_mut(seat)?;
+    let handle = page.reissue(old)?;
+    let head = match place.before {
+        None => Some(handle),
+        Some(before) => {
+            let linked = page
+                .resolve_owned_mut(before, seat)
+                .ok_or(EngineError::ChainIncomplete)?;
+            write_handle(linked, NEXT_AT, Some(handle))?;
+            head
+        }
+    };
+    Ok((handle, head))
+}
+
+/// The node after `place.before` on the seat's list, its first node when `None`.
+fn node_after(store: &OverflowStore<'_>, seat: u32, place: Listed) -> EngineResult<ExitHandle> {
+    let next = match place.before {
+        None => store.exit_list(seat, place.list)?.head,
+        Some(before) => next_node(
+            store
+                .home(seat)?
+                .resolve_owned(before, seat)
+                .ok_or(EngineError::ChainIncomplete)?,
+        )?,
+    };
+    next.ok_or(EngineError::ChainIncomplete)
+}
+
+/// What a new record covers: a standalone exit covers the position (`share` zero); a
+/// parent-bound one `share` basis points of the opening fills of the order `seq`, `cum`
+/// lots of them so far, and `done` once that order has left the book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Parent {
+    seq: u64,
+    share: u16,
+    cum: u32,
+    done: bool,
+}
+
+impl Parent {
+    const STANDALONE: Parent = Parent {
+        seq: 0,
+        share: 0,
+        cum: 0,
+        done: false,
+    };
+}
+
 /// An exit with room on its list, ready to be armed: its spec and worst price, the side
-/// and market of the position, and the position.
+/// and market of the position, the list it goes on, the generation it binds, what it
+/// covers, where it goes, and the seats of the ledger.
 struct NewExit<'a> {
     spec: &'a ExitSpec,
     worst: u64,
     long: bool,
     market: u8,
-    target: Held,
+    list: ExitList,
+    economic_gen: u32,
+    parent: Parent,
+    room: Room,
+    ledger: u32,
 }
 
-/// Claims the record's slot on the seat's home page, arms it in the exit region its mark
-/// crosses from, binds the position's generation and the seat's epoch, and puts it at the
-/// head of the position's list, which holds `count` records from `head`.
+/// Gives the record a slot as its room says: the placeholder of its kind, which it then
+/// takes where it is on the list under a new handle (`RECORD_PLACE`), or else a new slot
+/// on the seat's home page at the head of the list, with one of its seat's two heap
+/// records (`RECORD_GUARANTEED`) or a best-effort one. Then arms it in the exit region its
+/// mark crosses from and binds its generation and the seat's epoch.
 fn arm(
     store: &mut OverflowStore<'_>,
     heap: &mut TriggerHeap<'_>,
     seat: &Seat,
     seat_index: u32,
     exit: &NewExit<'_>,
-    head: Option<ExitHandle>,
-    count: u8,
 ) -> EngineResult<ExitHandle> {
-    let handle = store
-        .home_mut(seat_index)?
-        .claim::<ExitKind>(seat_index, false)?;
+    let list = exit.list;
+    let listed = store.exit_list(seat_index, list)?;
+    let count = listed
+        .count
+        .checked_add(1)
+        .ok_or(EngineError::MathOverflow)?;
+    let placed = match exit.room {
+        Room::Place => Some(
+            placeholder_on(store, seat_index, list, exit.spec.kind)?
+                .ok_or(EngineError::ChainIncomplete)?,
+        ),
+        Room::Guaranteed | Room::BestEffort => None,
+    };
+    let (handle, next, place, written) = match placed {
+        Some(at) => {
+            let old = node_after(store, seat_index, at)?;
+            let next = next_node(
+                store
+                    .home(seat_index)?
+                    .resolve_owned(old, seat_index)
+                    .ok_or(EngineError::ChainIncomplete)?,
+            )?;
+            let (handle, head) = reissued(store, seat_index, at, old)?;
+            let written = ListHead {
+                head,
+                count,
+                held: listed.held & !place_bit(exit.spec.kind)?,
+            };
+            (handle, next, RECORD_PLACE, written)
+        }
+        None => {
+            let handle = store
+                .home_mut(seat_index)?
+                .claim::<ExitKind>(seat_index, false)?;
+            let written = ListHead {
+                head: Some(handle),
+                count,
+                held: listed.held,
+            };
+            (handle, listed.head, 0, written)
+        }
+    };
     let below = exit.spec.fires_below(exit.long);
     let region = exit_region(below);
     let tie = heap.take_tie()?;
-    heap.reserve(1)?;
+    let first = match exit.room {
+        Room::Place => {
+            heap.reserve(1)?;
+            0
+        }
+        Room::Guaranteed => {
+            heap.reserve(1)?;
+            RECORD_GUARANTEED
+        }
+        Room::BestEffort => {
+            heap.reserve_best_effort(1, exit.ledger)?;
+            0
+        }
+    };
     let owner = HeapOwner {
         seat: seat_index,
         slot: stored_slot(handle)?,
         generation: handle.generation,
     };
     let id = heap.insert(region, exit.spec.trigger, tie, owner)?;
-    let whole = if exit.spec.is_whole() {
+    let parent = exit.parent;
+    let bound = parent.share != 0;
+    let whole = if exit.spec.is_whole() && !bound {
         RECORD_WHOLE
+    } else {
+        0
+    };
+    let done = if bound && parent.done {
+        RECORD_PARENT_DONE
     } else {
         0
     };
@@ -729,17 +1631,19 @@ fn arm(
         worst: exit.worst,
         expiry: exit.spec.expiry,
         next_attempt: 0,
+        parent_seq: parent.seq,
         tie,
         secret: exit.spec.secret,
-        next: head,
-        size: exit.spec.size,
+        next,
+        size: if bound { 0 } else { exit.spec.size },
+        cum: parent.cum,
         executed: 0,
-        economic_gen: exit.target.generation,
+        economic_gen: exit.economic_gen,
         key_epoch: seat.seat_epoch(),
         ent_id: id.checked_add(1).ok_or(EngineError::MathOverflow)?,
-        share_bps: 0,
+        share_bps: parent.share,
         exit_kind: exit.spec.kind,
-        flags: whole | if below { RECORD_BELOW } else { 0 },
+        flags: whole | place | first | done | if below { RECORD_BELOW } else { 0 },
         region: region.number(),
         market: exit.market,
     };
@@ -748,8 +1652,7 @@ fn arm(
         .resolve_owned_mut(handle, seat_index)
         .ok_or(EngineError::PoolStaleHandle)?;
     record.write(body)?;
-    let count = count.checked_add(1).ok_or(EngineError::MathOverflow)?;
-    store.set_exit_list(seat_index, exit.target.list, Some(handle), count)?;
+    store.set_exit_list(seat_index, list, written)?;
     Ok(handle)
 }
 
@@ -775,6 +1678,8 @@ struct Lists<'s, 'o> {
     whole: bool,
     left: usize,
     at: Option<ExitHandle>,
+    /// The places of the list being walked that no placeholder walked so far holds.
+    held: u8,
     place: Listed,
 }
 
@@ -793,6 +1698,7 @@ impl<'s, 'o> Lists<'s, 'o> {
             whole: false,
             left: 0,
             at: None,
+            held: 0,
             place: Listed {
                 list: ExitList::Inline(0),
                 before: None,
@@ -822,35 +1728,50 @@ impl<'s, 'o> Lists<'s, 'o> {
         })
     }
 
+    /// The next exit, passing over the placeholders between them: each one must hold a
+    /// place its list's `held` names, and no two the same.
     fn step(&mut self) -> EngineResult<Option<(Listed, ExitHandle, &'s [u8; POOL_BODY_SIZE])>> {
-        while self.left == 0 {
-            if self.whole && self.at.is_some() {
-                return Err(EngineError::ChainIncomplete);
+        loop {
+            while self.left == 0 {
+                if self.whole && (self.at.is_some() || self.held != 0) {
+                    return Err(EngineError::ChainIncomplete);
+                }
+                let Some(list) = self.lists.get(self.next_list).copied().flatten() else {
+                    return Ok(None);
+                };
+                self.next_list = self.next_list.saturating_add(1);
+                let listed = self.store.exit_list(self.seat, list)?;
+                let nodes = nodes_of(listed.count, listed.held);
+                self.left = if self.whole {
+                    nodes
+                } else {
+                    nodes.min(MAX_LIST)
+                };
+                self.at = listed.head;
+                self.held = listed.held;
+                self.place = Listed { list, before: None };
             }
-            let Some(list) = self.lists.get(self.next_list).copied().flatten() else {
-                return Ok(None);
-            };
-            self.next_list = self.next_list.saturating_add(1);
-            let (head, count) = self.store.exit_list(self.seat, list)?;
-            self.left = if self.whole {
-                usize::from(count)
-            } else {
-                usize::from(count).min(MAX_LIST)
-            };
-            self.at = head;
-            self.place = Listed { list, before: None };
+            let handle = self.at.ok_or(EngineError::ChainIncomplete)?;
+            let body = self
+                .store
+                .home(self.seat)?
+                .resolve_owned(handle, self.seat)
+                .ok_or(EngineError::ChainIncomplete)?;
+            let place = self.place;
+            self.at = read_handle(body, NEXT_AT)?;
+            self.place.before = Some(handle);
+            self.left = self.left.saturating_sub(1);
+            match placeholder_kind(body)? {
+                None => return Ok(Some((place, handle, body))),
+                Some(kind) => {
+                    let bit = place_bit(kind)?;
+                    if self.held & bit == 0 {
+                        return Err(EngineError::ChainIncomplete);
+                    }
+                    self.held &= !bit;
+                }
+            }
         }
-        let handle = self.at.ok_or(EngineError::ChainIncomplete)?;
-        let body = self
-            .store
-            .home(self.seat)?
-            .resolve_owned(handle, self.seat)
-            .ok_or(EngineError::ChainIncomplete)?;
-        let place = self.place;
-        self.at = read_handle(body, NEXT_AT)?;
-        self.place.before = Some(handle);
-        self.left = self.left.saturating_sub(1);
-        Ok(Some((place, handle, body)))
     }
 }
 
@@ -864,21 +1785,25 @@ impl<'s, 'o> Iterator for Lists<'s, 'o> {
                 self.next_list = MAX_POSITIONS;
                 self.left = 0;
                 self.at = None;
+                self.held = 0;
                 Some(Err(error))
             }
         }
     }
 }
 
-/// Finds the list of the seat that holds `handle`, walking each at most its counted
-/// length and `MAX_LIST`. `None` when no list holds it. A list that ends before its count,
-/// or a link that names no exit of the seat, is `ChainIncomplete`.
+/// Finds where on the seat's list `list` the record `handle` sits, walking it at most its
+/// counted length and `MAX_LIST`. Every record of a market is on the list of the seat's
+/// slot of that market, so the caller names that list and no other list of the seat is
+/// read. `None` when the list does not hold it. A list that ends before its count, or a
+/// link that names no exit of the seat, is `ChainIncomplete`.
 fn listed(
     store: &OverflowStore<'_>,
     seat: u32,
+    list: ExitList,
     handle: ExitHandle,
 ) -> EngineResult<Option<Listed>> {
-    for walked in Lists::of(store, seat)? {
+    for walked in Lists::one(store, seat, list) {
         let (place, node, _) = walked?;
         if node == handle {
             return Ok(Some(place));
@@ -887,9 +1812,11 @@ fn listed(
     Ok(None)
 }
 
-/// Removes a record completely: its heap entry, its place on its list, its slot and its
-/// heap place. An overflow position whose list it empties gives its pool slot back if it
-/// is no longer in use (`give_back_unused`).
+/// Removes a record: its heap entry and its heap record, then its slot. A record that
+/// holds its kind's place (`RECORD_PLACE`) becomes that place's placeholder again, where
+/// it is on the list; any other gives back its best-effort record, leaves its list and
+/// gives its slot back. A position that is then no longer in use gives back its places,
+/// and an overflow position its pool slot as well (`give_back_unused`).
 fn release(
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
@@ -906,25 +1833,79 @@ fn release(
             .ok_or(EngineError::HeapCorrupt)?;
         heap.remove(region, id, record.owner(seat, handle)?)?;
     }
-    let (head, count) = store.exit_list(seat, listed.list)?;
-    let count = count.checked_sub(1).ok_or(EngineError::ChainIncomplete)?;
-    match listed.before {
-        None => store.set_exit_list(seat, listed.list, record.next, count)?,
-        Some(before) => {
-            let body = store
-                .home_mut(seat)?
-                .resolve_owned_mut(before, seat)
-                .ok_or(EngineError::ChainIncomplete)?;
-            write_handle(body, NEXT_AT, record.next)?;
-            store.set_exit_list(seat, listed.list, head, count)?;
+    if record.flags & (RECORD_PLACE | RECORD_GUARANTEED) != 0 {
+        heap.release(1)?;
+    } else {
+        heap.release_best_effort(1)?;
+    }
+    let list = store.exit_list(seat, listed.list)?;
+    let count = list
+        .count
+        .checked_sub(1)
+        .ok_or(EngineError::ChainIncomplete)?;
+    if record.flags & RECORD_PLACE != 0 {
+        let bit = place_bit(record.exit_kind)?;
+        if list.held & bit != 0 {
+            return Err(EngineError::ChainIncomplete);
         }
+        let (kept, head) = reissued(store, seat, listed, handle)?;
+        *store
+            .home_mut(seat)?
+            .resolve_owned_mut(kept, seat)
+            .ok_or(EngineError::ChainIncomplete)? =
+            placeholder(record.exit_kind, record.market, record.next)?;
+        let written = ListHead {
+            head,
+            count,
+            held: list.held | bit,
+        };
+        store.set_exit_list(seat, listed.list, written)?;
+    } else {
+        let head = match listed.before {
+            None => record.next,
+            Some(before) => {
+                let body = store
+                    .home_mut(seat)?
+                    .resolve_owned_mut(before, seat)
+                    .ok_or(EngineError::ChainIncomplete)?;
+                write_handle(body, NEXT_AT, record.next)?;
+                list.head
+            }
+        };
+        let written = ListHead {
+            head,
+            count,
+            ..list
+        };
+        store.set_exit_list(seat, listed.list, written)?;
+        store.home_mut(seat)?.release(handle)?;
     }
-    store.home_mut(seat)?.release(handle)?;
-    heap.release(1)?;
-    if count == 0 && matches!(listed.list, ExitList::Pool(_)) {
-        give_back_unused(seats, store, seat)?;
+    released_husks(seats, store, seat, listed.list, count)
+}
+
+/// After a record of the seat's list `list` went, leaving `count` exits on it: gives back
+/// the places of the list's inline slot once it is no longer in use, or, for a list of an
+/// overflow position that holds no exit any more, the position's pool slot with its places
+/// when it is no longer in use. The seat's other inline slots are left to the calls that
+/// end their use, so the work depends on this list alone.
+fn released_husks(
+    seats: &mut [Seat],
+    store: &mut OverflowStore<'_>,
+    seat_index: u32,
+    list: ExitList,
+    count: u8,
+) -> EngineResult<()> {
+    match list {
+        ExitList::Inline(slot) => {
+            let seat = usize::try_from(seat_index)
+                .ok()
+                .and_then(|at| seats.get(at))
+                .ok_or(EngineError::SeatOutOfRange)?;
+            store.release_husk(seat_index, seat, slot)
+        }
+        ExitList::Pool(_) if count == 0 => give_back_unused(seats, store, seat_index),
+        ExitList::Pool(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// Gives back the seat's overflow positions that are no longer in use
@@ -977,6 +1958,13 @@ pub struct ExitPass {
     pub retried: u32,
     /// Retried records the mark no longer crosses, moved back to their exit region.
     pub promoted: u32,
+    /// Due records that wait for their order's fills, moved to the retry region with no
+    /// step.
+    pub waited: u32,
+    /// The pass ended with work it may have left: it took every step it was given, or a
+    /// record was still due when a budget beside the steps ran out. A pass that follows at
+    /// once may have something to do.
+    pub saturated: bool,
 }
 
 /// Where a fire step takes its record from
@@ -1021,38 +2009,49 @@ fn lane_root(
     }
 }
 
-/// What a pass fires at: the market, its mark and the time.
+/// What a pass fires at: the market, its mark, the time and the time a record it tries
+/// is tried again.
 #[derive(Clone, Copy, Debug)]
 struct FireAt {
     market: u8,
     mark: u64,
     now: i64,
+    retry_at: i64,
 }
 
 /// The record `lane` gives the next fire step, once the stale roots in front of it are
-/// released (`STALE_POPS_PER_PASS` a pass in all, counted in `stale`) and the retried
-/// roots the mark no longer crosses are moved back to their exit region
-/// (`PROMOTE_PER_PASS` a pass). `None` when the lane has nothing due, or when its root
-/// needs a budget the pass has spent.
+/// released (`STALE_POPS_PER_PASS` a pass in all, counted in `stale`), the retried roots
+/// the mark no longer crosses are moved back to their exit region (`PROMOTE_PER_PASS` a
+/// pass) and the roots that wait for their order's fills are moved to the retry region
+/// (`WAITING_POPS_PER_PASS` a pass, counted in `waiting`). `None` when the lane has nothing
+/// due, or when its root needs a budget the pass has spent, which marks the pass saturated.
+#[allow(clippy::too_many_arguments)]
 fn next_due(
     lane: Lane,
     heap: &mut TriggerHeap<'_>,
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
+    market: &MarketMut<'_>,
     at: FireAt,
-    stale: &mut usize,
+    budget: &mut PassBudget,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<Due>> {
     while let Some((region, entry)) = lane_root(heap, lane, at.mark, at.now)? {
-        let due = due_record(seats, store, region, &entry, at.market, at.now)?;
-        if due.live.is_none() {
-            if *stale >= STALE_POPS_PER_PASS {
+        let parents = Parents::of(market, at.now);
+        let due = due_record(seats, store, region, &entry, at, &parents)?;
+        if due.judged == Judged::Stale {
+            if budget.stale >= STALE_POPS_PER_PASS {
+                pass.saturated = true;
                 return Ok(None);
             }
-            retire_with_list(seats, store, heap, &due, at.now, pass)?;
-            *stale = stale.checked_add(1).ok_or(EngineError::MathOverflow)?;
+            retire_with_list(seats, store, heap, &due, &parents, budget, pass)?;
+            budget.stale = budget
+                .stale
+                .checked_add(1)
+                .ok_or(EngineError::MathOverflow)?;
         } else if region == HeapRegion::Retry && !due.record.crossed_at(at.mark) {
             if usize::try_from(pass.promoted).map_or(true, |done| done >= PROMOTE_PER_PASS) {
+                pass.saturated = true;
                 return Ok(None);
             }
             let region = exit_region(due.record.fires_below());
@@ -1066,6 +2065,26 @@ fn next_due(
                 0,
             )?;
             pass.promoted = pass.promoted.saturating_add(1);
+        } else if due.judged == Judged::Waiting {
+            if budget.waiting >= WAITING_POPS_PER_PASS {
+                pass.saturated = true;
+                return Ok(None);
+            }
+            let key = u64::try_from(at.retry_at).map_err(|_| EngineError::MathOverflow)?;
+            rearm(
+                store,
+                heap,
+                &due,
+                &due.record,
+                HeapRegion::Retry,
+                key,
+                at.retry_at,
+            )?;
+            budget.waiting = budget
+                .waiting
+                .checked_add(1)
+                .ok_or(EngineError::MathOverflow)?;
+            pass.waited = pass.waited.saturating_add(1);
         } else {
             return Ok(Some(due));
         }
@@ -1107,8 +2126,17 @@ struct Due {
     seat: u32,
     record: ExitRecord,
     listed: Listed,
-    /// The position's lots, when the record still protects it.
-    live: Option<i64>,
+    judged: Judged,
+}
+
+impl Due {
+    /// The position's lots, when the record has lots of it to close now.
+    fn live(&self) -> Option<i64> {
+        match self.judged {
+            Judged::Live(base) => Some(base),
+            Judged::Waiting | Judged::Stale => None,
+        }
+    }
 }
 
 /// Reads the record a heap entry names and judges it. Every check that ties the entry
@@ -1119,9 +2147,10 @@ fn due_record(
     store: &OverflowStore<'_>,
     region: HeapRegion,
     entry: &HeapEntry,
-    market: u8,
-    now: i64,
+    at: FireAt,
+    parents: &Parents<'_>,
 ) -> EngineResult<Due> {
+    let (market, now) = (at.market, at.now);
     let corrupt = EngineError::HeapCorrupt;
     let seat_index = entry.owner.seat;
     let index = entry.owner.slot.checked_sub(1).ok_or(corrupt)?;
@@ -1130,49 +2159,142 @@ fn due_record(
         .home(seat_index)?
         .resolve_owned(handle, seat_index)
         .ok_or(corrupt)?;
-    let record = ExitRecord::read(body).map_err(|_| corrupt)?;
+    let mut record = ExitRecord::read(body).map_err(|_| corrupt)?;
     let id_matches = record.ent_id.checked_sub(1) == Some(entry.id);
     if record.region != region.number() || !id_matches || record.market != market {
         return Err(corrupt);
     }
-    let listed = listed(store, seat_index, handle)?.ok_or(EngineError::ChainIncomplete)?;
     let seat = usize::try_from(seat_index)
         .ok()
         .and_then(|at| seats.get(at))
         .ok_or(corrupt)?;
     let position = held(seat, seat_index, store, market)?;
+    let list = position.ok_or(EngineError::ChainIncomplete)?.list;
+    let listed = listed(store, seat_index, list, handle)?.ok_or(EngineError::ChainIncomplete)?;
+    let judged = judge(
+        seat,
+        seat_index,
+        position,
+        &mut record,
+        list,
+        now,
+        Some(parents),
+    );
     Ok(Due {
         handle,
         seat: seat_index,
         record,
         listed,
-        live: protected(seat, position, &record, listed.list, now),
+        judged,
     })
 }
 
-/// The lots of the position `record` protects, while it still protects one: the seat is
-/// open, the record has not expired and, if of a fixed size, has lots left to close, the
-/// seat's position on the record's market (`position`) keeps its list where the record is
-/// listed (`list`), the seat's epoch and the position's generation are the record's, and
-/// the position is open on the side the record closes. `None` makes the record stale.
-fn protected(
+/// What a record can do now (6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    /// It protects the position of these lots and has lots of it to close.
+    Live(i64),
+    /// It covers fills of an order that still rests, and has nothing to close until more
+    /// of them come.
+    Waiting,
+    /// It can never close anything again.
+    Stale,
+}
+
+/// Judges `record`, on the seat's list `list`: stale when the seat is not open, the
+/// record expired, the seat's epoch moved, the seat's position on the record's market
+/// (`position`) keeps its list elsewhere, the slot's generation is not the record's (the
+/// position it was set on, or the one its order was sent beside, ended or flipped), the
+/// position is not open on the side the record closes, or the record is spent. A
+/// parent-bound record whose order `parents` no longer holds resting (an order `parents`
+/// cannot tell of counts as resting) gets `RECORD_PARENT_DONE`; while its order rests, one
+/// with nothing left to close waits, and so does one whose order has opened nothing yet on
+/// a flat slot of its generation.
+fn judge(
     seat: &Seat,
+    seat_index: u32,
     position: Option<Held>,
-    record: &ExitRecord,
+    record: &mut ExitRecord,
     list: ExitList,
     now: i64,
-) -> Option<i64> {
-    let held = position.filter(|held| held.list == list)?;
+    parents: Option<&Parents<'_>>,
+) -> Judged {
+    let Some(held) = position.filter(|held| held.list == list) else {
+        return Judged::Stale;
+    };
     let expired = record.expiry != 0 && now > record.expiry;
+    if !seat.is_open() || expired || record.key_epoch != seat.seat_epoch() {
+        return Judged::Stale;
+    }
+    if record.is_parent_bound() && !record.parent_done() {
+        let rests = parents.is_none_or(|parents| {
+            parents.rests(seat_index, record.closes_long(), record.parent_seq)
+        });
+        if !rests {
+            record.flags |= RECORD_PARENT_DONE;
+        }
+    }
+    if record.economic_gen != held.generation {
+        return Judged::Stale;
+    }
+    if held.base == 0 {
+        return if record.is_parent_bound() && !record.parent_done() {
+            Judged::Waiting
+        } else {
+            Judged::Stale
+        };
+    }
     let same_side = (held.base > 0) == record.closes_long();
-    (seat.is_open()
-        && !expired
-        && !record.spent()
-        && record.key_epoch == seat.seat_epoch()
-        && record.economic_gen == held.generation
-        && held.base != 0
-        && same_side)
-        .then_some(held.base)
+    if !same_side || record.spent() {
+        return Judged::Stale;
+    }
+    if record.waiting() {
+        return Judged::Waiting;
+    }
+    Judged::Live(held.base)
+}
+
+/// The resting orders of one market as a call sees them, to tell whether the order a
+/// parent-bound record covers still rests: it does while the side it rests on holds an
+/// order of that sequence, of the record's seat, that has not expired.
+#[derive(Clone, Copy)]
+pub struct Parents<'a> {
+    bids: &'a [Order],
+    asks: &'a [Order],
+    now: i64,
+}
+
+impl<'a> Parents<'a> {
+    /// The live orders of `market`'s book, judged at `now`.
+    pub fn of(market: &'a MarketMut<'_>, now: i64) -> Parents<'a> {
+        Parents::of_sides(market.book, &*market.bids, &*market.asks, now)
+    }
+
+    /// The live orders of `book`, judged at `now`.
+    pub fn of_book(book: &'a Book, now: i64) -> Parents<'a> {
+        Parents::of_sides(&book.header, &book.bids, &book.asks, now)
+    }
+
+    fn of_sides(header: &BookHeader, bids: &'a [Order], asks: &'a [Order], now: i64) -> Self {
+        let live = |orders: &'a [Order], count: u32| {
+            usize::try_from(count)
+                .ok()
+                .and_then(|count| orders.get(..count))
+                .unwrap_or(orders)
+        };
+        Parents {
+            bids: live(bids, header.bid_count),
+            asks: live(asks, header.ask_count),
+            now,
+        }
+    }
+
+    /// Whether the order `seq` of `seat` still rests: a bid when the record closes a long.
+    fn rests(&self, seat: u32, closes_long: bool, seq: u64) -> bool {
+        let side = if closes_long { self.bids } else { self.asks };
+        side.iter()
+            .any(|order| order.sequence == seq && order.seat == seat && !order.is_expired(self.now))
+    }
 }
 
 /// The owner takes back one of its exits on `market` by the handle its set returned: the
@@ -1191,55 +2313,67 @@ pub fn cancel_exit(
     trader: Trader<'_>,
     handle: ExitHandle,
 ) -> EngineResult<Result<(), EngineError>> {
-    owned_seat(seats, trader)?;
+    let seat = *owned_seat(seats, trader)?;
     let Some(body) = store.home(trader.seat)?.resolve_owned(handle, trader.seat) else {
         return Ok(Err(EngineError::ExitNotFound));
     };
+    if placeholder_kind(body)?.is_some() {
+        return Ok(Err(EngineError::ExitNotFound));
+    }
     let record = ExitRecord::read(body)?;
     if record.market != market {
         return Ok(Err(EngineError::ExitNotFound));
     }
-    let listed = listed(store, trader.seat, handle)?.ok_or(EngineError::ChainIncomplete)?;
+    let list = held(&seat, trader.seat, store, market)?
+        .ok_or(EngineError::ChainIncomplete)?
+        .list;
+    let listed = listed(store, trader.seat, list, handle)?.ok_or(EngineError::ChainIncomplete)?;
     release(seats, store, heap, trader.seat, handle, &record, listed)?;
     Ok(Ok(()))
 }
 
-/// The first record of the seat on `market` that no longer protects a position, and
-/// where it is listed, on its list `only` or else on any of its lists.
+/// The first record of the seat on `market` that can never close anything again
+/// (`judge`), and where it is listed. Only the list of the seat's slot of `market` is
+/// walked, which holds every record of the market, so neither the work nor the answer
+/// depends on the seat's other markets.
 fn first_stale(
     seats: &[Seat],
     store: &OverflowStore<'_>,
     seat_index: u32,
     market: u8,
     now: i64,
-    only: Option<ExitList>,
+    parents: Option<&Parents<'_>>,
 ) -> EngineResult<Option<(ExitHandle, ExitRecord, Listed)>> {
     let seat = usize::try_from(seat_index)
         .ok()
         .and_then(|at| seats.get(at))
         .ok_or(EngineError::SeatOutOfRange)?;
     let position = held(seat, seat_index, store, market)?;
-    let lists = match only {
-        Some(list) => Lists::one(store, seat_index, list),
-        None => Lists::of(store, seat_index)?,
+    let Some(list) = position.map(|held| held.list) else {
+        return Ok(None);
     };
-    for walked in lists {
+    for walked in Lists::one(store, seat_index, list) {
         let (place, handle, body) = walked?;
-        let record = ExitRecord::read(body)?;
-        let stale = protected(seat, position, &record, place.list, now).is_none();
-        if record.market == market && stale {
+        let mut record = ExitRecord::read(body)?;
+        let judged = judge(seat, seat_index, position, &mut record, list, now, parents);
+        if record.market == market && judged == Judged::Stale {
             return Ok(Some((handle, record, place)));
         }
     }
     Ok(None)
 }
 
-/// Anyone releases up to `max` records of the seat on `market` that no longer protect a
-/// position: its seat's epoch moved, it expired, its position ended, flipped or left the
-/// slot. A record that still protects one is left as it is. An overflow position whose
-/// last record goes gives its pool slot back once it is no longer in use. Returns how
-/// many records it released; an error means the bytes contradict each other or the seat
-/// is out of range.
+/// Anyone releases up to `max` records of the seat on `market` that can never close
+/// anything again: its seat's epoch moved, it expired, its position ended, flipped or left
+/// the slot, or it covers an order's fills and that order left the book, judged against
+/// `parents` (none counts every order as resting), with no fill or with all its share
+/// closed. A record that still protects a position or waits for its order is left as it
+/// is. An overflow position whose last record goes gives its pool slot back once it is no
+/// longer in use, and the seat's inline slot of `market`, once no longer in use, its
+/// places; the seat's other markets are neither walked nor given back, so the work depends
+/// on the list of `market` alone. Returns how many records it released; an error means the
+/// bytes contradict each other or the seat is out of range.
+#[allow(clippy::too_many_arguments)]
 pub fn reap_exits(
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
@@ -1248,15 +2382,23 @@ pub fn reap_exits(
     market: u8,
     now: i64,
     max: usize,
+    parents: Option<&Parents<'_>>,
 ) -> EngineResult<u32> {
     let mut released: u32 = 0;
     while usize::try_from(released).is_ok_and(|done| done < max) {
-        let Some((handle, record, listed)) = first_stale(seats, store, seat, market, now, None)?
+        let Some((handle, record, listed)) = first_stale(seats, store, seat, market, now, parents)?
         else {
             break;
         };
         release(seats, store, heap, seat, handle, &record, listed)?;
         released = released.checked_add(1).ok_or(EngineError::MathOverflow)?;
+    }
+    let owner = usize::try_from(seat)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .ok_or(EngineError::SeatOutOfRange)?;
+    if let Some(slot) = owner.slot_index(usize::from(market)) {
+        store.release_husk(seat, owner, slot)?;
     }
     Ok(released)
 }
@@ -1278,8 +2420,10 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// market order of the lots the record closes (`ExitRecord::armed`: the whole live
 /// position, or what is left of a fixed size, never more than the position) at the
 /// record's worst price clipped into the bands around the mark, with the record's secret,
-/// through `place_order_under` with the pool, at most `FIRED_ORDER_STEPS` fills and
-/// removals and under a stop at most `FIRED_ORDER_SKIPS` resting orders walked past.
+/// through `place_order_under` with the pool, meeting at most `FIRED_ORDER_STEPS` resting
+/// orders, where under a stop one whose maker a fill could only grow is met as a step and
+/// removed only once the order fills behind it, never when it is under a shared budget
+/// (`Blocked::Remove`).
 ///
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
 /// region's root once its retry time has come, first in first out, and the depth lane,
@@ -1289,7 +2433,9 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// whose position ended or flipped, whose seat's epoch moved, that expired, or that is no
 /// longer on its position's list is released with no order, at most `STALE_POPS_PER_PASS`
 /// a pass; a retried record whose trigger the mark no longer crosses goes back to its exit
-/// region, at most `PROMOTE_PER_PASS` a pass; neither is a step.
+/// region, at most `PROMOTE_PER_PASS` a pass; a record that waits for fills of the order it
+/// rides on goes to the retry region, at most `WAITING_POPS_PER_PASS` a pass; none of these
+/// is a step. The pass says whether it may have left work (`ExitPass::saturated`).
 ///
 /// The lots a fixed-size record's order fills are added to its `executed`. A record whose
 /// position is flat or of another generation after its order, or a fixed-size one that
@@ -1345,15 +2491,27 @@ where
         market: market.params.market_id,
         mark,
         now: env.now,
+        retry_at,
     };
-    let mut stale = 0usize;
+    let mut budget = PassBudget::default();
     for _ in 0..rules.max {
-        let Some((lane, due)) = take_due(heap, ledger.seats, store, at, &mut stale, &mut pass)?
-        else {
+        let taken = take_due(
+            heap,
+            ledger.seats,
+            store,
+            market,
+            at,
+            &mut budget,
+            &mut pass,
+        )?;
+        let Some((lane, due)) = taken else {
             break;
         };
         heap.set_depth_leads(lane == Lane::Retry)?;
         pass.fired = pass.fired.saturating_add(1);
+        if usize::try_from(pass.fired).is_ok_and(|fired| fired >= rules.max) {
+            pass.saturated = true;
+        }
         let order = match closing_order(market.params, &due, mark)? {
             Close::Order(order) => order,
             Close::Unclippable => {
@@ -1381,7 +2539,7 @@ where
             &order,
             MinimumNotional::ClosingExempt,
             trading,
-            FIRED_ORDER_SKIPS,
+            Blocked::Remove,
             fills,
         )?;
         let after = match placed {
@@ -1394,7 +2552,16 @@ where
             Err(error) => after_refusal(error)?.map(|mark| marked(&due.record, mark)),
         };
         if !still_live(ledger.seats, store, &due)? {
-            retire_with_list(ledger.seats, store, heap, &due, env.now, &mut pass)?;
+            let parents = Parents::of(market, env.now);
+            retire_with_list(
+                ledger.seats,
+                store,
+                heap,
+                &due,
+                &parents,
+                &mut budget,
+                &mut pass,
+            )?;
             continue;
         }
         match after {
@@ -1499,16 +2666,18 @@ fn refusal_mark(error: EngineError) -> u8 {
 
 /// The record the next step of a pass fires, and the lane it came from: the lane that
 /// leads, or the other when the leading one has nothing due (`lanes`, `next_due`).
+#[allow(clippy::too_many_arguments)]
 fn take_due(
     heap: &mut TriggerHeap<'_>,
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
+    market: &MarketMut<'_>,
     at: FireAt,
-    stale: &mut usize,
+    budget: &mut PassBudget,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<(Lane, Due)>> {
     for lane in lanes(heap.depth_leads()?) {
-        if let Some(due) = next_due(lane, heap, seats, store, at, stale, pass)? {
+        if let Some(due) = next_due(lane, heap, seats, store, market, at, budget, pass)? {
             return Ok(Some((lane, due)));
         }
     }
@@ -1531,7 +2700,7 @@ enum Close {
 /// price, which the reduce-only clamp brings back to the position; a part of it is never
 /// raised, so an order never closes more than the record may.
 fn closing_order(params: &MarketParams, due: &Due, mark: u64) -> EngineResult<Close> {
-    let base = due.live.ok_or(EngineError::InvariantBroken)?;
+    let base = due.live().ok_or(EngineError::InvariantBroken)?;
     let side = if base > 0 { Side::Ask } else { Side::Bid };
     let clipped = clip_worst(side, due.record.worst, mark, params.band_bps, params.tick)
         .map_err(|_| EngineError::MathOverflow)?;
@@ -1659,32 +2828,50 @@ fn retire(
     Ok(())
 }
 
+/// What a pass has spent of the work it does beside its steps: stale records popped, at
+/// most `STALE_POPS_PER_PASS`, records released with them, at most `COMPANIONS_PER_PASS`,
+/// and records that wait for their order's fills moved on, at most
+/// `WAITING_POPS_PER_PASS`.
+#[derive(Clone, Copy, Debug, Default)]
+struct PassBudget {
+    stale: usize,
+    companions: usize,
+    waiting: usize,
+}
+
 /// Releases the due record, which no longer protects its position or whose position its
 /// order ended, and then the other records on its list that no longer protect a position
-/// either, so a position's exits go together in a call that names the heap. A list holds
-/// at most `EXITS_PER_POSITION` records as built, so this walks one short list; a list
-/// the due record was the last of is not walked again, as its pool body may be gone.
+/// either, so a position's exits go together in a call that names the heap, as many as
+/// the pass's `COMPANIONS_PER_PASS` still allows. Each is found by one walk of the list
+/// of the seat's slot of the market, at most `EXIT_LIMIT` exits and two placeholders; the
+/// ones beyond the budget stay, stale by their generation, for a reap or for a later pass
+/// that pops them. A list the due record was the last of is not walked again, as its pool
+/// body may be gone.
 fn retire_with_list(
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
     heap: &mut TriggerHeap<'_>,
     due: &Due,
-    now: i64,
+    parents: &Parents<'_>,
+    budget: &mut PassBudget,
     pass: &mut ExitPass,
 ) -> EngineResult<()> {
-    let list = due.listed.list;
-    let (_, mut count) = store.exit_list(due.seat, list)?;
     retire(seats, store, heap, due, pass)?;
-    while count > 1 {
-        let market = due.record.market;
+    let market = due.record.market;
+    let mut walked = store.has_list(due.seat, due.listed.list)?;
+    while walked && budget.companions < COMPANIONS_PER_PASS {
         let Some((handle, record, listed)) =
-            first_stale(seats, store, due.seat, market, now, Some(list))?
+            first_stale(seats, store, due.seat, market, parents.now, Some(parents))?
         else {
             break;
         };
-        count = store.exit_list(due.seat, list)?.1;
         release(seats, store, heap, due.seat, handle, &record, listed)?;
         pass.released = pass.released.saturating_add(1);
+        budget.companions = budget
+            .companions
+            .checked_add(1)
+            .ok_or(EngineError::MathOverflow)?;
+        walked = store.has_list(due.seat, listed.list)?;
     }
     Ok(())
 }
@@ -1702,16 +2889,23 @@ pub fn audit_exits(
 ) -> EngineResult<()> {
     heap.audit()?;
     let mut found: u32 = 0;
+    let mut best_effort: u32 = 0;
     for (at, seat) in seats.iter().enumerate() {
         let seat_index = u32::try_from(at).map_err(|_| EngineError::MathOverflow)?;
         if !seat.is_open() {
             continue;
         }
+        audit_places(store, seat_index)?;
         for walked in Lists::whole(store, seat_index)? {
             let (_, handle, body) = walked?;
             let record = ExitRecord::read(body)?;
             if record.market == market {
                 found = found.checked_add(1).ok_or(EngineError::MathOverflow)?;
+                if record.flags & (RECORD_PLACE | RECORD_GUARANTEED) == 0 {
+                    best_effort = best_effort
+                        .checked_add(1)
+                        .ok_or(EngineError::MathOverflow)?;
+                }
                 let region =
                     HeapRegion::from_where(record.region).ok_or(EngineError::HeapCorrupt)?;
                 if !in_region(heap, region, &record, seat_index, handle)? {
@@ -1725,8 +2919,105 @@ pub fn audit_exits(
         .checked_add(heap.len(HeapRegion::ExitBelow)?)
         .and_then(|exits| exits.checked_add(heap.len(HeapRegion::Retry).ok()?))
         .ok_or(EngineError::MathOverflow)?;
-    if found != heap.records()? || armed != found {
+    let room = heap.best_effort_room(ledger_seats(seats)?);
+    let counted = best_effort != heap.best_effort()? || best_effort > room;
+    if found != heap.records()? || armed != found || counted {
         return Err(EngineError::HeapCorrupt);
+    }
+    Ok(())
+}
+
+/// `TriggerHeap::audit_range` over positions `cursor..cursor + count` of `region`, with
+/// each entry checked against the record it names (7.7): `body_of` gives the body of the
+/// owner's slot under the entry's handle, or `None` when no live slot of the seat answers
+/// to it, and the body must be an exit of `market` whose `where` is the region and whose
+/// `ent_id` is the entry's id plus one. Writes nothing. A mismatch is `HeapCorrupt`.
+pub fn audit_heap_range<F>(
+    heap: &HeapReader<'_>,
+    region: HeapRegion,
+    cursor: u32,
+    count: u16,
+    market: u8,
+    mut body_of: F,
+) -> EngineResult<HeapAudited>
+where
+    F: FnMut(u32, ExitHandle) -> EngineResult<Option<[u8; POOL_BODY_SIZE]>>,
+{
+    heap.audit_range(region, cursor, count, |entry| {
+        let corrupt = EngineError::HeapCorrupt;
+        let index = entry.owner.slot.checked_sub(1).ok_or(corrupt)?;
+        let handle: ExitHandle = Handle::new(index, entry.owner.generation);
+        let body = body_of(entry.owner.seat, handle)?.ok_or(corrupt)?;
+        let record = ExitRecord::read(&body).map_err(|_| corrupt)?;
+        let names = record.region == region.number()
+            && record.ent_id.checked_sub(1) == Some(entry.id)
+            && record.market == market;
+        names.then_some(()).ok_or(corrupt)
+    })
+}
+
+/// The body of the live exit slot `handle` names in the pool `bytes` of a page, when the
+/// slot was claimed for `seat`; none otherwise. `Pool::resolve_owned`, for a page that is
+/// only read.
+pub fn exit_body_of(
+    bytes: &[u8],
+    handle: ExitHandle,
+    seat: u32,
+) -> EngineResult<Option<[u8; POOL_BODY_SIZE]>> {
+    let header: PoolHeader = bytes
+        .get(..POOL_HEADER_SIZE)
+        .and_then(|header| bytemuck::try_pod_read_unaligned(header).ok())
+        .ok_or(EngineError::PoolCorrupt)?;
+    if handle.index >= header.bump {
+        return Ok(None);
+    }
+    let start = POOL_HEADER_SIZE
+        .checked_add(
+            usize::try_from(handle.index)
+                .ok()
+                .and_then(|slot| slot.checked_mul(POOL_SLOT_SIZE))
+                .ok_or(EngineError::MathOverflow)?,
+        )
+        .ok_or(EngineError::MathOverflow)?;
+    let end = start
+        .checked_add(POOL_SLOT_SIZE)
+        .ok_or(EngineError::MathOverflow)?;
+    let Some(slot) = bytes
+        .get(start..end)
+        .and_then(|slot| bytemuck::try_pod_read_unaligned::<PoolSlot>(slot).ok())
+    else {
+        return Ok(None);
+    };
+    let named = slot.header.tag == SLOT_LIVE
+        && slot.header.kind == POOL_KIND_EXIT
+        && slot.header.generation == handle.generation
+        && slot.header.owner_seat == seat;
+    Ok(named.then_some(slot.body))
+}
+
+/// Each of the seat's lists holds its two places or none: each kind's place held once,
+/// by a placeholder or by an exit of that kind (`RECORD_PLACE`), and never by both, or
+/// neither place at all. Seats 0 and 1 hold none. Anything else is `ChainIncomplete`.
+fn audit_places(store: &OverflowStore<'_>, seat: u32) -> EngineResult<()> {
+    for list in store.exit_lists(seat)?.into_iter().flatten() {
+        let held = store.exit_list(seat, list)?.held;
+        let mut taken = 0u8;
+        for walked in Lists::one(store, seat, list) {
+            let (_, _, body) = walked?;
+            let record = ExitRecord::read(body)?;
+            if record.flags & RECORD_PLACE != 0 {
+                let bit = place_bit(record.exit_kind)?;
+                if taken & bit != 0 {
+                    return Err(EngineError::ChainIncomplete);
+                }
+                taken |= bit;
+            }
+        }
+        let places = taken | held;
+        let reserved = seat <= 1 && places != 0;
+        if taken & held != 0 || (places != 0 && places != BOTH_PLACES) || reserved {
+            return Err(EngineError::ChainIncomplete);
+        }
     }
     Ok(())
 }

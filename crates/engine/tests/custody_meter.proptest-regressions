@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc dc93f0f4823c6ef43357440f9abb162af879eda6e0fa5518fc628d20d069647c # shrinks to steps = [Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Deposit { seat: 0, asset: 0, amount: 1 }, Credit { seat: 4, amount: 3614 }, Credit { seat: 5, amount: 2826 }, Deposit { seat: 1, asset: 0, amount: 6312 }, Trade { buyer: 4, seller: 1, ticks: 2, size: 12 }, Trade { buyer: 5, seller: 4, ticks: 6, size: 25 }, Trade { buyer: 4, seller: 1, ticks: 8, size: 36 }, Trade { buyer: 1, seller: 4, ticks: 6, size: 37 }, Fees { asset: 0, amount: 1 }]

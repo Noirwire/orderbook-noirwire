@@ -1,6 +1,15 @@
 //! The deposit inbox: a ring of numbered deposit records on the base chain, and the
 //! rollup cursor that decides each number exactly once (`docs/next-layout/03-deposits.md`).
 //!
+//! The base chain decides first. Its admin marks each pending record either bound for
+//! credit (state 1, whose tokens only a sweep moves, to custody) or refundable (state 2,
+//! whose tokens only a refund moves, to the depositor), and neither mark ever changes to
+//! the other. The cursor then reads that mark: it credits only a record bound for credit
+//! and passes a refundable one, crediting nothing. So a record is credited to a seat or
+//! refunded to its depositor, never both, whatever the admin signs and however old the
+//! rollup's read of the inbox is: an older read shows a record pending, which the cursor
+//! waits for, or shows the same mark.
+//!
 //! Both machines are pure. They read and write byte slices laid out as the deposits
 //! document says, take token balances, seat lookups and the custody cap as
 //! plain inputs, and return plain outcomes: an amount to credit to a depositor, an amount
@@ -54,6 +63,7 @@ const STATE_REFUNDED: u8 = 3;
 const DISP_NONE: u8 = 0;
 const DISP_CREDITED: u8 = 1;
 const DISP_PARKED: u8 = 2;
+const DISP_SKIPPED: u8 = 3;
 
 const MODE_CLOSED: u8 = 0;
 const MODE_READS_INBOX: u8 = 1;
@@ -76,7 +86,7 @@ pub enum InboxRefusal {
     SweepRange,
     /// The record is outside the window or not refundable.
     RefundNotDue,
-    /// The cursor is behind the ring window or at or below the acknowledged point.
+    /// The cursor is behind the ring window: records it never decided were overwritten.
     Gap,
     /// A mode other than 0 or 1, or a credit call outside mode 1.
     ModeInvalid,
@@ -91,6 +101,9 @@ pub enum InboxRefusal {
     Overflow,
     /// The bytes contradict each other, or are not the length of the layout.
     Corrupt,
+    /// A skip while the cursor is in the window and its next record is not one bound for
+    /// credit that it cannot credit now.
+    NotStuck,
 }
 
 type Refusal<T> = Result<T, InboxRefusal>;
@@ -373,9 +386,11 @@ impl<'a> Inbox<'a> {
     }
 
     /// `ack_inbox`: records `credit_ack + 1 ..= to_seq` take the dispositions, two bits
-    /// each, low pair first (1 credited, 2 refundable). Returns the amount added to
-    /// `credited_total`. The base chain cannot check a disposition against the rollup; it
-    /// checks the range, the shape and that every record was still pending.
+    /// each, low pair first: 1 bound for credit, whose tokens only a sweep moves, or 2
+    /// refundable, whose tokens only a refund moves. Returns the amount added to
+    /// `credited_total`. A disposition is the admin's choice, made before the rollup
+    /// decides the record; this checks the range, the shape and that every record was
+    /// still pending, so no mark is ever changed.
     pub fn acknowledge(&mut self, to_seq: u64, dispositions: &[u8]) -> Refusal<u64> {
         let view = self.view();
         let credit_ack = view.credit_ack();
@@ -514,13 +529,16 @@ pub enum SeatLookup {
     Unseated { seat_free: bool },
 }
 
-/// Why a record was parked instead of credited. Logged by the caller, never stored.
+/// Why a record is not credited. `Refundable` is a record the base chain marked for a
+/// refund, which the cursor passes; every other reason holds a record bound for credit
+/// that the cursor cannot credit now, where it waits. Logged by the caller, never stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParkReason {
     NoView,
     Cap,
     NoSeat,
     SeatTooSmall,
+    Refundable,
 }
 
 /// The decision for one record. A parked record changes no seat, no meter and no total.
@@ -551,11 +569,13 @@ const NO_STEP: CreditStep = CreditStep {
 };
 
 /// The records one `Cursor::credit` call decided, and the meter's `booked` after them.
+/// `stalled` is why the call stopped at a record bound for credit, when it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreditBatch {
     steps: [CreditStep; MAX_CREDITS_PER_CALL],
     len: usize,
     pub booked: u64,
+    pub stalled: Option<ParkReason>,
 }
 
 impl CreditBatch {
@@ -604,6 +624,23 @@ impl Cursor {
         }
     }
 
+    /// The closed cursor for `inbox`, `Cursor::new()`: it decides first the inbox's first
+    /// record. No cursor decided a record before it, so a record the base chain marked
+    /// bound for credit before the cursor existed is still credited to its seat, and one
+    /// marked refundable is passed; nothing is forfeit. Every record is still in the ring
+    /// only while the inbox has released none: an inbox that has released a record is
+    /// `Gap`, since that record's slot may hold a later one. An inbox that has swept more
+    /// than it credited is `Corrupt`.
+    pub fn starting_at(inbox: &InboxView<'_>) -> Refusal<Self> {
+        if inbox.swept_total() > inbox.credited_total() {
+            return Err(InboxRefusal::Corrupt);
+        }
+        if inbox.released() != 0 {
+            return Err(InboxRefusal::Gap);
+        }
+        Ok(Self::new())
+    }
+
     /// Reads the 88 bytes of a cursor account. The 16-byte header is not read.
     pub fn read(bytes: &[u8]) -> Refusal<Self> {
         if bytes.len() != CURSOR_LEN {
@@ -626,17 +663,12 @@ impl Cursor {
             disp,
         };
         let reserved_clear = reserved.iter().all(|byte| *byte == 0);
-        let slots_known = cursor
-            .disp
-            .iter()
-            .all(|byte| byte & (byte >> 1) & 0x55 == 0);
         if mode > MODE_READS_INBOX {
             return Err(InboxRefusal::ModeInvalid);
         }
         if cursor.next_seq == 0
             || cursor.swept_acked_total > cursor.credited_total
             || !reserved_clear
-            || !slots_known
         {
             return Err(InboxRefusal::Corrupt);
         }
@@ -669,7 +701,8 @@ impl Cursor {
         self.next_seq
     }
 
-    /// Sum of the amounts credited to seats through the inbox.
+    /// Sum of the amounts of the records bound for credit below `next_seq`: those credited
+    /// to seats, and those skipped into custody.
     pub const fn credited_total(&self) -> u64 {
         self.credited_total
     }
@@ -693,7 +726,8 @@ impl Cursor {
         self.credited_total.saturating_sub(self.swept_acked_total)
     }
 
-    /// The latest disposition written for the slot of `seq`: 0 none, 1 credited, 2 parked.
+    /// The latest disposition written for the slot of `seq`: 0 none, 1 credited, 2 passed
+    /// as refundable, 3 skipped into custody.
     pub fn disposition(&self, seq: u64) -> u8 {
         slot_of(seq)
             .and_then(|slot| read_pair(&self.disp, 0, slot))
@@ -710,13 +744,17 @@ impl Cursor {
     }
 
     /// `inbox_credit_v4`: decides up to `count` records from `next_seq` in order, each
-    /// exactly once. `lookup` finds the seat for a record's depositor and is told the
-    /// records already decided in this call, so the same owner twice sees the first
-    /// credit. A lookup error fails the whole call. Nothing is written on any refusal.
+    /// exactly once, by the mark the base chain gave it. A record bound for credit is
+    /// credited when `lookup` and the cap allow; a refundable or refunded one is passed,
+    /// crediting nothing, without a lookup. `lookup` finds the seat for a record's
+    /// depositor and is told the records already decided in this call, so the same owner
+    /// twice sees the first credit. A lookup error fails the whole call. Nothing is
+    /// written on any refusal.
     ///
-    /// Stops without error at the first record that is not final on `ctx.now`, at the end
-    /// of the inbox, or when the cursor would run more than a ring ahead of the highest
-    /// acknowledgment it has seen.
+    /// Stops without error at the first record the base chain has not marked, at the
+    /// first that is not final on `ctx.now`, and at the first bound for credit that it
+    /// cannot credit now, which waits there (`CreditBatch::stalled`) and is decided by a
+    /// later call or by `skip`. A cursor behind the ring window is `Gap`.
     pub fn credit<F>(
         &mut self,
         inbox: &InboxView<'_>,
@@ -735,51 +773,41 @@ impl Cursor {
         }
         let mut next = *self;
         next.ack_seen = next.ack_seen.max(inbox.credit_ack());
-        let height = inbox.next_seq();
-        if next.next_seq <= inbox.credit_ack() || next.next_seq < inbox.window_start() {
+        if next.next_seq < inbox.window_start() {
             return Err(InboxRefusal::Gap);
         }
         let mut batch = CreditBatch {
             steps: [NO_STEP; MAX_CREDITS_PER_CALL],
             len: 0,
             booked: ctx.booked,
+            stalled: None,
         };
         for _ in 0..count {
-            let seq = next.next_seq;
-            if seq >= height {
+            let Some((seq, record)) = next.marked(inbox, ctx.now)? else {
                 break;
-            }
-            let record = inbox.record(seq).ok_or(InboxRefusal::Corrupt)?;
-            let final_at = i128::from(record.time)
-                .checked_add(i128::from(FINAL_SECONDS))
-                .ok_or(InboxRefusal::Overflow)?;
-            if i128::from(ctx.now) < final_at {
-                break;
-            }
-            let ahead = u128::from(next.ack_seen)
-                .checked_add(u128::from(INBOX_CAPACITY))
-                .ok_or(InboxRefusal::Overflow)?;
-            if u128::from(seq) > ahead {
-                break;
-            }
-            let seat = lookup(&record, batch.steps())?;
-            let decision = decide(&record, seat, batch.booked, &ctx);
-            if matches!(decision, Decision::Credit { .. }) {
-                batch.booked = batch
-                    .booked
-                    .checked_add(record.amount)
-                    .ok_or(InboxRefusal::Overflow)?;
-                next.credited_total = next
-                    .credited_total
-                    .checked_add(record.amount)
-                    .ok_or(InboxRefusal::Overflow)?;
-            }
-            let disp = match decision {
-                Decision::Credit { .. } => DISP_CREDITED,
-                Decision::Park(_) => DISP_PARKED,
             };
-            write_pair(&mut next.disp, 0, slot_of(seq)?, disp)?;
-            next.next_seq = seq.checked_add(1).ok_or(InboxRefusal::Overflow)?;
+            let decision = match inbox.state(seq) {
+                Some(STATE_CREDITED) => {
+                    let seat = lookup(&record, batch.steps())?;
+                    decide(&record, seat, batch.booked, &ctx)
+                }
+                Some(STATE_REFUNDABLE | STATE_REFUNDED) => Decision::Park(ParkReason::Refundable),
+                _ => return Err(InboxRefusal::Corrupt),
+            };
+            match decision {
+                Decision::Credit { .. } => {
+                    batch.booked = batch
+                        .booked
+                        .checked_add(record.amount)
+                        .ok_or(InboxRefusal::Overflow)?;
+                    next.pass_bound(seq, record.amount, DISP_CREDITED)?;
+                }
+                Decision::Park(ParkReason::Refundable) => next.pass(seq, DISP_PARKED)?,
+                Decision::Park(reason) => {
+                    batch.stalled = Some(reason);
+                    break;
+                }
+            }
             let slot = batch
                 .steps
                 .get_mut(batch.len)
@@ -794,6 +822,94 @@ impl Cursor {
         }
         *self = next;
         Ok(batch)
+    }
+
+    /// `inbox_skip_v4`, in mode 0 only (`ModeInvalid`), the way out of the two states no
+    /// credit call leaves. A cursor behind the ring window moves to the window's start,
+    /// counting the records bound for credit it never saw as skipped, and returns `None`.
+    /// Otherwise the next record must be marked bound for credit, final on `ctx.now`, and
+    /// still not creditable as `lookup` and the cap find it now: it is skipped into
+    /// custody, its tokens left to the sweep and its amount booked to no seat, and
+    /// returned. Anything else is `NotStuck`. Nothing is written on any refusal.
+    pub fn skip<F>(
+        &mut self,
+        inbox: &InboxView<'_>,
+        ctx: CreditContext,
+        lookup: F,
+    ) -> Refusal<Option<InboxRecord>>
+    where
+        F: FnOnce(&InboxRecord) -> Refusal<SeatLookup>,
+    {
+        if self.mode != MODE_CLOSED {
+            return Err(InboxRefusal::ModeInvalid);
+        }
+        let mut next = *self;
+        next.ack_seen = next.ack_seen.max(inbox.credit_ack());
+        let window_start = inbox.window_start();
+        if next.next_seq < window_start {
+            let mut in_window = 0u64;
+            for seq in window_start..=inbox.credit_ack() {
+                if inbox.state(seq) == Some(STATE_CREDITED) {
+                    let amount = inbox.record(seq).ok_or(InboxRefusal::Corrupt)?.amount;
+                    in_window = in_window.checked_add(amount).ok_or(InboxRefusal::Corrupt)?;
+                }
+            }
+            let before_window = inbox
+                .credited_total()
+                .checked_sub(in_window)
+                .ok_or(InboxRefusal::Corrupt)?;
+            if before_window < next.credited_total {
+                return Err(InboxRefusal::Corrupt);
+            }
+            next.credited_total = before_window;
+            next.next_seq = window_start;
+            *self = next;
+            return Ok(None);
+        }
+        let Some((seq, record)) = next.marked(inbox, ctx.now)? else {
+            return Err(InboxRefusal::NotStuck);
+        };
+        if inbox.state(seq) != Some(STATE_CREDITED) {
+            return Err(InboxRefusal::NotStuck);
+        }
+        let seat = lookup(&record)?;
+        if matches!(
+            decide(&record, seat, ctx.booked, &ctx),
+            Decision::Credit { .. }
+        ) {
+            return Err(InboxRefusal::NotStuck);
+        }
+        next.pass_bound(seq, record.amount, DISP_SKIPPED)?;
+        *self = next;
+        Ok(Some(record))
+    }
+
+    /// The next record, when the base chain has marked it and it is final on `now`.
+    fn marked(&self, inbox: &InboxView<'_>, now: i64) -> Refusal<Option<(u64, InboxRecord)>> {
+        let seq = self.next_seq;
+        if seq > inbox.credit_ack() {
+            return Ok(None);
+        }
+        let record = inbox.record(seq).ok_or(InboxRefusal::Corrupt)?;
+        let final_at = i128::from(record.time)
+            .checked_add(i128::from(FINAL_SECONDS))
+            .ok_or(InboxRefusal::Overflow)?;
+        Ok((i128::from(now) >= final_at).then_some((seq, record)))
+    }
+
+    /// Passes record `seq`, bound for credit, adding `amount` to `credited_total`.
+    fn pass_bound(&mut self, seq: u64, amount: u64, disp: u8) -> Refusal<()> {
+        self.credited_total = self
+            .credited_total
+            .checked_add(amount)
+            .ok_or(InboxRefusal::Overflow)?;
+        self.pass(seq, disp)
+    }
+
+    fn pass(&mut self, seq: u64, disp: u8) -> Refusal<()> {
+        write_pair(&mut self.disp, 0, slot_of(seq)?, disp)?;
+        self.next_seq = seq.checked_add(1).ok_or(InboxRefusal::Overflow)?;
+        Ok(())
     }
 
     /// `acknowledge_sweep_v4`: records that the base chain's `swept_total` has reached

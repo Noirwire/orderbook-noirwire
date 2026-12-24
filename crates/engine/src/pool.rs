@@ -355,6 +355,22 @@ impl<'a> Pool<'a> {
         Ok(())
     }
 
+    /// Gives the live slot the handle names a new handle, its generation one higher, and
+    /// keeps its body, owner and kind, so the old handle names nothing from now on.
+    /// `PoolStaleHandle` when that slot is not live with the handle's kind and generation,
+    /// and `MathOverflow` for a slot whose generation is already `u32::MAX`.
+    pub fn reissue<K: PoolKind>(&mut self, handle: Handle<K>) -> EngineResult<Handle<K>> {
+        let slot = live_slot_mut(self.slots, self.header.bump, handle)
+            .ok_or(EngineError::PoolStaleHandle)?;
+        let generation = slot
+            .header
+            .generation
+            .checked_add(1)
+            .ok_or(EngineError::MathOverflow)?;
+        slot.header.generation = generation;
+        Ok(Handle::new(handle.index, generation))
+    }
+
     /// Whether the live slot the handle names was taken from the reserve, and `None`
     /// when no live slot has the handle's kind and generation.
     pub fn from_reserve<K: PoolKind>(&self, handle: Handle<K>) -> Option<bool> {
@@ -416,6 +432,47 @@ impl<'a> Pool<'a> {
         if live > self.header.limit(K::CODE) {
             return Err(EngineError::PoolKindLimit);
         }
+        if available < claims {
+            return Err(EngineError::PoolFull);
+        }
+        let leaves_the_reserve = self
+            .header
+            .reserve
+            .checked_add(claims)
+            .is_some_and(|floor| available >= floor);
+        if ordinary > 0 && !leaves_the_reserve {
+            return Err(EngineError::PoolReserveOnly);
+        }
+        Ok(())
+    }
+
+    /// `admits` for one call's claims of both kinds together: `positions` unprivileged and
+    /// `privileged` privileged claims of kind position, and `exits` unprivileged claims of
+    /// kind exit, each kind against its own limit and all of them against the free slots
+    /// and the reserve. Changes nothing.
+    pub fn admits_both(&self, positions: u32, privileged: u32, exits: u32) -> EngineResult<()> {
+        let held = |kind: u8, claims: u32| {
+            self.header
+                .live(kind)
+                .checked_add(claims)
+                .ok_or(EngineError::MathOverflow)
+        };
+        let position_claims = positions
+            .checked_add(privileged)
+            .ok_or(EngineError::MathOverflow)?;
+        let over = |kind: u8, claims: u32| -> EngineResult<bool> {
+            Ok(claims > 0 && held(kind, claims)? > self.header.limit(kind))
+        };
+        if over(POOL_KIND_POSITION, position_claims)? || over(POOL_KIND_EXIT, exits)? {
+            return Err(EngineError::PoolKindLimit);
+        }
+        let ordinary = positions
+            .checked_add(exits)
+            .ok_or(EngineError::MathOverflow)?;
+        let claims = ordinary
+            .checked_add(privileged)
+            .ok_or(EngineError::MathOverflow)?;
+        let available = self.available()?;
         if available < claims {
             return Err(EngineError::PoolFull);
         }

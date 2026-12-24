@@ -2,6 +2,7 @@ use bytemuck::Zeroable;
 
 use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
+use crate::isolated::cover_buckets;
 use crate::journal::{commit_seat, commit_wide};
 use crate::margin::{
     meets_initial_margin, require_fresh_positions, settle_positions, MarketRisk, Risk,
@@ -311,7 +312,10 @@ pub(crate) fn refuse_reserved_seat(seat: u32) -> EngineResult<()> {
     }
 }
 
-fn open_seat_at<'s>(ledger: &'s mut LedgerMut<'_>, seat: u32) -> EngineResult<&'s mut Seat> {
+pub(crate) fn open_seat_at<'s>(
+    ledger: &'s mut LedgerMut<'_>,
+    seat: u32,
+) -> EngineResult<&'s mut Seat> {
     seat_if_open_mut(ledger.seats, seat)
 }
 
@@ -407,39 +411,57 @@ pub(crate) fn seats_in_range(seat_count: usize, start: u32, count: u16) -> core:
 pub fn cover_shortfall_range(
     ledger: &mut LedgerMut<'_>,
     params: &mut MarketParams,
-    overflow: Option<&OverflowStore<'_>>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
     start: u32,
     count: u16,
 ) -> EngineResult<u64> {
     let mut total = 0u64;
     for seat in seats_in_range(ledger.seats.len(), start, count) {
-        let paid = cover_shortfall(ledger, params, overflow, seat)?;
+        let paid = cover_shortfall(ledger, params, overflow.as_deref_mut(), seat)?;
         total = total.checked_add(paid).ok_or(EngineError::MathOverflow)?;
     }
     Ok(total)
 }
 
-/// RULES 8.6: anyone may call this for a seat with no position on any market and
-/// negative collateral. The insurance seat pays what it can, then the fee seat, never
-/// more than the market has recorded, and the market's recorded amount falls by the
-/// same. Returns what was paid. A seat that does not qualify is not an error: nothing
-/// changes and zero is returned, so the call reveals nothing about the seat. A seat that
-/// holds an overflow position is not read as flat without the pool, so it does not
-/// qualify without `overflow`; with the pool it is read whole, and one that holds a
-/// position on an overflow market is not flat and is not covered.
+/// RULES 8.6: anyone may call this for a seat with no cross position on any market and
+/// negative collateral, or with an isolated slot that is flat and whose bucket is below
+/// zero. The insurance seat pays what it can, then the fee seat, never more than the
+/// market has recorded, and the market's recorded amount falls by the same; a bucket's
+/// debt is paid into the bucket (`isolated::cover_buckets`), whatever market recorded
+/// it, and needs the pool, which holds the buckets. Returns what was paid. A seat that
+/// does not qualify is not an error: nothing changes and zero is returned, so the call
+/// reveals nothing about the seat. A seat that holds an overflow position or an isolated
+/// slot is not read without the pool, so it does not qualify without `overflow`; with the
+/// pool it is read whole, and one that holds a cross position on an overflow market is
+/// not flat and its collateral is not covered.
 pub fn cover_shortfall(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: Option<&mut OverflowStore<'_>>,
+    seat: u32,
+) -> EngineResult<u64> {
+    params.check_next_layout()?;
+    let cross = cover_collateral(ledger, params, overflow.as_deref(), seat)?;
+    let buckets = match overflow {
+        Some(store) => cover_buckets(ledger, params, store, seat)?,
+        None => 0,
+    };
+    cross.checked_add(buckets).ok_or(EngineError::MathOverflow)
+}
+
+/// The cross form of `cover_shortfall`: a cross-flat seat's negative collateral.
+fn cover_collateral(
     ledger: &mut LedgerMut<'_>,
     params: &mut MarketParams,
     overflow: Option<&OverflowStore<'_>>,
     seat: u32,
 ) -> EngineResult<u64> {
-    params.check_next_layout()?;
     let Some(debtor) = usize::try_from(seat).ok().and_then(|i| ledger.seats.get(i)) else {
         return Ok(0);
     };
     let flat = match overflow {
-        None if debtor.overflow_count != 0 => false,
-        _ => wide_of(seat, debtor, overflow)?.is_flat(),
+        None if debtor.overflow_count != 0 || debtor.isolated != 0 => false,
+        store => wide_of(seat, debtor, store)?.is_flat(),
     };
     let reserved = seat == INSURANCE_SEAT || seat == FEE_SEAT;
     if !debtor.is_open() || !flat || debtor.collateral >= 0 || reserved {
@@ -520,6 +542,10 @@ pub fn reconcile_shortfall(
 /// The form that names every perp market is refused the same way: with no record there is
 /// nothing to lower, and a sweep left in the middle of the table waits until a record
 /// exists again.
+///
+/// A call that lowers a record moves `debt_epoch`, as a liquidation that raises one does.
+/// A surplus the custody meter's scan found (`scan_shortfall`) is then no longer the
+/// apply's to take, so the same surplus never comes off the records twice.
 pub fn reconcile_shortfall_named(
     ledger: &mut LedgerMut<'_>,
     markets: &mut [MarketParams],
@@ -529,7 +555,11 @@ pub fn reconcile_shortfall_named(
     if markets.iter().all(|market| market.uncovered_shortfall == 0) {
         return Err(EngineError::NoShortfallRecorded);
     }
-    reconcile_in(ledger, markets, overflow, count)
+    let removed = reconcile_in(ledger, markets, overflow, count)?;
+    if removed > 0 {
+        ledger.header.debt_epoch = ledger.header.debt_epoch.wrapping_add(1);
+    }
+    Ok(removed)
 }
 
 fn reconcile_in(
@@ -541,6 +571,46 @@ fn reconcile_in(
     if count == 0 {
         return Err(EngineError::ZeroAmount);
     }
+    let Swept::Owed(owed) = sweep_seats(ledger, overflow, count)? else {
+        return Ok(0);
+    };
+    let recorded = markets
+        .iter()
+        .map(|market| u128::from(market.uncovered_shortfall))
+        .fold(0u128, u128::saturating_add);
+    let surplus = recorded.saturating_sub(u128::from(owed));
+    let mut to_remove = u64::try_from(surplus).unwrap_or(u64::MAX);
+    let mut removed = 0u64;
+    for market in markets.iter_mut() {
+        let cut = market.uncovered_shortfall.min(to_remove);
+        market.uncovered_shortfall = market.uncovered_shortfall.saturating_sub(cut);
+        to_remove = to_remove.saturating_sub(cut);
+        removed = removed.saturating_add(cut);
+    }
+    Ok(removed)
+}
+
+/// Where a sweep of the seat table stands after one call reads its seats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Swept {
+    /// The call did not read the last seat.
+    Reading,
+    /// The call read the last seat, but a debt was recorded since the sweep began or the
+    /// sum overflowed, so the sweep says nothing.
+    Discarded,
+    /// The call read the last seat: what every seat with no position on any market owes.
+    Owed(u64),
+}
+
+/// RULES 8.6: the seat reading every shortfall sweep shares, whichever form calls it. It
+/// reads the next `count` seats from the ledger's cursor, starting a sweep at the current
+/// `debt_epoch` when none is under way, and adds what the flat debtors among them owe. The
+/// call that reads the last seat clears the sweep and says what it found.
+pub(crate) fn sweep_seats(
+    ledger: &mut LedgerMut<'_>,
+    overflow: Option<&OverflowStore<'_>>,
+    count: u16,
+) -> EngineResult<Swept> {
     if ledger.header.reconcile_cursor == 0 {
         ledger.header.reconcile_epoch = ledger.header.debt_epoch;
         ledger.header.reconcile_owed = 0;
@@ -557,34 +627,26 @@ fn reconcile_in(
         if debtor {
             owed = owed.and_then(|sum| sum.checked_add(seat.collateral.unsigned_abs()));
         }
+        if seat.is_open() && seat.isolated != 0 {
+            let in_buckets = wide_of(seat_index, seat, overflow)?.bucket_debt()?;
+            owed = owed.and_then(|sum| sum.checked_add(in_buckets));
+        }
     }
     let owed = owed.unwrap_or(u64::MAX);
     ledger.header.reconcile_owed = owed;
     ledger.header.reconcile_cursor = seats.end;
     if index(seats.end)? < ledger.seats.len() {
-        return Ok(0);
+        return Ok(Swept::Reading);
     }
     let applies = ledger.header.debt_epoch == ledger.header.reconcile_epoch
         && ledger.header.reconcile_owed != u64::MAX;
     ledger.header.reconcile_cursor = 0;
     ledger.header.reconcile_owed = 0;
-    if !applies {
-        return Ok(0);
-    }
-    let recorded = markets
-        .iter()
-        .map(|market| u128::from(market.uncovered_shortfall))
-        .fold(0u128, u128::saturating_add);
-    let surplus = recorded.saturating_sub(u128::from(owed));
-    let mut to_remove = u64::try_from(surplus).unwrap_or(u64::MAX);
-    let mut removed = 0u64;
-    for market in markets.iter_mut() {
-        let cut = market.uncovered_shortfall.min(to_remove);
-        market.uncovered_shortfall = market.uncovered_shortfall.saturating_sub(cut);
-        to_remove = to_remove.saturating_sub(cut);
-        removed = removed.saturating_add(cut);
-    }
-    Ok(removed)
+    Ok(if applies {
+        Swept::Owed(owed)
+    } else {
+        Swept::Discarded
+    })
 }
 
 /// RULES 8.6 and 9: the admin returns a market to normal status. Refused while this

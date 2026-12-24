@@ -1,6 +1,6 @@
 use crate::error::{EngineError, EngineResult};
 use crate::math::{add, credit_signed, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
-use crate::overflow::Wide;
+use crate::overflow::{Wide, MAX_POSITIONS};
 use crate::state::{
     BookHeader, MarketKind, MarketParams, PerpSlot, Price, Side, EMPTY_SLOT, ORACLE_DISLOCATED,
     ORACLE_HEALTHY,
@@ -170,6 +170,22 @@ pub(crate) fn settle_positions(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult
     Ok(())
 }
 
+/// `settle_positions` over the account the seat is focused on alone (`Wide::focus`): one
+/// bucket's slot, or every slot in cross margin. A market outside it is never read, so one
+/// that cannot be priced never stops a call judged on the other account.
+pub(crate) fn settle_in_focus(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult<()> {
+    let mut held = [None; MAX_POSITIONS];
+    let live = seat.in_focus().filter(|(_, slot)| slot.base != 0);
+    for (at, (market, _)) in held.iter_mut().zip(live) {
+        *at = Some(market);
+    }
+    for market in held.into_iter().flatten() {
+        let funding_index = risk.priced(market)?.funding_index;
+        settle_slot(seat.slot_mut(market)?, funding_index)?;
+    }
+    Ok(())
+}
+
 /// RULES 6: buyer `base += s`, `quote -= p*s`; seller the reverse. When `base` returns
 /// to zero, `quote` is added to collateral and reset, within the collateral cap of RULES
 /// 12 (`BalanceCapExceeded` past it). No division.
@@ -186,7 +202,7 @@ pub(crate) fn apply_trade(
     slot.base = base;
     if base == 0 {
         slot.quote = 0;
-        credit_signed(&mut seat.seat.collateral, quote)?;
+        credit_signed(seat.cash_mut(market)?, quote)?;
     } else {
         slot.quote = i64_from(quote)?;
     }
@@ -216,10 +232,12 @@ pub(crate) fn worst_case_lots(
     Ok(long.max(short))
 }
 
-/// RULES 6: equity = collateral + sum of (`base * mark + quote`), funding settled.
+/// RULES 6: equity = collateral + sum of (`base * mark + quote`), funding settled. Of
+/// the account the seat is focused on (`Wide::focus`): collateral and the slots in cross
+/// margin, or one isolated slot and its bucket's cash.
 pub(crate) fn equity_of(seat: &Wide, risk: &Risk<'_>) -> EngineResult<i128> {
-    let mut total = i128::from(seat.seat.collateral);
-    for (market, slot) in seat.positions() {
+    let mut total = i128::from(seat.money()?);
+    for (market, slot) in seat.in_focus() {
         if slot.base == 0 && slot.quote == 0 {
             continue;
         }
@@ -240,7 +258,7 @@ pub(crate) fn margin_times_bps(
     pending: Option<&PendingOrder>,
 ) -> EngineResult<i128> {
     let mut total: i128 = 0;
-    for (market, slot) in seat.positions() {
+    for (market, slot) in seat.in_focus() {
         let on_this_market = pending.filter(|order| order.market == market);
         total = add(
             total,
@@ -310,7 +328,7 @@ fn positions_fresh_by(
     risk: &Risk<'_>,
     fresh: impl Fn(&MarketRisk) -> bool,
 ) -> EngineResult<bool> {
-    for (market, slot) in seat.positions() {
+    for (market, slot) in seat.in_focus() {
         if slot.base != 0 && !fresh(&risk.priced(market)?) {
             return Ok(false);
         }
@@ -340,7 +358,7 @@ pub(crate) fn liquidator_markets_are_usable(
     risk: &Risk<'_>,
     now: i64,
 ) -> EngineResult<bool> {
-    for (market, slot) in seat.positions() {
+    for (market, slot) in seat.in_focus() {
         let holds = slot.base != 0 || slot.open_bid_lots != 0 || slot.open_ask_lots != 0;
         if holds && risk.priced(market)?.usable_mark(now).is_none() {
             return Ok(false);
@@ -352,7 +370,7 @@ pub(crate) fn liquidator_markets_are_usable(
 /// RULES 9: a seat with a position or an order on a dislocated market cannot be
 /// valued, so nothing that depends on its equity is decided until the incident ends.
 pub(crate) fn require_valued(seat: &Wide, risk: &Risk<'_>) -> EngineResult<()> {
-    for (market, slot) in seat.positions() {
+    for (market, slot) in seat.in_focus() {
         let holds =
             slot.base != 0 || slot.quote != 0 || slot.open_bid_lots != 0 || slot.open_ask_lots != 0;
         if holds {
@@ -416,7 +434,9 @@ impl Wide {
     /// RULES 8: equity below maintenance margin and a usable mark, healthy and no older
     /// than `max_price_age`, on `market`, the one to be liquidated, and on every market
     /// the seat holds a position on, as `liquidate` requires. A seat holding an unusable
-    /// market reads as not liquidatable, which is what `liquidate` reports for it.
+    /// market reads as not liquidatable, which is what `liquidate` reports for it. A
+    /// market held in isolated margin is judged on its bucket alone, every other on the
+    /// cross account.
     pub fn is_liquidatable(
         &self,
         markets: &[MarketRisk],
@@ -425,12 +445,14 @@ impl Wide {
     ) -> EngineResult<bool> {
         let risk = Risk::new(markets);
         let priced = risk.priced(market)?;
+        let mut account = *self;
+        account.focus(market)?;
         let usable = priced.usable_mark(now).is_some()
             && matches!(
-                positions_are_usable_for_liquidation(self, &risk, now),
+                positions_are_usable_for_liquidation(&account, &risk, now),
                 Ok(true)
             );
-        Ok(usable && below_maintenance(self, &risk)?)
+        Ok(usable && below_maintenance(&account, &risk)?)
     }
 }
 

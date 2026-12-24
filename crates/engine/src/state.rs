@@ -53,6 +53,9 @@ pub const INCIDENT_MOVE_BEYOND_LIMIT: u8 = 1;
 pub const INCIDENT_SETTLED_GAP: u8 = 2;
 
 pub const ORDER_FLAG_ASK: u8 = 1;
+/// `Order.flags` bit 2: a shared-budget order, which locks nothing and is margined when it
+/// fills (`docs/next-layout/02-money-margin-and-liquidation.md`, 6).
+pub const ORDER_FLAG_SHARED: u8 = 4;
 
 /// RULES 3a: `MarketParams.access` bit. On, an order that could rest needs its seat
 /// listed as a maker on the market.
@@ -175,8 +178,11 @@ pub struct Seat {
     /// row counts them; zero on the current layout. A seat with any is read only together
     /// with its home page, and is never empty.
     pub overflow_count: u8,
-    /// Byte 123: zero.
-    pub _reserved: u8,
+    /// Byte 123: bit `k` set holds inline slot `k` in isolated margin, its money in the
+    /// cash of the slot's bucket in the sidecar row, whose `mode` byte mirrors the bit
+    /// (`crate::isolated`). Zero on the current layout. A seat with any bit set is read
+    /// only together with its sidecar row, and is never empty.
+    pub isolated: u8,
     /// RULES 12: counts the owner key resets of the seat and the generation rollovers.
     /// A trigger record carries the value it was set under. Carried through release and
     /// take of the seat, like `version`, never reset.
@@ -449,7 +455,11 @@ impl Seat {
         let at = match free {
             Some(at) => at,
             None => (0..SEAT_SLOTS)
-                .find(|at| self.slot_is_empty(*at) && kept.get(*at) == Some(&false))
+                .find(|at| {
+                    self.slot_is_empty(*at)
+                        && kept.get(*at) == Some(&false)
+                        && !self.slot_is_isolated(*at)
+                })
                 .ok_or(EngineError::SlotsFull)?,
         };
         *self.perp.get_mut(at).ok_or(EngineError::InvariantBroken)? = PerpSlot::zeroed();
@@ -474,11 +484,21 @@ impl Seat {
             .unwrap_or(0))
     }
 
-    /// RULES 12: no balance, no position, no open lot and no resting order, and no
-    /// overflow position. Tags do not count. A seat in debt holds something.
+    /// Whether inline slot `slot` is held in isolated margin (`Seat::isolated`).
+    pub fn slot_is_isolated(&self, slot: usize) -> bool {
+        u32::try_from(slot)
+            .ok()
+            .and_then(|bit| 1u8.checked_shl(bit))
+            .is_some_and(|bit| self.isolated & bit != 0)
+    }
+
+    /// RULES 12: no balance, no position, no open lot and no resting order, no overflow
+    /// position and no slot in isolated margin. Tags do not count. A seat in debt holds
+    /// something.
     pub fn holds_nothing(&self) -> bool {
         self.collateral == 0
             && self.overflow_count == 0
+            && self.isolated == 0
             && self.spot.iter().all(|b| *b == TokenBalance::default())
             && (0..SEAT_SLOTS).all(|at| self.slot_is_empty(at))
     }
@@ -498,7 +518,8 @@ pub struct LedgerHeader {
     /// RULES 12: the index plus one of the first free trader seat, zero when none.
     pub free_head: u32,
     /// RULES 8.6: counts, wrapping, every liquidation that raised a market's recorded
-    /// shortfall. A shortfall reconcile that spans such a liquidation applies nothing.
+    /// shortfall, and on the next layout every reconcile of a named form that lowered one.
+    /// A shortfall reconcile that spans such a liquidation applies nothing.
     pub debt_epoch: u32,
     /// RULES 8.6: the next seat a shortfall reconcile reads. Zero when no sweep is under way.
     pub reconcile_cursor: u32,
@@ -554,6 +575,11 @@ impl Order {
     /// RULES 4: a resting order whose own expiry time has passed.
     pub fn is_expired(&self, now: i64) -> bool {
         self.expiry != 0 && now > self.expiry
+    }
+
+    /// A shared-budget order: its lots are not counted in its seat's open lots.
+    pub fn is_shared(&self) -> bool {
+        self.flags & ORDER_FLAG_SHARED != 0
     }
 }
 
@@ -733,14 +759,18 @@ impl MarketParams {
     /// market is reduce-only or paused, so no order opens at a ratio that is about to
     /// change, and maintenance rises by `MAX_MM_RISE_BPS` at most and only once until the
     /// market is resumed, so the seats one restriction makes liquidatable are bounded
-    /// however many updates it holds. A fall is not limited.
+    /// however many updates it holds. A fall is not limited. A change that raises the
+    /// maximum leverage, a lower `im_bps`, never raises maintenance in the same update: a
+    /// liquidation reads maintenance alone, so raising the maximum makes no position
+    /// liquidatable that was not.
     pub fn check_leverage_change(&self, im_bps: u16, mm_bps: u16) -> EngineResult<()> {
         let changed = im_bps != self.im_bps || mm_bps != self.mm_bps;
         let restricted = self.status == STATUS_REDUCE_ONLY || self.status == STATUS_PAUSED;
         let rises = mm_bps > self.mm_bps;
         let rise_fits = !rises
             || (self.margin_risen == 0 && mm_bps <= self.mm_bps.saturating_add(MAX_MM_RISE_BPS));
-        if !changed || (restricted && rise_fits) {
+        let raises_leverage = im_bps < self.im_bps;
+        if !changed || (restricted && rise_fits && !(raises_leverage && rises)) {
             Ok(())
         } else {
             Err(EngineError::LeverageChangeUnsafe)
@@ -937,7 +967,7 @@ const _: () = assert!(offset_of!(Seat, generation_ext) == 113);
 const _: () = assert!(offset_of!(Seat, taker_markets) == 120);
 const _: () = assert!(offset_of!(Seat, generation_ext_top) == 121);
 const _: () = assert!(offset_of!(Seat, overflow_count) == 122);
-const _: () = assert!(offset_of!(Seat, _reserved) == 123);
+const _: () = assert!(offset_of!(Seat, isolated) == 123);
 const _: () = assert!(offset_of!(Seat, seat_epoch) == 124);
 const _: () = assert!(offset_of!(Seat, perp) == 128);
 const _: () = assert!(offset_of!(Seat, slot_markets) == 288);

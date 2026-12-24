@@ -1464,6 +1464,7 @@ impl World {
                             locked[owner][usize::from(params.base_token)] +=
                                 u128::from(resting.remaining) * u128::from(params.base_lot);
                         }
+                        _ if resting.is_shared() => assert_eq!(resting.locked, 0),
                         (_, Side::Bid) => {
                             assert_eq!(resting.locked, 0);
                             bid_lots[owner][id] += resting.remaining;
