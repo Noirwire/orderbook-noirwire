@@ -28,6 +28,7 @@ mod inbox;
 mod isolated;
 mod journal;
 mod liquidation;
+mod loss;
 mod margin;
 mod math;
 mod meter;
@@ -62,6 +63,10 @@ pub use exits::{
     RECORD_BELOW, RECORD_BLOCKED, RECORD_PLACE, RECORD_UNFILLABLE, RECORD_WHOLE, SPEC_WHOLE,
     STALE_POPS_PER_PASS, SUBTYPE_EXIT, SUBTYPE_PLACE, WAITING_POPS_PER_PASS,
 };
+pub use exits::{
+    fire_journal_entries, CHORES_PER_PASS, FIRED_ORDER_PASSES, FIRED_ORDER_REMOVALS,
+    HOLDS_PER_STEP, PARENT_ORDERS_PER_PASS,
+};
 pub use funding::update_funding;
 pub use funding_clock::{
     apply_steps, change_session, check_rate_settings, check_settings_change, holds_house_position,
@@ -89,6 +94,12 @@ pub use liquidation::{
     liquidate, liquidate_range, LiquidationOutcome, LiquidationRequest, LiquidationStatus,
     RangeOutcome, RangeRequest,
 };
+pub use loss::{
+    cover_shortfall_range_with, cover_shortfall_with, group_room, liquidate_range_metered,
+    liquidate_range_with, liquidate_with, principal_after_deposit, principal_after_withdrawal,
+    principal_of, set_principal, spent_by_group, withdraw_held, CoverTally, Hold, LossRules,
+    LossTally, ProfitWait, NO_GROUP, PRINCIPAL_HIGH_AT, PRINCIPAL_LOW_AT,
+};
 pub use margin::MarketRisk;
 pub use meter::{
     apply_sweep, page_markets, scan_shortfall, Meter, Scan, BOOKED_CEILING, LAST_STAGE,
@@ -106,9 +117,10 @@ pub use orders::{
     MinimumNotional, NewOrder, OrderType, PlaceOutcome, PlaceStatus, Trading, ROLE_MAKER,
     ROLE_TAKER,
 };
+pub use orders::{place_order_within, SKIPS_PER_STEP};
 pub use overflow::{
-    exit_slots_of, home_page, BodyUndo, Overflow, OverflowStore, Wide, HOME_PAGES, MAX_POSITIONS,
-    NO_OVERFLOW, OVERFLOW_SLOTS, OVERFLOW_UNDO_ENTRIES, SIDECAR_ROW_LEN,
+    exit_slots_of, home_page, release_listing, BodyUndo, Overflow, OverflowStore, Wide, HOME_PAGES,
+    MAX_POSITIONS, NO_OVERFLOW, OVERFLOW_SLOTS, OVERFLOW_UNDO_ENTRIES, SIDECAR_ROW_LEN,
 };
 pub use pool::{
     ExitHandle, ExitKind, Handle, Pool, PoolHeader, PoolKind, PoolSlot, PositionHandle,
@@ -128,9 +140,9 @@ pub use risk_page::{
 pub use seats::{
     close_seat, close_seat_listing, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
     move_fees_to_insurance, open_reserved_seat, push_new_seats, reconcile_shortfall,
-    reconcile_shortfall_named, release_empty_seats, release_if_empty, release_if_empty_listing,
-    reset_seat_epoch, resume_market, set_market_access, set_next_market_access, set_seat_access,
-    take_seat, withdraw, Asset, Env, SeatAccess, Sha256,
+    reconcile_shortfall_named, release_empty_seats, release_empty_seats_listing, release_if_empty,
+    release_if_empty_listing, reset_seat_epoch, resume_market, set_market_access,
+    set_next_market_access, set_seat_access, take_seat, withdraw, Asset, Env, SeatAccess, Sha256,
 };
 pub use session::{
     answer, effective_session, funding_stale, guarded_initial_margin, initial_margin_bps, mark_age,

@@ -440,7 +440,8 @@ export class MigrationInstructionsV4 {
 
   /**
    * While frozen, once every perp market is cleared: the census reads the next `count`
-   * seats, 1 to `COUNT_SEATS_PER_CALL`. `perpMarketIds` are the perp markets of the
+   * seats, 1 to `COUNT_SEATS_PER_CALL`, and writes each one's principal, its collateral
+   * or zero when it owes, into the sidecar. `perpMarketIds` are the perp markets of the
    * freeze, by rising id; each is named by its book and its trigger book, which the
    * program's loader opens for writing and the census leaves as it is.
    */
@@ -452,6 +453,7 @@ export class MigrationInstructionsV4 {
         writable(this.migration),
         writable(this.census),
         readonly(this.addresses.ledger),
+        writable(this.next.sidecar),
         ...perpMarketIds.flatMap((id) => [
           readonly(this.addresses.book(id)),
           writable(this.addresses.triggers(id)),

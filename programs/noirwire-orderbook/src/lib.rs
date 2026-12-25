@@ -821,6 +821,14 @@ pub mod noirwire_orderbook {
         instructions::close_trader_v4(ctx)
     }
 
+    pub fn release_empty_seats_v4(
+        ctx: Context<ReleaseEmptySeatsV4>,
+        start: u32,
+        count: u16,
+    ) -> Result<()> {
+        instructions::release_empty_seats_v4(ctx, start, count)
+    }
+
     pub fn set_margin_mode_v4(
         ctx: Context<MarginV4>,
         expires_at: i64,
@@ -1157,6 +1165,18 @@ pub mod noirwire_orderbook {
         instructions::inbox_skip_v4(ctx)
     }
 
+    pub fn inbox_claim_v4(ctx: Context<InboxClaimV4>) -> Result<()> {
+        instructions::inbox_claim_v4(ctx)
+    }
+
+    pub fn credit_claim_v4(ctx: Context<CreditClaimV4>) -> Result<()> {
+        instructions::credit_claim_v4(ctx)
+    }
+
+    pub fn refund_claim_v4(ctx: Context<RefundClaimV4>) -> Result<()> {
+        instructions::refund_claim_v4(ctx)
+    }
+
     pub fn freeze_v4(ctx: Context<FreezeV4>) -> Result<()> {
         instructions::freeze_v4(ctx)
     }
@@ -1219,5 +1239,20 @@ pub mod noirwire_orderbook {
 
     pub fn set_sizing_v4(ctx: Context<SetSizingV4>, settings: SizingSettingsV4) -> Result<()> {
         instructions::set_sizing_v4(ctx, settings)
+    }
+
+    pub fn set_loss_settings_v4(
+        ctx: Context<SetLossSettingsV4>,
+        profit_wait: u32,
+        dead_after: u32,
+    ) -> Result<()> {
+        instructions::set_loss_settings_v4(ctx, profit_wait, dead_after)
+    }
+
+    pub fn clear_insurance_spent_v4(
+        ctx: Context<ClearInsuranceSpentV4>,
+        market_id: u8,
+    ) -> Result<()> {
+        instructions::clear_insurance_spent_v4(ctx, market_id)
     }
 }

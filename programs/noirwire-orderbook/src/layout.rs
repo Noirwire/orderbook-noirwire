@@ -137,6 +137,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("sync_view_v4", Gate::NextOnly),
     ("transfer_between_balances_v4", Gate::NextOnly),
     ("close_trader_v4", Gate::NextOnly),
+    ("release_empty_seats_v4", Gate::NextOnly),
     ("update_market_v4", Gate::NextOnly),
     ("set_market_access_v4", Gate::NextOnly),
     ("dev_create_risk_page_v4", Gate::NextOnly),
@@ -189,8 +190,13 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_inbox_mode_v4", Gate::NextOnly),
     ("dev_cursor_v4", Gate::NextOnly),
     ("inbox_skip_v4", Gate::NextOnly),
+    ("inbox_claim_v4", Gate::NextOnly),
+    ("credit_claim_v4", Gate::NextOnly),
+    ("refund_claim_v4", Gate::NextOnly),
     ("update_market_ext_v4", Gate::NextOnly),
     ("set_sizing_v4", Gate::NextOnly),
+    ("set_loss_settings_v4", Gate::NextOnly),
+    ("clear_insurance_spent_v4", Gate::NextOnly),
     ("freeze_v4", Gate::ActiveOnly),
     ("abort_migration_v4", Gate::Frozen),
     ("migrate_root_v4", Gate::Frozen),
@@ -328,6 +334,7 @@ mod tests {
         include_str!("instructions/v4_seats.rs"),
         include_str!("instructions/v4_settings.rs"),
         include_str!("instructions/v4_sizing.rs"),
+        include_str!("instructions/v4_loss.rs"),
         include_str!("instructions/v4_trading.rs"),
         include_str!("instructions/v4_treasury.rs"),
         include_str!("instructions/v4_triggers.rs"),
@@ -339,6 +346,7 @@ mod tests {
         include_str!("instructions/v4_migration.rs"),
         include_str!("instructions/v4_attached_exits.rs"),
         include_str!("instructions/v4_margin.rs"),
+        include_str!("instructions/v4_deposit_claims.rs"),
     ];
 
     /// `text` after the first `{ ... }` block it opens, nested braces included and braces
@@ -876,7 +884,7 @@ mod tests {
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status, the health, the open interest cap and the
     /// liquidation penalty), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 75] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 81] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -1006,6 +1014,10 @@ mod tests {
             "close_trader_v4",
             "it puts an empty seat back on the free list and closes the view; no market \
              account is read or written",
+        ),
+        (
+            "release_empty_seats_v4",
+            "it puts empty seats back on the free list; no market account is read or written",
         ),
         (
             "set_market_access_v4",
@@ -1154,6 +1166,15 @@ mod tests {
             "set_sizing_v4",
             "it writes the root record's sizing settings, which no row holds",
         ),
+        (
+            "set_loss_settings_v4",
+            "it writes the root record's loss settings, which no row holds",
+        ),
+        (
+            "clear_insurance_spent_v4",
+            "it writes only the row's insurance spend and capped mark, which no market \
+             account holds",
+        ),
         ("extend_compute", "it takes no account and writes nothing"),
         (
             "reconcile_scan_v4",
@@ -1217,9 +1238,29 @@ mod tests {
             "it moves the inbox cursor past one record or to the ring's window; no market \
              account is read or written",
         ),
+        (
+            "inbox_claim_v4",
+            "it moves one inbox record to its depositor's claim and books the meter; no \
+             market account is read or written",
+        ),
+        (
+            "credit_claim_v4",
+            "it credits a deposit claim to its depositor's seat; no market account is read \
+             or written",
+        ),
+        (
+            "refund_claim_v4",
+            "it pays a deposit claim back to its depositor; no market account is read or \
+             written",
+        ),
     ];
 
-    const ROW_WRITES: [&str; 3] = ["mirror_market(", "refresh_row(", "put_row("];
+    const ROW_WRITES: [&str; 4] = [
+        "mirror_market(",
+        "refresh_row(",
+        "put_row(",
+        "record_cover(",
+    ];
 
     #[test]
     fn every_instruction_that_runs_on_the_next_layout_sets_the_risk_row_or_says_why_it_need_not() {
@@ -1305,6 +1346,7 @@ mod tests {
                 "sync_view_v4",
                 "transfer_between_balances_v4",
                 "close_trader_v4",
+                "release_empty_seats_v4",
                 "update_market_v4",
                 "set_market_access_v4",
                 "dev_create_risk_page_v4",
@@ -1351,8 +1393,13 @@ mod tests {
                 "set_inbox_mode_v4",
                 "dev_cursor_v4",
                 "inbox_skip_v4",
+                "inbox_claim_v4",
+                "credit_claim_v4",
+                "refund_claim_v4",
                 "update_market_ext_v4",
                 "set_sizing_v4",
+                "set_loss_settings_v4",
+                "clear_insurance_spent_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

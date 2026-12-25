@@ -134,6 +134,60 @@ fn push_new_seats_refuses_open_reserved_and_out_of_range_seats() {
 }
 
 #[test]
+fn the_next_layouts_release_keeps_a_seat_its_row_flags_or_its_caller_keep_and_one_that_lists_an_exit(
+) {
+    let mut w = World::new(12, 8);
+    w.add_market(perp_params(0));
+    let seats: Vec<u32> = (0..6).map(|_| w.open()).collect();
+    let mut rows = vec![0u8; SIDECAR_ROW_LEN * 32];
+    let row = |seat: u32| seat as usize * SIDECAR_ROW_LEN;
+    rows[row(seats[0]) + 122] = 1;
+    rows[row(seats[1]) + 122] = 2;
+    rows[row(seats[2]) + 122] = 4;
+    rows[row(seats[3]) + 122] = 16;
+    rows[row(seats[4]) + 16] = 1;
+    assert_eq!(release_listing(&rows, seats[3]), Ok(None), "an escrow seat");
+    assert_eq!(
+        release_listing(&rows, seats[4]),
+        Ok(Some([true, false, false, false])),
+        "a seat whose first slot lists an exit"
+    );
+    rows[row(seats[5]) + 122] = 8;
+    assert_eq!(
+        release_listing(&rows, seats[5]),
+        Ok(Some([false; SEAT_SLOTS])),
+        "bit 3 keeps nothing"
+    );
+    assert_eq!(
+        release_listing(&rows[..SIDECAR_ROW_LEN], 1),
+        Err(E::ChainIncomplete)
+    );
+    let kept_by_the_caller = w.open();
+    let open_before = w.header.open_seats;
+
+    let mut ledger = ledger(&mut w.header, &mut w.seats);
+    release_empty_seats_listing(&mut ledger, 0, 64, |seat, _| {
+        if seat == kept_by_the_caller {
+            return None;
+        }
+        release_listing(&rows, seat).ok().flatten()
+    });
+    for kept in [
+        seats[0],
+        seats[1],
+        seats[2],
+        seats[3],
+        seats[4],
+        kept_by_the_caller,
+    ] {
+        assert!(w.seat(kept).is_open(), "seat {kept} was released");
+    }
+    assert!(!w.seat(seats[5]).is_open());
+    assert_eq!(w.header.open_seats, open_before - 1);
+    w.check_free_list();
+}
+
+#[test]
 fn release_empty_seats_skips_pinned_debtor_reserved_and_funded_seats() {
     let mut w = World::new(12, 8);
     w.add_market(perp_params(0));
@@ -644,6 +698,7 @@ fn cross_margin_over_four_slots_equals_the_fixed_eight_market_model() {
                     im_bps: initial,
                     mm_bps: initial / 2,
                     oracle_health: ORACLE_HEALTHY,
+                    ..MarketRisk::NONE
                 }
             })
             .collect();

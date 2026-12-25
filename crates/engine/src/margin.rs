@@ -1,9 +1,10 @@
 use crate::error::{EngineError, EngineResult};
 use crate::math::{add, credit_signed, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
 use crate::overflow::{Wide, MAX_POSITIONS};
+use crate::session::{PriceFields, SessionFields, SESSION_CLOSED, SESSION_OPEN};
 use crate::state::{
     BookHeader, MarketKind, MarketParams, PerpSlot, Price, Side, EMPTY_SLOT, ORACLE_DISLOCATED,
-    ORACLE_HEALTHY,
+    ORACLE_HEALTHY, ORACLE_SETTLING,
 };
 
 /// What a margin calculation needs to know about one market. The caller builds one per
@@ -22,6 +23,10 @@ pub struct MarketRisk {
     /// RULES 9: a dislocated market cannot value a position; any perp that is not
     /// healthy stops collateral withdrawals.
     pub oracle_health: u8,
+    /// The stored session of the market's risk row and when it last changed; a market's
+    /// own accounts hold neither, so `new` reads the market open.
+    pub session: u8,
+    pub session_changed_at: i64,
 }
 
 impl MarketRisk {
@@ -35,6 +40,8 @@ impl MarketRisk {
         im_bps: 0,
         mm_bps: 0,
         oracle_health: ORACLE_HEALTHY,
+        session: SESSION_OPEN,
+        session_changed_at: 0,
     };
 
     pub fn new(params: &MarketParams, price: &Price, book: &BookHeader) -> MarketRisk {
@@ -48,6 +55,8 @@ impl MarketRisk {
             im_bps: params.im_bps,
             mm_bps: params.mm_bps,
             oracle_health: params.oracle_health,
+            session: SESSION_OPEN,
+            session_changed_at: 0,
         }
     }
 
@@ -63,6 +72,52 @@ impl MarketRisk {
     /// `max_price_age`. Returns the mark when it passes.
     pub fn usable_mark(&self, now: i64) -> Option<u64> {
         (self.oracle_health == ORACLE_HEALTHY && self.is_fresh(now)).then_some(self.mark)
+    }
+
+    /// The mark a liquidation may act on: `usable_mark`, and with `settling` also a
+    /// fresh mark whose gap is confirmed and still settling
+    /// (`docs/next-layout/08-loss-bounds.md`, 6). A dislocated mark never acts.
+    pub(crate) fn liquidation_mark(&self, now: i64, settling: bool) -> Option<u64> {
+        let confirmed = settling && self.oracle_health == ORACLE_SETTLING;
+        let usable = self.usable_mark(now);
+        usable.or_else(|| (confirmed && self.is_fresh(now)).then_some(self.mark))
+    }
+
+    /// The price a liquidation values a target's leg on this market at, when this is not
+    /// the market liquidated: `liquidation_mark`, or while the row's session is closed its
+    /// frozen mark (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5 and
+    /// 7.8). Never a price a fill, a takeover or a withdrawal acts at.
+    pub(crate) fn valuation_mark(&self, now: i64, settling: bool) -> Option<u64> {
+        self.liquidation_mark(now, settling)
+            .or_else(|| self.frozen_mark(now))
+    }
+
+    /// A closed market's frozen mark: healthy, not zero, stamped no later than `now`, no
+    /// older than `max_price_age` when the market closed (or published since), and read
+    /// at most `CLOSED_VALUATION_MAX` after the close (`SessionFields::valuation_mark`).
+    fn frozen_mark(&self, now: i64) -> Option<u64> {
+        if !self.is_perp || self.session != SESSION_CLOSED || self.publish_time > now {
+            return None;
+        }
+        let fresh_at_close = self
+            .session_changed_at
+            .checked_sub(self.publish_time)
+            .is_some_and(|age| age <= self.max_price_age);
+        let fields = SessionFields {
+            session: self.session,
+            session_changed_at: self.session_changed_at,
+            ..SessionFields::default()
+        };
+        let price = PriceFields {
+            mark: self.mark,
+            publish_time: self.publish_time,
+            max_price_age: u32::try_from(self.max_price_age).unwrap_or(u32::MAX),
+            oracle_health: self.oracle_health,
+            incident_open: u8::from(self.oracle_health != ORACLE_HEALTHY),
+        };
+        fields
+            .valuation_mark(&price, now)
+            .filter(|_| fresh_at_close)
     }
 
     fn has_mark(&self) -> bool {
@@ -340,14 +395,32 @@ pub(crate) fn positions_are_fresh(seat: &Wide, risk: &Risk<'_>, now: i64) -> Eng
     positions_fresh_by(seat, risk, |market| market.is_fresh(now))
 }
 
-/// RULES 8: a liquidation values every market where the seat holds a position, and
-/// needs each of them healthy with a mark no older than that market's `max_price_age`.
+/// RULES 8: a liquidation values every market where the target holds a position, and
+/// needs each of them healthy with a mark no older than that market's `max_price_age`,
+/// or closed with a frozen mark (`MarketRisk::valuation_mark`). The market liquidated is
+/// read from its own accounts, open, so its leg always needs a mark that may act.
 pub(crate) fn positions_are_usable_for_liquidation(
     seat: &Wide,
     risk: &Risk<'_>,
     now: i64,
+    settling: bool,
 ) -> EngineResult<bool> {
-    positions_fresh_by(seat, risk, |market| market.usable_mark(now).is_some())
+    positions_fresh_by(seat, risk, |market| {
+        market.valuation_mark(now, settling).is_some()
+    })
+}
+
+/// The same test for a seat that takes a position over: every market where it holds a
+/// position needs a mark that may act, never a frozen one.
+pub(crate) fn positions_may_act(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    now: i64,
+    settling: bool,
+) -> EngineResult<bool> {
+    positions_fresh_by(seat, risk, |market| {
+        market.liquidation_mark(now, settling).is_some()
+    })
 }
 
 /// RULES 8: the liquidator is checked against its initial margin after the takeover,
@@ -357,10 +430,16 @@ pub(crate) fn liquidator_markets_are_usable(
     seat: &Wide,
     risk: &Risk<'_>,
     now: i64,
+    settling: bool,
 ) -> EngineResult<bool> {
     for (market, slot) in seat.in_focus() {
         let holds = slot.base != 0 || slot.open_bid_lots != 0 || slot.open_ask_lots != 0;
-        if holds && risk.priced(market)?.usable_mark(now).is_none() {
+        if holds
+            && risk
+                .priced(market)?
+                .liquidation_mark(now, settling)
+                .is_none()
+        {
             return Ok(false);
         }
     }
@@ -449,7 +528,7 @@ impl Wide {
         account.focus(market)?;
         let usable = priced.usable_mark(now).is_some()
             && matches!(
-                positions_are_usable_for_liquidation(&account, &risk, now),
+                positions_are_usable_for_liquidation(&account, &risk, now, false),
                 Ok(true)
             );
         Ok(usable && below_maintenance(&account, &risk)?)

@@ -2,8 +2,8 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    has_market, order_may_claim, order_needs_isolated_margin, session_trading, EngineError,
-    MinimumNotional, Trader, Trading,
+    has_market, order_may_claim, order_needs_isolated_margin, session_trading, EngineError, Env,
+    MinimumNotional, Trader, Trading, SKIPS_PER_STEP,
 };
 
 use crate::errors::engine;
@@ -66,7 +66,9 @@ pub struct PlaceOrderV4<'info> {
     #[account(mut, seeds = [STATS4_SEED], bump)]
     pub stats4: UncheckedAccount<'info>,
     /// CHECK: The market's extension, read only while the root record lists one for the
-    /// market, and then checked and settled by `v4_funding::settle_market`.
+    /// market, and then checked and settled by `v4_funding::settle_market`. Pass it
+    /// writable whenever the root record lists one: the call is refused with
+    /// `MarketExtMissing` otherwise, though this declaration does not mark it `mut`.
     pub market_ext: UncheckedAccount<'info>,
 }
 
@@ -105,7 +107,7 @@ pub fn place_order_v4(
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_order_v4")?;
     let specs = order_exits(exits, order.reduce_only)?;
-    let (created_mask, perp_mask, trading, home_pages) = {
+    let (created_mask, perp_mask, trading, home_pages, extended) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !order.reduce_only {
             root.require_core()?;
@@ -119,7 +121,14 @@ pub fn place_order_v4(
         } else {
             Trading::Open
         };
-        (root.created_mask, root.perp_mask, trading, root.home_pages)
+        let extended = has_market(root.market_ext_mask, market_id);
+        (
+            root.created_mask,
+            root.perp_mask,
+            trading,
+            root.home_pages,
+            extended,
+        )
     };
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
@@ -212,11 +221,17 @@ pub fn place_order_v4(
         ExitsBefore::Planned(exits) => Some(exits),
     };
     {
+        let max_steps = u32::from(accounts.exchange.place_steps(
+            extended,
+            attached.is_some(),
+            new_order.reduce_only,
+        ));
         let env = if new_order.reduce_only {
             exit_env(&accounts.exchange, now, &risk.markets)
         } else {
             env(&accounts.exchange, now, &risk.markets)
         };
+        let env = Env { max_steps, ..env };
         let trading = session_trading(
             stored_session(pages, market_id)?,
             new_order.reduce_only,
@@ -243,6 +258,7 @@ pub fn place_order_v4(
             stats: &mut *stats,
             view: &mut view,
             overflow: overflow.as_mut(),
+            skips_per_step: SKIPS_PER_STEP,
         };
         matched(&mut placement)?;
         let house_lots = house.moved(&ledger_account.seats, overflow.as_ref())?;

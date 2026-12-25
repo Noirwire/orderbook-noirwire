@@ -17,7 +17,7 @@ use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMIS
 use noirwire_orderbook_engine::{
     self as engine_api, has_market, EngineError, ExitPass, ExitSpec, Fills, FireRules, Journal,
     JournalEntry, OverflowStore, Trader, TriggerHeap, EXITS_PER_POSITION, HEAP_BYTES_PER_CAP,
-    HEAP_HEADER_SIZE, MARKET_IDS, MAX_FIRES_PER_PASS, PLACE_JOURNAL_EXTRA_ENTRIES,
+    HEAP_HEADER_SIZE, MARKET_IDS, MAX_FIRES_PER_PASS,
 };
 use solana_instructions_sysvar as instructions_sysvar;
 
@@ -732,7 +732,9 @@ pub struct FireTriggersV4<'info> {
     #[account(address = solana_instructions_sysvar::ID)]
     pub instructions: UncheckedAccount<'info>,
     /// CHECK: The market's extension, read only while the root record lists one for the
-    /// market, and then checked and settled by `v4_funding::settle_market`.
+    /// market, and then checked and settled by `v4_funding::settle_market`. Pass it
+    /// writable whenever the root record lists one: the call is refused with
+    /// `MarketExtMissing` otherwise, though this declaration does not mark it `mut`.
     pub market_ext: UncheckedAccount<'info>,
 }
 
@@ -788,12 +790,8 @@ struct ExitFiring<'a, 'b, 'l, 'h, 'o> {
 fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> {
     let market_id = firing.market_id;
     let now = firing.env.now;
-    let mut entries = vec![
-        JournalEntry::zeroed();
-        usize::try_from(firing.env.max_steps)
-            .map_err(|_| OrderbookError::MathOverflow)?
-            + PLACE_JOURNAL_EXTRA_ENTRIES
-    ];
+    let mut entries =
+        vec![JournalEntry::zeroed(); engine_api::fire_journal_entries(firing.env.max_steps)];
     let mut journal = Journal::new(&mut entries);
     let mut fills = Fills::new();
     let mut market = firing.loaded.as_engine();

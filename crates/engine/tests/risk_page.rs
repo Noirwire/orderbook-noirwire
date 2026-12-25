@@ -32,6 +32,9 @@ fn sample(n: u8) -> RiskRow {
         asset_class: n % 4,
         open_interest_cap: 4_000 + n64,
         liq_penalty_bps: 100 + u16::from(n),
+        loss_capped: n % 2,
+        insurance_spent: 9 * n64,
+        settled_at: 1_600_000_000 + i64::from(n),
     }
 }
 
@@ -93,7 +96,10 @@ fn a_row_sits_at_the_fixed_offsets_and_widths() {
     assert_eq!(page[at + 63], row.asset_class);
     assert_eq!(le64(&page, at + 64), row.open_interest_cap);
     assert_eq!(le16(&page, at + 72), row.liq_penalty_bps);
-    assert!(page[at + 74..at + 96].iter().all(|b| *b == 0));
+    assert_eq!(page[at + 74], row.loss_capped);
+    assert!(page[at + 75..at + 80].iter().all(|b| *b == 0));
+    assert_eq!(le64(&page, at + 80), row.insurance_spent);
+    assert_eq!(le64(&page, at + 88) as i64, row.settled_at);
 }
 
 #[test]
@@ -259,7 +265,15 @@ fn bad_page_bytes_are_corrupt_not_a_panic() {
 fn a_stored_row_that_breaks_the_layout_is_corrupt() {
     let mut page = empty_page(0);
     write_risk_row(&mut page, 0, &sample(2), 1).unwrap();
-    for (at, value) in [(58usize, 0u8), (58, 3), (61, 3), (62, 0), (74, 1), (80, 1)] {
+    for (at, value) in [
+        (58usize, 0u8),
+        (58, 3),
+        (61, 3),
+        (62, 0),
+        (74, 2),
+        (75, 1),
+        (79, 1),
+    ] {
         let mut broken = page.clone();
         broken[32 + at] = value;
         assert_eq!(
@@ -269,7 +283,7 @@ fn a_stored_row_that_breaks_the_layout_is_corrupt() {
         );
     }
     let mut dirty_tail = page.clone();
-    dirty_tail[32 + 95] = 1;
+    dirty_tail[32 + 79] = 1;
     assert_eq!(risk_row(&dirty_tail, 0), Err(E::RiskPageCorrupt));
 }
 
@@ -330,7 +344,7 @@ fn a_row_that_is_not_96_bytes_does_not_decode_or_encode() {
 fn rewriting_a_row_replaces_it_and_clears_the_reserved_tail() {
     let mut page = empty_page(0);
     write_risk_row(&mut page, 5, &sample(1), 1).unwrap();
-    page[32 + 96 * 5 + 80] = 0xFF;
+    page[32 + 96 * 5 + 76] = 0xFF;
     write_risk_row(&mut page, 5, &sample(2), 2).unwrap();
     assert_eq!(risk_row(&page, 5).unwrap(), sample(2));
 }
@@ -590,7 +604,7 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
         (any::<i64>(), any::<i64>(), any::<u32>()),
         (any::<u16>(), any::<u16>(), any::<u16>()),
         (1u8..=2, any::<u8>(), any::<u8>(), 0u8..=2, any::<u8>()),
-        (any::<u64>(), any::<u16>()),
+        (any::<u64>(), any::<u16>(), any::<u64>(), any::<i64>()),
     )
         .prop_map(|(a, b, c, d, e)| RiskRow {
             mark: a.0,
@@ -611,6 +625,9 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
             asset_class: d.4,
             open_interest_cap: e.0,
             liq_penalty_bps: e.1,
+            loss_capped: u8::from(e.2 % 2 == 1),
+            insurance_spent: e.2,
+            settled_at: e.3,
         })
 }
 

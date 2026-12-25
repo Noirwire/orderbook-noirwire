@@ -11,11 +11,10 @@ use anchor_lang::prelude::*;
 use anchor_lang::system_program::{self, Allocate, Assign, CreateAccount, Transfer};
 use bytemuck::{Pod, Zeroable};
 use core::cell::{Ref, RefMut};
-#[cfg(feature = "test-oracle")]
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     Asset, CreditContext, CreditStep, Cursor, Decision, Inbox, InboxRecord, InboxRefusal,
-    InboxView, LedgerHeader, Meter, Seat, SeatLookup, CURSOR_LEN, INBOX_LEN,
+    InboxView, LedgerHeader, Meter, ParkReason, Seat, SeatLookup, CURSOR_LEN, INBOX_LEN,
 };
 
 use crate::custody::{
@@ -24,12 +23,14 @@ use crate::custody::{
 };
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::trader::credit_view;
+use crate::instructions::v4_deposit_claims::{DepositClaimData, DEPOSIT_CLAIM_SEED};
+use crate::instructions::v4_loss::{add_credit, principal_sidecar, raise_principals};
 use crate::instructions::v4_reconcile::METER_SEED;
 use crate::layout::require_gate;
 #[cfg(feature = "test-oracle")]
 use crate::loader::finalize_whole;
 use crate::loader::{
-    load, load_mut, load_next_ledger, load_next_ledger_mut, load_view_mut, ready_data,
+    finalize, load, load_mut, load_next_ledger, load_next_ledger_mut, load_view_mut, ready_data,
     ready_data_mut, Scope,
 };
 use crate::program::NoirwireOrderbook;
@@ -38,9 +39,7 @@ use crate::state::{
     Exchange, Header, RollupAccount, ViewData, EXCHANGE_SEED, HEADER_LEN, LEDGER_SEED, READY,
     VIEW_SEED,
 };
-#[cfg(feature = "test-oracle")]
-use crate::v4::create_account;
-use crate::v4::{Root4Data, INBOX_CREDIT, ROOT4_SEED};
+use crate::v4::{create_account, Root4Data, INBOX_CREDIT, ROOT4_SEED};
 use crate::view::is_seated;
 
 pub const INBOX_SEED: &[u8] = b"inbox";
@@ -597,20 +596,26 @@ pub struct InboxCreditV4<'info> {
 /// the exchange's seat minimum and a seat is free. One whose depositor has no usable
 /// view, or that would pass the custody cap, or that finds no seat, waits there, and the
 /// call ends without error; a refundable record is passed. Behind gate bit 8 and refused
-/// while the exchange is paused.
+/// while the exchange is paused. With `PROFIT_WAIT` set a credit is a deposit: the sidecar,
+/// writable, comes before the views and each credited seat's principal rises
+/// (`PrincipalUnnamed` without it).
 pub fn inbox_credit_v4(ctx: Context<InboxCreditV4>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "inbox_credit_v4")?;
-    load::<Root4Data>(&accounts.root4, Scope::Global)?.require_open(INBOX_CREDIT)?;
+    let root = *load::<Root4Data>(&accounts.root4, Scope::Global)?;
+    root.require_open(INBOX_CREDIT)?;
     require!(!accounts.exchange.paused, OrderbookError::ExchangePaused);
+    let (sidecar, views) = principal_sidecar(&root, ctx.remaining_accounts)?;
     let now = Clock::get()?.unix_timestamp;
-    credit_records(accounts, ctx.remaining_accounts, now)
+    credit_records(accounts, sidecar, views, now)
 }
 
-/// `inbox_credit_v4` at rollup time `now`, once its gate has passed. Every record is
-/// decided before a seat is touched, so a refusal changes nothing.
+/// `inbox_credit_v4` at rollup time `now`, once its gate has passed, raising each credited
+/// seat's principal in `sidecar` when one is named. Every record is decided before a seat
+/// is touched, so a refusal changes nothing.
 pub(crate) fn credit_records(
     accounts: &InboxCreditV4<'_>,
+    sidecar: Option<&AccountInfo<'_>>,
     views: &[AccountInfo<'_>],
     now: i64,
 ) -> Result<()> {
@@ -639,6 +644,7 @@ pub(crate) fn credit_records(
             seat_lookup(view, record, prior, &ledger.header, &ledger.seats)
         })
         .map_err(inbox)?;
+    let mut credited = Vec::new();
     for (step, view) in batch.steps().iter().zip(views) {
         if let Decision::Credit { .. } = step.decision {
             let mut view = load_view_mut(view)?;
@@ -650,7 +656,11 @@ pub(crate) fn credit_records(
                 step.amount,
             )?;
             meter.book_inflow(step.amount).map_err(engine)?;
+            add_credit(&mut credited, view.seat, step.amount)?;
         }
+    }
+    if let Some(sidecar) = sidecar {
+        raise_principals(sidecar, &ledger.seats, &credited)?;
     }
     if let Some(reason) = batch.stalled {
         msg!("record {} waits: {:?}", cursor.next_seq(), reason);
@@ -658,13 +668,15 @@ pub(crate) fn credit_records(
     write_cursor(&accounts.cursor, &cursor)
 }
 
-/// The accounts of `inbox_skip_v4`: the exchange admin, the accounts a credit reads, and
-/// the view at `["view", depositor]` of the cursor's next record, whether or not one
-/// exists there.
+/// The accounts of `inbox_skip_v4`: the exchange admin, the accounts `inbox_claim_v4`
+/// names, in its order: the view at `["view", depositor]` of the cursor's next record,
+/// whether or not one exists there, the depositor's claim, created here when it does not
+/// exist, and what the rollup creates an account with.
 #[derive(Accounts)]
 pub struct InboxSkipV4<'info> {
     pub admin: Signer<'info>,
     #[account(
+        mut,
         seeds = [EXCHANGE_SEED],
         bump = exchange.bump,
         has_one = admin @ OrderbookError::NotAdmin
@@ -673,8 +685,8 @@ pub struct InboxSkipV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(seeds = [ROOT4_SEED], bump)]
     pub root4: UncheckedAccount<'info>,
-    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
-    #[account(seeds = [METER_SEED], bump)]
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: what custody owes and its inflow.
+    #[account(mut, seeds = [METER_SEED], bump)]
     pub meter: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: the record it passes.
     #[account(mut, seeds = [CURSOR_SEED], bump)]
@@ -686,13 +698,25 @@ pub struct InboxSkipV4<'info> {
     pub ledger: UncheckedAccount<'info>,
     /// CHECK: Checked against the depositor's view address when the next record is read.
     pub view: UncheckedAccount<'info>,
+    /// CHECK: Checked against the depositor's claim address when the next record is read;
+    /// created here inside the rollup, or checked by the loader.
+    #[account(mut)]
+    pub claim: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub rent_vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
 }
 
 /// The exchange admin's way past what no credit call can pass, with the cursor closed
-/// (mode 0, else `InboxModeInvalid`). A cursor behind the ring window moves to its start;
-/// otherwise the next record, bound for credit and final, that cannot be credited now is
-/// skipped into custody: no seat is credited and nothing is booked, and its tokens reach
-/// custody by the sweep. Anything else is `InboxNotStuck`. Behind no gate bit.
+/// (mode 0, else `InboxModeInvalid`). A cursor behind the ring window moves to its start.
+/// Otherwise the next record, bound for credit and final, that cannot be credited now
+/// for a reason of its depositor's leaves the queue for the depositor's claim as
+/// `inbox_claim_v4` takes one: booked in the meter, never forfeit, so the depositor
+/// credits it to a seat or takes it back later; one the custody cap stops, and anything
+/// else, is `InboxNotStuck`. Behind no gate bit and run while paused.
 pub fn inbox_skip_v4(ctx: Context<InboxSkipV4>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "inbox_skip_v4")?;
@@ -701,8 +725,35 @@ pub fn inbox_skip_v4(ctx: Context<InboxSkipV4>) -> Result<()> {
     skip_record(accounts, now)
 }
 
-/// `inbox_skip_v4` at rollup time `now`, once its gate has passed.
+/// `inbox_skip_v4` at rollup time `now`, once its gate has passed. Every refusal comes
+/// before a write: the record is decided and the claim's address checked first.
 pub(crate) fn skip_record(accounts: &InboxSkipV4<'_>, now: i64) -> Result<()> {
+    let (cursor, skipped) = skipped_record(accounts, now)?;
+    let Some(record) = skipped else {
+        msg!("cursor moved to {}", cursor.next_seq());
+        return write_cursor(&accounts.cursor, &cursor);
+    };
+    let claim = ClaimTarget {
+        exchange: &accounts.exchange,
+        meter: &accounts.meter,
+        claim: &accounts.claim,
+        rent_vault: &accounts.rent_vault,
+    };
+    let bump = claim.address_of(&record)?;
+    claim.book(&record)?;
+    write_cursor(&accounts.cursor, &cursor)?;
+    claim.add(&record, bump)?;
+    msg!(
+        "skipped to the claim of {}: {}",
+        Pubkey::new_from_array(record.depositor),
+        record.amount
+    );
+    Ok(())
+}
+
+/// The cursor once the skip has decided, with the record it took off the queue, if any;
+/// nothing is written.
+fn skipped_record(accounts: &InboxSkipV4<'_>, now: i64) -> Result<(Cursor, Option<InboxRecord>)> {
     let mut cursor = read_cursor(&accounts.cursor)?;
     let exchange = &accounts.exchange;
     let mint = exchange.token(exchange.collateral_token)?.mint;
@@ -726,15 +777,166 @@ pub(crate) fn skip_record(accounts: &InboxSkipV4<'_>, now: i64) -> Result<()> {
             seat_lookup(&accounts.view, record, &[], &ledger.header, &ledger.seats)
         })
         .map_err(inbox)?;
-    match skipped {
-        Some(record) => msg!(
-            "skipped into custody: {} of {}",
-            record.amount,
-            Pubkey::new_from_array(record.depositor)
-        ),
-        None => msg!("cursor moved to {}", cursor.next_seq()),
+    Ok((cursor, skipped))
+}
+
+/// Where a record that leaves the queue goes: its depositor's claim, created paid by the
+/// exchange when it does not exist, and the meter that books it as a credit.
+struct ClaimTarget<'a, 'info> {
+    exchange: &'a Account<'info, Exchange>,
+    meter: &'a AccountInfo<'info>,
+    claim: &'a AccountInfo<'info>,
+    rent_vault: &'a AccountInfo<'info>,
+}
+
+impl ClaimTarget<'_, '_> {
+    /// The bump of `record`'s depositor's claim, once the claim named is at its address.
+    fn address_of(&self, record: &InboxRecord) -> Result<u8> {
+        let depositor = Pubkey::new_from_array(record.depositor);
+        let (address, bump) =
+            Pubkey::find_program_address(&[DEPOSIT_CLAIM_SEED, depositor.as_ref()], &crate::ID);
+        require_keys_eq!(*self.claim.key, address, OrderbookError::WrongDerivation);
+        Ok(bump)
     }
-    write_cursor(&accounts.cursor, &cursor)
+
+    fn book(&self, record: &InboxRecord) -> Result<()> {
+        load_mut::<Meter>(self.meter, Scope::Global)?
+            .book_inflow(record.amount)
+            .map_err(engine)
+    }
+
+    /// Adds `record`'s amount to the claim, creating it first when it does not exist.
+    fn add(&self, record: &InboxRecord, bump: u8) -> Result<()> {
+        let depositor = Pubkey::new_from_array(record.depositor);
+        if self.claim.data_is_empty() {
+            create_account::<DepositClaimData>(
+                self.exchange,
+                self.claim,
+                self.rent_vault,
+                Scope::Owner(&depositor),
+                bump,
+            )?;
+            finalize::<DepositClaimData>(self.claim, Scope::Owner(&depositor), |claim| {
+                claim.depositor = record.depositor;
+                Ok(())
+            })?;
+        }
+        let mut claim = load_mut::<DepositClaimData>(self.claim, Scope::Owner(&depositor))?;
+        claim.amount = claim
+            .amount
+            .checked_add(record.amount)
+            .ok_or(OrderbookError::MathOverflow)?;
+        claim.records = claim.records.wrapping_add(1);
+        Ok(())
+    }
+}
+
+/// The accounts of `inbox_claim_v4`: the accounts a credit reads, the view at
+/// `["view", depositor]` of the cursor's next record, whether or not one exists there, the
+/// depositor's claim at `["deposit-claim", depositor]`, created here when it does not
+/// exist, and what the rollup creates an account with.
+#[derive(Accounts)]
+pub struct InboxClaimV4<'info> {
+    #[account(mut, seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: what custody owes and its inflow.
+    #[account(mut, seeds = [METER_SEED], bump)]
+    pub meter: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: the record it passes.
+    #[account(mut, seeds = [CURSOR_SEED], bump)]
+    pub cursor: UncheckedAccount<'info>,
+    /// CHECK: The Solana inbox as the rollup reads it, checked as the inbox by its loader.
+    pub inbox: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Checked against the depositor's view address when the next record is read.
+    pub view: UncheckedAccount<'info>,
+    /// CHECK: Checked against the depositor's claim address when the next record is read;
+    /// created here inside the rollup, or checked by the loader.
+    #[account(mut)]
+    pub claim: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub rent_vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+}
+
+/// Anyone takes the cursor's next record off the queue when it is bound for credit, final,
+/// and waits on its depositor or on a seat: its depositor has no usable view, it is below
+/// the seat minimum for a depositor with no seat, or no seat is free (`Cursor::claim`).
+/// Its amount is added to the depositor's claim, created paid by the exchange when it does
+/// not exist, and booked in the meter as a credit is, so the records behind it are
+/// credited and the depositor credits or takes back its claim later. A record the cap
+/// stops, one that can be credited, and anything else is `InboxNotStuck`. Behind gate
+/// bit 8 and refused while the exchange is paused, as a credit is.
+pub fn inbox_claim_v4(ctx: Context<InboxClaimV4>) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "inbox_claim_v4")?;
+    load::<Root4Data>(&accounts.root4, Scope::Global)?.require_open(INBOX_CREDIT)?;
+    require!(!accounts.exchange.paused, OrderbookError::ExchangePaused);
+    let now = Clock::get()?.unix_timestamp;
+    claim_into(accounts, now)
+}
+
+/// `inbox_claim_v4` at rollup time `now`, once its gate has passed. Every refusal comes
+/// before a write: the record is decided and the claim's address checked first.
+pub(crate) fn claim_into(accounts: &InboxClaimV4<'_>, now: i64) -> Result<()> {
+    let (cursor, record, reason) = claim_record(accounts, now)?;
+    let claim = ClaimTarget {
+        exchange: &accounts.exchange,
+        meter: &accounts.meter,
+        claim: &accounts.claim,
+        rent_vault: &accounts.rent_vault,
+    };
+    let bump = claim.address_of(&record)?;
+    claim.book(&record)?;
+    write_cursor(&accounts.cursor, &cursor)?;
+    claim.add(&record, bump)?;
+    msg!(
+        "claimed for {}: {} ({:?})",
+        Pubkey::new_from_array(record.depositor),
+        record.amount,
+        reason
+    );
+    Ok(())
+}
+
+/// The cursor once the next record has left the queue for its depositor's claim, with the
+/// record and why it waited; nothing is written.
+fn claim_record(
+    accounts: &InboxClaimV4<'_>,
+    now: i64,
+) -> Result<(Cursor, InboxRecord, ParkReason)> {
+    let mut cursor = read_cursor(&accounts.cursor)?;
+    let exchange = &accounts.exchange;
+    let mint = exchange.token(exchange.collateral_token)?.mint;
+    let inbox_bytes = inbox_data(&accounts.inbox)?;
+    require_keys_eq!(
+        key_at(&inbox_bytes, MINT_AT)?,
+        mint,
+        OrderbookError::InboxWrongAccount
+    );
+    let inbox_view = InboxView::new(&inbox_bytes).map_err(inbox)?;
+    let meter = load::<Meter>(&accounts.meter, Scope::Global)?;
+    let ledger = load_next_ledger(exchange, &accounts.ledger)?;
+    let context = CreditContext {
+        now,
+        booked: meter.booked,
+        cap: meter.cap,
+        min_seat_deposit: exchange.min_seat_deposit,
+    };
+    let (record, reason) = cursor
+        .claim(&inbox_view, context, |record| {
+            seat_lookup(&accounts.view, record, &[], &ledger.header, &ledger.seats)
+        })
+        .map_err(inbox)?;
+    Ok((cursor, record, reason))
 }
 
 /// What a credit finds for `record` at `view`. A view not at the depositor's address fails

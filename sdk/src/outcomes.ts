@@ -11,7 +11,11 @@ export type Timing = { sentAt: number; resultAt: number };
 /**
  * What became of an order, for certain. `expired` is said only once the
  * rollup's own clock is past the order's expiry and the view shows no result:
- * the order did not run and no longer can.
+ * the order did not run and no longer can. `placed` says the call ran and wrote
+ * `result`; whether the order went in is `result.status`. A refusal the program
+ * writes as an outcome, such as `RESULT_STATUS.refused` with the engine's `code`
+ * for exits refused for room or validity, lands as a successful transaction
+ * that placed nothing.
  */
 export type Settled =
   | ({

@@ -235,6 +235,87 @@ fn walled(walled: usize) -> (World, usize, u32, u32) {
     (w, m, long, short)
 }
 
+/// `w.place`, but where every `per_step` skips also spend one step (`place_order_within`).
+fn place_within(
+    w: &mut World,
+    m: usize,
+    seat: u32,
+    order: NewOrder,
+    per_step: u32,
+) -> EngineResult<PlaceOutcome> {
+    let key = w.key(seat);
+    let risks = w.risks();
+    let env = Env {
+        now: w.now,
+        exchange_paused: w.paused,
+        quote_ok: w.quote_ok,
+        max_steps: w.max_steps,
+        markets: &risks,
+        hash: sha,
+    };
+    let mut view = w.markets[m].as_mut();
+    let mut ledger = ledger(&mut w.header, &mut w.seats);
+    let mut journal = Journal::new(&mut w.journal);
+    place_order_within(
+        &mut ledger,
+        &mut view,
+        &mut journal,
+        None,
+        &env,
+        Trader { seat, owner: &key },
+        &order,
+        w.minimum,
+        w.trading,
+        per_step,
+        &mut w.fills,
+    )
+}
+
+const SKIPS_A_STEP: u32 = SKIPS_PER_STEP;
+
+#[test]
+fn a_walk_that_shares_the_step_limit_leaves_the_fill_behind_it_the_steps_it_has_left() {
+    let walls = 2 * SKIPS_A_STEP as usize;
+    let (mut w, m, long, short) = walled(walls);
+    w.max_steps = 3;
+
+    let sold = place_within(&mut w, m, long, sale(MARK - 10, 10), SKIPS_A_STEP).unwrap();
+
+    assert_eq!(
+        sold.status,
+        PlaceStatus::Filled,
+        "two steps walked, one filled"
+    );
+    assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
+    assert_eq!(w.markets[m].resting(Side::Bid).len(), walls);
+}
+
+#[test]
+fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_nothing_changed() {
+    let walls = 2 * SKIPS_A_STEP as usize + 1;
+    let (mut w, m, long, short) = walled(walls);
+    w.max_steps = 3;
+    let bids = w.markets[m].resting(Side::Bid);
+    let seats = w.seats.clone();
+
+    let stopped = place_within(&mut w, m, long, sale(MARK - 10, 10), SKIPS_A_STEP).unwrap();
+
+    assert_eq!(stopped.status, PlaceStatus::RemainderCancelledStepLimit);
+    assert!(stopped.truncated);
+    assert_eq!(sizes(&stopped), (0, 0, 10));
+    assert_eq!(w.markets[m].resting(Side::Bid), bids);
+    for seat in [long, short] {
+        assert_eq!(w.seats[seat as usize], seats[seat as usize], "seat {seat}");
+    }
+
+    let free = place_within(&mut w, m, long, sale(MARK - 10, 10), 0).unwrap();
+    assert_eq!(
+        free.status,
+        PlaceStatus::Filled,
+        "skips free of the step limit walk the same wall and fill"
+    );
+}
+
 #[test]
 fn under_a_stop_bids_walked_past_spend_the_walk_budget_and_not_the_step_limit() {
     let (mut w, m, long, short) = walled(2);

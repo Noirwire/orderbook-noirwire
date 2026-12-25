@@ -5,8 +5,7 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    cover_shortfall as engine_cover, cover_shortfall_range as engine_cover_range, has_market,
-    market_bit, reconcile_shortfall_named as engine_reconcile_named, EngineError,
+    has_market, market_bit, reconcile_shortfall_named as engine_reconcile_named, EngineError,
     LiquidationRequest, RiskRow, Trader, MARKET_IDS,
 };
 
@@ -16,6 +15,9 @@ use crate::instructions::trading::{
 };
 use crate::instructions::treasury::{every_perp_market, reconcile};
 use crate::instructions::v4_funding::{move_house, HouseCount};
+use crate::instructions::v4_loss::{
+    cover_room, liquidation_rules, record_cover, record_liquidation, LiquidationLoss,
+};
 use crate::instructions::v4_trading::PlaceOrderV4;
 use crate::layout::require_gate;
 use crate::loader::{
@@ -24,11 +26,17 @@ use crate::loader::{
 use crate::market::{exit_env, MarketAccounts};
 use crate::pool::{every_seat_pool, named_pool, split_remaining, PoolAccounts};
 use crate::risk::RiskTable;
-use crate::state::{Exchange, MarketData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED};
+use crate::state::{
+    Exchange, MarketData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, RANGE_SEAT_UNITS,
+};
 use crate::v4::{
     mirror_market, named_pages, page_of, refresh_row, Root4Data, Stats4Data, RISK_SEED, ROOT4_SEED,
 };
 use crate::view::seated_index;
+use noirwire_orderbook_engine::{
+    cover_shortfall_range_with as engine_cover_range_with,
+    cover_shortfall_with as engine_cover_with, LossTally,
+};
 
 /// `liquidate` on the next layout, with the accounts of `place_order_v4`. Every perp market
 /// the root record names is valued from its risk row in a page the transaction passes,
@@ -58,7 +66,7 @@ pub fn liquidate_v4(
         client_order_id,
         market_id,
     };
-    let now = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+    let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
         liquidated_once(
             liquidation,
             &LiquidationRequest {
@@ -68,14 +76,16 @@ pub fn liquidate_v4(
             },
         )
     })?;
+    let page = page_of(ctx.remaining_accounts, market_id)?;
     mirror_market(
-        page_of(ctx.remaining_accounts, market_id)?,
+        page,
         &accounts.market,
         &accounts.book,
         &accounts.price_feed,
         market_id,
         now,
-    )
+    )?;
+    record_liquidation(page, market_id, now, &loss)
 }
 
 /// `liquidate_range` on the next layout: `liquidate_v4` tried against each seat of the
@@ -97,17 +107,19 @@ pub fn liquidate_range_v4(
         client_order_id,
         market_id,
     };
-    let now = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+    let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
         swept_range(liquidation, &request.to_engine())
     })?;
+    let page = page_of(ctx.remaining_accounts, market_id)?;
     mirror_market(
-        page_of(ctx.remaining_accounts, market_id)?,
+        page,
         &accounts.market,
         &accounts.book,
         &accounts.price_feed,
         market_id,
         now,
-    )
+    )?;
+    record_liquidation(page, market_id, now, &loss)
 }
 
 /// The order key's part of a liquidation's arguments.
@@ -127,12 +139,11 @@ fn liquidated_v4(
     remaining: &[AccountInfo<'_>],
     call: &KeyedLiquidation,
     liquidate: impl FnOnce(&mut Liquidation<'_, '_, '_, '_>) -> Result<()>,
-) -> Result<i64> {
+) -> Result<(i64, LiquidationLoss)> {
     let market_id = call.market_id;
-    let (created_mask, perp_mask, home_pages) = {
-        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        (root.created_mask, root.perp_mask, root.home_pages)
-    };
+    let root = *load::<Root4Data>(&accounts.root4, Scope::Global)?;
+    let (created_mask, perp_mask, home_pages) =
+        (root.created_mask, root.perp_mask, root.home_pages);
     let (pages, pool_accounts) = split_remaining(remaining, home_pages);
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
@@ -172,7 +183,10 @@ fn liquidated_v4(
     crate::instructions::v4_triggers::open_places(&accounts.root4, market_id, overflow.as_mut())?;
     let env = exit_env(&accounts.exchange, now, &risk.markets);
     let house = HouseCount::before(&accounts.root4, &ledger.seats, overflow.as_ref(), market_id)?;
-    liquidate(&mut Liquidation {
+    let insurance = ledger.seats.get(1).map_or(0, |seat| seat.collateral);
+    let rules = liquidation_rules(&root, pages, market_id, insurance)?;
+    let recorded = loaded.risk().uncovered_shortfall;
+    let mut liquidation = Liquidation {
         env: &env,
         liquidator,
         client_order_id: call.client_order_id,
@@ -182,7 +196,16 @@ fn liquidated_v4(
         stats: &mut *stats,
         view: &mut view,
         overflow: overflow.as_mut(),
-    })?;
+        rules,
+        tally: LossTally::default(),
+        seat_units: Some(RANGE_SEAT_UNITS),
+    };
+    liquidate(&mut liquidation)?;
+    let tally = liquidation.tally;
+    let loss = LiquidationLoss {
+        tally,
+        capped: rules.insurance_room.is_some() && loaded.risk().uncovered_shortfall > recorded,
+    };
     let house_lots = house.moved(&ledger.seats, overflow.as_ref())?;
     move_house(
         &accounts.root4,
@@ -193,7 +216,7 @@ fn liquidated_v4(
         now,
         house_lots,
     )?;
-    Ok(now)
+    Ok((now, loss))
 }
 
 /// The accounts of `cover_shortfall_v4` and `cover_shortfall_range_v4`.
@@ -223,25 +246,28 @@ pub struct CoverShortfallV4<'info> {
 pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u32) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "cover_shortfall_v4")?;
-    let recorded = {
+    let room = cover_room(&accounts.risk_page, market_id)?;
+    let (recorded, tally) = {
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
         let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
-        engine_cover(
+        let tally = engine_cover_with(
             &mut ledger.engine(),
             &mut market.params,
             overflow.as_mut(),
             seat,
+            room,
         )
         .map_err(engine)?;
-        market.params.uncovered_shortfall
+        (market.params.uncovered_shortfall, tally)
     };
-    refresh_row(
+    record_cover(
         &accounts.risk_page,
         market_id,
         Clock::get()?.unix_timestamp,
-        |row| Ok(with_shortfall(row, recorded)),
+        recorded,
+        tally.insurance_spent,
     )
 }
 
@@ -256,31 +282,34 @@ pub fn cover_shortfall_range_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "cover_shortfall_range_v4")?;
-    let recorded = {
+    let room = cover_room(&accounts.risk_page, market_id)?;
+    let (recorded, tally) = {
         let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
         let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), true)?;
         let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
-        engine_cover_range(
+        let tally = engine_cover_range_with(
             &mut ledger.engine(),
             &mut market.params,
             overflow.as_mut(),
             start,
             count,
+            room,
         )
         .map_err(engine)?;
-        market.params.uncovered_shortfall
+        (market.params.uncovered_shortfall, tally)
     };
-    refresh_row(
+    record_cover(
         &accounts.risk_page,
         market_id,
         Clock::get()?.unix_timestamp,
-        |row| Ok(with_shortfall(row, recorded)),
+        recorded,
+        tally.insurance_spent,
     )
 }
 
-/// `row` holding `recorded` as its market's shortfall, the one field a cover or a
-/// reconcile changes of those a row mirrors.
+/// `row` holding `recorded` as its market's shortfall, the one field a reconcile changes
+/// of those a row mirrors.
 fn with_shortfall(row: RiskRow, recorded: u64) -> RiskRow {
     RiskRow {
         uncovered_shortfall: recorded,

@@ -9,7 +9,9 @@
 use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 
-use noirwire_orderbook_engine::{close_seat_listing, exit_slots_of, SEAT_SLOTS};
+use noirwire_orderbook_engine::{
+    close_seat_listing, exit_slots_of, release_empty_seats_listing, release_listing, SEAT_SLOTS,
+};
 
 use crate::ephemeral::PermissionAccounts;
 use crate::errors::{engine, OrderbookError};
@@ -22,12 +24,13 @@ use crate::instructions::trading::{
 };
 use crate::instructions::v4_exits::{own_seat_accounts, perp_rows, CancelV4};
 use crate::instructions::v4_reconcile::{book_inflow, METER_SEED};
+use crate::instructions::v4_vault::VAULT_SEED;
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
-use crate::pool::{named_pool, read_sidecar, PoolAccounts, SidecarData, SIDECAR_SEED};
+use crate::pool::{named_pool, read_sidecar, sidecar_rows, PoolAccounts, SIDECAR_SEED};
 use crate::state::{
-    Exchange, RollupAccount, EXCHANGE_SEED, LEDGER_SEED, ORDER_KEYS, PERMISSION_SEED, RESULT_SYNC,
-    VIEW_SEED,
+    Exchange, EXCHANGE_SEED, LEDGER_SEED, ORDER_KEYS, PERMISSION_SEED, RELEASE_SEATS_PER_CALL,
+    RESULT_SYNC, VIEW_SEED,
 };
 use crate::v4::{record_signed_open, require_signed_open_spent, Root4Data, ROOT4_SEED};
 use crate::view::push_result;
@@ -216,6 +219,17 @@ pub fn deposit_v4(ctx: Context<DepositV4>, asset: AssetKind, amount: u64) -> Res
         asset,
         amount,
     )?;
+    if matches!(asset, AssetKind::Collateral) {
+        crate::instructions::v4_loss::after_deposit(
+            &accounts.root4,
+            &accounts.exchange,
+            &accounts.ledger,
+            &accounts.view,
+            accounts.depositor.key,
+            ctx.remaining_accounts,
+            amount,
+        )?;
+    }
     let (token_index, _) = asset.resolve(&accounts.exchange);
     book_inflow(&accounts.exchange, &accounts.meter, token_index, amount)
 }
@@ -325,6 +339,12 @@ pub fn transfer_between_balances_v4(
     )?;
     let (pages, mut pool) =
         own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
+    crate::instructions::v4_loss::require_transfer_free(
+        &accounts.root4,
+        pages,
+        transfer.to_collateral,
+        now,
+    )?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     move_between_balances(
@@ -411,14 +431,76 @@ pub fn close_trader_v4(ctx: Context<CloseTraderV4>) -> Result<()> {
         |ledger, trader| {
             let listing = if pool_on {
                 let sidecar = read_sidecar(&accounts.sidecar, ledger.seats.len())?;
-                let rows = sidecar
-                    .get(SidecarData::LEN..)
-                    .ok_or(OrderbookError::WrongSize)?;
-                exit_slots_of(rows, trader.seat).map_err(engine)?
+                exit_slots_of(sidecar_rows(&sidecar)?, trader.seat).map_err(engine)?
             } else {
                 [false; SEAT_SLOTS]
             };
             close_seat_listing(ledger, trader, &listing).map_err(engine)
         },
     )
+}
+
+#[derive(Accounts)]
+pub struct ReleaseEmptySeatsV4<'info> {
+    #[account(mut)]
+    pub caller: Signer<'info>,
+    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(mut, seeds = [LEDGER_SEED], bump)]
+    pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Read only once the pool is on, and then checked by the loader against its
+    /// seeds, tag, size and readiness.
+    #[account(mut, seeds = [SIDECAR_SEED], bump)]
+    pub sidecar: UncheckedAccount<'info>,
+}
+
+/// `release_empty_seats` on the next layout: anyone may give back the seats of
+/// `start..start + count` that hold nothing and are not pinned, as the current call does,
+/// keeping a seat whose row lists an exit or holds a placeholder, whose row flags name it a
+/// house, vault, shared budget or escrow seat, that the root record names its house seat,
+/// or that the vault owns. It reads each seat's row only, the accounts are the same for
+/// every call and it returns nothing, so it tells nobody which seats it released.
+pub fn release_empty_seats_v4(
+    ctx: Context<ReleaseEmptySeatsV4>,
+    start: u32,
+    count: u16,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "release_empty_seats_v4")?;
+    require!(
+        (1..=RELEASE_SEATS_PER_CALL).contains(&count),
+        OrderbookError::InvalidSettings
+    );
+    let (pool_on, house) = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        (
+            root.home_pages != 0,
+            root.house().seat_plus_one.checked_sub(1),
+        )
+    };
+    let vault_owner = Pubkey::find_program_address(&[VAULT_SEED], &crate::ID)
+        .0
+        .to_bytes();
+    let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let sidecar = pool_on
+        .then(|| read_sidecar(&accounts.sidecar, ledger.seats.len()))
+        .transpose()?;
+    let rows = sidecar
+        .as_ref()
+        .map(|data| sidecar_rows(data))
+        .transpose()?;
+    release_empty_seats_listing(&mut ledger.engine(), start, count, |seat, stored| {
+        if Some(seat) == house || stored.owner == vault_owner {
+            return None;
+        }
+        match rows {
+            Some(rows) => release_listing(rows, seat).ok().flatten(),
+            None => Some([false; SEAT_SLOTS]),
+        }
+    });
+    Ok(())
 }

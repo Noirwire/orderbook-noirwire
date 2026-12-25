@@ -205,6 +205,18 @@ pub(crate) fn read_sidecar<'a>(
     Ok(data)
 }
 
+/// The seats' rows of sidecar bytes: everything after the prefix.
+pub(crate) fn sidecar_rows(data: &[u8]) -> Result<&[u8]> {
+    data.get(SidecarData::LEN..)
+        .ok_or_else(|| OrderbookError::WrongSize.into())
+}
+
+/// `sidecar_rows`, to write.
+pub(crate) fn sidecar_rows_mut(data: &mut [u8]) -> Result<&mut [u8]> {
+    data.get_mut(SidecarData::LEN..)
+        .ok_or_else(|| OrderbookError::WrongSize.into())
+}
+
 /// Refuses sidecar bytes that do not hold one row for every seat of a ledger of `seats`,
 /// or whose prefix does not state that many seats and that many rows set up.
 fn require_sidecar_rows(data: &[u8], seats: usize) -> Result<()> {
@@ -322,9 +334,7 @@ impl<'a, 'info> PoolAccounts<'a, 'info> {
             pages,
             undo,
         } = self;
-        let rows = sidecar
-            .get_mut(SidecarData::LEN..)
-            .ok_or(OrderbookError::WrongSize)?;
+        let rows = sidecar_rows_mut(sidecar)?;
         let mut slots: [Option<&mut [u8]>; HOME_PAGES] = core::array::from_fn(|_| None);
         for (page, data) in pages.iter_mut() {
             let at = usize::try_from(*page)

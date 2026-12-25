@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc b5e9b7afd5ce7b7429ad84871817ce72e1f1ff1caaa6463de2c0b32574a1c40f # shrinks to words = [449372424]
+cc e244a47b98d2efbc8e0ab64f982bfdbf1a1407e3e118b6d5225fc73514874f0e # shrinks to words = [1930836907, 1610359679, 965465076, 2354637643, 577443666]

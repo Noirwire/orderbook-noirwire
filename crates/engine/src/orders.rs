@@ -91,17 +91,68 @@ impl Trading {
 }
 
 /// What an order matching under `Trading::Stopped` does with a resting order whose maker a
-/// fill could only grow, which cannot fill while the stop holds.
+/// fill could only grow, which cannot fill while the stop holds. Either way it is passed
+/// at a share of a step, `per_step` of them to one step of the call's step limit, so the
+/// steps and the passed orders of one call share one budget; `per_step` 0 passes them
+/// free of the step limit. A call passes at most `MAX_SKIPS` in all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Blocked {
-    /// Walks past it and leaves it on the book, at most this many in all: the order's walk
+    /// Walks past it and leaves it on the book, at most `budget` in all: the order's walk
     /// budget, at most `MAX_SKIPS`.
-    WalkPast(usize),
-    /// Meets it as a step and removes it, as an expired order is, the open lots back to its
-    /// maker, but only once the order fills behind it: an order that meets nothing it can
-    /// fill removes nothing. An order resting under a shared budget (`ORDER_FLAG_SHARED`)
-    /// is met as a step and never removed.
-    Remove,
+    WalkPast { budget: usize, per_step: u32 },
+    /// Holds it back: the first `removals` held back are removed, as an expired order is,
+    /// the open lots back to their maker, but only once the order fills behind them, so
+    /// an order that fills nothing removes nothing; the others stay on the book as they
+    /// were. An order resting under a shared budget (`ORDER_FLAG_SHARED`) is held back and
+    /// never removed. Of the `per_step` units of a step, one to be removed costs `hold`
+    /// and any other passed costs one; `per_step` is at least 1.
+    Remove {
+        per_step: u32,
+        hold: u32,
+        removals: usize,
+    },
+}
+
+impl Blocked {
+    fn per_step(self) -> u32 {
+        match self {
+            Blocked::WalkPast { per_step, .. } => per_step,
+            Blocked::Remove { per_step, .. } => per_step.max(1),
+        }
+    }
+
+    /// The units an order passed costs: `hold` for one held back to be removed, one for
+    /// any other.
+    fn pass_cost(self, removable: bool) -> u32 {
+        match self {
+            Blocked::Remove { hold, .. } if removable => hold.max(1),
+            _ => 1,
+        }
+    }
+
+    /// Whether `steps` steps and `passed` passed orders, `held` of them held back to be
+    /// removed, plus `next` units more stay within `max_steps`.
+    fn fits(
+        self,
+        max_steps: u32,
+        steps: u32,
+        passed: usize,
+        held: usize,
+        next: u32,
+    ) -> EngineResult<bool> {
+        let per_step = u64::from(self.per_step());
+        let hold_extra = u64::from(self.pass_cost(true).saturating_sub(1));
+        let spent = u64::from(steps)
+            .checked_mul(per_step)
+            .and_then(|units| units.checked_add(u64::try_from(passed).ok()?))
+            .and_then(|units| units.checked_add(u64::try_from(held).ok()?.checked_mul(hold_extra)?))
+            .and_then(|units| units.checked_add(u64::from(next)))
+            .ok_or(EngineError::MathOverflow)?;
+        let limit = u64::from(max_steps)
+            .checked_mul(per_step)
+            .ok_or(EngineError::MathOverflow)?;
+        Ok(spent <= limit)
+    }
 }
 
 /// RULES 2: a market order's price is its worst acceptable price.
@@ -1254,16 +1305,13 @@ fn plan_place(
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let max_steps = index(env.max_steps)?;
-    let walk_too_long = matches!(blocked, Blocked::WalkPast(budget) if budget > MAX_SKIPS);
+    let walk_too_long = matches!(blocked, Blocked::WalkPast { budget, .. } if budget > MAX_SKIPS);
     if max_steps > MAX_FILLS || walk_too_long {
         return Err(EngineError::StepLimitTooLarge);
     }
     refuse_reserved_seat(trader.seat)?;
-    tx.journal.require_capacity(
-        max_steps
-            .checked_add(PLACE_JOURNAL_EXTRA_ENTRIES)
-            .ok_or(EngineError::MathOverflow)?,
-    )?;
+    let entries = place_journal_entries(max_steps, blocked).ok_or(EngineError::MathOverflow)?;
+    tx.journal.require_capacity(entries)?;
     owned_seat(tx.seats, trader)?;
     let seat = tx.wide(trader.seat)?;
     if params.taker_fee_bps > 0 && tx.seat(FEE_SEAT).is_err() {
@@ -1343,6 +1391,8 @@ fn plan_place(
     let mut partial = None;
     let mut passed = Passed::default();
     let mut held_back = 0u128;
+    let mut held = 0usize;
+    let metered = blocked.per_step() != 0;
     let shrink_only = trading == Trading::Stopped && kind == MarketKind::Perp;
     let mut next_fill_seq = market.book.next_fill_seq;
     let mut open_interest = market.book.open_interest;
@@ -1369,7 +1419,7 @@ fn plan_place(
         let Some((position, maker)) = best_crosses(cursor) else {
             break;
         };
-        if steps >= env.max_steps {
+        if !metered && steps >= env.max_steps {
             truncated = true;
             break;
         }
@@ -1389,26 +1439,38 @@ fn plan_place(
             None
         };
         let unfillable = room == Some(0);
-        if let (true, Blocked::WalkPast(budget)) = (unfillable, blocked) {
+        let removable = unfillable
+            && !maker.is_shared()
+            && matches!(blocked, Blocked::Remove { removals, .. } if held < removals);
+        let next = if unfillable {
+            blocked.pass_cost(removable)
+        } else {
+            blocked.per_step()
+        };
+        if metered && !blocked.fits(env.max_steps, steps, skips, held, next)? {
+            truncated = true;
+            break;
+        }
+        if unfillable {
+            let budget = match blocked {
+                Blocked::WalkPast { budget, .. } => budget,
+                Blocked::Remove { .. } => MAX_SKIPS,
+            };
             if skips >= budget {
                 truncated = true;
-                walk_spent = true;
+                walk_spent = matches!(blocked, Blocked::WalkPast { .. });
                 break;
             }
             skips = skips.checked_add(1).ok_or(EngineError::MathOverflow)?;
             passed.keep(depth)?;
-            cursor = position;
-            continue;
-        }
-        steps = steps.checked_add(1).ok_or(EngineError::MathOverflow)?;
-        if unfillable {
-            passed.keep(depth)?;
-            if !maker.is_shared() {
+            if removable {
                 held_back |= depth_bit(depth)?;
+                held = held.checked_add(1).ok_or(EngineError::MathOverflow)?;
             }
             cursor = position;
             continue;
         }
+        steps = steps.checked_add(1).ok_or(EngineError::MathOverflow)?;
         if removed {
             tx.update(maker.seat, |seat| {
                 release_order(seat, params, maker_side, &maker)
@@ -1431,7 +1493,7 @@ fn plan_place(
                 size,
                 env.now,
             );
-            if size == 0 && blocked == Blocked::Remove {
+            if size == 0 && matches!(blocked, Blocked::Remove { .. }) {
                 passed.keep(depth)?;
                 cursor = position;
                 continue;
@@ -1697,6 +1759,34 @@ pub fn place_order_under(
     trading: Trading,
     fills: &mut Fills,
 ) -> EngineResult<PlaceOutcome> {
+    place_order_within(
+        ledger, market, journal, overflow, env, trader, order, minimum, trading, 0, fills,
+    )
+}
+
+/// The skips under a stop that cost one step of a next-layout order: a skip of a maker at
+/// twelve positions costs about 5,200 compute units and a fill about 78,000, so twelve
+/// skips cost less than the fill they stand for (`docs/next-layout/README.md`, 5.1).
+pub const SKIPS_PER_STEP: u32 = 12;
+
+/// `place_order_under`, where every `skips_per_step` skips under a stop also spend one step
+/// of `env.max_steps`, so the walk and the fills of one call share one budget and a long
+/// walk leaves fewer fills (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R1).
+/// Zero leaves skips free of the step limit, as `place_order_under` does.
+#[allow(clippy::too_many_arguments)]
+pub fn place_order_within(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    order: &NewOrder,
+    minimum: MinimumNotional,
+    trading: Trading,
+    skips_per_step: u32,
+    fills: &mut Fills,
+) -> EngineResult<PlaceOutcome> {
     attempt_place(
         ledger,
         market,
@@ -1707,14 +1797,30 @@ pub fn place_order_under(
         order,
         minimum,
         trading,
-        Blocked::WalkPast(MAX_SKIPS),
+        Blocked::WalkPast {
+            budget: MAX_SKIPS,
+            per_step: skips_per_step,
+        },
         fills,
     )?
 }
 
+/// The journal entries a placement of at most `max_steps` steps needs: one a step, one
+/// each for the orders a fired order may remove (`Blocked::Remove`), and the extra ones of
+/// every placement. Checked before anything is read.
+pub(crate) fn place_journal_entries(max_steps: usize, blocked: Blocked) -> Option<usize> {
+    let removals = match blocked {
+        Blocked::WalkPast { .. } => 0,
+        Blocked::Remove { removals, .. } => removals,
+    };
+    max_steps
+        .checked_add(removals)?
+        .checked_add(PLACE_JOURNAL_EXTRA_ENTRIES)
+}
+
 /// `place_order_under`, with its two kinds of failure apart and what it does under a stop
 /// with a resting order it cannot fill, `blocked`: a walk budget of at most `MAX_SKIPS`
-/// (`StepLimitTooLarge` otherwise), or its removal as a step. The inner `Err` is an
+/// (`StepLimitTooLarge` otherwise), or holding it back. The inner `Err` is an
 /// order refused before the journal concluded, every seat and overflow position put back
 /// as it was and the book untouched; the outer one came once the journal concluded, from
 /// the commit of the seats and the pool or from writing the book, which may have left

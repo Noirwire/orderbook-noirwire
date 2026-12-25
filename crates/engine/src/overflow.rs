@@ -458,6 +458,24 @@ pub fn exit_slots_of(rows: &[u8], seat: u32) -> EngineResult<[bool; SEAT_SLOTS]>
     Ok(held)
 }
 
+/// Row byte 122, the seat's flags.
+const ROW_FLAGS: usize = 122;
+/// The flags that keep a seat from a blind release: bit 0 house seat, bit 1 vault seat,
+/// bit 2 shared budget enabled, bit 4 escrow seat.
+const KEEPING_FLAGS: u8 = 0b1_0111;
+
+/// What `release_empty_seats_v4` reads of seat `seat`'s row: `None` when one of its
+/// flags keeps it, else its inline slots' lists as `exit_slots_of` reads them.
+pub fn release_listing(rows: &[u8], seat: u32) -> EngineResult<Option<[bool; SEAT_SLOTS]>> {
+    let start = index(seat)?
+        .checked_mul(SIDECAR_ROW_LEN)
+        .ok_or(EngineError::MathOverflow)?;
+    if read_byte(rows, plus(start, ROW_FLAGS)?)? & KEEPING_FLAGS != 0 {
+        return Ok(None);
+    }
+    exit_slots_of(rows, seat).map(Some)
+}
+
 /// A position's list as its bucket or body heads it: its first node, its exits, and the
 /// places its placeholders hold (`exits::place_bit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

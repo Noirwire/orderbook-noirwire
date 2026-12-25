@@ -71,7 +71,13 @@ pub struct Root4Data {
     pub reserved_sizing: u8,
     pub gap_bps: [u16; GROUPS],
     pub share_bps: [u16; GROUPS],
-    pub reserved_mid: [u8; 10],
+    pub reserved_mid: [u8; 2],
+    /// Byte 88: seconds profit above principal waits after the last perp market settles,
+    /// and at byte 92 seconds a mark must be stale before the admin may wind its market
+    /// down (`docs/next-layout/08-loss-bounds.md`, 4.2 and 7). Written by
+    /// `set_loss_settings_v4` only.
+    pub profit_wait: u32,
+    pub dead_after: u32,
     /// Byte 96: the key that may set a market's session besides the admin
     /// (`set_session_v4`); all zero for none. Set by `set_session_authority_v4`.
     pub session_authority: [u8; 32],
@@ -109,6 +115,8 @@ const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, keeper_steps
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, gap_bps) == 74);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, share_bps) == 80);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, reserved_mid) == 86);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, profit_wait) == 88);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, dead_after) == 92);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, session_authority) == 96);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, pool_supply) == 128);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, heap_steps) == 192);
@@ -146,6 +154,21 @@ pub const SESSIONS: u32 = 1 << 9;
 /// (`docs/next-layout/08-loss-bounds.md`, 2.4). It needs no other bit, and is set only
 /// while the stored sizing settings are within their bounds.
 pub const SIZING: u32 = 1 << 10;
+/// Bit 11, `group_caps`: a liquidation's insurance spend is capped by its group's room,
+/// a fresh settling mark may be liquidated on, and a dislocated market holds only the
+/// withdrawals of its own group (`docs/next-layout/08-loss-bounds.md`, 3 and 6). It
+/// needs `SIZING`, whose shares it reads.
+pub const GROUP_CAPS: u32 = 1 << 11;
+/// Bit 12, `profit_wait`: the profit wait replaces the withdrawal hold, and every payment
+/// keeps the seat's principal (08, 4). It needs `GROUP_CAPS`, and is set only once the
+/// pool is on, since the principal lives in the sidecar.
+pub const PROFIT_WAIT: u32 = 1 << 12;
+/// Bit 13, `house_first`: the house seat takes a bankrupt position over before any
+/// liquidator (08, 5). It needs no other bit.
+pub const HOUSE_FIRST: u32 = 1 << 13;
+/// Bit 14, `wind_down`: the admin may wind a market with a dead feed down (08, 7). It
+/// needs no other bit.
+pub const WIND_DOWN: u32 = 1 << 14;
 /// Every bit of `Root4Data::gates` this build defines.
 pub const FEATURES: u32 = CORE4
     | NEW_CLAIMS
@@ -156,7 +179,11 @@ pub const FEATURES: u32 = CORE4
     | SHARED_BUDGET
     | NEW_FUNDING
     | SESSIONS
-    | SIZING;
+    | SIZING
+    | GROUP_CAPS
+    | PROFIT_WAIT
+    | HOUSE_FIRST
+    | WIND_DOWN;
 
 /// `bit` with every bit it depends on, directly or through another.
 pub const fn with_prerequisites(bit: u32) -> u32 {
@@ -167,6 +194,8 @@ pub const fn with_prerequisites(bit: u32) -> u32 {
         INBOX_CREDIT => INBOX_CREDIT | CORE4,
         VAULT => VAULT | NEW_CLAIMS | CORE4,
         SHARED_BUDGET => SHARED_BUDGET | NEW_CLAIMS | CORE4,
+        GROUP_CAPS => GROUP_CAPS | SIZING,
+        PROFIT_WAIT => PROFIT_WAIT | GROUP_CAPS | SIZING,
         other => other,
     }
 }
@@ -528,7 +557,8 @@ pub fn refresh_row(
     let stored = risk_row(&data, market_id).map_err(engine)?;
     let refreshed = mirror(stored)?;
     if refreshed != stored {
-        write_risk_row(&mut data, market_id, &refreshed, now).map_err(engine)?;
+        let stamped = refreshed.stamped(&stored, now);
+        write_risk_row(&mut data, market_id, &stamped, now).map_err(engine)?;
     }
     Ok(())
 }

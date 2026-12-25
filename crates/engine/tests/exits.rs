@@ -2657,8 +2657,52 @@ fn under_a_stop_a_fired_order_removes_the_bids_it_cannot_fill_and_reaches_the_bi
 }
 
 #[test]
+fn a_fired_order_passes_every_order_two_seats_can_rest_and_fills_behind_them() {
+    let wall = 2 * MAX_OPEN_ORDERS;
+    let (mut r, a, short) = walled_stop(LOTS, wall, 2);
+    let mut made = Vec::new();
+    let pass = r.fire_as(1, stopped(), &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.placed, pass.filled_lots),
+        (1, 2),
+        "both reducing bids behind two seats' whole walls fill"
+    );
+    let left = wall - FIRED_ORDER_REMOVALS;
+    assert_eq!(
+        bids_at(&r, 950),
+        (left, left as u64),
+        "the first ones held back are removed, the rest stay as they were"
+    );
+    assert_eq!(
+        (r.base(a, 0), r.base(short, 0)),
+        (LOTS as i64 - 2, 2 - LOTS as i64)
+    );
+}
+
+#[test]
+fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_step() {
+    assert_eq!(FIRED_ORDER_PASSES, 88);
+    let (mut r, a, _) = walled_stop(LOTS, FIRED_ORDER_PASSES, 2);
+    let mut made = Vec::new();
+    let pass = r.fire_as(1, stopped(), &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.filled_lots, made.len()),
+        (1, 1),
+        "one step is left after the removals' quarter steps and the skips' twelfths"
+    );
+    assert_eq!(
+        bids_at(&r, 950).0,
+        FIRED_ORDER_PASSES - FIRED_ORDER_REMOVALS
+    );
+    assert_eq!(r.base(a, 0), LOTS as i64 - 1);
+    assert_eq!(r.exits_of(a), 1, "the rest of the stop is retried");
+}
+
+#[test]
 fn a_fired_order_that_reaches_nothing_it_can_fill_removes_nothing() {
-    let (mut r, a, _) = walled_stop(LOTS, FIRED_STEPS + 1, 2);
+    let (mut r, a, _) = walled_stop(LOTS, FIRED_ORDER_PASSES + 1, 2);
     let book = r.w.markets[0].resting(Side::Bid);
     for attempt in 0..3 {
         let mut made = Vec::new();
@@ -4594,6 +4638,74 @@ fn exits_waiting_for_their_order_take_no_fire_step_from_a_live_stop_behind_them(
     let (pass, fills) = r.fire(4);
     assert!(fills.is_empty());
     assert_eq!((pass.fired, pass.waited, pass.saturated), (0, 3, false));
+}
+
+#[test]
+fn every_kind_of_work_beside_the_fires_shares_one_budget_a_pass() {
+    let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 16, 16);
+    let x = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, x, b, MARK, LOTS);
+    let mut ladder = vec![stop(950), take_profit(1_050)];
+    ladder.extend((0..6).map(|at| sized(take_profit(1_100 + 50 * at), 1)));
+    r.set_all(x, &ladder);
+    for _ in 0..WAITING_POPS_PER_PASS {
+        let w = r.funded(10_000);
+        r.place_with_exits(0, w, limit(Side::Bid, 900, 1), &[stop(990)])
+            .unwrap()
+            .unwrap();
+    }
+    crossed_with_bids(&mut r, c, LOTS);
+    let (pass, _) = r.fire(4);
+    let companions = CHORES_PER_PASS - WAITING_POPS_PER_PASS;
+    assert_eq!(
+        (pass.fired, pass.waited as usize, pass.released as usize),
+        (1, WAITING_POPS_PER_PASS, 1 + companions),
+        "the waiting pops leave room for only part of the closed position's other exits"
+    );
+    assert_eq!(r.base(x, 0), 0);
+    assert_eq!(
+        r.reap(x, ladder.len()) as usize,
+        ladder.len() - 1 - companions,
+        "the rest wait to be reaped"
+    );
+}
+
+#[test]
+fn a_pass_looks_for_four_orders_on_a_full_side_and_the_next_record_keeps_its_place() {
+    const WAITING: usize = 5;
+    let mut r = Rig::sized(48, 1, 32, 2 * 48 + 16, ORDERS_PER_SIDE);
+    r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
+    for _ in 0..WAITING {
+        let w = r.funded(10_000);
+        r.place_with_exits(0, w, limit(Side::Bid, 900, 1), &[stop(990)])
+            .unwrap()
+            .unwrap();
+    }
+    let fillers = ORDERS_PER_SIDE - WAITING;
+    let makers: Vec<u32> = (0..fillers.div_ceil(MAX_OPEN_ORDERS))
+        .map(|_| r.funded(COUNTERPARTY))
+        .collect();
+    for bid in 0..fillers {
+        r.place(0, makers[bid / MAX_OPEN_ORDERS], limit(Side::Bid, 800, 1))
+            .unwrap();
+    }
+    assert_eq!(r.w.markets[0].resting(Side::Bid).len(), ORDERS_PER_SIDE);
+    r.set_mark(0, 940);
+    let looks = PARENT_ORDERS_PER_PASS / ORDERS_PER_SIDE;
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        (pass.waited as usize, pass.saturated),
+        (looks, true),
+        "each look reads the whole side, and the one the pass cannot pay for ends it"
+    );
+    let (pass, _) = r.fire(4);
+    assert_eq!(
+        (pass.waited as usize, pass.saturated),
+        (WAITING - looks, false),
+        "the record the last pass could not look for is the next pass's first"
+    );
 }
 
 #[test]

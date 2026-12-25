@@ -41,6 +41,10 @@ export const CURSOR_SEED = "inbox-cursor";
 export const CURSOR_TAG = "nwcursor";
 export const CURSOR_LEN = 88;
 
+export const DEPOSIT_CLAIM_SEED = "deposit-claim";
+export const DEPOSIT_CLAIM_TAG = "nwdclaim";
+export const DEPOSIT_CLAIM_LEN = 64;
+
 /** The cursor's mode: closed, or reading the inbox. */
 export const INBOX_MODE = { closed: 0, readsInbox: 1 } as const;
 /** A record's state on the inbox. `credited` is bound for credit: the admin's mark, made before the rollup sees the record. */
@@ -50,12 +54,11 @@ export const RECORD_STATE = {
   refundable: 2,
   refunded: 3,
 } as const;
-/** What the cursor did with a record: credited a seat, passed a refundable record (`parked`), or skipped one into custody. */
+/** What the cursor did with a record: credited a seat or its depositor's claim, or passed a refundable record (`parked`). */
 export const DISPOSITION = {
   none: 0,
   credited: 1,
   parked: 2,
-  skipped: 3,
 } as const;
 
 const HEADER_LEN = 16;
@@ -190,6 +193,27 @@ export function decodeCursor(data: Uint8Array): CursorState {
     ackSeen: reader.u64(),
     mode: reader.u8(),
     disp: data.slice(CURSOR_DISP_AT, CURSOR_LEN),
+  };
+}
+
+/** What custody owes one depositor from records that left the inbox queue for its claim. */
+export type DepositClaimState = {
+  ready: boolean;
+  depositor: PublicKey;
+  amount: bigint;
+  /** The records the claim has taken, wrapping. */
+  records: bigint;
+};
+
+export function decodeDepositClaim(data: Uint8Array): DepositClaimState {
+  const reader = tagged(data, DEPOSIT_CLAIM_TAG, DEPOSIT_CLAIM_LEN);
+  const ready = reader.bool();
+  reader.seek(HEADER_LEN);
+  return {
+    ready,
+    depositor: reader.pubkey(),
+    amount: reader.u64(),
+    records: reader.u64(),
   };
 }
 
@@ -400,9 +424,15 @@ export class InboxInstructionsV4 {
    * `["view", depositor]` of each record bound for credit, which is credited, and for
    * each refundable record (`refundable[i]` true) an account that is not read, named
    * read-only. It stops at the first record bound for credit it cannot credit now,
-   * which waits.
+   * which waits. With `principal`, which an exchange whose root record sets
+   * `PROFIT_WAIT` needs, the sidecar comes first, writable, and each credit raises its
+   * seat's principal.
    */
-  inboxCredit(depositors: PublicKey[], refundable: boolean[] = []) {
+  inboxCredit(
+    depositors: PublicKey[],
+    refundable: boolean[] = [],
+    principal = false,
+  ) {
     return this.instruction(
       [
         readonly(this.addresses.exchange),
@@ -411,6 +441,7 @@ export class InboxInstructionsV4 {
         writable(this.cursor),
         readonly(this.inbox),
         writable(this.addresses.ledger),
+        ...(principal ? [writable(this.next.sidecar)] : []),
         ...depositors.map((depositor, at) =>
           refundable[at]
             ? readonly(this.addresses.view(depositor))
@@ -461,23 +492,104 @@ export class InboxInstructionsV4 {
 
   /**
    * The exchange admin only, with the cursor closed: moves a cursor behind the ring
-   * window to its start, or skips the next record, bound for credit and final, that no
-   * credit can pass into custody; no seat is credited. `depositor` is that record's
-   * depositor, whose view is named whether or not it exists.
+   * window to its start, or moves the next record, bound for credit and final, that no
+   * credit can pass for a reason of its depositor's into `depositor`'s claim, created
+   * paid by the exchange and booked in the meter, as `inboxClaim` does; no seat is
+   * credited and nothing is forfeit. `depositor` is that record's depositor, whose view
+   * is named whether or not it exists.
    */
   inboxSkip(admin: PublicKey, depositor: PublicKey) {
     return this.instruction(
       [
         signer(admin),
-        readonly(this.addresses.exchange),
+        writable(this.addresses.exchange),
         readonly(this.next.root4),
-        readonly(this.meters.meter),
+        writable(this.meters.meter),
         writable(this.cursor),
         readonly(this.inbox),
         readonly(this.addresses.ledger),
         readonly(this.addresses.view(depositor)),
+        writable(this.depositClaim(depositor)),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
       ],
       instructionData("inbox_skip_v4").build(),
+    );
+  }
+
+  /** `depositor`'s deposit claim, at `["deposit-claim", depositor]`. */
+  depositClaim(depositor: PublicKey): PublicKey {
+    return PublicKey.findProgramAddressSync(
+      [Buffer.from(DEPOSIT_CLAIM_SEED), depositor.toBuffer()],
+      this.programId,
+    )[0];
+  }
+
+  /**
+   * Anyone, behind `INBOX_CREDIT` and refused while paused: the next record, bound for
+   * credit and final, that waits on its depositor or on a seat (no usable view, below
+   * the seat minimum with no seat, or no seat free) leaves the queue for `depositor`'s
+   * claim, created paid by the exchange, and is booked in the meter. A record that waits
+   * on the cap stays. `depositor` is that record's depositor.
+   */
+  inboxClaim(depositor: PublicKey) {
+    return this.instruction(
+      [
+        writable(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.meters.meter),
+        writable(this.cursor),
+        readonly(this.inbox),
+        readonly(this.addresses.ledger),
+        readonly(this.addresses.view(depositor)),
+        writable(this.depositClaim(depositor)),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
+      ],
+      instructionData("inbox_claim_v4").build(),
+    );
+  }
+
+  /**
+   * The depositor only, behind `INBOX_CREDIT` and refused while paused: credits its
+   * whole claim to its seat, taking one first when its view has none. With `principal`,
+   * which an exchange whose root record sets `PROFIT_WAIT` needs, the sidecar follows,
+   * writable, and the credit raises the seat's principal.
+   */
+  creditClaim(owner: PublicKey, principal = false) {
+    return this.instruction(
+      [
+        signer(owner),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.addresses.view(owner)),
+        writable(this.depositClaim(owner)),
+        ...(principal ? [writable(this.next.sidecar)] : []),
+      ],
+      instructionData("credit_claim_v4").build(),
+    );
+  }
+
+  /**
+   * The depositor only, behind no gate bit and run while paused: pays its whole claim
+   * out of collateral custody to `to`, a token account of the collateral mint it holds.
+   */
+  refundClaim(owner: PublicKey, to: PublicKey, token: CustodyToken) {
+    return this.instruction(
+      [
+        signer(owner),
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.depositClaim(owner)),
+        readonly(this.addresses.custodyAuthority(token.custodyNonce)),
+        writable(this.addresses.custody(token)),
+        writable(to),
+        readonly(TOKEN_PROGRAM_ID),
+        writable(this.meters.meter),
+        readonly(this.cursor),
+      ],
+      instructionData("refund_claim_v4").build(),
     );
   }
 

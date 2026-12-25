@@ -18,10 +18,11 @@ use crate::market::{env, MarketAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
     Exchange, OrderResult, Statistics, StatsData, TapeData, TapeFill, ViewData, BOOK_SEED,
-    EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, MAX_EXPIRY_AHEAD, PRICE_SEED, RESULT_CANCEL,
-    RESULT_CANCEL_ALL, RESULT_LIQUIDATE, RESULT_LIQUIDATE_RANGE, RESULT_SYNC, RESULT_TRANSFER,
-    STATS_SEED, STATUS_DONE, STATUS_LIQUIDATOR_SLOTS_FULL, STATUS_NOTHING_TO_LIQUIDATE,
-    STATUS_REFUSED, TAPE_FILLS, TAPE_SEED, TRIGGER_SEED,
+    EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, MAX_EXPIRY_AHEAD, PRICE_SEED, RANGE_MARKET_UNITS,
+    RANGE_PASS_UNITS, RANGE_VALUE_UNITS, RESULT_CANCEL, RESULT_CANCEL_ALL, RESULT_LIQUIDATE,
+    RESULT_LIQUIDATE_RANGE, RESULT_SYNC, RESULT_TRANSFER, STATS_SEED, STATUS_DONE,
+    STATUS_LIQUIDATOR_SLOTS_FULL, STATUS_NOTHING_TO_LIQUIDATE, STATUS_REFUSED, TAPE_FILLS,
+    TAPE_SEED, TRIGGER_SEED,
 };
 use crate::view::{
     is_seated, note_trigger_status, placed, push_result, refresh_seat, refused, seated_index,
@@ -229,6 +230,7 @@ pub fn place_order(
         stats: &mut *stats,
         view: &mut view,
         overflow: None,
+        skips_per_step: 0,
     };
     matched(&mut placement)
 }
@@ -251,6 +253,9 @@ pub(crate) struct Placement<'a, 'b, 'l, 'o> {
     /// The pool, on the next layout once it is on: every seat the match touches is read
     /// with its overflow positions, and a fifth market takes a slot.
     pub overflow: Option<&'a mut OverflowStore<'o>>,
+    /// Skips under a stop that spend one step of `env.max_steps`; 0 leaves them free of it
+    /// (`engine_api::place_order_within`).
+    pub skips_per_step: u32,
 }
 
 #[inline(never)]
@@ -268,7 +273,7 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_>) -> Result<()> {
     let mut market = placement.loaded.as_engine();
     let ledger = &mut *placement.ledger;
     let outcome = {
-        engine_api::place_order_under(
+        engine_api::place_order_within(
             &mut ledger.engine(),
             &mut market,
             &mut journal,
@@ -278,6 +283,7 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_>) -> Result<()> {
             placement.order,
             placement.minimum,
             placement.trading,
+            placement.skips_per_step,
             &mut fills,
         )
         .map_err(engine)?
@@ -706,6 +712,9 @@ pub fn liquidate(
             stats: &mut *stats,
             view: &mut view,
             overflow: None,
+            rules: engine_api::LossRules::default(),
+            tally: engine_api::LossTally::default(),
+            seat_units: None,
         },
         &LiquidationRequest {
             target,
@@ -729,6 +738,26 @@ pub(crate) struct Liquidation<'a, 'b, 'l, 'o> {
     /// The pool, on the next layout once it is on: the target and the liquidator are read
     /// with their overflow positions, and either may take or give back a slot.
     pub overflow: Option<&'a mut OverflowStore<'o>>,
+    /// The loss rules the next layout's gates turn on; none on the current layout.
+    pub rules: engine_api::LossRules,
+    /// What the call did under them, for its caller to record.
+    pub tally: engine_api::LossTally,
+    /// The compute a range may spend on its seats before it ends at the next: on the next
+    /// layout `RANGE_SEAT_UNITS`, so a range fits one transaction however many seats it
+    /// is asked for; none on the current layout, whose keeper sizes its ranges.
+    pub seat_units: Option<u64>,
+}
+
+/// What a range pays for its next seat, `markets` the markets a valuation of it reads or
+/// zero for one passed over (`RANGE_PASS_UNITS`, `RANGE_VALUE_UNITS`).
+fn seat_cost(markets: usize) -> u64 {
+    if markets == 0 {
+        return RANGE_PASS_UNITS;
+    }
+    let markets = u64::try_from(markets).unwrap_or(u64::MAX);
+    RANGE_MARKET_UNITS
+        .saturating_mul(markets)
+        .saturating_add(RANGE_VALUE_UNITS)
 }
 
 /// RULES 8 through the engine against one target, and the liquidator's view records the
@@ -742,7 +771,7 @@ pub(crate) fn liquidated_once(
     let mut journal = Journal::new(&mut entries);
     let mut market = liquidation.loaded.as_engine();
     let ledger = &mut *liquidation.ledger;
-    let outcome = engine_api::liquidate(
+    let (outcome, tally) = engine_api::liquidate_with(
         &mut ledger.engine(),
         &mut market,
         &mut journal,
@@ -750,8 +779,10 @@ pub(crate) fn liquidated_once(
         liquidation.env,
         liquidation.liquidator,
         request,
+        &liquidation.rules,
     )
     .map_err(engine)?;
+    liquidation.tally = tally;
     if outcome.status == LiquidationStatus::Liquidated {
         // Security: a liquidation moves no public volume or fill counter, so
         // a prober cannot read its success from the stats. Open interest is
@@ -788,7 +819,8 @@ pub(crate) fn swept_range(
     let mut journal = Journal::new(&mut entries);
     let mut market = liquidation.loaded.as_engine();
     let ledger = &mut *liquidation.ledger;
-    let outcome = engine_api::liquidate_range(
+    let mut left = liquidation.seat_units;
+    let (outcome, tally) = engine_api::liquidate_range_metered(
         &mut ledger.engine(),
         &mut market,
         &mut journal,
@@ -796,8 +828,17 @@ pub(crate) fn swept_range(
         liquidation.env,
         liquidation.liquidator,
         request,
+        &liquidation.rules,
+        &mut |markets| match left.as_mut() {
+            None => true,
+            Some(left) => left
+                .checked_sub(seat_cost(markets))
+                .map(|after| *left = after)
+                .is_some(),
+        },
     )
     .map_err(engine)?;
+    liquidation.tally = tally;
     if outcome.taken > 0 {
         publish_open_interest(
             liquidation.stats,
@@ -929,6 +970,9 @@ pub fn liquidate_range(
             stats: &mut *stats,
             view: &mut view,
             overflow: None,
+            rules: engine_api::LossRules::default(),
+            tally: engine_api::LossTally::default(),
+            seat_units: None,
         },
         &request.to_engine(),
     )

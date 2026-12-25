@@ -63,7 +63,6 @@ const STATE_REFUNDED: u8 = 3;
 const DISP_NONE: u8 = 0;
 const DISP_CREDITED: u8 = 1;
 const DISP_PARKED: u8 = 2;
-const DISP_SKIPPED: u8 = 3;
 
 const MODE_CLOSED: u8 = 0;
 const MODE_READS_INBOX: u8 = 1;
@@ -541,6 +540,19 @@ pub enum ParkReason {
     Refundable,
 }
 
+impl ParkReason {
+    /// Whether a record bound for credit that parks for this reason waits on its depositor
+    /// or on a seat, not on the custody cap: no usable view, too small to take a seat, or
+    /// no seat free. Such a record leaves the queue for its depositor's claim
+    /// (`Cursor::claim`), so it never holds up the records behind it.
+    pub fn claimable(self) -> bool {
+        matches!(
+            self,
+            ParkReason::NoView | ParkReason::SeatTooSmall | ParkReason::NoSeat
+        )
+    }
+}
+
 /// The decision for one record. A parked record changes no seat, no meter and no total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -702,7 +714,8 @@ impl Cursor {
     }
 
     /// Sum of the amounts of the records bound for credit below `next_seq`: those credited
-    /// to seats, and those skipped into custody.
+    /// to seats or to their depositors' claims, and those a move to the ring window's start
+    /// passed unread.
     pub const fn credited_total(&self) -> u64 {
         self.credited_total
     }
@@ -726,8 +739,9 @@ impl Cursor {
         self.credited_total.saturating_sub(self.swept_acked_total)
     }
 
-    /// The latest disposition written for the slot of `seq`: 0 none, 1 credited, 2 passed
-    /// as refundable, 3 skipped into custody.
+    /// The latest disposition written for the slot of `seq`: 0 none, 1 credited to a seat
+    /// or to its depositor's claim, 2 passed as refundable. 3 reads as a disposition and
+    /// no call writes it.
     pub fn disposition(&self, seq: u64) -> u8 {
         slot_of(seq)
             .and_then(|slot| read_pair(&self.disp, 0, slot))
@@ -754,7 +768,7 @@ impl Cursor {
     /// Stops without error at the first record the base chain has not marked, at the
     /// first that is not final on `ctx.now`, and at the first bound for credit that it
     /// cannot credit now, which waits there (`CreditBatch::stalled`) and is decided by a
-    /// later call or by `skip`. A cursor behind the ring window is `Gap`.
+    /// later call, by `claim` or by `skip`. A cursor behind the ring window is `Gap`.
     pub fn credit<F>(
         &mut self,
         inbox: &InboxView<'_>,
@@ -824,13 +838,60 @@ impl Cursor {
         Ok(batch)
     }
 
+    /// `inbox_claim_v4`, in mode 1 only (`ModeInvalid`): takes the next record off the
+    /// queue when it is marked bound for credit, final on `ctx.now`, and parks only for a
+    /// reason `ParkReason::claimable` names, as `lookup` and the cap find it now. Its
+    /// amount goes to its depositor's claim instead of a seat: counted in `credited_total`
+    /// as a credit is, so the caller books it in the meter, and returned with the reason.
+    /// A record the cap stops, one that can be credited, and anything else is `NotStuck`;
+    /// a cursor behind the ring window is `Gap`. Nothing is written on any refusal.
+    pub fn claim<F>(
+        &mut self,
+        inbox: &InboxView<'_>,
+        ctx: CreditContext,
+        lookup: F,
+    ) -> Refusal<(InboxRecord, ParkReason)>
+    where
+        F: FnOnce(&InboxRecord) -> Refusal<SeatLookup>,
+    {
+        if self.mode != MODE_READS_INBOX {
+            return Err(InboxRefusal::ModeInvalid);
+        }
+        let mut next = *self;
+        next.ack_seen = next.ack_seen.max(inbox.credit_ack());
+        if next.next_seq < inbox.window_start() {
+            return Err(InboxRefusal::Gap);
+        }
+        let Some((seq, record)) = next.marked(inbox, ctx.now)? else {
+            return Err(InboxRefusal::NotStuck);
+        };
+        if inbox.state(seq) != Some(STATE_CREDITED) {
+            return Err(InboxRefusal::NotStuck);
+        }
+        let seat = lookup(&record)?;
+        let reason = match decide(&record, seat, ctx.booked, &ctx) {
+            Decision::Park(reason) if reason.claimable() => reason,
+            _ => return Err(InboxRefusal::NotStuck),
+        };
+        if past_cap(record.amount, ctx.booked, &ctx) {
+            return Err(InboxRefusal::NotStuck);
+        }
+        next.pass_bound(seq, record.amount, DISP_CREDITED)?;
+        *self = next;
+        Ok((record, reason))
+    }
+
     /// `inbox_skip_v4`, in mode 0 only (`ModeInvalid`), the way out of the two states no
     /// credit call leaves. A cursor behind the ring window moves to the window's start,
-    /// counting the records bound for credit it never saw as skipped, and returns `None`.
-    /// Otherwise the next record must be marked bound for credit, final on `ctx.now`, and
-    /// still not creditable as `lookup` and the cap find it now: it is skipped into
-    /// custody, its tokens left to the sweep and its amount booked to no seat, and
-    /// returned. Anything else is `NotStuck`. Nothing is written on any refusal.
+    /// counting the records bound for credit it never saw, whose bytes the ring no longer
+    /// holds, as credited, and returns `None`. Otherwise the next record must be marked
+    /// bound for credit, final on `ctx.now`, and still not creditable as `lookup` finds it
+    /// now, for a reason that is the depositor's (`NoView`, `SeatTooSmall`): it leaves the
+    /// queue for its depositor's claim as `claim` takes one, counted in `credited_total`
+    /// for the caller to book, and is returned, so a skip never forfeits a deposit. A
+    /// record that waits only on the cap or on a seat freeing clears without a skip, and
+    /// one the cap would stop on its way to the claim waits for the cap to rise: both are
+    /// `NotStuck`, as is anything else. Nothing is written on any refusal.
     pub fn skip<F>(
         &mut self,
         inbox: &InboxView<'_>,
@@ -873,13 +934,14 @@ impl Cursor {
             return Err(InboxRefusal::NotStuck);
         }
         let seat = lookup(&record)?;
-        if matches!(
+        let depositors = matches!(
             decide(&record, seat, ctx.booked, &ctx),
-            Decision::Credit { .. }
-        ) {
+            Decision::Park(ParkReason::NoView | ParkReason::SeatTooSmall)
+        );
+        if !depositors || past_cap(record.amount, ctx.booked, &ctx) {
             return Err(InboxRefusal::NotStuck);
         }
-        next.pass_bound(seq, record.amount, DISP_SKIPPED)?;
+        next.pass_bound(seq, record.amount, DISP_CREDITED)?;
         *self = next;
         Ok(Some(record))
     }
@@ -954,12 +1016,17 @@ impl Cursor {
     }
 }
 
+/// Whether booking `amount` on top of `booked` passes the custody cap or a balance's limit.
+fn past_cap(amount: u64, booked: u64, ctx: &CreditContext) -> bool {
+    let after = u128::from(booked).saturating_add(u128::from(amount));
+    after > u128::from(ctx.cap) || after > u128::from(BALANCE_CAP)
+}
+
 fn decide(record: &InboxRecord, seat: SeatLookup, booked: u64, ctx: &CreditContext) -> Decision {
     if seat == SeatLookup::Unusable {
         return Decision::Park(ParkReason::NoView);
     }
-    let after = u128::from(booked).saturating_add(u128::from(record.amount));
-    if after > u128::from(ctx.cap) || after > u128::from(BALANCE_CAP) {
+    if past_cap(record.amount, booked, ctx) {
         return Decision::Park(ParkReason::Cap);
     }
     match seat {

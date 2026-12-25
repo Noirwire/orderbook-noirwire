@@ -490,6 +490,22 @@ pub enum OrderbookError {
     SizingGroupUnfit = 309,
     #[msg("The open interest cap is above one lot on a market the sizing check cannot place")]
     SizingCapUnplaced = 310,
+    #[msg("Profit above the seat's principal waits until the markets have settled")]
+    ProfitWaiting = 311,
+    #[msg("The loss settings are outside their bounds, or a loss feature lacks what it needs")]
+    LossSettingsInvalid = 312,
+    #[msg("The profit wait is on and the call does not name the seat's sidecar row writable")]
+    PrincipalUnnamed = 313,
+    #[msg("A wind-down step came before its time")]
+    WindDownEarly = 314,
+    #[msg("A wind-down step is out of order, or the market is not a perp")]
+    WindDownState = 315,
+    #[msg("The settlement price is zero")]
+    WindDownPrice = 316,
+    #[msg("The deposit claim holds nothing")]
+    DepositClaimEmpty = 331,
+    #[msg("The deposit inbox released a record before the switch, and this build starts the deposit cursor at the inbox's first record, which it no longer holds: abort the migration (abort_migration_v4)")]
+    MigrationInboxReleased = 332,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -644,6 +660,12 @@ engine_errors!(
     SizingMarginUnfit,
     SizingGroupUnfit,
     SizingCapUnplaced,
+    ProfitWaiting,
+    LossSettingsInvalid,
+    PrincipalUnnamed,
+    WindDownEarly,
+    WindDownState,
+    WindDownPrice,
 );
 
 /// Lifts an engine refusal into this program's error space without losing the code.
@@ -798,6 +820,12 @@ mod tests {
             (OrderbookError::SizingMarginUnfit, 308),
             (OrderbookError::SizingGroupUnfit, 309),
             (OrderbookError::SizingCapUnplaced, 310),
+            (OrderbookError::ProfitWaiting, 311),
+            (OrderbookError::LossSettingsInvalid, 312),
+            (OrderbookError::PrincipalUnnamed, 313),
+            (OrderbookError::WindDownEarly, 314),
+            (OrderbookError::WindDownState, 315),
+            (OrderbookError::WindDownPrice, 316),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

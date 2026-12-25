@@ -7,7 +7,8 @@
 use anchor_lang::prelude::*;
 use anchor_lang::InstructionData;
 use noirwire_orderbook_engine::{
-    take_seat, Cursor, Inbox, InboxView, Meter, INBOX_CAPACITY, INBOX_LEN, MAX_CUSTODY_CAP,
+    principal_of, take_seat, Cursor, Inbox, InboxView, Meter, INBOX_CAPACITY, INBOX_LEN,
+    MAX_CUSTODY_CAP,
 };
 
 use crate::custody::{associated_token_address, TOKEN_PROGRAM_ID};
@@ -23,12 +24,15 @@ use crate::instructions::v4_inbox::{
 use crate::instructions::v4_reconcile::{book_outflow, coverage};
 use crate::loader::active::{load_ledger, load_ledger_mut};
 use crate::loader::{load, load_mut, Scope};
+use crate::pool::{sidecar_len, SidecarData, SIDECAR_SEED};
 use crate::state::{
     Exchange, RollupAccount, TokenInfo, ViewData, CUSTODY_SEED, LAYOUT_V4, MIN_SEATS, NO_SEAT,
     TOKENS, VIEW_SEED,
 };
 use crate::trigger_tests::{global, stamped};
-use crate::v4::{Root4Data, CORE4, INBOX_CREDIT, NEW_CLAIMS, RISK_SEED};
+use crate::v4::{
+    with_prerequisites, Root4Data, CORE4, INBOX_CREDIT, NEW_CLAIMS, PROFIT_WAIT, RISK_SEED,
+};
 
 type Outcome = core::result::Result<(), ProgramError>;
 
@@ -856,7 +860,13 @@ impl Rollup {
             .unwrap();
     }
 
-    fn skip(&self, admin: Pubkey, view: AccountInfo<'static>, now: i64) -> Outcome {
+    fn skip(
+        &self,
+        admin: Pubkey,
+        view: AccountInfo<'static>,
+        claim: AccountInfo<'static>,
+        now: i64,
+    ) -> Outcome {
         let accounts = InboxSkipV4 {
             admin: Signer::try_from(leak(signer(admin))).unwrap(),
             exchange: Account::try_from(leak(self.exchange.clone())).unwrap(),
@@ -866,6 +876,9 @@ impl Rollup {
             inbox: UncheckedAccount::try_from(leak(self.base.inbox.clone())),
             ledger: UncheckedAccount::try_from(leak(self.ledger.clone())),
             view: UncheckedAccount::try_from(leak(view)),
+            claim: UncheckedAccount::try_from(leak(claim)),
+            rent_vault: UncheckedAccount::try_from(leak(at(EPHEMERAL_VAULT_ID))),
+            magic_program: UncheckedAccount::try_from(leak(at(MAGIC_PROGRAM_ID))),
         };
         skip_record(&accounts, now).map_err(ProgramError::from)
     }
@@ -880,6 +893,16 @@ impl Rollup {
         views: Vec<AccountInfo<'static>>,
         now: i64,
     ) -> Outcome {
+        self.credit_naming(inbox, None, views, now)
+    }
+
+    fn credit_naming(
+        &self,
+        inbox: &AccountInfo<'static>,
+        sidecar: Option<&'static AccountInfo<'static>>,
+        views: Vec<AccountInfo<'static>>,
+        now: i64,
+    ) -> Outcome {
         let accounts = InboxCreditV4 {
             exchange: Account::try_from(leak(self.exchange.clone())).unwrap(),
             root4: UncheckedAccount::try_from(leak(self.root4.clone())),
@@ -889,7 +912,7 @@ impl Rollup {
             ledger: UncheckedAccount::try_from(leak(self.ledger.clone())),
         };
         let views: &'static [AccountInfo<'static>] = Box::leak(views.into_boxed_slice());
-        credit_records(&accounts, views, now).map_err(ProgramError::from)
+        credit_records(&accounts, sidecar, views, now).map_err(ProgramError::from)
     }
 
     fn cursor(&self) -> Cursor {
@@ -1289,6 +1312,78 @@ fn inbox_credit_reads_gate_bit_8_and_the_pause_flag_and_winding_down_reads_neith
     }
 }
 
+/// A complete sidecar of `MIN_SEATS` rows, every principal zero.
+fn ready_sidecar() -> &'static AccountInfo<'static> {
+    let info = stamped(
+        SidecarData::TAG,
+        SIDECAR_SEED,
+        &[],
+        0,
+        sidecar_len(MIN_SEATS).unwrap(),
+    );
+    let seats = u32::try_from(MIN_SEATS).unwrap();
+    write(&info, 16, &seats.to_le_bytes());
+    write(&info, 20, &seats.to_le_bytes());
+    leak(info)
+}
+
+fn principal_in(sidecar: &AccountInfo, seat: u32) -> u64 {
+    principal_of(&bytes_of(sidecar)[SidecarData::LEN..], seat).unwrap()
+}
+
+#[test]
+fn with_profit_wait_a_credit_names_the_sidecar_writable_before_its_views_or_is_refused() {
+    let rollup = Rollup::new(
+        CORE4 | INBOX_CREDIT | with_prerequisites(PROFIT_WAIT),
+        u64::MAX >> 2,
+        false,
+    );
+    let data = || crate::instruction::InboxCreditV4 {}.data();
+    let owner = Pubkey::new_unique();
+    let view = view_of(&owner, &owner, NO_SEAT);
+    let before = rollup.state();
+    assert_eq!(
+        run(credit_accounts(&rollup, vec![]), data()),
+        refused_with(OrderbookError::PrincipalUnnamed),
+        "no account after the ledger"
+    );
+    let mut read_only = ready_sidecar().clone();
+    read_only.is_writable = false;
+    assert_eq!(
+        run(credit_accounts(&rollup, vec![read_only, view]), data()),
+        refused_with(OrderbookError::PrincipalUnnamed)
+    );
+    assert_eq!(rollup.state(), before);
+}
+
+#[test]
+fn a_credit_raises_each_credited_seats_principal_by_what_it_paid_in_once_a_seat() {
+    let rollup = Rollup::open();
+    let sidecar = ready_sidecar();
+    let owner = Pubkey::new_unique();
+    let seated_owner = Pubkey::new_unique();
+    let (seated_view, seat) = rollup.seated(&seated_owner);
+    rollup.deposit(owner, SEAT_MINIMUM);
+    rollup.deposit(owner, MIN_DEPOSIT);
+    rollup.deposit(seated_owner, 3 * MIN_DEPOSIT);
+    let view = view_of(&owner, &owner, NO_SEAT);
+    rollup
+        .credit_naming(
+            &rollup.base.inbox,
+            Some(sidecar),
+            vec![view.clone(), view.clone(), seated_view],
+            FINAL,
+        )
+        .unwrap();
+    let taken = load::<ViewData>(&view, Scope::Owner(&owner)).unwrap().seat;
+    assert_eq!(principal_in(sidecar, taken), SEAT_MINIMUM + MIN_DEPOSIT);
+    assert_eq!(principal_in(sidecar, seat), 3 * MIN_DEPOSIT);
+    assert_eq!(
+        rollup.collateral_of(taken),
+        i64::try_from(SEAT_MINIMUM + MIN_DEPOSIT).unwrap()
+    );
+}
+
 /// The text of the item `name` opens in `source`, up to its closing line.
 fn item<'a>(source: &'a str, name: &str) -> &'a str {
     let start = source
@@ -1457,6 +1552,7 @@ fn only_the_exchange_admin_skips_with_the_cursor_closed_and_only_a_record_no_cre
     let owner = Pubkey::new_unique();
     rollup.deposit(owner, 500);
     let no_view = || at(view_address(&owner));
+    let claim = claim_of(&owner, 0);
     let skip_accounts = |admin: Pubkey| {
         vec![
             signer(admin),
@@ -1467,6 +1563,9 @@ fn only_the_exchange_admin_skips_with_the_cursor_closed_and_only_a_record_no_cre
             rollup.base.inbox.clone(),
             rollup.ledger.clone(),
             no_view(),
+            claim.clone(),
+            at(EPHEMERAL_VAULT_ID),
+            at(MAGIC_PROGRAM_ID),
         ]
     };
     let data = || crate::instruction::InboxSkipV4 {}.data();
@@ -1476,7 +1575,7 @@ fn only_the_exchange_admin_skips_with_the_cursor_closed_and_only_a_record_no_cre
         refused_with(OrderbookError::NotAdmin)
     );
     assert_eq!(
-        rollup.skip(rollup.admin, no_view(), FINAL),
+        rollup.skip(rollup.admin, no_view(), claim.clone(), FINAL),
         refused_with(OrderbookError::InboxModeInvalid)
     );
     assert_eq!(rollup.state(), before);
@@ -1487,32 +1586,45 @@ fn only_the_exchange_admin_skips_with_the_cursor_closed_and_only_a_record_no_cre
         (
             "not yet final",
             no_view(),
+            claim.clone(),
             FINAL - 1,
             OrderbookError::InboxNotStuck,
         ),
         (
             "a view at another address",
             at(Pubkey::new_unique()),
+            claim.clone(),
             FINAL,
             OrderbookError::InboxViewMismatch,
         ),
         (
             "creditable now",
             view_of(&owner, &owner, NO_SEAT),
+            claim.clone(),
             FINAL,
             OrderbookError::InboxNotStuck,
         ),
+        (
+            "another depositor's claim",
+            no_view(),
+            claim_of(&Pubkey::new_unique(), 0),
+            FINAL,
+            OrderbookError::WrongDerivation,
+        ),
     ];
-    for (what, view, now, error) in refusals {
+    for (what, view, claim, now, error) in refusals {
         assert_eq!(
-            rollup.skip(rollup.admin, view, now),
+            rollup.skip(rollup.admin, view, claim, now),
             refused_with(error),
             "{what}"
         );
         assert_eq!(rollup.state(), closed, "{what}");
     }
+    assert_eq!(claimed(&claim, &owner), (0, 0));
     let ledger = bytes_of(&rollup.ledger);
-    rollup.skip(rollup.admin, no_view(), FINAL).unwrap();
+    rollup
+        .skip(rollup.admin, no_view(), claim.clone(), FINAL)
+        .unwrap();
     let cursor = rollup.cursor();
     assert_eq!(
         (
@@ -1520,20 +1632,41 @@ fn only_the_exchange_admin_skips_with_the_cursor_closed_and_only_a_record_no_cre
             cursor.disposition(1),
             cursor.credited_total()
         ),
-        (2, 3, 500)
+        (2, 1, 500)
     );
-    assert_eq!(rollup.booked(), 0);
+    assert_eq!(
+        (rollup.booked(), claimed(&claim, &owner)),
+        (500, (500, 1)),
+        "the deposit is the depositor's claim, booked as a credit is, never forfeit"
+    );
     assert_eq!(bytes_of(&rollup.ledger), ledger);
 
     assert_eq!(
-        rollup.skip(rollup.admin, no_view(), FINAL),
+        rollup.skip(rollup.admin, no_view(), claim.clone(), FINAL),
         refused_with(OrderbookError::InboxNotStuck)
     );
     rollup.deposit_marked(owner, 500, 2);
     assert_eq!(
-        rollup.skip(rollup.admin, no_view(), FINAL),
+        rollup.skip(rollup.admin, no_view(), claim.clone(), FINAL),
         refused_with(OrderbookError::InboxNotStuck)
     );
+    assert_eq!(claimed(&claim, &owner), (500, 1));
+}
+
+#[test]
+fn a_skip_leaves_a_record_the_cap_would_stop_in_the_queue_for_a_cap_rise() {
+    let rollup = Rollup::new(CORE4 | INBOX_CREDIT, 400, false);
+    let owner = Pubkey::new_unique();
+    rollup.deposit(owner, 500);
+    rollup.set_mode(0);
+    let claim = claim_of(&owner, 0);
+    let before = rollup.state();
+    assert_eq!(
+        rollup.skip(rollup.admin, at(view_address(&owner)), claim.clone(), FINAL),
+        refused_with(OrderbookError::InboxNotStuck)
+    );
+    assert_eq!(rollup.state(), before);
+    assert_eq!(claimed(&claim, &owner), (0, 0));
 }
 
 #[test]
@@ -1556,8 +1689,9 @@ fn a_skip_moves_a_cursor_behind_the_ring_window_to_its_start_and_credits_resume(
         refused_with(OrderbookError::InboxGap)
     );
     rollup.set_mode(0);
+    let nobody = Pubkey::new_unique();
     rollup
-        .skip(rollup.admin, at(Pubkey::new_unique()), FINAL)
+        .skip(rollup.admin, at(nobody), claim_of(&nobody, 0), FINAL)
         .unwrap();
     let cursor = rollup.cursor();
     assert_eq!(
@@ -1894,4 +2028,291 @@ fn the_client_keeps_the_sizes_seeds_tags_and_limits_of_the_meter_and_the_inbox()
     assert_eq!(declared(inbox, "CURSOR_SEED"), text(CURSOR_SEED));
     assert_eq!(declared(inbox, "CURSOR_TAG"), text(&CursorData::TAG));
     assert_eq!(number(inbox, "CURSOR_LEN"), CURSOR_LEN.to_string());
+}
+
+use crate::instructions::v4_deposit_claims::{DepositClaimData, DEPOSIT_CLAIM_SEED};
+use crate::instructions::v4_inbox::{claim_into, InboxClaimV4};
+use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID};
+
+/// A ready claim of `owner` at its address, holding `amount`.
+fn claim_of(owner: &Pubkey, amount: u64) -> AccountInfo<'static> {
+    let info = stamped(
+        DepositClaimData::TAG,
+        DEPOSIT_CLAIM_SEED,
+        owner.as_ref(),
+        0,
+        DepositClaimData::LEN,
+    );
+    {
+        let mut claim = load_mut::<DepositClaimData>(&info, Scope::Owner(owner)).unwrap();
+        claim.depositor = owner.to_bytes();
+        claim.amount = amount;
+    }
+    info
+}
+
+fn claimed(claim: &AccountInfo<'static>, owner: &Pubkey) -> (u64, u64) {
+    let claim = load::<DepositClaimData>(claim, Scope::Owner(owner)).unwrap();
+    (claim.amount, claim.records)
+}
+
+impl Rollup {
+    fn claim(&self, view: AccountInfo<'static>, claim: AccountInfo<'static>, now: i64) -> Outcome {
+        let accounts = InboxClaimV4 {
+            exchange: Account::try_from(leak(self.exchange.clone())).unwrap(),
+            root4: UncheckedAccount::try_from(leak(self.root4.clone())),
+            meter: UncheckedAccount::try_from(leak(self.meter.clone())),
+            cursor: UncheckedAccount::try_from(leak(self.cursor.clone())),
+            inbox: UncheckedAccount::try_from(leak(self.base.inbox.clone())),
+            ledger: UncheckedAccount::try_from(leak(self.ledger.clone())),
+            view: UncheckedAccount::try_from(leak(view)),
+            claim: UncheckedAccount::try_from(leak(claim)),
+            rent_vault: UncheckedAccount::try_from(leak(at(EPHEMERAL_VAULT_ID))),
+            magic_program: UncheckedAccount::try_from(leak(at(MAGIC_PROGRAM_ID))),
+        };
+        claim_into(&accounts, now).map_err(ProgramError::from)
+    }
+}
+
+#[test]
+fn a_depositor_who_closes_its_view_after_the_mark_holds_up_no_one_and_keeps_its_deposit_as_a_claim()
+{
+    let rollup = Rollup::open();
+    let leaver = Pubkey::new_unique();
+    let stayer = Pubkey::new_unique();
+    let (view, seat) = rollup.seated(&stayer);
+    rollup.deposit(leaver, 500);
+    rollup.deposit(stayer, 300);
+    let gone = || at(view_address(&leaver));
+    rollup.credit(vec![gone(), view.clone()], FINAL).unwrap();
+    assert_eq!(
+        (rollup.cursor().next_seq(), rollup.collateral_of(seat)),
+        (1, 0),
+        "the closed view holds every record behind it"
+    );
+    let claim = claim_of(&leaver, 0);
+    let before = rollup.state();
+    let refusals = [
+        (
+            "not yet final",
+            gone(),
+            claim.clone(),
+            FINAL - 1,
+            OrderbookError::InboxNotStuck,
+        ),
+        (
+            "a view at another address",
+            at(Pubkey::new_unique()),
+            claim.clone(),
+            FINAL,
+            OrderbookError::InboxViewMismatch,
+        ),
+        (
+            "creditable now",
+            view_of(&leaver, &leaver, NO_SEAT),
+            claim.clone(),
+            FINAL,
+            OrderbookError::InboxNotStuck,
+        ),
+        (
+            "another depositor's claim",
+            gone(),
+            claim_of(&stayer, 0),
+            FINAL,
+            OrderbookError::WrongDerivation,
+        ),
+    ];
+    for (what, view, claim, now, error) in refusals {
+        assert_eq!(
+            rollup.claim(view, claim, now),
+            refused_with(error),
+            "{what}"
+        );
+        assert_eq!(rollup.state(), before, "{what}");
+    }
+    assert_eq!(claimed(&claim, &leaver), (0, 0));
+    rollup.claim(gone(), claim.clone(), FINAL).unwrap();
+    let cursor = rollup.cursor();
+    assert_eq!(
+        (cursor.next_seq(), cursor.credited_total(), rollup.booked()),
+        (2, 500, 500),
+        "the record left the queue, booked in the meter as a credit is"
+    );
+    assert_eq!(claimed(&claim, &leaver), (500, 1));
+    rollup.credit(vec![view.clone()], FINAL).unwrap();
+    assert_eq!(
+        (rollup.collateral_of(seat), rollup.booked()),
+        (300, 800),
+        "the record behind it is credited"
+    );
+}
+
+#[test]
+fn a_record_that_waits_only_for_the_cap_stays_in_the_queue_and_no_claim_takes_it() {
+    let rollup = Rollup::new(CORE4 | INBOX_CREDIT, 400, false);
+    let owner = Pubkey::new_unique();
+    rollup.deposit(owner, 500);
+    let before = rollup.state();
+    assert_eq!(
+        rollup.claim(at(view_address(&owner)), claim_of(&owner, 0), FINAL),
+        refused_with(OrderbookError::InboxNotStuck),
+        "booking it would pass the cap, which only a cap rise clears"
+    );
+    assert_eq!(rollup.state(), before);
+}
+
+fn credit_claim_accounts(
+    rollup: &Rollup,
+    owner: Pubkey,
+    view: AccountInfo<'static>,
+    claim: AccountInfo<'static>,
+) -> Vec<AccountInfo<'static>> {
+    vec![
+        signer(owner),
+        rollup.exchange.clone(),
+        rollup.root4.clone(),
+        rollup.ledger.clone(),
+        view,
+        claim,
+    ]
+}
+
+#[test]
+fn only_the_depositor_credits_its_claim_to_a_seat_and_the_meter_is_not_booked_twice() {
+    let rollup = Rollup::open();
+    let owner = Pubkey::new_unique();
+    let claim = claim_of(&owner, 500);
+    load_mut::<Meter>(&rollup.meter, Scope::Global)
+        .unwrap()
+        .booked = 500;
+    let data = || crate::instruction::CreditClaimV4 {}.data();
+    let view = view_of(&owner, &owner, NO_SEAT);
+    let stranger = Pubkey::new_unique();
+    let before = rollup.state();
+    assert!(
+        run(
+            credit_claim_accounts(&rollup, stranger, view.clone(), claim.clone()),
+            data()
+        )
+        .is_err(),
+        "another signer names neither the depositor's view nor its claim"
+    );
+    assert_eq!(
+        run(
+            credit_claim_accounts(&rollup, owner, view.clone(), claim_of(&owner, 0)),
+            data()
+        ),
+        refused_with(OrderbookError::DepositClaimEmpty)
+    );
+    assert_eq!(rollup.state(), before);
+    let head = rollup.free_head();
+    run(
+        credit_claim_accounts(&rollup, owner, view.clone(), claim.clone()),
+        data(),
+    )
+    .unwrap();
+    let seat = load::<ViewData>(&view, Scope::Owner(&owner)).unwrap().seat;
+    assert_eq!(seat + 1, head, "the view took the free seat");
+    assert_eq!(rollup.collateral_of(seat), 500);
+    assert_eq!(claimed(&claim, &owner).0, 0);
+    assert_eq!(
+        rollup.booked(),
+        500,
+        "booked once, when the record left the queue"
+    );
+    let paused = Rollup::new(CORE4 | INBOX_CREDIT, u64::MAX >> 2, true);
+    assert_eq!(
+        run(
+            credit_claim_accounts(
+                &paused,
+                owner,
+                view_of(&owner, &owner, NO_SEAT),
+                claim_of(&owner, 500)
+            ),
+            data()
+        ),
+        refused_with(OrderbookError::ExchangePaused)
+    );
+    let closed = Rollup::new(CORE4, u64::MAX >> 2, false);
+    assert_eq!(
+        run(
+            credit_claim_accounts(
+                &closed,
+                owner,
+                view_of(&owner, &owner, NO_SEAT),
+                claim_of(&owner, 500)
+            ),
+            data()
+        ),
+        refused_with(OrderbookError::FeatureGateClosed)
+    );
+}
+
+#[test]
+fn only_the_depositor_takes_its_claim_back_to_an_account_it_holds_and_the_meter_books_it_out() {
+    let rollup = Rollup::open();
+    let owner = Pubkey::new_unique();
+    let mint = rollup.base.mint;
+    let authority =
+        Pubkey::find_program_address(&[CUSTODY_SEED, &0u64.to_le_bytes()], &crate::ID).0;
+    load_mut::<Meter>(&rollup.meter, Scope::Global)
+        .unwrap()
+        .booked = 500;
+    let claim = claim_of(&owner, 500);
+    let custody = token(rollup.custody, &mint, &authority, 500);
+    let accounts = |signed: Pubkey, to: AccountInfo<'static>, claim: AccountInfo<'static>| {
+        vec![
+            signer(signed),
+            rollup.exchange.clone(),
+            rollup.root4.clone(),
+            claim,
+            at(authority),
+            custody.clone(),
+            to,
+            at(TOKEN_PROGRAM_ID),
+            rollup.meter.clone(),
+            rollup.cursor.clone(),
+        ]
+    };
+    let data = || crate::instruction::RefundClaimV4 {}.data();
+    let stranger = Pubkey::new_unique();
+    let meter = bytes_of(&rollup.meter);
+    assert!(
+        run(
+            accounts(stranger, holding(&stranger, &mint, 0), claim.clone()),
+            data()
+        )
+        .is_err(),
+        "another signer names no claim of its own"
+    );
+    assert_eq!(
+        run(
+            accounts(owner, holding(&stranger, &mint, 0), claim.clone()),
+            data()
+        ),
+        refused_with(OrderbookError::WrongTokenAccountOwner),
+        "the payout goes only to an account the depositor holds"
+    );
+    assert_eq!(
+        run(
+            accounts(owner, holding(&owner, &mint, 0), claim_of(&owner, 0)),
+            data()
+        ),
+        refused_with(OrderbookError::DepositClaimEmpty)
+    );
+    assert_eq!(bytes_of(&rollup.meter), meter);
+    let to = holding(&owner, &mint, 0);
+    run(accounts(owner, to.clone(), claim.clone()), data()).unwrap();
+    assert_eq!(
+        (claimed(&claim, &owner).0, rollup.booked()),
+        (0, 0),
+        "the claim is paid and booked out"
+    );
+    assert_eq!(bytes_of(&to)[64..72], 500u64.to_le_bytes());
+}
+
+#[test]
+fn a_test_build_cannot_target_the_chain() {
+    assert!(include_str!("custody.rs")
+        .contains("#[cfg(all(test, target_os = \"solana\"))]\ncompile_error!("));
 }

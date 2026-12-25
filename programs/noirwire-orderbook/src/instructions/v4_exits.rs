@@ -10,17 +10,17 @@ use crate::instructions::trader::{
 };
 use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
 use crate::instructions::v4_inbox::CURSOR_SEED;
+use crate::instructions::v4_loss::withdraw_loss;
 use crate::instructions::v4_reconcile::{book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
 use crate::market::MarketAccounts;
 use crate::pool::{
-    named_pool, read_sidecar, seats_of, split_remaining, PoolAccounts, SidecarData, SIDECAR_SEED,
+    named_pool, read_sidecar, seats_of, sidecar_rows, split_remaining, PoolAccounts, SIDECAR_SEED,
 };
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, RollupAccount, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED,
-    VIEW_SEED,
+    Exchange, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
 };
 use crate::v4::{Root4Data, ROOT4_SEED};
 
@@ -259,8 +259,19 @@ fn withdraw_next<'info>(
     asset: AssetKind,
     amount: u64,
 ) -> Result<()> {
-    let home_pages = load::<Root4Data>(root4, Scope::Global)?.home_pages;
+    let root = *load::<Root4Data>(root4, Scope::Global)?;
+    let home_pages = root.home_pages;
     let (pages, pool_pages) = split_remaining(remaining, home_pages);
+    let loss = withdraw_loss(
+        &root,
+        pages,
+        sidecar,
+        accounts.exchange,
+        accounts.ledger,
+        accounts.view,
+        owner,
+    )?;
+    let hold = loss.hold();
     let risk_of = || perp_rows(root4, pages);
     let withdrawn = |seat_pool| {
         withdraw_core(
@@ -272,6 +283,7 @@ fn withdraw_next<'info>(
             asset,
             amount,
             seat_pool,
+            &hold,
         )
     };
     if home_pages == 0 {
@@ -279,15 +291,19 @@ fn withdraw_next<'info>(
     }
     let seats = seats_of(accounts.ledger)?;
     if pool_pages.is_empty() {
-        let data = read_sidecar(sidecar, seats)?;
-        let rows = data
-            .get(SidecarData::LEN..)
-            .ok_or(OrderbookError::WrongSize)?;
-        return withdrawn(SeatPool::Lists(rows));
+        {
+            let data = read_sidecar(sidecar, seats)?;
+            withdrawn(SeatPool::Lists(sidecar_rows(&data)?))?;
+        }
+    } else {
+        let mut pool = PoolAccounts::load_apart(sidecar, pool_pages, seats)?;
+        let mut store = pool.store()?;
+        withdrawn(SeatPool::Named(&mut store))?;
     }
-    let mut pool = PoolAccounts::load_apart(sidecar, pool_pages, seats)?;
-    let mut store = pool.store()?;
-    withdrawn(SeatPool::Named(&mut store))
+    if matches!(asset, AssetKind::Collateral) {
+        loss.after_withdrawal(sidecar, accounts.ledger, accounts.exchange, amount)?;
+    }
+    Ok(())
 }
 
 /// The accounts of `withdraw_by_key_v4`, as `withdraw_v4`'s but signed by an order key.

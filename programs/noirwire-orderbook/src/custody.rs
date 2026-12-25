@@ -13,6 +13,9 @@ use noirwire_orderbook_engine::BALANCE_CAP;
 use crate::errors::OrderbookError;
 use crate::state::{Exchange, TokenInfo, CUSTODY_SEED, PERMISSION_SEED};
 
+#[cfg(all(test, target_os = "solana"))]
+compile_error!("a test build moves tokens in place, never by the token program: it must not be built for the chain");
+
 pub const TOKEN_PROGRAM_ID: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 pub const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
     pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");

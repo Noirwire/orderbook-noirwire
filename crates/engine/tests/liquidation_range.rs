@@ -605,3 +605,123 @@ fn a_takeover_whose_profit_would_carry_the_liquidator_past_the_collateral_cap_fa
     assert_eq!(world.slot(closing, market).base, 10);
     assert_eq!(world.slot(liquidator, market).base, -10);
 }
+
+/// `liquidate_range_metered` over the whole table from `start`, whose `afford` pays for
+/// every seat passed over and for `budget` seats valued, with the markets it was asked
+/// about for each seat it valued or refused.
+fn metered(staged: &mut Staged, start: u32, budget: usize) -> (RangeOutcome, Vec<usize>) {
+    let table = u16::try_from(staged.world.seats.len()).unwrap();
+    let mut valued = Vec::new();
+    let swept = on_the_engine(
+        &mut staged.world,
+        staged.market,
+        staged.liquidator,
+        |ledger, view, journal, env, trader| {
+            liquidate_range_metered(
+                ledger,
+                view,
+                journal,
+                None,
+                env,
+                trader,
+                &sweep(start, table, 255),
+                &LossRules::default(),
+                &mut |markets| {
+                    if markets == 0 {
+                        return true;
+                    }
+                    valued.push(markets);
+                    valued.len() <= budget
+                },
+            )
+        },
+    )
+    .unwrap()
+    .0;
+    (swept, valued)
+}
+
+#[test]
+fn a_metered_sweep_stops_where_its_room_ends_and_the_next_call_from_there_finishes_it_as_one_call_would(
+) {
+    let mut whole = staged();
+    let mut metered_world = staged();
+    let table = u16::try_from(whole.world.seats.len()).unwrap();
+    let all = whole
+        .world
+        .liquidate_range(whole.market, whole.liquidator, &sweep(0, table, 255))
+        .unwrap();
+
+    let (first, valued) = metered(&mut metered_world, 0, 3);
+    assert_eq!(
+        valued,
+        [1, 1, 1, 1],
+        "asked before each seat it values, with the one market each holds: the maker and three targets"
+    );
+    assert_eq!(
+        (first.taken, first.stopped, first.next_start),
+        (2, None, metered_world.targets[2]),
+        "the holder it had no room for is the next seat to try"
+    );
+    assert_eq!(
+        metered_world.world.slot(metered_world.targets[2], 0).base,
+        10
+    );
+
+    let (second, _) = metered(&mut metered_world, first.next_start, usize::MAX);
+    assert_eq!(second.taken, 2);
+    assert_eq!(second.next_start, u32::from(table));
+    assert_eq!(metered_world.world.bytes(), whole.world.bytes());
+    assert_eq!(first.lots + second.lots, all.lots);
+    assert_eq!(first.uncovered + second.uncovered, all.uncovered);
+}
+
+#[test]
+fn a_metered_sweep_with_no_room_tries_nothing_and_starts_where_it_was_asked() {
+    let mut staged = staged();
+    let before = staged.world.bytes();
+    let (swept, valued) = metered(&mut staged, 2, 0);
+    assert_eq!(valued, [1], "the maker at seat 2, refused");
+    assert_eq!(sums(swept), RangeOutcome::default());
+    assert_eq!(swept.next_start, 2);
+    assert_eq!(staged.world.bytes(), before);
+}
+
+#[test]
+fn a_metered_sweep_is_asked_with_zero_for_each_seat_it_passes_over_and_stops_there_when_refused() {
+    let mut staged = staged();
+    let before = staged.world.bytes();
+    let table = u16::try_from(staged.world.seats.len()).unwrap();
+    let mut asked = Vec::new();
+    let swept = on_the_engine(
+        &mut staged.world,
+        staged.market,
+        staged.liquidator,
+        |ledger, view, journal, env, trader| {
+            liquidate_range_metered(
+                ledger,
+                view,
+                journal,
+                None,
+                env,
+                trader,
+                &sweep(0, table, 255),
+                &LossRules::default(),
+                &mut |markets| {
+                    asked.push(markets);
+                    asked.len() <= 2
+                },
+            )
+        },
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        asked,
+        [0, 0, 1],
+        "the two reserved seats passed over, then the maker refused"
+    );
+    assert_eq!(sums(swept), RangeOutcome::default());
+    assert_eq!(swept.next_start, 2);
+    assert_eq!(staged.world.bytes(), before);
+}

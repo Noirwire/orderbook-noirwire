@@ -333,6 +333,12 @@ export type RiskRow = {
   /** The market's open interest cap in lots and its liquidation penalty, which the sizing check reads. */
   openInterestCap: bigint;
   liqPenaltyBps: number;
+  /** 1 while the market records a shortfall a liquidation recorded under its group's cap. */
+  lossCapped: number;
+  /** What the insurance seat has paid toward the market's shortfalls since the admin last cleared it. */
+  insuranceSpent: bigint;
+  /** The last time a write of the row found the market unsettled. */
+  settledAt: bigint;
 };
 
 export type RiskPage = {
@@ -365,6 +371,9 @@ function riskRow(reader: Reader): RiskRow {
     assetClass: reader.u8(),
     openInterestCap: reader.u64(),
     liqPenaltyBps: reader.u16(),
+    lossCapped: reader.u8(),
+    insuranceSpent: reader.skip(5).u64(),
+    settledAt: reader.i64(),
   };
   return row;
 }

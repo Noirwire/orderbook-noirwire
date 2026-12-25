@@ -127,6 +127,7 @@ impl Case {
                     Feed::Settling => ORACLE_SETTLING,
                     _ => ORACLE_HEALTHY,
                 },
+                ..MarketRisk::NONE
             };
         }
         (seat, risks)

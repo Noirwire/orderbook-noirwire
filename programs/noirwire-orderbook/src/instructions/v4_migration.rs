@@ -23,10 +23,11 @@ use bytemuck::Zeroable;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     clear_triggers, heap_entries_needed, homed_seats, init_risk_page, market_bit, meter_at_switch,
-    require_no_trigger, require_stats_carried, risk_page_header, risk_row, BookHeader, Census,
-    Counters, Cursor, EngineError, FundingClock, FundingIndices, MarketParams, Meter, Migration,
-    OpenInterest, Pool, Price, RiskRow, Switch, TriggerHeap, COUNT_SEATS_PER_CALL, KIND_PERP,
-    MARKETS, RISK_PAGES, STEP_CURSOR, STEP_METER, STEP_ROOT4, STEP_SIDECAR, STEP_STATS4,
+    require_no_trigger, require_stats_carried, risk_page_header, risk_row, set_principal,
+    BookHeader, Census, Counters, Cursor, EngineError, FundingClock, FundingIndices, MarketParams,
+    Meter, Migration, OpenInterest, Pool, Price, RiskRow, Switch, TriggerHeap,
+    COUNT_SEATS_PER_CALL, KIND_PERP, MARKETS, RISK_PAGES, STEP_CURSOR, STEP_METER, STEP_ROOT4,
+    STEP_SIDECAR, STEP_STATS4,
 };
 
 use crate::custody::checked_custody;
@@ -50,8 +51,9 @@ use crate::loader::{
 };
 use crate::pool::{
     page_capacity, page_scope, pool_page_len, read_page, read_sidecar, ready_page,
-    require_page_number, seats_of, sidecar_len, write_page_number, PoolPageData, SidecarData,
-    CREATE_SLOTS, GROW_SLOTS, HOME_PAGES_ON, MAX_PAGE_SLOTS, POOL_SEED, POOL_TAIL, SIDECAR_SEED,
+    require_page_number, seats_of, sidecar_len, sidecar_rows_mut, write_page_number, PoolPageData,
+    SidecarData, CREATE_SLOTS, GROW_SLOTS, HOME_PAGES_ON, MAX_PAGE_SLOTS, POOL_SEED, POOL_TAIL,
+    SIDECAR_SEED,
 };
 use crate::state::{
     BookData, Exchange, MarketData, PriceData, RollupAccount, StatsData, TriggerData, BOOK_SEED,
@@ -1151,6 +1153,9 @@ pub struct CountSeatsV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Checked by its reader against its seeds, tag and a row a seat. Written: each counted seat's principal.
+    #[account(mut, seeds = [SIDECAR_SEED], bump)]
+    pub sidecar: UncheckedAccount<'info>,
 }
 
 /// A perp market's book and trigger book as `count_seats_v4` names them.
@@ -1203,7 +1208,9 @@ fn perp_accounts<'a, 'info>(
 /// sealed census. A seat the next layout would read differently is
 /// `MigrationSeatUnconvertible`, and a seat still holding a take profit or stop loss of the
 /// current layout `MigrationTriggersLive`; the record's `counted` is the first seat of the
-/// refused call, so a call of one seat from there names the seat. The call that reads the
+/// refused call, so a call of one seat from there names the seat. Each seat read starts
+/// with its collateral, or zero when it owes, as its principal in the sidecar, which the
+/// move completed before the census. The call that reads the
 /// last seat ends the census: every perp market's long and short lots must equal its
 /// book's open interest and what custody owes the seats must be at least zero
 /// (`MigrationSumMismatch`); the record keeps that amount. A call after the end is
@@ -1249,8 +1256,13 @@ pub fn count_seats_v4(ctx: Context<CountSeatsV4>, count: u16) -> Result<()> {
             .and_then(|(from, to)| ledger.seats.get(from..to))
             .ok_or(OrderbookError::MigrationStepOrder)?;
         require!(!window.is_empty(), OrderbookError::MigrationStepOrder);
-        for seat in window {
+        drop(read_sidecar(&accounts.sidecar, ledger.seats.len())?);
+        let mut sidecar = accounts.sidecar.try_borrow_mut_data()?;
+        let rows = sidecar_rows_mut(&mut sidecar)?;
+        for (seat, at) in window.iter().zip(from..) {
             census.read(seat, &funding, token).map_err(engine)?;
+            let principal = u64::try_from(seat.collateral).unwrap_or(0);
+            set_principal(rows, at, principal).map_err(engine)?;
         }
         to
     };
@@ -1317,8 +1329,15 @@ fn custody_balance(exchange: &Exchange, custody: &AccountInfo) -> Result<u64> {
 }
 
 /// The deposit cursor the next layout starts with, from the inbox as the rollup reads it.
+/// An inbox that released a record is `MigrationInboxReleased`, whose remedy is the abort.
 fn starting_cursor(exchange: &Exchange, inbox: &AccountInfo) -> Result<Cursor> {
-    cursor_at_inbox(inbox, &exchange.token(exchange.collateral_token)?.mint)
+    cursor_at_inbox(inbox, &exchange.token(exchange.collateral_token)?.mint).map_err(|error| {
+        if error == OrderbookError::InboxGap.into() {
+            OrderbookError::MigrationInboxReleased.into()
+        } else {
+            error
+        }
+    })
 }
 
 /// Admin only, while frozen, once the census has ended (`MigrationStepOrder`): writes the
@@ -1327,8 +1346,9 @@ fn starting_cursor(exchange: &Exchange, inbox: &AccountInfo) -> Result<Cursor> {
 /// flow counted, no sweep pending, under `cap` (`MigrationCapBelowBooked`), which custody
 /// must cover (`MigrationCustodyShort`); and the deposit cursor, closed, deciding from
 /// record 1, so a record the inbox marked before the cursor existed is still credited or
-/// passed. An inbox that has released a record is `InboxGap`: that record's slot may hold
-/// a later one. Each is created where it is missing and written whole.
+/// passed. An inbox that has released a record is `MigrationInboxReleased`: that record's
+/// slot may hold a later one, and only the abort leads on. Each is created where it is
+/// missing and written whole.
 pub fn migrate_meter_v4(ctx: Context<MigrateMeterV4>, cap: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "migrate_meter_v4")?;
@@ -1419,8 +1439,8 @@ pub struct ActivateLayoutV4<'info> {
 /// exchange, the root record, the meter and custody as they are now, the next layout's
 /// statistics hold the current layout's (`MigrationSumMismatch`), and the deposit cursor
 /// is still the one the meter step writes for the inbox as it stands (`MigrationInboxMoved`,
-/// or `InboxGap` once the inbox released a record). The exchange stays paused with every
-/// feature gate closed; from here only the
+/// or `MigrationInboxReleased` once the inbox released a record). The exchange stays
+/// paused with every feature gate closed; from here only the
 /// next layout's calls run, and a repair is forward only.
 pub fn activate_layout_v4(mut ctx: Context<ActivateLayoutV4>) -> Result<()> {
     let accounts = &mut ctx.accounts;

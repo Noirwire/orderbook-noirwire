@@ -2,10 +2,11 @@ use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
 use crate::isolated::settle_bucket_shortfall;
 use crate::journal::{Journal, Tx, LIQUIDATION_JOURNAL_ENTRIES};
+use crate::loss::{LossRules, LossTally};
 use crate::margin::{
     apply_trade, below_maintenance, equity_of, liquidator_markets_are_usable, margin_times_bps,
-    meets_initial_margin, positions_are_usable_for_liquidation, settle_in_focus, settle_positions,
-    settle_slot, signed_lots, MarginKind, MarketRisk, Risk,
+    meets_initial_margin, positions_are_usable_for_liquidation, positions_may_act, settle_in_focus,
+    settle_positions, settle_slot, signed_lots, MarginKind, MarketRisk, Risk,
 };
 use crate::math::{
     add, bps_ceil, count, credit_signed, index, mul, notional, signed, sub, u64_from,
@@ -14,7 +15,7 @@ use crate::math::{
 use crate::overflow::{wide_of, OverflowStore, Wide};
 use crate::seats::{owned_seat, refuse_reserved_seat, seats_in_range, Env};
 use crate::state::{
-    LedgerMut, MarketKind, MarketMut, MarketParams, Side, Trader, FEE_SEAT, INSURANCE_SEAT,
+    LedgerMut, MarketKind, MarketMut, MarketParams, Seat, Side, Trader, FEE_SEAT, INSURANCE_SEAT,
     RESERVED_SEATS, STATUS_PAUSED, STATUS_REDUCE_ONLY,
 };
 
@@ -113,6 +114,7 @@ struct LiquidationPlan {
     ask_count: u32,
     uncovered_shortfall: u64,
     open_interest: u64,
+    house: HouseTake,
 }
 
 enum Planned {
@@ -314,6 +316,7 @@ fn take_from_target(
     risk: &Risk<'_>,
     request: &LiquidationRequest,
     now: i64,
+    settling: bool,
 ) -> EngineResult<Result<Takeover, LiquidationStatus>> {
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
@@ -324,7 +327,7 @@ fn take_from_target(
     if position == 0 {
         return Ok(Err(LiquidationStatus::NoPosition));
     }
-    if !positions_are_usable_for_liquidation(seat, risk, now)? {
+    if !positions_are_usable_for_liquidation(seat, risk, now, settling)? {
         return Ok(Err(LiquidationStatus::NotLiquidatable));
     }
     if !below_maintenance(seat, risk)? {
@@ -457,6 +460,7 @@ fn admit_liquidator(
     liquidator: Trader<'_>,
     size: u64,
     target: Option<u32>,
+    settling: bool,
 ) -> EngineResult<bool> {
     if market.checked_kind()? != MarketKind::Perp {
         return Err(EngineError::NotPerpMarket);
@@ -483,8 +487,158 @@ fn admit_liquidator(
     let risk = Risk::with_active(env.markets, usize::from(params.market_id), active);
     let liquidator_fresh = tx
         .wide(liquidator.seat)
-        .and_then(|seat| liquidator_markets_are_usable(&seat, &risk, env.now));
-    Ok(active.usable_mark(env.now).is_some() && matches!(liquidator_fresh, Ok(true)))
+        .and_then(|seat| liquidator_markets_are_usable(&seat, &risk, env.now, settling));
+    let usable = active.liquidation_mark(env.now, settling).is_some();
+    Ok(usable && matches!(liquidator_fresh, Ok(true)))
+}
+
+/// What the house took over before any liquidator (`docs/next-layout/08-loss-bounds.md`,
+/// 5): lots at the target's bankruptcy price, none when it took nothing.
+#[derive(Clone, Copy, Default)]
+struct HouseTake {
+    lots: u64,
+    price: u64,
+}
+
+/// The price at which closing a position of `lots` lots on the side `long` leaves the
+/// target's equity, `deficit` atoms below zero at `mark`, at zero or just above: the mark
+/// moved against the house by the deficit per lot, rounded up so the house takes the
+/// rounding. None for a short target whose price would not stay above zero.
+fn bankruptcy_price(mark: u64, deficit: u128, lots: u64, long: bool) -> EngineResult<Option<u64>> {
+    let lots = u128::from(lots);
+    let whole = deficit.checked_div(lots).ok_or(EngineError::MathOverflow)?;
+    let exact = whole.checked_mul(lots).ok_or(EngineError::MathOverflow)? == deficit;
+    let per_lot = if exact { whole } else { add_u128(whole, 1)? };
+    let Ok(per_lot) = u64::try_from(per_lot) else {
+        return Ok(None);
+    };
+    Ok(if long {
+        mark.checked_add(per_lot)
+    } else {
+        mark.checked_sub(per_lot).filter(|price| *price > 0)
+    })
+}
+
+fn add_u128(a: u128, b: u128) -> EngineResult<u128> {
+    a.checked_add(b).ok_or(EngineError::MathOverflow)
+}
+
+/// The house's offset of a bankrupt target (08, 5.1): when the target is below
+/// maintenance with equity at or below zero and the house seat holds the opposite side of
+/// this market in cross margin, the house closes `q` lots of both at the target's
+/// bankruptcy price, `q` the smaller position cut to what keeps the house at or above
+/// maintenance. Both seats only reduce, so neither needs a slot or opens risk, and the
+/// target's deficit on those lots becomes the house's loss at the mark. Writes both seats
+/// when it takes anything; any reason not to take is nothing taken, never an error.
+fn house_first(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    risk: &Risk<'_>,
+    market_index: usize,
+    target: u32,
+    house: u32,
+    now: i64,
+    settling: bool,
+) -> EngineResult<HouseTake> {
+    let none = HouseTake::default();
+    let (Ok(mut seat), Ok(mut taker)) = (tx.wide(target), tx.wide(house)) else {
+        return Ok(none);
+    };
+    seat.focus(market_index)?;
+    settle_in_focus(&mut seat, risk)?;
+    let base = seat.slot(market_index)?.base;
+    if base == 0
+        || taker.holds_isolated(market_index)
+        || !positions_are_usable_for_liquidation(&seat, risk, now, settling)?
+        || !positions_may_act(&taker, risk, now, settling)?
+        || !below_maintenance(&seat, risk)?
+    {
+        return Ok(none);
+    }
+    let equity = equity_of(&seat, risk)?;
+    taker.focus(market_index)?;
+    settle_in_focus(&mut taker, risk)?;
+    let house_base = taker.slot(market_index)?.base;
+    if equity > 0 || house_base == 0 || (house_base > 0) == (base > 0) {
+        return Ok(none);
+    }
+    let active = risk.priced(market_index)?;
+    let lots = base.unsigned_abs();
+    let Some(price) = bankruptcy_price(active.mark, equity.unsigned_abs(), lots, base > 0)? else {
+        return Ok(none);
+    };
+    let room = sub(
+        mul(equity_of(&taker, risk)?, BPS_DENOMINATOR_SIGNED)?,
+        margin_times_bps(&taker, risk, MarginKind::Maintenance, None)?,
+    )?;
+    let per_lot = sub(
+        mul(
+            i128::from(active.mark.abs_diff(price)),
+            BPS_DENOMINATOR_SIGNED,
+        )?,
+        mul(i128::from(active.mark), i128::from(active.mm_bps))?,
+    )?;
+    let mut taken = lots.min(house_base.unsigned_abs());
+    if room < 0 {
+        return Ok(none);
+    }
+    if per_lot > 0 {
+        let fits = room.checked_div(per_lot).ok_or(EngineError::MathOverflow)?;
+        taken = taken.min(u64::try_from(fits).unwrap_or(u64::MAX));
+    }
+    if taken == 0 {
+        return Ok(none);
+    }
+    let target_side = if base > 0 { Side::Ask } else { Side::Bid };
+    apply_trade(
+        &mut seat,
+        market_index,
+        signed_lots(target_side, taken)?,
+        price,
+    )?;
+    let house_side = target_side.opposite();
+    apply_trade(
+        &mut taker,
+        market_index,
+        signed_lots(house_side, taken)?,
+        price,
+    )?;
+    if below_maintenance(&taker, risk)? {
+        return Ok(none);
+    }
+    tx.put(target, &seat)?;
+    tx.put(house, &taker)?;
+    Ok(HouseTake { lots: taken, price })
+}
+
+/// A call in which the house took lots takes nothing else: the target's orders on this
+/// market are released, as a takeover releases them, and the keeper's own takeover waits
+/// for its next call, which finds the house's side spent or its room used.
+fn house_only(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    market: &MarketMut<'_>,
+    target: u32,
+    took: HouseTake,
+    target_was_long: bool,
+) -> EngineResult<Takeover> {
+    let params = &*market.params;
+    let bids = market.live(Side::Bid)?;
+    let asks = market.live(Side::Ask)?;
+    let (bids, asks) = tx.update(target, |seat| {
+        let bids = release_seat_orders(seat, params, Side::Bid, bids, target, usize::MAX)?;
+        let asks = release_seat_orders(seat, params, Side::Ask, asks, target, usize::MAX)?;
+        Ok((bids, asks))
+    })?;
+    Ok(Takeover {
+        bids,
+        asks,
+        liquidated: 0,
+        price: took.price,
+        liquidator_side: if target_was_long {
+            Side::Bid
+        } else {
+            Side::Ask
+        },
+    })
 }
 
 fn plan_liquidation(
@@ -493,45 +647,71 @@ fn plan_liquidation(
     env: &Env<'_>,
     liquidator: Trader<'_>,
     request: &LiquidationRequest,
+    rules: &LossRules,
 ) -> EngineResult<Planned> {
     let target = request.target;
-    if !admit_liquidator(tx, market, env, liquidator, request.size, Some(target))? {
+    let settling = rules.settling;
+    if !admit_liquidator(
+        tx,
+        market,
+        env,
+        liquidator,
+        request.size,
+        Some(target),
+        settling,
+    )? {
         return Ok(Planned::NothingDone(LiquidationStatus::StalePrice));
     }
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let active = MarketRisk::new(params, market.price, market.book);
     let risk = Risk::with_active(env.markets, market_index, active);
+    let house = rules
+        .house
+        .filter(|house| *house != target && *house != liquidator.seat);
 
     let long_lots = |tx: &Tx<'_, '_, '_, '_>, seat: u32| -> EngineResult<i128> {
         Ok(i128::from(tx.wide(seat)?.slot(market_index)?.base.max(0)))
     };
-    let longs_before = long_lots(tx, target).and_then(|a| add(a, long_lots(tx, liquidator.seat)?));
+    let house_longs = |tx: &Tx<'_, '_, '_, '_>| -> EngineResult<i128> {
+        house.map_or(Ok(0), |house| long_lots(tx, house).or(Ok(0)))
+    };
+    let longs_before = long_lots(tx, target)
+        .and_then(|a| add(a, long_lots(tx, liquidator.seat)?))
+        .and_then(|a| add(a, house_longs(tx)?));
     if tx.seat(target).is_err() {
         return Ok(Planned::NothingDone(LiquidationStatus::TargetSeatNotOpen));
     }
-    let taken = tx.wide(target).and_then(|mut seat| {
-        let taken = take_from_target(&mut seat, market, &risk, request, env.now)?;
-        tx.put(target, &seat)?;
-        Ok(taken)
-    });
-    let takeover = match taken {
-        Ok(Ok(takeover)) => takeover,
-        Ok(Err(status)) => return Ok(Planned::NothingDone(status)),
-        Err(_) => return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable)),
+    let target_was_long = tx.wide(target)?.slot(market_index)?.base > 0;
+    let took = match house {
+        Some(house) => house_first(tx, &risk, market_index, target, house, env.now, settling)?,
+        None => HouseTake::default(),
     };
-
-    let penalty_to_insurance =
-        match take_as_liquidator(tx, market, &risk, liquidator.seat, &takeover)? {
-            Ok(penalty) => penalty,
-            Err(status) => return Ok(Planned::NothingDone(status)),
+    let (takeover, penalty_to_insurance) = if took.lots > 0 {
+        (house_only(tx, market, target, took, target_was_long)?, 0)
+    } else {
+        let taken = tx.wide(target).and_then(|mut seat| {
+            let taken = take_from_target(&mut seat, market, &risk, request, env.now, settling)?;
+            tx.put(target, &seat)?;
+            Ok(taken)
+        });
+        let takeover = match taken {
+            Ok(Ok(takeover)) => takeover,
+            Ok(Err(status)) => return Ok(Planned::NothingDone(status)),
+            Err(_) => return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable)),
         };
+        match take_as_liquidator(tx, market, &risk, liquidator.seat, &takeover)? {
+            Ok(penalty) => (takeover, penalty),
+            Err(status) => return Ok(Planned::NothingDone(status)),
+        }
+    };
 
     let Ok(paid) = settle_shortfall(tx, target, market_index) else {
         return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable));
     };
     let uncovered_shortfall = params.uncovered_shortfall.saturating_add(paid.uncovered);
     let longs_after = add(long_lots(tx, target)?, long_lots(tx, liquidator.seat)?)?;
+    let longs_after = add(longs_after, house_longs(tx)?)?;
     let open_interest = add(
         i128::from(market.book.open_interest),
         sub(longs_after, longs_before?)?,
@@ -569,6 +749,7 @@ fn plan_liquidation(
         ask_count: count(asks_left)?,
         uncovered_shortfall,
         open_interest,
+        house: took,
     }))
 }
 
@@ -607,13 +788,36 @@ pub fn liquidate(
     liquidator: Trader<'_>,
     request: &LiquidationRequest,
 ) -> EngineResult<LiquidationOutcome> {
-    attempt_liquidation(ledger, market, journal, overflow, env, liquidator, request)?
+    let rules = LossRules::default();
+    let attempted = attempt_liquidation(
+        ledger, market, journal, overflow, env, liquidator, request, &rules,
+    )?;
+    attempted.map(|(outcome, _)| outcome)
+}
+
+/// `liquidate` under `rules` (`loss`): a settling mark may act and the house may take
+/// first, and the tally says what the house took and the insurance seat paid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn liquidate_ruled(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &LiquidationRequest,
+    rules: &LossRules,
+) -> EngineResult<(LiquidationOutcome, LossTally)> {
+    attempt_liquidation(
+        ledger, market, journal, overflow, env, liquidator, request, rules,
+    )?
 }
 
 /// `liquidate`, with its two kinds of failure apart. The inner `Err` is a call that
 /// failed before anything was committed, every seat and pool position put back as it
 /// was; the outer one is a commit that failed, which may have left the pool part way
 /// and must fail the transaction.
+#[allow(clippy::too_many_arguments)]
 fn attempt_liquidation(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
@@ -622,7 +826,8 @@ fn attempt_liquidation(
     env: &Env<'_>,
     liquidator: Trader<'_>,
     request: &LiquidationRequest,
-) -> EngineResult<EngineResult<LiquidationOutcome>> {
+    rules: &LossRules,
+) -> EngineResult<EngineResult<(LiquidationOutcome, LossTally)>> {
     journal.begin();
     let planned = {
         let mut tx = Tx {
@@ -630,12 +835,13 @@ fn attempt_liquidation(
             journal: &mut *journal,
             overflow: overflow.as_deref_mut(),
         };
-        plan_liquidation(&mut tx, market, env, liquidator, request)
+        plan_liquidation(&mut tx, market, env, liquidator, request, rules)
     };
     let takeover = match planned {
         Ok(Planned::NothingDone(status)) => {
             journal.undo(ledger.seats, overflow);
-            return Ok(Ok(LiquidationOutcome::nothing_done(status)));
+            let nothing = LiquidationOutcome::nothing_done(status);
+            return Ok(Ok((nothing, LossTally::default())));
         }
         Ok(Planned::Takeover(plan)) => plan,
         Err(error) => {
@@ -648,7 +854,12 @@ fn attempt_liquidation(
     if plan.outcome.uncovered > 0 {
         ledger.header.debt_epoch = ledger.header.debt_epoch.wrapping_add(1);
     }
-    Ok(Ok(plan.outcome))
+    let tally = LossTally {
+        insurance_spent: plan.outcome.insurance_paid,
+        house_lots: plan.house.lots,
+        house_price: plan.house.price,
+    };
+    Ok(Ok((plan.outcome, tally)))
 }
 
 /// What a liquidator asks of a sweep over a range of seats.
@@ -714,11 +925,46 @@ pub fn liquidate_range(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
     journal: &mut Journal<'_>,
-    mut overflow: Option<&mut OverflowStore<'_>>,
+    overflow: Option<&mut OverflowStore<'_>>,
     env: &Env<'_>,
     liquidator: Trader<'_>,
     request: &RangeRequest,
 ) -> EngineResult<RangeOutcome> {
+    let rules = LossRules::default();
+    let ruled = liquidate_range_ruled(
+        ledger,
+        market,
+        journal,
+        overflow,
+        env,
+        liquidator,
+        request,
+        &rules,
+        &mut |_| true,
+    )?;
+    Ok(ruled.0)
+}
+
+/// `liquidate_range` under `rules`, as `liquidate_ruled` is `liquidate` under them, the
+/// tally summed over the sweep. `afford` is asked before each seat whether the call can
+/// still pay for it, with the markets a valuation of the seat reads, or zero for a seat
+/// the sweep passes over; a sweep it stops ends there, `next_start` at that seat and
+/// `stopped` empty, exactly as a range that ended at that seat would. The compute a call
+/// spends already shows its caller, a seat at a time if it asks for one, which seats hold
+/// a position, so where a sweep stops tells nothing more.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn liquidate_range_ruled(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &RangeRequest,
+    rules: &LossRules,
+    afford: &mut dyn FnMut(usize) -> bool,
+) -> EngineResult<(RangeOutcome, LossTally)> {
+    let mut tally = LossTally::default();
     let market_index = usize::from(market.params.market_id);
     let seats = seats_in_range(ledger.seats.len(), request.start, request.count);
     let mut outcome = RangeOutcome {
@@ -731,12 +977,20 @@ pub fn liquidate_range(
             journal: &mut *journal,
             overflow: overflow.as_deref_mut(),
         };
-        admit_liquidator(&mut tx, market, env, liquidator, request.size, None)?
+        admit_liquidator(
+            &mut tx,
+            market,
+            env,
+            liquidator,
+            request.size,
+            None,
+            rules.settling,
+        )?
     };
     if !fresh {
         outcome.stopped = Some(LiquidationStatus::StalePrice);
         outcome.next_start = request.start;
-        return Ok(outcome);
+        return Ok((outcome, tally));
     }
     for target in seats {
         if outcome.taken >= request.max_takeovers {
@@ -744,13 +998,21 @@ pub fn liquidate_range(
             break;
         }
         let at = index(target)?;
-        let open = ledger.seats.get(at).filter(|seat| seat.is_open());
-        let holds_position = open.is_some_and(|seat| {
-            wide_of(target, seat, overflow.as_deref())
-                .and_then(|seat| seat.slot(market_index).map(|slot| slot.base != 0))
-                .unwrap_or(false)
-        });
-        if at < RESERVED_SEATS || target == liquidator.seat || !holds_position {
+        let valued = if at < RESERVED_SEATS || target == liquidator.seat {
+            0
+        } else {
+            markets_valued(
+                target,
+                ledger.seats.get(at),
+                overflow.as_deref(),
+                market_index,
+            )
+        };
+        if !afford(valued) {
+            outcome.next_start = target;
+            break;
+        }
+        if valued == 0 {
             continue;
         }
         let single = LiquidationRequest {
@@ -766,10 +1028,12 @@ pub fn liquidate_range(
             env,
             liquidator,
             &single,
+            rules,
         )?;
-        let Ok(result) = attempted else {
+        let Ok((result, taken)) = attempted else {
             continue;
         };
+        tally.add(&taken)?;
         match result.status {
             LiquidationStatus::Liquidated => add_takeover(&mut outcome, &result)?,
             LiquidationStatus::StalePrice
@@ -785,7 +1049,30 @@ pub fn liquidate_range(
             | LiquidationStatus::WorstPriceExceeded => {}
         }
     }
-    Ok(outcome)
+    Ok((outcome, tally))
+}
+
+/// The markets a liquidation of `seat` on `market_index` values: every market it holds a
+/// position on, when it is open and holds one on this market; zero when a sweep passes
+/// it over.
+fn markets_valued(
+    target: u32,
+    seat: Option<&Seat>,
+    overflow: Option<&OverflowStore<'_>>,
+    market_index: usize,
+) -> usize {
+    let Some(wide) = seat
+        .filter(|seat| seat.is_open())
+        .and_then(|seat| wide_of(target, seat, overflow).ok())
+    else {
+        return 0;
+    };
+    let holds = wide.slot(market_index).is_ok_and(|slot| slot.base != 0);
+    if holds {
+        wide.positions().count()
+    } else {
+        0
+    }
 }
 
 fn add_takeover(total: &mut RangeOutcome, taken: &LiquidationOutcome) -> EngineResult<()> {

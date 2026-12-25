@@ -1148,7 +1148,7 @@ mod heap_room {
 }
 
 #[test]
-fn a_next_layout_call_fills_at_most_sixteen_makers_whatever_the_exchange_allows() {
+fn a_next_layout_call_fills_at_most_fifteen_makers_whatever_the_exchange_allows() {
     let admin = Pubkey::new_unique();
     for (exchange, most) in [
         (next_exchange(admin), NEXT_LAYOUT_MAX_STEPS),
@@ -1168,5 +1168,40 @@ fn a_next_layout_call_fills_at_most_sixteen_makers_whatever_the_exchange_allows(
         };
         assert_eq!(crate::market::env(&lower, 0, &[]).max_steps, 3);
     }
-    assert_eq!(NEXT_LAYOUT_MAX_STEPS, 16);
+    assert_eq!(NEXT_LAYOUT_MAX_STEPS, 15);
+}
+
+#[test]
+fn a_next_layout_order_gives_up_steps_for_its_extension_its_exits_and_a_reduce_only_close() {
+    let exchange = Exchange {
+        max_steps: MAX_STEPS_LIMIT,
+        ..next_exchange(Pubkey::new_unique())
+    };
+    for (extended, exits, reduce_only, steps) in [
+        (false, false, false, 15),
+        (true, false, false, 14),
+        (false, true, false, 13),
+        (true, true, false, 12),
+        (false, false, true, 13),
+        (true, false, true, 12),
+    ] {
+        assert_eq!(
+            exchange.place_steps(extended, exits, reduce_only),
+            steps,
+            "extension {extended}, exits {exits}, reduce-only {reduce_only}"
+        );
+    }
+    let lower = Exchange {
+        max_steps: 8,
+        ..exchange
+    };
+    assert_eq!(
+        lower.place_steps(true, true, false),
+        8,
+        "an exchange set below the bound keeps its own"
+    );
+    assert!(
+        include_str!("instructions/v4_trading.rs").contains("skips_per_step: SKIPS_PER_STEP"),
+        "a next-layout order's walk shares its step limit"
+    );
 }

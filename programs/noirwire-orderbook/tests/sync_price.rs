@@ -125,6 +125,27 @@ fn the_bound_account_moves_the_mark_within_the_limit() {
     assert_eq!(params.oracle_health, ORACLE_HEALTHY);
 }
 
+#[test]
+fn an_update_no_newer_than_the_stored_one_is_refused_inside_the_age_limit_and_writes_nothing() {
+    let (mut feed, mut params) = live_market();
+    let mut dip = oracle_account(SOL_FEED, 7_900_000_000, NOW - 10);
+    sync_observed(&dip.info(), &mut feed, &mut params, NOW).unwrap();
+    assert_eq!(feed.price.price, 79_000);
+    let after_dip = (bytemuck::bytes_of(&feed).to_vec(), params);
+    for publish_time in [NOW - 10, NOW - 11, NOW - 60] {
+        let mut replayed = oracle_account(SOL_FEED, 7_800_000_000, publish_time);
+        refused(
+            sync_observed(&replayed.info(), &mut feed, &mut params, NOW),
+            OrderbookError::PriceTimeWentBackwards,
+        );
+        assert_eq!(
+            (bytemuck::bytes_of(&feed).to_vec(), params),
+            after_dip,
+            "published at {publish_time}"
+        );
+    }
+}
+
 /// The mainnet SOL/USD and USDC/USD accounts as the rollup served them at 2026-12-21
 /// 17:20:30 UTC, at the 144 bytes MagicBlock resized every feed to.
 const CAPTURED_SOL: &str = "eaa10e24acef0fe8000000000000000000000000000000000000000000000000000000000000000001c6ad3e841d9c0f248adff90cf776f839fd59f1cbd8ffbc8f9402883ea16e8420052d455501000000000000000000000008000000de5f296b00000000de5f296b000000000000000000000000000000000000000074227025000000008e7c9e99a2010000000000";

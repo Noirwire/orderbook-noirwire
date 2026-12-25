@@ -233,6 +233,24 @@ pub fn release_empty_seats(ledger: &mut LedgerMut<'_>, start: u32, count: u16) {
     }
 }
 
+/// `release_empty_seats` on the next layout: each seat goes through
+/// `release_if_empty_listing` with what `listing` says of it, given its index and its
+/// bytes, so a seat whose lists hold an exit, or that `listing` keeps with `None`, stays.
+pub fn release_empty_seats_listing(
+    ledger: &mut LedgerMut<'_>,
+    start: u32,
+    count: u16,
+    mut listing: impl FnMut(u32, &Seat) -> Option<[bool; SEAT_SLOTS]>,
+) {
+    for seat in seats_in_range(ledger.seats.len(), start, count) {
+        let listed = index(seat)
+            .ok()
+            .and_then(|at| ledger.seats.get(at))
+            .and_then(|stored| listing(seat, stored));
+        release_if_empty_listing(ledger, seat, listed.as_ref());
+    }
+}
+
 /// RULES 12: puts the never-used seats `from..to` on the free list, `to - 1` first, so
 /// that `from` is the next seat taken. They must be closed trader seats of the ledger.
 pub fn push_new_seats(ledger: &mut LedgerMut<'_>, from: u32, to: u32) -> EngineResult<()> {
@@ -696,6 +714,23 @@ pub fn withdraw(
     if asset == Asset::Collateral && incident_open {
         return Err(EngineError::OracleIncident);
     }
+    withdraw_unheld(ledger, overflow, env, trader, asset, amount)
+}
+
+/// `withdraw` after its hold: the hold the caller applied instead (`loss::withdraw_held`)
+/// has passed, and the seat's own checks remain.
+pub(crate) fn withdraw_unheld(
+    ledger: &mut LedgerMut<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    asset: Asset,
+    amount: u64,
+) -> EngineResult<()> {
+    if amount == 0 {
+        return Err(EngineError::ZeroAmount);
+    }
+    refuse_reserved_seat(trader.seat)?;
     let stored = owned_seat_mut(ledger.seats, trader)?;
     let mut working = wide_of(trader.seat, stored, overflow.as_deref())?;
     let risk = Risk::new(env.markets);

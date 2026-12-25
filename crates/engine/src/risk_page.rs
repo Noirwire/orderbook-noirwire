@@ -52,7 +52,11 @@ const INCIDENT_AT: usize = 62;
 const ASSET_CLASS_AT: usize = 63;
 const OPEN_INTEREST_CAP_AT: usize = 64;
 const LIQ_PENALTY_AT: usize = 72;
-const RESERVED_AT: usize = 74;
+const LOSS_CAPPED_AT: usize = 74;
+const RESERVED_AT: usize = 75;
+const RESERVED_END: usize = 80;
+const INSURANCE_SPENT_AT: usize = 80;
+const SETTLED_AT: usize = 88;
 
 const KIND_SPOT_BYTE: u8 = 1;
 const KIND_PERP_BYTE: u8 = 2;
@@ -94,6 +98,17 @@ pub struct RiskRow {
     /// 2.5).
     pub open_interest_cap: u64,
     pub liq_penalty_bps: u16,
+    /// 1 while the market records a shortfall a liquidation recorded under its group's
+    /// cap, which a cover then pays from the fee seat alone until the admin clears it
+    /// (`docs/next-layout/08-loss-bounds.md`, 3.1); else 0.
+    pub loss_capped: u8,
+    /// What the insurance seat has paid toward this market's shortfalls since the admin
+    /// last cleared it (08, 3.1). No market account holds it or `loss_capped`, so
+    /// `mirrored` keeps both.
+    pub insurance_spent: u64,
+    /// The last time a write found this market unsettled, before or after the write: an
+    /// incident open or a shortfall recorded (08, 4.2). `write_row` sets it.
+    pub settled_at: i64,
 }
 
 /// The page header, without the common rollup header.
@@ -137,6 +152,9 @@ impl RiskTable {
             asset_class: 0,
             open_interest_cap: 0,
             liq_penalty_bps: 0,
+            loss_capped: 0,
+            insurance_spent: 0,
+            settled_at: 0,
         }; RISK_MARKETS],
     };
 
@@ -299,6 +317,23 @@ impl RiskRow {
         self.kind == KIND_PERP_BYTE
     }
 
+    /// Whether the market is unsettled: its incident is open or it records a shortfall.
+    pub const fn is_unsettled(&self) -> bool {
+        self.incident_open != 0 || self.uncovered_shortfall != 0
+    }
+
+    /// This row, about to replace `stored`, with `settled_at` at `now` when the market is
+    /// unsettled in either, and else `stored`'s: the last moment a write saw the market
+    /// unsettled, which every later write keeps (`docs/next-layout/08-loss-bounds.md`, 4.2).
+    pub fn stamped(self, stored: &RiskRow, now: i64) -> RiskRow {
+        let settled_at = if stored.is_unsettled() || self.is_unsettled() {
+            now
+        } else {
+            stored.settled_at
+        };
+        RiskRow { settled_at, ..self }
+    }
+
     /// What margin reads of this row.
     pub fn market_risk(&self) -> MarketRisk {
         MarketRisk {
@@ -311,6 +346,8 @@ impl RiskRow {
             im_bps: self.im_bps,
             mm_bps: self.mm_bps,
             oracle_health: self.oracle_health,
+            session: self.session,
+            session_changed_at: self.session_changed_at,
         }
     }
 
@@ -319,7 +356,8 @@ impl RiskRow {
     fn check(&self) -> EngineResult<()> {
         let kind_known = self.kind == KIND_SPOT_BYTE || self.kind == KIND_PERP_BYTE;
         let incident = u8::from(self.oracle_health != HEALTHY);
-        if kind_known && self.session <= SESSION_MAX && self.incident_open == incident {
+        let flags_known = self.session <= SESSION_MAX && self.loss_capped <= 1;
+        if kind_known && flags_known && self.incident_open == incident {
             Ok(())
         } else {
             corrupt()
@@ -329,7 +367,7 @@ impl RiskRow {
     /// Decodes the 96 bytes of one row. Bytes that break the layout, or that hold a
     /// value a row never holds, are `RiskPageCorrupt`.
     pub fn decode(bytes: &[u8]) -> EngineResult<RiskRow> {
-        if bytes.len() != RISK_ROW_SIZE || !all_zero(bytes, RESERVED_AT, RISK_ROW_SIZE)? {
+        if bytes.len() != RISK_ROW_SIZE || !all_zero(bytes, RESERVED_AT, RESERVED_END)? {
             return corrupt();
         }
         let row = RiskRow {
@@ -351,6 +389,9 @@ impl RiskRow {
             asset_class: read_u8(bytes, ASSET_CLASS_AT)?,
             open_interest_cap: read_u64(bytes, OPEN_INTEREST_CAP_AT)?,
             liq_penalty_bps: read_u16(bytes, LIQ_PENALTY_AT)?,
+            loss_capped: read_u8(bytes, LOSS_CAPPED_AT)?,
+            insurance_spent: read_u64(bytes, INSURANCE_SPENT_AT)?,
+            settled_at: read_i64(bytes, SETTLED_AT)?,
         };
         row.check()?;
         Ok(row)
@@ -395,11 +436,17 @@ impl RiskRow {
             &self.open_interest_cap.to_le_bytes(),
         )?;
         put(bytes, LIQ_PENALTY_AT, &self.liq_penalty_bps.to_le_bytes())?;
+        put(bytes, LOSS_CAPPED_AT, &[self.loss_capped])?;
         bytes
-            .get_mut(RESERVED_AT..RISK_ROW_SIZE)
+            .get_mut(RESERVED_AT..RESERVED_END)
             .ok_or(EngineError::RiskPageCorrupt)?
             .fill(0);
-        Ok(())
+        put(
+            bytes,
+            INSURANCE_SPENT_AT,
+            &self.insurance_spent.to_le_bytes(),
+        )?;
+        put(bytes, SETTLED_AT, &self.settled_at.to_le_bytes())
     }
 }
 

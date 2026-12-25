@@ -510,7 +510,7 @@ fn every_call_that_can_move_a_position_counts_the_house_seat_around_its_engine_w
         (
             include_str!("instructions/v4_liquidation.rs"),
             "fn liquidated_v4(",
-            "liquidate(&mut Liquidation",
+            "liquidate(&mut liquidation)",
         ),
         (
             include_str!("instructions/v4_triggers.rs"),

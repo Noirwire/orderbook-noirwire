@@ -10,7 +10,8 @@ use crate::margin::{
 };
 use crate::math::{add, mul, notional, sub, BPS_DENOMINATOR_SIGNED};
 use crate::orders::{
-    attempt_place_with, Blocked, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome, Trading,
+    attempt_place_with, Blocked, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome,
+    Trading, SKIPS_PER_STEP,
 };
 use crate::overflow::{OverflowStore, Wide};
 use crate::seats::Env;
@@ -32,7 +33,8 @@ pub struct SharedLimits {
 /// price (`InsufficientMargin`). It counts toward the seat's orders on the market like any
 /// order. Every other check of `place_order_under` applies as it does to a post-only
 /// order, which this is: one that would match is refused and changes nothing. Each fill is
-/// margined then, strictly, and the order ends at its first fill.
+/// margined then, strictly, and the order ends at its first fill. Its walk past barred
+/// makers is metered as `place_order_v4`'s, every `SKIPS_PER_STEP` skips a step.
 #[allow(clippy::too_many_arguments)]
 pub fn place_shared_order(
     ledger: &mut LedgerMut<'_>,
@@ -66,7 +68,10 @@ pub fn place_shared_order(
         order,
         minimum,
         trading,
-        Blocked::WalkPast(MAX_SKIPS),
+        Blocked::WalkPast {
+            budget: MAX_SKIPS,
+            per_step: SKIPS_PER_STEP,
+        },
         Some(limits),
         fills,
     )?

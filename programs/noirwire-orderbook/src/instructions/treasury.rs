@@ -99,7 +99,9 @@ pub(crate) fn every_perp_market<'a, 'info, M: Deref<Target = MarketData>>(
 /// are every perp market the exchange has, by rising id, so a record can
 /// never be lowered against a partial picture. Reads the next `count` seats of the
 /// table, so a call is sent as often as the table needs, and the records change on the
-/// call that reads the last seat.
+/// call that reads the last seat. While the exchange is paused a sweep under way runs to
+/// its end and no new one starts (`ExchangePaused`), so nobody holds off the freeze of a
+/// layout move, which waits for the ledger's sweep to end.
 pub fn reconcile_shortfall(ctx: Context<ReconcileShortfall>, count: u16) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_shortfall")?;
@@ -109,6 +111,10 @@ pub fn reconcile_shortfall(ctx: Context<ReconcileShortfall>, count: u16) -> Resu
         load_market_mut::<MarketData>,
     )?;
     let mut ledger = load_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    require!(
+        !accounts.exchange.paused || ledger.header.reconcile_cursor != 0,
+        OrderbookError::ExchangePaused
+    );
     reconcile(&mut loaded, |params| {
         engine_reconcile(&mut ledger.engine(), params, count)
     })

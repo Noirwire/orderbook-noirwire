@@ -48,10 +48,10 @@ export const MAX_OPEN_ORDERS = 32;
 export const MAX_FILLS = 32;
 /**
  * The most fills one call makes on the next layout, whatever the exchange's `max_steps`
- * allows: sixteen makers at twelve positions each fit in one transaction's compute and
- * thirty-two do not.
+ * allows: fifteen makers at twelve positions each fit in one transaction's compute and
+ * sixteen do not.
  */
-export const NEXT_LAYOUT_MAX_STEPS = 16;
+export const NEXT_LAYOUT_MAX_STEPS = 15;
 /**
  * Under a stop, the most resting orders one order walks past without filling,
  * because a fill would grow their maker. These skips are not steps.

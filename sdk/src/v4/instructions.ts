@@ -1215,6 +1215,36 @@ export class InstructionsV4 {
     );
   }
 
+  /**
+   * `setLossSettings`: the admin writes how long profit waits after the last perp market
+   * settles and how long a mark must be stale before a wind-down may start, in seconds.
+   */
+  setLossSettings(admin: PublicKey, profitWait: number, deadAfter: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.next.root4),
+      ],
+      instructionData("set_loss_settings_v4")
+        .u32(profitWait)
+        .u32(deadAfter)
+        .build(),
+    );
+  }
+
+  /** `clearInsuranceSpent`: the admin zeroes a market's insurance spend and its mark of a capped shortfall. */
+  clearInsuranceSpent(admin: PublicKey, marketId: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.next.riskPage(Math.floor(marketId / 8))),
+      ],
+      instructionData("clear_insurance_spent_v4").u8(marketId).build(),
+    );
+  }
+
   /** `setSessionAuthority`: the admin names the key that may set sessions besides it, or none with the default key. */
   setSessionAuthority(admin: PublicKey, authority: PublicKey) {
     return this.instruction(
@@ -1293,7 +1323,9 @@ export class InstructionsV4 {
    * row of every perp market the exchange has; a withdrawal without one is refused. A
    * seat that holds a position in the pool needs `poolPages`. The sidecar is always
    * named, read only without `poolPages`, so once the pool is on a withdrawal that
-   * empties a seat that lists no exit gives the seat back.
+   * empties a seat that lists no exit gives the seat back; with `principal`, which an
+   * exchange whose root record sets `PROFIT_WAIT` needs, it is writable either way and
+   * the withdrawal lowers the seat's principal.
    */
   withdraw(
     owner: PublicKey,
@@ -1303,9 +1335,18 @@ export class InstructionsV4 {
     amount: bigint,
     riskPages: number[],
     poolPages?: number[],
+    principal = false,
   ) {
     return this.instruction(
-      this.withdrawMetas(owner, owner, to, token, riskPages, poolPages),
+      this.withdrawMetas(
+        owner,
+        owner,
+        to,
+        token,
+        riskPages,
+        poolPages,
+        principal,
+      ),
       assetKind(instructionData("withdraw_v4"), asset).u64(amount).build(),
     );
   }
@@ -1317,14 +1358,15 @@ export class InstructionsV4 {
     to: PublicKey,
     token: CustodyToken,
     riskPages: number[],
-    poolPages?: number[],
+    poolPages: number[] | undefined,
+    principal: boolean,
   ): Meta[] {
     return [
       signer(signedBy),
       readonly(this.addresses.exchange),
       readonly(this.next.root4),
       writable(this.addresses.ledger),
-      poolPages === undefined
+      poolPages === undefined && !principal
         ? readonly(this.next.sidecar)
         : writable(this.next.sidecar),
       writable(this.addresses.view(owner)),
@@ -1390,7 +1432,9 @@ export class InstructionsV4 {
   /**
    * `deposit` on the next layout: credits the seat of `owner` out of the depositor's token
    * account `from`, by the same rules. Refused while the core switch is closed or the
-   * exchange is paused.
+   * exchange is paused. With `principal`, which a collateral deposit needs on an exchange
+   * whose root record sets `PROFIT_WAIT`, the sidecar follows, writable, and the deposit
+   * raises the seat's principal.
    */
   deposit(
     depositor: PublicKey,
@@ -1399,6 +1443,7 @@ export class InstructionsV4 {
     owner: PublicKey,
     asset: AssetKind,
     amount: bigint,
+    principal = false,
   ) {
     return this.instruction(
       [
@@ -1409,6 +1454,7 @@ export class InstructionsV4 {
         writable(this.addresses.view(owner)),
         ...this.current.custodyLeg(token, from),
         writable(this.meter),
+        ...(principal ? [writable(this.next.sidecar)] : []),
       ],
       assetKind(instructionData("deposit_v4"), asset).u64(amount).build(),
     );
@@ -1492,7 +1538,21 @@ export class InstructionsV4 {
     );
   }
 
-  /** `withdrawByKey` on the next layout, with the risk pages and pool pages `withdraw` takes. */
+  /** `release_empty_seats_v4`: anyone gives back the empty, unpinned seats of `start..start + count`. */
+  releaseEmptySeats(caller: PublicKey, start: number, count: number) {
+    return this.instruction(
+      [
+        { pubkey: caller, isSigner: true, isWritable: true },
+        readonly(this.addresses.exchange),
+        readonly(this.next.root4),
+        writable(this.addresses.ledger),
+        writable(this.next.sidecar),
+      ],
+      instructionData("release_empty_seats_v4").u32(start).u16(count).build(),
+    );
+  }
+
+  /** `withdrawByKey` on the next layout, with the risk pages, pool pages and `principal` `withdraw` takes. */
   withdrawByKey(
     orderKey: PublicKey,
     owner: PublicKey,
@@ -1504,9 +1564,18 @@ export class InstructionsV4 {
     amount: bigint,
     riskPages: number[],
     poolPages?: number[],
+    principal = false,
   ) {
     return this.instruction(
-      this.withdrawMetas(orderKey, owner, to, token, riskPages, poolPages),
+      this.withdrawMetas(
+        orderKey,
+        owner,
+        to,
+        token,
+        riskPages,
+        poolPages,
+        principal,
+      ),
       assetKind(
         instructionData("withdraw_by_key_v4")
           .i64(expiresAt)

@@ -6,9 +6,9 @@ use anchor_lang::prelude::*;
 use anchor_lang::{Bumps, InstructionData};
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
-    init_risk_page, risk_row, Census, Cursor, Inbox, Kind, Meter, Migration, PerpSlot, Seat,
-    Trader, TriggerInput, TriggerSize, CLEAR_SEATS_PER_CALL, COUNT_SEATS_PER_CALL, INBOX_LEN,
-    POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_ROOT4,
+    init_risk_page, principal_of, risk_row, Census, Cursor, Inbox, Kind, Meter, Migration,
+    PerpSlot, Seat, Trader, TriggerInput, TriggerSize, CLEAR_SEATS_PER_CALL, COUNT_SEATS_PER_CALL,
+    INBOX_LEN, POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_ROOT4,
 };
 
 use crate::custody::TOKEN_PROGRAM_ID;
@@ -21,6 +21,7 @@ use crate::instructions::v4_triggers::HEAP_SEED;
 use crate::layout::{gate_of, Gate, INSTRUCTION_GATES};
 use crate::loader::active::load_ledger_mut;
 use crate::loader::{load, load_mut, load_triggers_mut, open_book, Scope};
+use crate::pool::{sidecar_len, SidecarData, SIDECAR_SEED};
 use crate::state::{
     BookData, Exchange, MarketData, PriceData, RollupAccount, StatsData, TokenInfo, CUSTODY_SEED,
     LAYOUT_M4, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4, MARKET_SEED, MIN_SEATS, PERMISSION_SEED, TOKENS,
@@ -65,7 +66,22 @@ struct Frozen {
     migration: AccountInfo<'static>,
     census: AccountInfo<'static>,
     ledger: AccountInfo<'static>,
+    sidecar: AccountInfo<'static>,
     book: AccountInfo<'static>,
+}
+
+/// A complete sidecar of `MIN_SEATS` rows, as the move leaves it before the census.
+fn ready_sidecar() -> AccountInfo<'static> {
+    let info = stamped(
+        SidecarData::TAG,
+        SIDECAR_SEED,
+        &[],
+        0,
+        sidecar_len(MIN_SEATS).unwrap(),
+    );
+    write(&info, 16, &SEATS.to_le_bytes());
+    write(&info, 20, &SEATS.to_le_bytes());
+    info
 }
 
 fn permission_of(account: &AccountInfo) -> AccountInfo<'static> {
@@ -172,6 +188,7 @@ impl Frozen {
             migration,
             census,
             ledger,
+            sidecar: ready_sidecar(),
             book,
         }
     }
@@ -241,6 +258,7 @@ impl Frozen {
                 self.migration.clone(),
                 self.census.clone(),
                 self.ledger.clone(),
+                self.sidecar.clone(),
                 self.book.clone(),
                 triggers.clone(),
             ],
@@ -478,6 +496,54 @@ fn the_freeze_needs_the_current_layout_a_pause_and_no_sweep_under_way() {
 }
 
 #[test]
+fn while_paused_a_shortfall_sweep_under_way_ends_and_no_new_one_holds_off_the_freeze() {
+    let live = Frozen::at(LAYOUT_V3);
+    let market = market_stamped::<MarketData>(0, MarketData::LEN);
+    load_mut::<MarketData>(&market, Scope::Market(0))
+        .unwrap()
+        .params = perp_params(0);
+    let sweep = |count: u16| {
+        run(
+            vec![live.exchange.clone(), live.ledger.clone(), market.clone()],
+            crate::instruction::ReconcileShortfall { count }.data(),
+        )
+    };
+    let cursor = || {
+        load_ledger_mut(&live.ledger)
+            .unwrap()
+            .header
+            .reconcile_cursor
+    };
+    let before = bytes_of(&live.ledger);
+    assert_eq!(
+        sweep(1),
+        refused(OrderbookError::ExchangePaused),
+        "no sweep starts while paused"
+    );
+    assert_eq!(bytes_of(&live.ledger), before);
+    load_ledger_mut(&live.ledger)
+        .unwrap()
+        .header
+        .reconcile_cursor = 7;
+    assert_eq!(
+        live.freeze(live.admin),
+        refused(OrderbookError::MigrationLedgerBusy)
+    );
+    sweep(1).unwrap();
+    assert_eq!(cursor(), 8, "a sweep under way goes on while paused");
+    sweep(u16::try_from(SEATS).unwrap()).unwrap();
+    assert_eq!(cursor(), 0, "and ends at the last seat");
+    assert_eq!(
+        sweep(1),
+        refused(OrderbookError::ExchangePaused),
+        "the next call would start a new sweep"
+    );
+    live.set_record(Migration::zeroed());
+    live.freeze(live.admin).unwrap();
+    assert_eq!(live.layout(), LAYOUT_M4);
+}
+
+#[test]
 fn no_step_runs_before_the_freeze_or_after_the_switch() {
     for layout in [LAYOUT_V2, LAYOUT_V3, LAYOUT_V4] {
         let other = Frozen::at(layout);
@@ -571,6 +637,7 @@ fn the_count_names_each_perp_market_book_and_trigger_book_at_their_addresses() {
                 frozen.migration.clone(),
                 frozen.census.clone(),
                 frozen.ledger.clone(),
+                frozen.sidecar.clone(),
                 book,
                 triggers,
             ],
@@ -593,10 +660,64 @@ fn the_count_names_each_perp_market_book_and_trigger_book_at_their_addresses() {
             frozen.migration.clone(),
             frozen.census.clone(),
             frozen.ledger.clone(),
+            frozen.sidecar.clone(),
         ],
         crate::instruction::CountSeatsV4 { count: 1 }.data(),
     );
     assert_eq!(short, refused(OrderbookError::MigrationMarketMismatch));
+    assert_eq!(frozen.record().counted, 0);
+}
+
+#[test]
+fn the_count_starts_each_seat_with_its_collateral_as_principal_and_one_that_owes_with_none() {
+    let frozen = Frozen::cleared();
+    {
+        let mut ledger = load_ledger_mut(&frozen.ledger).unwrap();
+        ledger.seats[4].collateral = -7;
+    }
+    let principals = || {
+        let data = bytes_of(&frozen.sidecar);
+        (0..SEATS)
+            .map(|seat| principal_of(&data[SidecarData::LEN..], seat).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(principals(), vec![0; MIN_SEATS]);
+    frozen.count(frozen.admin, 2).unwrap();
+    let first = principals();
+    assert_eq!(first[..2], [1_000, 500_000], "the seats the call read");
+    assert_eq!(first[2..], vec![0; MIN_SEATS - 2], "and none it did not");
+    while frozen.census().cursor < SEATS {
+        frozen.count(frozen.admin, COUNT_SEATS_PER_CALL).unwrap();
+    }
+    let counted = principals();
+    assert_eq!(counted[..4], [1_000, 500_000, 1_500_000, 0]);
+    assert_eq!(counted[4], 0, "a seat that owes starts with no principal");
+}
+
+#[test]
+fn the_count_refuses_a_sidecar_the_move_has_not_completed() {
+    let frozen = Frozen::cleared();
+    let short = stamped(
+        SidecarData::TAG,
+        SIDECAR_SEED,
+        &[],
+        0,
+        sidecar_len(MIN_SEATS - 1).unwrap(),
+    );
+    let refused_call = run(
+        vec![
+            signer(frozen.admin),
+            frozen.exchange.clone(),
+            frozen.migration.clone(),
+            frozen.census.clone(),
+            frozen.ledger.clone(),
+            short,
+            frozen.book.clone(),
+            Frozen::no_triggers(),
+        ],
+        crate::instruction::CountSeatsV4 { count: 1 }.data(),
+    );
+    assert!(refused_call.is_err());
     assert_eq!(frozen.record().counted, 0);
 }
 
@@ -1277,12 +1398,12 @@ fn the_cursor_decides_every_record_the_inbox_still_holds_and_the_switch_refuses_
     }
     assert_eq!(
         frozen.activate(&switched, booked),
-        refused(OrderbookError::InboxGap),
+        refused(OrderbookError::MigrationInboxReleased),
         "record 1 was released after the meter step, and its slot may hold a later record"
     );
     assert_eq!(
         frozen.meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED),
-        refused(OrderbookError::InboxGap),
+        refused(OrderbookError::MigrationInboxReleased),
         "no cursor starts past a record it never decided"
     );
     for at in [24, 40] {

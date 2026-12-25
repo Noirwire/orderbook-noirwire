@@ -1,0 +1,451 @@
+//! Loss bounds of the next layout (`docs/next-layout/08-loss-bounds.md`, sections 3 to
+//! 8): each group's cap on what the insurance seat spends, the withdrawal hold and the
+//! profit wait, the principal a seat has paid in, the house's offset of a bankrupt
+//! position, and liquidation on a settling mark. Every rule is off until the caller
+//! passes it, and with every rule off each call here is the call it wraps.
+
+use crate::error::{EngineError, EngineResult};
+use crate::journal::Journal;
+use crate::liquidation::{
+    liquidate_range_ruled, liquidate_ruled, LiquidationOutcome, LiquidationRequest, RangeOutcome,
+    RangeRequest,
+};
+use crate::margin::MarketRisk;
+use crate::math::{index, BPS_DENOMINATOR};
+use crate::overflow::{wide_of, OverflowStore, SIDECAR_ROW_LEN};
+use crate::seats::{
+    cover_shortfall, cover_shortfall_range, owned_seat, withdraw_unheld, Asset, Env,
+};
+use crate::sizing::{group_of, SizingSettings, GROUPS};
+use crate::state::{
+    LedgerMut, MarketMut, MarketParams, Seat, Trader, INSURANCE_SEAT, ORACLE_DISLOCATED,
+    ORACLE_SETTLING,
+};
+
+/// What a liquidation may do beyond the current rules. The default is none of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossRules {
+    /// The most the insurance seat may pay toward shortfalls in the call: the room of the
+    /// market's group (`group_room`). None leaves it uncapped.
+    pub insurance_room: Option<u64>,
+    /// The house seat, which takes a bankrupt position over at its bankruptcy price before
+    /// any liquidator (08, 5).
+    pub house: Option<u32>,
+    /// A fresh mark whose gap is confirmed and still settling may act (08, 6).
+    pub settling: bool,
+}
+
+/// What a liquidation under `LossRules` did that its outcome does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossTally {
+    /// What the insurance seat paid toward shortfalls, which the market's row adds to its
+    /// `insurance_spent`.
+    pub insurance_spent: u64,
+    /// Lots the house took over at a bankruptcy price.
+    pub house_lots: u64,
+    /// The last price it took them at.
+    pub house_price: u64,
+}
+
+impl LossTally {
+    pub(crate) fn add(&mut self, other: &LossTally) -> EngineResult<()> {
+        let overflow = EngineError::MathOverflow;
+        self.insurance_spent = self
+            .insurance_spent
+            .checked_add(other.insurance_spent)
+            .ok_or(overflow)?;
+        self.house_lots = self
+            .house_lots
+            .checked_add(other.house_lots)
+            .ok_or(overflow)?;
+        if other.house_lots > 0 {
+            self.house_price = other.house_price;
+        }
+        Ok(())
+    }
+}
+
+/// What each group's perp markets have had the insurance seat pay since the admin last
+/// cleared them: the sum of their rows' `insurance_spent`, by group. `rows` holds each
+/// perp market's asset class and spend.
+pub fn spent_by_group(rows: impl Iterator<Item = (u8, u64)>) -> EngineResult<[u64; GROUPS]> {
+    let mut spent = [0u64; GROUPS];
+    for (asset_class, amount) in rows {
+        let total = spent
+            .get_mut(group_of(asset_class)?)
+            .ok_or(EngineError::InvariantBroken)?;
+        *total = total.checked_add(amount).ok_or(EngineError::MathOverflow)?;
+    }
+    Ok(spent)
+}
+
+/// What the insurance seat may still pay toward a shortfall of `group` (08, 3.1): the
+/// group's share of the fund as it stood before any recorded spend, `insurance` (its
+/// collateral, nothing when negative) plus everything spent, less what the group has
+/// spent. Zero once the group's spend reaches its share; it never goes below zero.
+pub fn group_room(
+    settings: &SizingSettings,
+    group: usize,
+    insurance: i64,
+    spent: &[u64; GROUPS],
+) -> EngineResult<u64> {
+    let overflow = EngineError::MathOverflow;
+    let share = settings
+        .share_bps
+        .get(group)
+        .copied()
+        .ok_or(EngineError::SizingSettingsInvalid)?;
+    let mut base = u128::from(u64::try_from(insurance).unwrap_or(0));
+    for amount in spent {
+        base = base.checked_add(u128::from(*amount)).ok_or(overflow)?;
+    }
+    let cap = base
+        .checked_mul(u128::from(share))
+        .and_then(|scaled| scaled.checked_div(BPS_DENOMINATOR))
+        .ok_or(overflow)?;
+    let used = u128::from(*spent.get(group).ok_or(EngineError::InvariantBroken)?);
+    Ok(u64::try_from(cap.saturating_sub(used)).unwrap_or(u64::MAX))
+}
+
+/// The insurance seat with its collateral above `room` set aside, so the call between
+/// `hide` and `restore` can pay at most `room` from it; nothing is set aside when `room`
+/// is none or the seat holds no more.
+fn hide(seats: &mut [Seat], room: Option<u64>) -> EngineResult<i64> {
+    let Some(room) = room else {
+        return Ok(0);
+    };
+    let Some(seat) = seats.get_mut(index(INSURANCE_SEAT)?) else {
+        return Ok(0);
+    };
+    let room = i64::try_from(room).unwrap_or(i64::MAX);
+    let hidden = seat.collateral.saturating_sub(room).max(0);
+    seat.collateral = seat
+        .collateral
+        .checked_sub(hidden)
+        .ok_or(EngineError::MathOverflow)?;
+    Ok(hidden)
+}
+
+fn restore(seats: &mut [Seat], hidden: i64) -> EngineResult<()> {
+    if hidden == 0 {
+        return Ok(());
+    }
+    let seat = seats
+        .get_mut(index(INSURANCE_SEAT)?)
+        .ok_or(EngineError::InvariantBroken)?;
+    seat.collateral = seat
+        .collateral
+        .checked_add(hidden)
+        .ok_or(EngineError::MathOverflow)?;
+    Ok(())
+}
+
+fn insurance_of(seats: &[Seat]) -> i64 {
+    index(INSURANCE_SEAT)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .map_or(0, |seat| seat.collateral)
+}
+
+/// `liquidate` under `rules` (`crate::liquidate`): the insurance seat pays the target's
+/// shortfall up to the room alone, what is left falling to the fee seat and then to the
+/// market's record as always; the house takes first; a settling mark may act.
+#[allow(clippy::too_many_arguments)]
+pub fn liquidate_with(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &LiquidationRequest,
+    rules: &LossRules,
+) -> EngineResult<(LiquidationOutcome, LossTally)> {
+    let hidden = hide(ledger.seats, rules.insurance_room)?;
+    let done = liquidate_ruled(
+        ledger, market, journal, overflow, env, liquidator, request, rules,
+    );
+    restore(ledger.seats, hidden)?;
+    done
+}
+
+/// `liquidate_range` under `rules`, the room shared by every takeover of the sweep.
+#[allow(clippy::too_many_arguments)]
+pub fn liquidate_range_with(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &RangeRequest,
+    rules: &LossRules,
+) -> EngineResult<(RangeOutcome, LossTally)> {
+    liquidate_range_metered(
+        ledger,
+        market,
+        journal,
+        overflow,
+        env,
+        liquidator,
+        request,
+        rules,
+        &mut |_| true,
+    )
+}
+
+/// `liquidate_range_with` that ends at the first seat `afford` refuses, asked with the
+/// markets a valuation of the seat reads or zero for a seat passed over, so a caller
+/// bounds a sweep by what its seats cost and not by how many there are: a sweep over seats
+/// holding nothing on the market runs far, one over seats holding many positions stops
+/// early, and neither fails for want of compute.
+#[allow(clippy::too_many_arguments)]
+pub fn liquidate_range_metered(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &RangeRequest,
+    rules: &LossRules,
+    afford: &mut dyn FnMut(usize) -> bool,
+) -> EngineResult<(RangeOutcome, LossTally)> {
+    let hidden = hide(ledger.seats, rules.insurance_room)?;
+    let done = liquidate_range_ruled(
+        ledger, market, journal, overflow, env, liquidator, request, rules, afford,
+    );
+    restore(ledger.seats, hidden)?;
+    done
+}
+
+/// What a cover paid and what of it came from the insurance seat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoverTally {
+    pub paid: u64,
+    pub insurance_spent: u64,
+}
+
+/// `cover_shortfall` with the insurance seat paying at most `room`, the fee seat then
+/// paying as always.
+pub fn cover_shortfall_with(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: Option<&mut OverflowStore<'_>>,
+    seat: u32,
+    room: Option<u64>,
+) -> EngineResult<CoverTally> {
+    covered(ledger, room, |ledger| {
+        cover_shortfall(ledger, params, overflow, seat)
+    })
+}
+
+/// `cover_shortfall_range` with the insurance seat paying at most `room` over the range.
+pub fn cover_shortfall_range_with(
+    ledger: &mut LedgerMut<'_>,
+    params: &mut MarketParams,
+    overflow: Option<&mut OverflowStore<'_>>,
+    start: u32,
+    count: u16,
+    room: Option<u64>,
+) -> EngineResult<CoverTally> {
+    covered(ledger, room, |ledger| {
+        cover_shortfall_range(ledger, params, overflow, start, count)
+    })
+}
+
+fn covered(
+    ledger: &mut LedgerMut<'_>,
+    room: Option<u64>,
+    cover: impl FnOnce(&mut LedgerMut<'_>) -> EngineResult<u64>,
+) -> EngineResult<CoverTally> {
+    let hidden = hide(ledger.seats, room)?;
+    let before = insurance_of(ledger.seats);
+    let paid = cover(ledger);
+    let after = insurance_of(ledger.seats);
+    restore(ledger.seats, hidden)?;
+    let spent = before
+        .checked_sub(after)
+        .and_then(|spent| u64::try_from(spent).ok())
+        .ok_or(EngineError::InvariantBroken)?;
+    Ok(CoverTally {
+        paid: paid?,
+        insurance_spent: spent,
+    })
+}
+
+/// The group of a market of no group, such as a spot market.
+pub const NO_GROUP: u8 = u8::MAX;
+
+/// The profit wait (08, 4): the seat's principal, the wait and the last moment any perp
+/// market was seen unsettled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfitWait {
+    pub principal: u64,
+    /// Seconds profit waits after the last market settles.
+    pub wait: u32,
+    /// The latest `settled_at` of every perp market's row.
+    pub last_unsettled: i64,
+}
+
+/// Which withdrawal hold applies (08, 3.2 and 4). The default is the current one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hold<'a> {
+    /// The group of each market of `env.markets`, by market id, `NO_GROUP` for one with
+    /// none. Read only while `scoped`.
+    pub groups: &'a [u8],
+    /// A dislocated market holds only the seats with a position or an order in its group.
+    pub scoped: bool,
+    /// The profit wait replaces every hold.
+    pub profit_wait: Option<ProfitWait>,
+}
+
+/// `withdraw` under `hold`. A spot withdrawal is never held. A collateral withdrawal:
+///
+/// - with the profit wait, is refused with `ProfitWaiting` when it is above the seat's
+///   principal, or its collateral when that is less, while any perp market is unsettled
+///   or until the wait has passed since the last one settled; nothing else holds it, and
+///   a seat with a position on a dislocated market is still refused by the freshness
+///   check every withdrawal makes;
+/// - else, while any market records a shortfall, `ShortfallOutstanding`, and while any
+///   perp market is settling, `OracleIncident`, for every seat, as now;
+/// - else, while a perp market is dislocated, `OracleIncident` for every seat, or when
+///   `scoped` only for a seat with a position or an order on a market of its group.
+#[allow(clippy::too_many_arguments)]
+pub fn withdraw_held(
+    ledger: &mut LedgerMut<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    asset: Asset,
+    amount: u64,
+    hold: &Hold<'_>,
+) -> EngineResult<()> {
+    if asset == Asset::Collateral && amount > 0 {
+        check_hold(ledger, overflow.as_deref(), env, trader, amount, hold)?;
+    }
+    withdraw_unheld(ledger, overflow, env, trader, asset, amount)
+}
+
+fn check_hold(
+    ledger: &LedgerMut<'_>,
+    overflow: Option<&OverflowStore<'_>>,
+    env: &Env<'_>,
+    trader: Trader<'_>,
+    amount: u64,
+    hold: &Hold<'_>,
+) -> EngineResult<()> {
+    let shortfall = env.markets.iter().any(|m| m.uncovered_shortfall > 0);
+    if let Some(wait) = hold.profit_wait {
+        let unsettled = shortfall || env.markets.iter().any(MarketRisk::has_incident);
+        let ends = wait.last_unsettled.saturating_add(i64::from(wait.wait));
+        if unsettled || env.now < ends {
+            let seat = owned_seat(ledger.seats, trader)?;
+            let held = u64::try_from(seat.collateral).unwrap_or(0);
+            if amount > wait.principal.min(held) {
+                return Err(EngineError::ProfitWaiting);
+            }
+        }
+        return Ok(());
+    }
+    if shortfall {
+        return Err(EngineError::ShortfallOutstanding);
+    }
+    let in_state = |health: u8| {
+        env.markets
+            .iter()
+            .any(|m| m.is_perp && m.oracle_health == health)
+    };
+    if in_state(ORACLE_SETTLING) {
+        return Err(EngineError::OracleIncident);
+    }
+    let mut dislocated = 0u32;
+    for (id, market) in env.markets.iter().enumerate() {
+        if market.is_perp && market.oracle_health == ORACLE_DISLOCATED {
+            dislocated |= group_bit(hold, id);
+        }
+    }
+    if dislocated == 0 {
+        return Ok(());
+    }
+    if !hold.scoped {
+        return Err(EngineError::OracleIncident);
+    }
+    let seat = owned_seat(ledger.seats, trader)?;
+    let wide = wide_of(trader.seat, seat, overflow)?;
+    for (market, slot) in wide.positions() {
+        let holds = slot.base != 0 || slot.open_bid_lots != 0 || slot.open_ask_lots != 0;
+        if holds && group_bit(hold, market) & dislocated != 0 {
+            return Err(EngineError::OracleIncident);
+        }
+    }
+    Ok(())
+}
+
+/// The bit of market `id`'s group; every bit for a market whose group is not known, so
+/// an unknown market holds every seat that is in any group.
+fn group_bit(hold: &Hold<'_>, id: usize) -> u32 {
+    match hold.groups.get(id) {
+        Some(group) if usize::from(*group) < GROUPS => {
+            1u32.checked_shl(u32::from(*group)).unwrap_or(u32::MAX)
+        }
+        _ => u32::MAX,
+    }
+}
+
+/// Where a seat's principal lives in its sidecar row (08, 4.1): the low four bytes at
+/// row offset 116 and the high four at 124, both reserved in the row's layout.
+pub const PRINCIPAL_LOW_AT: usize = 116;
+pub const PRINCIPAL_HIGH_AT: usize = 124;
+
+fn principal_window(seat: u32, at: usize) -> EngineResult<core::ops::Range<usize>> {
+    let start = usize::try_from(seat)
+        .ok()
+        .and_then(|seat| seat.checked_mul(SIDECAR_ROW_LEN))
+        .and_then(|row| row.checked_add(at))
+        .ok_or(EngineError::MathOverflow)?;
+    let end = start.checked_add(4).ok_or(EngineError::MathOverflow)?;
+    Ok(start..end)
+}
+
+/// Seat `seat`'s principal, from the sidecar's rows (the bytes after its prefix).
+pub fn principal_of(rows: &[u8], seat: u32) -> EngineResult<u64> {
+    let half = |at: usize| -> EngineResult<u64> {
+        let bytes = rows
+            .get(principal_window(seat, at)?)
+            .ok_or(EngineError::ChainIncomplete)?;
+        let mut word = [0u8; 4];
+        word.copy_from_slice(bytes);
+        Ok(u64::from(u32::from_le_bytes(word)))
+    };
+    Ok(half(PRINCIPAL_LOW_AT)? | (half(PRINCIPAL_HIGH_AT)? << 32))
+}
+
+/// Writes seat `seat`'s principal into the sidecar's rows.
+pub fn set_principal(rows: &mut [u8], seat: u32, principal: u64) -> EngineResult<()> {
+    let low = u32::try_from(principal & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    let high = u32::try_from(principal >> 32).unwrap_or(u32::MAX);
+    for (at, word) in [(PRINCIPAL_LOW_AT, low), (PRINCIPAL_HIGH_AT, high)] {
+        rows.get_mut(principal_window(seat, at)?)
+            .ok_or(EngineError::ChainIncomplete)?
+            .copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// The principal after `amount` is paid into collateral that held `before`: what was
+/// paid in, net of what was paid out, never more than the collateral held before the
+/// payment, so a loss lowers it and a seat given to a new owner starts from nothing.
+pub fn principal_after_deposit(principal: u64, before: i64, amount: u64) -> u64 {
+    principal
+        .min(u64::try_from(before).unwrap_or(0))
+        .saturating_add(amount)
+}
+
+/// The principal after `amount` is paid out of collateral that held `before`; never
+/// below zero.
+pub fn principal_after_withdrawal(principal: u64, before: i64, amount: u64) -> u64 {
+    principal
+        .min(u64::try_from(before).unwrap_or(0))
+        .saturating_sub(amount)
+}

@@ -24,8 +24,8 @@ use crate::journal::Journal;
 use crate::margin::MarketRisk;
 use crate::math::increment;
 use crate::orders::{
-    attempt_place, Blocked, Fill, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome,
-    Trading,
+    attempt_place, place_journal_entries, Blocked, Fill, Fills, MinimumNotional, NewOrder,
+    OrderType, PlaceOutcome, Trading, SKIPS_PER_STEP,
 };
 use crate::overflow::{
     read_handle, wide_of, write_handle, At, ExitList, ListHead, OverflowStore, MAX_POSITIONS,
@@ -37,7 +37,7 @@ use crate::pool::{
 use crate::seats::{owned_seat, Env};
 use crate::state::{
     Book, BookHeader, LedgerMut, MarketKind, MarketMut, MarketParams, Order, Seat, Side, Trader,
-    MAX_FILLS, MAX_PRICE, STATUS_PAUSED,
+    MAX_FILLS, MAX_PRICE, MAX_SKIPS, STATUS_PAUSED,
 };
 use crate::trigger_heap::{
     HeapAudited, HeapEntry, HeapOwner, HeapReader, HeapRegion, TriggerHeap, PLACES_PER_SEAT,
@@ -67,6 +67,22 @@ pub const MAX_LIST: usize = 66;
 /// a position's list that no longer protect it once the position ended. The rest stay,
 /// dead by their generation, until a reap or until they come due and are popped.
 pub const COMPANIONS_PER_PASS: usize = 12;
+/// The records a pass moves or releases at most beside the ones it fires, every kind
+/// counted together: stale records popped, records released with them, retried records
+/// moved back and records that wait moved on. Each costs about 15,350 compute units at
+/// twelve positions in the pool, so twelve keep a one-fire pass within the measured
+/// costliest pass (`docs/next-layout/README.md`, 5.1), whatever mix of them the heap
+/// holds.
+pub const CHORES_PER_PASS: usize = 12;
+/// The resting orders a pass reads at most to find the orders parent-bound records cover:
+/// each look is charged a whole side of the book. The look that would pass this counts its
+/// order as resting, as a judgment with no book does, and ends the pass at that record,
+/// which keeps its place for the next pass: so records whose orders are looked for take
+/// their turns, and none waits behind others looked for in every pass. Four whole sides
+/// of 1,024.
+pub const PARENT_ORDERS_PER_PASS: usize = 4_096;
+/// The count of orders read once a look was refused.
+const LOOKS_SPENT: usize = usize::MAX;
 /// `Order.flags` bit 1: exits name the resting order as the parent whose fills they
 /// cover.
 pub const ORDER_FLAG_ATTACHED: u8 = 2;
@@ -83,16 +99,43 @@ pub const PROMOTE_PER_PASS: usize = 4;
 /// because they wait for fills of the order they ride on and have nothing to close yet.
 /// Such a record takes no fire step.
 pub const WAITING_POPS_PER_PASS: usize = 8;
-/// The most resting orders an order a fire places may meet, below the step limit the caller
-/// gives. Under a stop each one whose maker a fill could only grow is met as a step and
-/// removed once the order fills behind it (`Blocked::Remove`), so an attempt removes only
-/// what stood between it and a fill, one that fills nothing removes nothing, and an order
-/// resting under a shared budget is never removed. The costliest single fire, every step a
-/// fill against a maker at twelve positions, fits one transaction with room to spare. A
-/// fire that stops on it is a partial fill.
+/// The steps an order a fire places may take, below the step limit the caller gives. The
+/// costliest single fire, every step a fill against a maker at twelve positions, fits one
+/// transaction with room to spare. A fire that stops on it is a partial fill.
 pub const FIRED_ORDER_STEPS: u32 = 10;
+/// Under a stop, the resting orders whose maker a fill could only grow that an order a
+/// fire places holds back to remove for one of its steps: each costs a quarter of one.
+/// The first `FIRED_ORDER_REMOVALS` it holds back are removed once it fills behind them
+/// (`Blocked::Remove`), so an attempt removes only what stood between it and a fill, one
+/// that fills nothing removes nothing, and an order resting under a shared budget is never
+/// removed; every other such order it passes and leaves, as an ordinary order skips one,
+/// at `SKIPS_PER_STEP` a step. A removal costs at most a quarter of a fill's compute and a
+/// skip at most a twelfth (`docs/next-layout/README.md`, 5.1), so the fire's cost stays
+/// within its ten fills.
+pub const HOLDS_PER_STEP: u32 = 4;
+/// The held-back orders one fired order removes at most, each a journal entry.
+pub const FIRED_ORDER_REMOVALS: usize = FIRED_ORDER_STEPS as usize;
+/// The units of a fired order's step (`Blocked::Remove`): a skip costs one and a removal
+/// a quarter of a step.
+const FIRED_UNITS_PER_STEP: u32 = SKIPS_PER_STEP;
+const FIRED_HOLD_UNITS: u32 = FIRED_UNITS_PER_STEP / HOLDS_PER_STEP;
+/// The resting orders a fired order passes under a stop, whose makers a fill could only
+/// grow, and still fills the one behind them: its removals and as many skips as the rest
+/// of all its steps but one allow. 88, more than the 64 two seats may rest on a market.
+pub const FIRED_ORDER_PASSES: usize = FIRED_ORDER_REMOVALS
+    + ((FIRED_ORDER_STEPS - 1) * FIRED_UNITS_PER_STEP) as usize
+    - FIRED_ORDER_REMOVALS * FIRED_HOLD_UNITS as usize;
 
 const _: () = assert!(FIRED_ORDER_STEPS as usize <= MAX_FILLS);
+const _: () = assert!(FIRED_HOLD_UNITS * HOLDS_PER_STEP == FIRED_UNITS_PER_STEP);
+const _: () = assert!(FIRED_ORDER_PASSES <= MAX_SKIPS);
+
+/// What an order a fire places does with a resting order it cannot fill under a stop.
+const FIRED_BLOCKED: Blocked = Blocked::Remove {
+    per_step: FIRED_UNITS_PER_STEP,
+    hold: FIRED_HOLD_UNITS,
+    removals: FIRED_ORDER_REMOVALS,
+};
 
 /// The record's subtype at body byte 111, and its flag bits at byte 108.
 pub const SUBTYPE_EXIT: u8 = 1;
@@ -2023,8 +2066,10 @@ struct FireAt {
 /// released (`STALE_POPS_PER_PASS` a pass in all, counted in `stale`), the retried roots
 /// the mark no longer crosses are moved back to their exit region (`PROMOTE_PER_PASS` a
 /// pass) and the roots that wait for their order's fills are moved to the retry region
-/// (`WAITING_POPS_PER_PASS` a pass, counted in `waiting`). `None` when the lane has nothing
-/// due, or when its root needs a budget the pass has spent, which marks the pass saturated.
+/// (`WAITING_POPS_PER_PASS` a pass, counted in `waiting`), all of them together at most
+/// `CHORES_PER_PASS` a pass, the orders their parent-bound records are looked for among
+/// counted in `read` (`PARENT_ORDERS_PER_PASS`). `None` when the lane has nothing due, or
+/// when its root needs a budget the pass has spent, which marks the pass saturated.
 #[allow(clippy::too_many_arguments)]
 fn next_due(
     lane: Lane,
@@ -2034,23 +2079,30 @@ fn next_due(
     market: &MarketMut<'_>,
     at: FireAt,
     budget: &mut PassBudget,
+    read: &core::cell::Cell<usize>,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<Due>> {
     while let Some((region, entry)) = lane_root(heap, lane, at.mark, at.now)? {
-        let parents = Parents::of(market, at.now);
+        let parents = Parents::of(market, at.now).within(read);
         let due = due_record(seats, store, region, &entry, at, &parents)?;
+        if read.get() == LOOKS_SPENT {
+            pass.saturated = true;
+            return Ok(None);
+        }
         if due.judged == Judged::Stale {
-            if budget.stale >= STALE_POPS_PER_PASS {
+            if budget.stale >= STALE_POPS_PER_PASS || !budget.has_chore(pass) {
                 pass.saturated = true;
                 return Ok(None);
             }
-            retire_with_list(seats, store, heap, &due, &parents, budget, pass)?;
             budget.stale = budget
                 .stale
                 .checked_add(1)
                 .ok_or(EngineError::MathOverflow)?;
+            retire_with_list(seats, store, heap, &due, &parents, budget, pass)?;
         } else if region == HeapRegion::Retry && !due.record.crossed_at(at.mark) {
-            if usize::try_from(pass.promoted).map_or(true, |done| done >= PROMOTE_PER_PASS) {
+            let promoted_all =
+                usize::try_from(pass.promoted).map_or(true, |done| done >= PROMOTE_PER_PASS);
+            if promoted_all || !budget.has_chore(pass) {
                 pass.saturated = true;
                 return Ok(None);
             }
@@ -2066,7 +2118,7 @@ fn next_due(
             )?;
             pass.promoted = pass.promoted.saturating_add(1);
         } else if due.judged == Judged::Waiting {
-            if budget.waiting >= WAITING_POPS_PER_PASS {
+            if budget.waiting >= WAITING_POPS_PER_PASS || !budget.has_chore(pass) {
                 pass.saturated = true;
                 return Ok(None);
             }
@@ -2262,6 +2314,9 @@ pub struct Parents<'a> {
     bids: &'a [Order],
     asks: &'a [Order],
     now: i64,
+    /// The orders a fire pass has read so far, against `PARENT_ORDERS_PER_PASS`; `None`
+    /// reads without a bound.
+    read: Option<&'a core::cell::Cell<usize>>,
 }
 
 impl<'a> Parents<'a> {
@@ -2286,13 +2341,34 @@ impl<'a> Parents<'a> {
             bids: live(bids, header.bid_count),
             asks: live(asks, header.ask_count),
             now,
+            read: None,
+        }
+    }
+
+    /// The same orders, each look charged to a fire pass's count `read`.
+    fn within(self, read: &'a core::cell::Cell<usize>) -> Parents<'a> {
+        Parents {
+            read: Some(read),
+            ..self
         }
     }
 
     /// Whether the order `seq` of `seat` still rests: a bid when the record closes a long.
+    /// A look the pass's `PARENT_ORDERS_PER_PASS` cannot pay for counts it as resting and
+    /// spends the count (`LOOKS_SPENT`), so the pass stops before the next record that
+    /// needs one.
     fn rests(&self, seat: u32, closes_long: bool, seq: u64) -> bool {
         let side = if closes_long { self.bids } else { self.asks };
+        if let Some(read) = self.read {
+            let after = read.get().saturating_add(side.len());
+            if after > PARENT_ORDERS_PER_PASS {
+                read.set(LOOKS_SPENT);
+                return true;
+            }
+            read.set(after);
+        }
         side.iter()
+            .rev()
             .any(|order| order.sequence == seq && order.seat == seat && !order.is_expired(self.now))
     }
 }
@@ -2420,9 +2496,10 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// market order of the lots the record closes (`ExitRecord::armed`: the whole live
 /// position, or what is left of a fixed size, never more than the position) at the
 /// record's worst price clipped into the bands around the mark, with the record's secret,
-/// through `place_order_under` with the pool, meeting at most `FIRED_ORDER_STEPS` resting
-/// orders, where under a stop one whose maker a fill could only grow is met as a step and
-/// removed only once the order fills behind it, never when it is under a shared budget
+/// through `place_order_under` with the pool, taking at most `FIRED_ORDER_STEPS` steps,
+/// where under a stop one resting order whose maker a fill could only grow is held back at
+/// a quarter of a step (`HOLDS_PER_STEP`), and the first `FIRED_ORDER_REMOVALS` held back
+/// are removed only once the order fills behind them, never one under a shared budget
 /// (`Blocked::Remove`).
 ///
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
@@ -2494,6 +2571,7 @@ where
         retry_at,
     };
     let mut budget = PassBudget::default();
+    let read = core::cell::Cell::new(0usize);
     for _ in 0..rules.max {
         let taken = take_due(
             heap,
@@ -2502,6 +2580,7 @@ where
             market,
             at,
             &mut budget,
+            &read,
             &mut pass,
         )?;
         let Some((lane, due)) = taken else {
@@ -2539,7 +2618,7 @@ where
             &order,
             MinimumNotional::ClosingExempt,
             trading,
-            Blocked::Remove,
+            FIRED_BLOCKED,
             fills,
         )?;
         let after = match placed {
@@ -2552,7 +2631,7 @@ where
             Err(error) => after_refusal(error)?.map(|mark| marked(&due.record, mark)),
         };
         if !still_live(ledger.seats, store, &due)? {
-            let parents = Parents::of(market, env.now);
+            let parents = Parents::of(market, env.now).within(&read);
             retire_with_list(
                 ledger.seats,
                 store,
@@ -2572,6 +2651,13 @@ where
         }
     }
     Ok(pass)
+}
+
+/// The journal entries `fire_exits` needs for a pass given the step limit `max_steps`: those
+/// of the order it places at `fired_order_steps`, with its removals.
+pub fn fire_journal_entries(max_steps: u32) -> usize {
+    let steps = usize::try_from(fired_order_steps(max_steps)).unwrap_or(usize::MAX);
+    place_journal_entries(steps, FIRED_BLOCKED).unwrap_or(usize::MAX)
 }
 
 /// The step limit of an order a fire places: the caller's, at most `FIRED_ORDER_STEPS`. A
@@ -2674,10 +2760,11 @@ fn take_due(
     market: &MarketMut<'_>,
     at: FireAt,
     budget: &mut PassBudget,
+    read: &core::cell::Cell<usize>,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<(Lane, Due)>> {
     for lane in lanes(heap.depth_leads()?) {
-        if let Some(due) = next_due(lane, heap, seats, store, market, at, budget, pass)? {
+        if let Some(due) = next_due(lane, heap, seats, store, market, at, budget, read, pass)? {
             return Ok(Some((lane, due)));
         }
     }
@@ -2831,12 +2918,25 @@ fn retire(
 /// What a pass has spent of the work it does beside its steps: stale records popped, at
 /// most `STALE_POPS_PER_PASS`, records released with them, at most `COMPANIONS_PER_PASS`,
 /// and records that wait for their order's fills moved on, at most
-/// `WAITING_POPS_PER_PASS`.
+/// `WAITING_POPS_PER_PASS`; with the retried records moved back (`ExitPass::promoted`), at
+/// most `CHORES_PER_PASS` together.
 #[derive(Clone, Copy, Debug, Default)]
 struct PassBudget {
     stale: usize,
     companions: usize,
     waiting: usize,
+}
+
+impl PassBudget {
+    /// Whether the pass may still pop, move or release one more record beside its fires.
+    fn has_chore(&self, pass: &ExitPass) -> bool {
+        let promoted = usize::try_from(pass.promoted).unwrap_or(usize::MAX);
+        self.stale
+            .saturating_add(self.companions)
+            .saturating_add(self.waiting)
+            .saturating_add(promoted)
+            < CHORES_PER_PASS
+    }
 }
 
 /// Releases the due record, which no longer protects its position or whose position its
@@ -2859,7 +2959,7 @@ fn retire_with_list(
     retire(seats, store, heap, due, pass)?;
     let market = due.record.market;
     let mut walked = store.has_list(due.seat, due.listed.list)?;
-    while walked && budget.companions < COMPANIONS_PER_PASS {
+    while walked && budget.companions < COMPANIONS_PER_PASS && budget.has_chore(pass) {
         let Some((handle, record, listed)) =
             first_stale(seats, store, due.seat, market, parents.now, Some(parents))?
         else {

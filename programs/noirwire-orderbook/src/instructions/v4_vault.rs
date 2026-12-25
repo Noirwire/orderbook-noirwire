@@ -17,7 +17,7 @@ use noirwire_orderbook_engine::{
     self as engine_api, has_market, open_vault_seats, order_may_claim, order_needs_isolated_margin,
     session_trading, EngineError, Env, Fills, Journal, JournalEntry, MinimumNotional, NewOrder,
     OverflowStore, PlaceOutcome, Trader, Trading, Vault, VaultClose, VaultLimits, VaultState,
-    MAX_OPEN_ORDERS, PLACE_JOURNAL_EXTRA_ENTRIES, VAULT_MODE_OPEN, VAULT_SHARE_MAX,
+    MAX_OPEN_ORDERS, PLACE_JOURNAL_EXTRA_ENTRIES, SKIPS_PER_STEP, VAULT_MODE_OPEN, VAULT_SHARE_MAX,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -606,7 +606,7 @@ pub fn vault_place_v4(
         .trading_seat(&accounts.bot_key.key.to_bytes())
         .map_err(engine)?;
     let new_order = order.to_engine()?;
-    let (created_mask, perp_mask, trading, home_pages) = {
+    let (created_mask, perp_mask, trading, home_pages, extended) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !new_order.reduce_only {
             root.require_core()?;
@@ -617,7 +617,14 @@ pub fn vault_place_v4(
         } else {
             Trading::Open
         };
-        (root.created_mask, root.perp_mask, trading, root.home_pages)
+        let extended = has_market(root.market_ext_mask, market_id);
+        (
+            root.created_mask,
+            root.perp_mask,
+            trading,
+            root.home_pages,
+            extended,
+        )
     };
     let vault_owner = accounts.vault.key().to_bytes();
     let trader = Trader {
@@ -677,6 +684,14 @@ pub fn vault_place_v4(
         exit_env(&accounts.exchange, now, &risk.markets)
     } else {
         env(&accounts.exchange, now, &risk.markets)
+    };
+    let env = Env {
+        max_steps: u32::from(
+            accounts
+                .exchange
+                .place_steps(extended, false, new_order.reduce_only),
+        ),
+        ..env
     };
     let trading = session_trading(
         stored_session(pages, market_id)?,
@@ -745,7 +760,7 @@ fn place_for_vault(call: &mut VaultOrder<'_, '_, '_, '_>) -> Result<PlaceOutcome
     let mut journal = Journal::new(&mut entries);
     let mut fills = Fills::new();
     let mut market = call.loaded.as_engine();
-    let outcome = engine_api::place_order_under(
+    let outcome = engine_api::place_order_within(
         &mut call.ledger.engine(),
         &mut market,
         &mut journal,
@@ -755,6 +770,7 @@ fn place_for_vault(call: &mut VaultOrder<'_, '_, '_, '_>) -> Result<PlaceOutcome
         call.order,
         MinimumNotional::ClosingExempt,
         call.trading,
+        SKIPS_PER_STEP,
         &mut fills,
     )
     .map_err(engine)?;

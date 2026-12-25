@@ -272,6 +272,20 @@ pub enum EngineError {
     SizingGroupUnfit = 309,
     /// An open interest cap above one lot on a market the group rule cannot place.
     SizingCapUnplaced = 310,
+
+    /// A collateral withdrawal above the seat's principal while profit waits.
+    ProfitWaiting = 311,
+    /// Loss settings outside their bounds, or a loss feature set without what it needs.
+    LossSettingsInvalid = 312,
+    /// The profit wait is on and the call does not name the seat's sidecar row writable.
+    PrincipalUnnamed = 313,
+    /// A wind-down step before its time: a mark fresher than the dead feed limit, or a
+    /// settlement before its delay has passed.
+    WindDownEarly = 314,
+    /// A wind-down step out of order, or on a market that is not a perp.
+    WindDownState = 315,
+    /// A settlement price of zero.
+    WindDownPrice = 316,
 }
 
 impl EngineError {

@@ -2,8 +2,8 @@ use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     close_seat, deposit, exit_slots_of, release_empty_seats as engine_release_empty_seats,
-    release_if_empty_listing, reset_seat_epoch, take_seat, withdraw, Asset, Env, LedgerMut,
-    OverflowStore, Trader, INSURANCE_SEAT, SEAT_SLOTS,
+    release_if_empty_listing, reset_seat_epoch, take_seat, withdraw_held, Asset, Env, Hold,
+    LedgerMut, OverflowStore, Trader, INSURANCE_SEAT, SEAT_SLOTS,
 };
 
 use super::trading::now_before;
@@ -814,6 +814,7 @@ pub fn withdraw_tokens(ctx: Context<Withdraw>, asset: AssetKind, amount: u64) ->
         asset,
         amount,
         SeatPool::Off,
+        &Hold::default(),
     )
 }
 
@@ -883,6 +884,7 @@ pub fn withdraw_tokens_by_key(
         asset,
         amount,
         SeatPool::Off,
+        &Hold::default(),
     )
 }
 
@@ -939,6 +941,7 @@ pub(crate) fn withdraw_core(
     asset: AssetKind,
     amount: u64,
     seat_pool: SeatPool<'_, '_>,
+    hold: &Hold<'_>,
 ) -> Result<()> {
     let exchange = accounts.exchange;
     let (token_index, pool) = asset.resolve(exchange);
@@ -964,13 +967,14 @@ pub(crate) fn withdraw_core(
         let mut view = load_mut::<ViewData>(accounts.view, Scope::Owner(owner))?;
         require!(view.owner == owner.to_bytes(), OrderbookError::NotViewOwner);
         let mut ledger = load_ledger(exchange, accounts.ledger)?;
-        debit_view(
+        debit_view_held(
             &env,
             &mut view,
             &mut ledger.engine(),
             pool,
             amount,
             seat_pool,
+            hold,
         )?;
     }
     transfer_out(
@@ -989,20 +993,35 @@ pub(crate) fn withdraw_core(
 /// seat that holds any is refused with `ChainIncomplete`. A seat that holds any is never
 /// given back, and neither is one whose inline slots still list an exit, which the
 /// sidecar's rows say once the pool is on (`seat_pool`).
+#[cfg(test)]
 pub(crate) fn debit_view(
     env: &Env<'_>,
     view: &mut ViewData,
     ledger: &mut LedgerMut<'_>,
     pool: Asset,
     amount: u64,
+    seat_pool: SeatPool<'_, '_>,
+) -> Result<()> {
+    debit_view_held(env, view, ledger, pool, amount, seat_pool, &Hold::default())
+}
+
+/// `debit_view` under `hold`, the withdrawal hold of the loss bounds
+/// (`withdraw_held`); the default hold is the current one.
+pub(crate) fn debit_view_held(
+    env: &Env<'_>,
+    view: &mut ViewData,
+    ledger: &mut LedgerMut<'_>,
+    pool: Asset,
+    amount: u64,
     mut seat_pool: SeatPool<'_, '_>,
+    hold: &Hold<'_>,
 ) -> Result<()> {
     let index = seated_index(view, ledger.seats)?;
     let overflow = match &mut seat_pool {
         SeatPool::Named(store) => Some(&mut **store),
         SeatPool::Off | SeatPool::Lists(_) => None,
     };
-    withdraw(ledger, overflow, env, trader(view), pool, amount).map_err(engine)?;
+    withdraw_held(ledger, overflow, env, trader(view), pool, amount, hold).map_err(engine)?;
     let listing = match seat_pool {
         SeatPool::Off => [false; SEAT_SLOTS],
         SeatPool::Lists(rows) => exit_slots_of(rows, index).map_err(engine)?,

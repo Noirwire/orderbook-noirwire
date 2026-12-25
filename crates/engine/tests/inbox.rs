@@ -576,7 +576,7 @@ fn a_cursor_with_contradicting_bytes_is_not_read() {
     assert_eq!(
         mutate(56, 0b11),
         None,
-        "disposition 3 is a record skipped into custody"
+        "disposition 3 reads, though no call writes it"
     );
     assert_eq!(
         mutate(16, 0),
@@ -1215,6 +1215,14 @@ fn a_skip_needs_mode_zero_and_a_marked_final_record_that_cannot_be_credited_now(
         "a record that can be credited is credited, never skipped"
     );
     assert_eq!(cursor, before);
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(100, 0, 10 * UNIT - 1), |_| {
+            Ok(SeatLookup::Unusable)
+        }),
+        Err(InboxRefusal::NotStuck),
+        "a record the cap would stop on its way to the claim waits for the cap"
+    );
+    assert_eq!(cursor, before);
     let skipped = cursor
         .skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable)
         .unwrap();
@@ -1225,18 +1233,40 @@ fn a_skip_needs_mode_zero_and_a_marked_final_record_that_cannot_be_credited_now(
             cursor.credited_total(),
             cursor.disposition(1)
         ),
-        (2, 10 * UNIT, 3)
+        (2, 10 * UNIT, 1),
+        "the record left for its depositor's claim, counted as credited"
     );
     assert_eq!(
         cursor.skip(&view(&bytes), ctx(100, 0, u64::MAX), unusable),
         Err(InboxRefusal::NotStuck),
         "record 2 is not final"
     );
-    cursor
-        .skip(&view(&bytes), ctx(600, 0, u64::MAX), |_| {
+    let before = cursor;
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(600, 0, u64::MAX), |_| {
             Ok(SeatLookup::Unseated { seat_free: false })
+        }),
+        Err(InboxRefusal::NotStuck),
+        "a record that waits for a seat to free is never skipped"
+    );
+    assert_eq!(
+        cursor.skip(&view(&bytes), ctx(600, 10 * UNIT, 15 * UNIT), |_| {
+            Ok(SeatLookup::Seated)
+        }),
+        Err(InboxRefusal::NotStuck),
+        "nor one that waits for the cap"
+    );
+    assert_eq!(cursor, before);
+    let small = CreditContext {
+        min_seat_deposit: 20 * UNIT,
+        ..ctx(600, 0, u64::MAX)
+    };
+    cursor
+        .skip(&view(&bytes), small, |_| {
+            Ok(SeatLookup::Unseated { seat_free: true })
         })
         .unwrap();
+    assert_eq!(cursor.disposition(2), 1, "a deposit too small for a seat");
     assert_eq!(
         cursor.skip(&view(&bytes), ctx(600, 0, u64::MAX), unusable),
         Err(InboxRefusal::NotStuck),
@@ -1249,6 +1279,121 @@ fn a_skip_needs_mode_zero_and_a_marked_final_record_that_cannot_be_credited_now(
         "a refundable record is passed by a credit call, never skipped"
     );
     assert_eq!(cursor.credited_total(), 20 * UNIT);
+}
+
+#[test]
+fn a_record_whose_depositor_closed_its_view_after_the_mark_leaves_the_queue_for_its_claim() {
+    let mut bytes = fresh_inbox();
+    fill(&mut bytes, 3, 10 * UNIT, 0);
+    ack_all(&mut bytes, 3, 1);
+    let mut cursor = open_cursor();
+    let closed = |record: &InboxRecord, _: &[CreditStep]| {
+        Ok(if record.depositor == who(0) {
+            SeatLookup::Unusable
+        } else {
+            SeatLookup::Seated
+        })
+    };
+    let stalled = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 3, closed)
+        .unwrap();
+    assert_eq!(
+        (stalled.steps().len(), stalled.stalled),
+        (0, Some(ParkReason::NoView)),
+        "the depositor's closed view holds every record behind it"
+    );
+    let (record, reason) = cursor
+        .claim(&view(&bytes), ctx(100, 0, u64::MAX), unusable)
+        .unwrap();
+    assert_eq!(
+        (record.depositor, record.amount, reason),
+        (who(0), 10 * UNIT, ParkReason::NoView)
+    );
+    assert_eq!(
+        (
+            cursor.next_seq(),
+            cursor.credited_total(),
+            cursor.disposition(1)
+        ),
+        (2, 10 * UNIT, 1),
+        "the claim counts as a credit, booked in the meter by the caller"
+    );
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 10 * UNIT, u64::MAX), 2, closed)
+        .unwrap();
+    assert_eq!(batch.steps().len(), 2, "the records behind it are credited");
+    assert_eq!(cursor.credited_total(), 30 * UNIT);
+}
+
+#[test]
+fn a_claim_takes_only_a_record_that_waits_on_its_depositor_or_on_a_seat() {
+    let mut bytes = fresh_inbox();
+    deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
+    deposit(&mut bytes, 2, 10 * UNIT, 0).unwrap();
+    open(&mut bytes).acknowledge(2, &pack(&[1, 2])).unwrap();
+    let mut closed = Cursor::new();
+    assert_eq!(
+        closed.claim(&view(&bytes), ctx(100, 0, u64::MAX), unusable),
+        Err(InboxRefusal::ModeInvalid),
+        "a closed cursor takes no claim"
+    );
+    let mut cursor = open_cursor();
+    let before = cursor;
+    let refused = [
+        (ctx(30, 0, u64::MAX), SeatLookup::Unusable, "not final"),
+        (ctx(100, 0, u64::MAX), SeatLookup::Seated, "creditable"),
+        (
+            ctx(100, 0, 15 * UNIT),
+            SeatLookup::Unseated { seat_free: true },
+            "creditable with a seat taken",
+        ),
+        (
+            ctx(100, 10 * UNIT, 15 * UNIT),
+            SeatLookup::Unusable,
+            "the cap stops it first",
+        ),
+    ];
+    for (context, lookup, why) in refused {
+        assert_eq!(
+            cursor.claim(&view(&bytes), context, |_| Ok(lookup)),
+            Err(InboxRefusal::NotStuck),
+            "{why}"
+        );
+        assert_eq!(cursor, before, "{why}");
+    }
+    let small = CreditContext {
+        min_seat_deposit: 20 * UNIT,
+        ..ctx(100, 0, u64::MAX)
+    };
+    for (context, lookup, reason) in [
+        (
+            ctx(100, 0, u64::MAX),
+            SeatLookup::Unusable,
+            ParkReason::NoView,
+        ),
+        (
+            ctx(100, 0, u64::MAX),
+            SeatLookup::Unseated { seat_free: false },
+            ParkReason::NoSeat,
+        ),
+        (
+            small,
+            SeatLookup::Unseated { seat_free: true },
+            ParkReason::SeatTooSmall,
+        ),
+    ] {
+        let mut taken = cursor;
+        let (_, why) = taken.claim(&view(&bytes), context, |_| Ok(lookup)).unwrap();
+        assert_eq!((why, taken.next_seq()), (reason, 2));
+    }
+    cursor
+        .claim(&view(&bytes), ctx(100, 0, u64::MAX), unusable)
+        .unwrap();
+    assert_eq!(
+        cursor.claim(&view(&bytes), ctx(100, 0, u64::MAX), unusable),
+        Err(InboxRefusal::NotStuck),
+        "a refundable record is passed by a credit call, never claimed"
+    );
 }
 
 #[test]
@@ -1882,11 +2027,13 @@ impl Rig {
         } else {
             let dep = &m.deps[(next - 1) as usize];
             let seat = m.seat_of(dep.who, &[]);
-            let creditable = matches!(
+            let the_depositors = matches!(
                 m.expected_decision(dep.amount, seat, m.booked),
-                Decision::Credit { .. }
+                Decision::Park(ParkReason::NoView | ParkReason::SeatTooSmall)
             );
-            if m.now < dep.time + 60 || dep.acked != Fate::Credited || creditable {
+            let after = m.booked + dep.amount;
+            let past_cap = after > m.cap || after > BALANCE_CAP;
+            if m.now < dep.time + 60 || dep.acked != Fate::Credited || !the_depositors || past_cap {
                 Err(InboxRefusal::NotStuck)
             } else {
                 Ok(Want::One(dep.who))
@@ -1928,7 +2075,10 @@ impl Rig {
             (Ok(Want::One(user)), Ok(Some(record))) => {
                 assert_eq!(record.depositor, Model::user_bytes(user));
                 let m = &mut self.model;
-                m.deps[m.cursor_to].rollup = Fate::Skipped;
+                let dep = &mut m.deps[m.cursor_to];
+                dep.rollup = Fate::Credited;
+                dep.credit_steps += 1;
+                m.booked += dep.amount;
                 m.cursor_to += 1;
                 self.tally.skips += 1;
             }
