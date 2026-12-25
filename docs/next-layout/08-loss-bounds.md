@@ -1,6 +1,6 @@
-# 08. Loss bounds: market sizing
+# 08. Loss bounds
 
-This file owns the sizing check of the next layout: the rule that a perp market's margins outlast a slow liquidation, and that the open interest caps of the markets that gap together fit inside their share of the insurance fund. It is the program's version of the owner rule of file 05 7.7. Every behaviour here sits behind gate bit 10 (`sizing`), which is clear unless the admin sets it; with the bit clear nothing in this file is read or refused, and every instruction behaves as files 02 to 07 say.
+This file owns the loss bounds of the next layout: the sizing check (section 2), the rule that a perp market's margins outlast a slow liquidation and that the open interest caps of the markets that gap together fit inside their share of the insurance fund, which is the program's version of the owner rule of file 05 7.7; and what happens when a loss gets past them (sections 3 to 8). Each part sits behind its own gate bit, clear unless the admin sets it: 10 `sizing` (section 2), 11 `group_caps` (3 and 6.2), 12 `profit_wait` (4), 13 `house_first` (5). With a bit clear nothing its sections describe is read or refused, and every instruction behaves as files 02 to 07 say. The one exception is 6.1, the frozen mark of a closed market, which no bit gates: only a market closed by `set_session_v4`, which needs bit 9, reads it.
 
 Marks follow the README: (code), (derived), (proposed), (measured).
 
@@ -10,7 +10,13 @@ Marks follow the README: (code), (derived), (proposed), (measured).
 | --- | --- |
 | Margin rule over a keeper latency of several price steps (2.2) | built |
 | Group rule: open interest caps against each group's share of insurance (2.3) | built |
-| Per-group insurance spend caps, a withdrawal hold scoped to the group that caused it, principal tracking, a profit wait after an incident, the house taking bankrupt positions first, liquidation while a market settles, a dead-feed wind-down | not built; section 4 states what happens instead |
+| Per-group insurance spend caps and a withdrawal hold scoped to the group that caused it (3) | built |
+| Principal tracking and a profit wait after an incident (4) | built |
+| The house taking bankrupt positions first (5) | built; the designed backstop is not, 5.3 |
+| Liquidation beside a closed market whose feed is silent (6.1) | built |
+| Liquidation while a market settles (6.2) | built |
+| A dead-feed wind-down (7) | not built; 7 states what happens instead |
+| The same owner on both sides of a gap (8) | bounded, not detected |
 
 ## 2. The sizing check
 
@@ -26,7 +32,11 @@ The settings live in the root record, in what were reserved bytes (`Root4Data`, 
 | 73 | reserved u8, zero | |
 | 74 | `gap_bps` [u16; 3]: the largest move each group is planned to take at once, beyond the move limit | each `500..=10,000` (`MIN_GAP_BPS`) |
 | 80 | `share_bps` [u16; 3]: each group's share of the insurance fund | sum `<= 10,000` |
-| 86 to 95 | reserved, zero | |
+| 86 to 87 | reserved, zero | |
+| 88 | `profit_wait` u32: seconds profit waits after the last perp market settles (4.2) | `<= 604,800` (`MAX_PROFIT_WAIT`) |
+| 92 | `dead_after` u32: seconds a mark must be stale before a wind-down may start (7); written, not yet read | `0` or `>= 3,600` (`MIN_DEAD_AFTER`) |
+
+Bytes 88 and 92 are written by `set_loss_settings_v4` only (admin, refused with `LossSettingsInvalid` outside the bounds, changing nothing).
 
 `set_sizing_v4(settings)` writes them: signed by the admin, next layout only, no feature bit, and it runs while the exchange is paused. Settings outside the bounds are `SizingSettingsInvalid` (307) and change nothing. It writes the root record alone and checks no market against the new figures: the ops step of section 3 reads every market and reports each against them before it sends. Accounts: admin (s), exchange, root4 (w). Argument: `settings` (`keeper_steps` u8, `gap_bps` [u16; 3], `share_bps` [u16; 3]).
 
@@ -57,7 +67,7 @@ Launch values (derived; `LAUNCH_RISK` and `launchLimits`, `sdk/src/v4/migration.
 | 3 | 883.3, fits | 880.0, fits |
 | 4 | 1,155.4, refused | 1,152.0, refused |
 
-So the launch margins survive three maximal prints in a row, about three seconds, and the launch setting is `keeper_steps` 3 (proposed). A slower keeper needs a lower move limit or a higher maintenance margin, not a looser check.
+So the launch margins survive three maximal prints in a row, about three seconds, and the launch setting is `keeper_steps` 3 (proposed). A slower keeper needs a lower move limit or a higher maintenance margin, not a looser check. As built one keeper does not reach every seat within three seconds: its pass over eleven perp markets with 2,048 seats at twelve positions is about 40 s, measured per call and derived for the full table (README 5.1, "The pass on the next layout"). The rule holds for a seat the keeper reaches within `K` steps of its first print below maintenance; until a pass fits (README 5.1 names what would), the margins cover that much lag and a longer one is a cost to insurance within the group caps of 3.
 
 ### 2.3 The group rule
 
@@ -91,7 +101,7 @@ The check never runs anywhere else: a price sync, a mark that rises after the ch
 
 ### 2.5 The risk row
 
-The group rule reads every other market's cap and penalty from its row, which mirrors them from the market's settings at every write of the row (`RiskRow::mirrored`, `crates/engine/src/risk_page.rs`), in what were reserved bytes: `open_interest_cap` u64 at row offset 64 and `liq_penalty_bps` u16 at 72; bytes 74 to 95 stay reserved and zero (`RiskPageCorrupt` otherwise). A row written before the change holds zero there until its market's next row write, and a zero cap counts no loss, so the admin rewrites every row (any `update_market_v4`, or `sync_price_v4` of each market) before relying on the group rule.
+The group rule reads every other market's cap and penalty from its row, which mirrors them from the market's settings at every write of the row (`RiskRow::mirrored`, `crates/engine/src/risk_page.rs`), in what were reserved bytes: `open_interest_cap` u64 at row offset 64 and `liq_penalty_bps` u16 at 72. Bytes 74 to 95 hold the loss fields of 3.1 and 4.2 (`loss_capped` u8 at 74, 0 or 1; `insurance_spent` u64 at 80; `settled_at` i64 at 88), which no market account holds, so `RiskRow::mirrored` keeps them; bytes 75 to 79 stay reserved and zero (`RiskPageCorrupt` otherwise, and for `loss_capped` above 1). A row written before the change holds zero there until its market's next row write, and a zero cap counts no loss, so the admin rewrites every row (any `update_market_v4`, or `sync_price_v4` of each market) before relying on the group rule.
 
 ### 2.6 The launch markets against the rule
 
@@ -113,19 +123,112 @@ Insurance 500 USDC (500,000,000 atoms), penalty 100 bp, planning marks of `LAUNC
 
 The ceiling of 131,072 lots that 7.7 of file 05 names fails every group by a factor of 180 to 290 (crypto 47,650 USDC of loss against 200, stocks and index 57,050 against 200, metals 18,259 against 100): at 500 USDC of insurance the caps must come down to the column "Largest cap", or insurance must rise in proportion. Each group's allowance holds about 1,050 (crypto), 1,820 (stocks and index) and 1,110 (metals) USDC of open interest in total.
 
-## 3. Operations
+## 3. The group cap and the scoped hold (bit 11, `group_caps`)
+
+Bit 11 needs bit 10, whose shares it reads.
+
+### 3.1 What the insurance seat may spend
+
+Each perp market's risk row counts what the insurance seat has paid toward that market's shortfalls since the admin last cleared it (`insurance_spent`, 2.5). A group's room is its share of the fund as it stood before any counted spend, less what its markets have spent (`group_room`, `crates/engine/src/loss.rs`):
+
+`room(G) = floor(share_bps[G] * (max(0, insurance) + sum of every perp row's spend) / 10,000) - spend of G's rows`, never below zero.
+
+With bit 11 set, `liquidate_v4` and `liquidate_range_v4` read every perp market's row (they already name every perp page) and the insurance seat, and the insurance seat pays a target's shortfall only up to the room of the liquidated market's group, shared by every takeover of a range. What it does not pay falls to the fee seat and then to the market's record exactly as file 02 says. The call adds what the insurance seat paid to the market's `insurance_spent`; a call that recorded a shortfall sets `loss_capped`. A cover (`cover_shortfall_v4`, `cover_shortfall_range_v4`) of a market whose row holds `loss_capped` pays from the fee seat alone, so the record a cap left is never paid from the fund behind the cap's back; every cover adds what the insurance seat paid to the row's spend, and the mark goes when the record reaches zero. `clear_insurance_spent_v4` (admin) zeroes a market's spend and mark, after the fund is topped up or by a decision to spend more of it.
+
+So with shares that sum to at most 10,000 (2.1), no group's markets ever take more than their share of the fund between two clears (property test `a_group_never_spends_above_its_cap`), and a shortfall beyond it is a recorded shortfall: a hold, never a haircut. Records from before bit 11 carry no mark and are covered as before.
+
+### 3.2 The scoped hold
+
+Today every collateral withdrawal is refused while any market records a shortfall or any perp market's price is not healthy (`seats::withdraw`). Scoping that hold by current exposure is safe only while nobody can have realized a gain from the gap that caused it:
+
+- **Dislocated, gap not confirmed:** the mark has not moved and no position on the market can trade, so no seat has taken a gain from the gap. With bit 11, a dislocated market holds only the seats with a position or an order on a market of its group; every other seat withdraws as usual.
+- **Settling, gap confirmed, and a recorded shortfall:** the market is reduce-only, so a winner can close its position at the new mark and hold nothing in the group a moment later. Freeing seats without a position would let it leave with a gain the losing side has not paid. With bit 11 alone the hold stays global in both states. Bit 12 replaces it with the profit wait (4), which is safe for everyone.
+
+### 3.3 Accounts and checks
+
+`set_loss_settings_v4(profit_wait, dead_after)`: signer `admin` (has_one on the exchange, `NotAdmin`), `exchange`, `root4` writable (loader: seeds, tag, size, readiness). `clear_insurance_spent_v4(market_id)`: signer `admin` (has_one, `NotAdmin`), `exchange`, the risk page of `market_id / 8` writable (seeds; the row must be present, `RiskRowMissing`).
+
+## 4. Principal and the profit wait (bit 12, `profit_wait`)
+
+Bit 12 needs bit 11, and is set only once the pool is on (`LossSettingsInvalid`), since the principal lives in the sidecar.
+
+### 4.1 Principal
+
+A seat's principal is what its owner paid in, net of what it took out, never below zero, and never above the collateral the seat held just before its latest payment plus that payment, so a loss lowers it and a seat given to a new owner starts from nothing (`principal_after_deposit`, `principal_after_withdrawal`). It is a u64 in the seat's sidecar row (file 01 3.3): low four bytes at row offset 116, high four at 124, both reserved there before. Deposits are never haircut: principal only decides when money may leave, never how much a seat holds.
+
+- `deposit_v4` of collateral, with bit 12 set, names the sidecar writable as its first remaining account and raises the principal (`PrincipalUnnamed` otherwise).
+- `withdraw_v4` and `withdraw_by_key_v4` of collateral, with bit 12 set, name the sidecar writable (`PrincipalUnnamed`) and lower it.
+- `transfer_between_balances_v4` from collateral to a spot balance is refused with `ProfitWaiting` while profit waits, since a spot withdrawal is never held. A move into collateral does not raise the principal: that money waits like profit.
+- The move to the next layout sets each seat's principal to its collateral at the count, zero for a seat that owes (`count_seats_v4`, file 06).
+- A credit from the deposit inbox is a deposit: with bit 12 set, `inbox_credit_v4` names the sidecar writable as its first remaining account, before the views, and raises the principal of each seat it credits; `credit_claim_v4` names it the same way and raises the principal by the claim (`PrincipalUnnamed` otherwise).
+
+### 4.2 The wait
+
+Each perp row's `settled_at` is the last time a write of the row found the market unsettled (an incident open or a shortfall recorded) before or after the write (`RiskRow::stamped`, applied by every row write that changes the row). Profit waits while any perp market is unsettled, or until `profit_wait` seconds after the latest `settled_at`. While it waits, a collateral withdrawal above the smaller of the seat's principal and its collateral is `ProfitWaiting`; at or below it, the withdrawal is checked as always (initial margin, fresh marks). Nothing else holds a withdrawal under bit 12: an exposed seat can always take out its principal not needed as margin, except that a seat with a position on a dislocated market cannot be valued and is refused by the freshness check until the gap confirms.
+
+### 4.3 The ordering gap
+
+Without the wait, a winner on a gap can close during the settle window and withdraw its gain before the losing side is liquidated and its shortfall recorded: liquidation is `StalePrice` while settling (6.2), the hold lifts when the window ends, and the loser's record lands only with the first liquidation after it. With bit 12 the gain waits until `profit_wait` after every market has settled, by when the record exists (test `two_seats_across_a_gap_cost_the_fund_no_more_than_the_group_cap`).
+
+### 4.4 What stays exposed
+
+A principal paid out during an unrecorded or uncovered shortfall comes from custody all seats share. If a shortfall exceeds its group's room, the fee seat and every seat's profit, the last principals out find custody short: the withdrawal fails at the token transfer and waits for a cover, never a haircut.
+
+## 5. The house first (bit 13, `house_first`)
+
+### 5.1 The rule
+
+With bit 13 set and a house seat named (`Root4.house_seat`), a liquidation of a target below maintenance whose equity on that account is at or below zero (bankrupt) first offers the position to the house, when the house holds the opposite side of the market in cross margin and every market it holds has a usable mark. The house closes `q` lots of both positions at the target's bankruptcy price `p_b = mark + ceil(deficit / lots)` for a long target and `mark - ceil(deficit / lots)` for a short one (refused below one), so a full close leaves the target at zero or just above and the house takes the rounding. `q` is the smaller position, cut to what keeps the house at or above maintenance: `q <= (10,000 * E_H - M_H) / (10,000 * |p_b - mark| - mark * mm_bps)` when the divisor is positive, with `E_H` and `M_H` the house's equity and maintenance times 10,000, and checked again on the result. Both seats only reduce, so neither needs a slot and the market's open interest falls by `q`. A call in which the house took lots takes nothing else: the target's orders on the market are released and the keeper's own takeover comes with its next call, which finds the house's side spent or its room used. The target's deficit on those lots becomes the house's loss at the mark; the insurance seat pays nothing for them.
+
+### 5.2 The house's own loss
+
+The house never takes more than keeps it at maintenance, so its loss from a take is bounded by its equity above maintenance (test `the_house_takes_no_more_than_keeps_it_at_maintenance_and_the_keeper_takes_the_rest`). A house that later goes under maintenance is liquidated like any seat; a deficit it leaves follows 3.1, a group-capped spend and then a recorded shortfall, which holds withdrawals and never reduces a deposit.
+
+### 5.3 The designed backstop
+
+`backstop_reduce_v4` and the destination byte of file 02 10.3 to 10.5 are not built. What happens instead: the house first (5.1), then any keeper at the mark with no bonus, then the insurance seat within its group's room, then the fee seat, then the market's record and reduce-only.
+
+## 6. Liquidation beside a closed market, and while a market settles
+
+### 6.1 A closed market's leg (no bit: only a closed market reads it)
+
+A seat holding a position on a closed stock or metal market whose feed has gone silent used to be unliquidatable on every market: its health could not be computed, so a crypto loss beyond maintenance over a weekend stayed open (test `a_silent_leg_on_an_open_market_still_shields_the_seat` keeps the rule for a market that is open). Now a liquidation values such a leg at the market's frozen mark (`MarketRisk::valuation_mark`, `crates/engine/src/margin.rs`) when every one of these holds; otherwise the old refusal stands:
+
+- the market's risk row is closed (`session` 1, written only by `set_session_v4`, which needs bit 9 to close a market, so with bit 9 never set nothing changes);
+- it is not the market liquidated: that market is read from its own accounts, open, so its own leg needs a mark that may act, and a closed market's position is taken over only at a fresh healthy mark as 7.8 of file 05 says (test `the_closed_market_itself_is_never_liquidated_at_its_frozen_mark`);
+- the mark is not zero, the health is HEALTHY, the mark is stamped no later than now, and it was no older than `max_price_age` when the market closed, or was published since (the close conditions of 7.1 of file 05 are not built, so this stands in for them);
+- the market closed at most `CLOSED_VALUATION_MAX` (604,800 s, seven days) ago (test `a_frozen_mark_values_nothing_past_the_limit_or_when_it_was_stale_at_the_close`).
+
+The leg is valued at plain maintenance, as 7.6 of file 05 states. The frozen mark is a valuation price only: the liquidator, and the house under bit 13, still need a mark that may act on every market where they hold a position (test `a_keeper_holding_a_closed_leg_cannot_take_a_position_over`); no fill, withdrawal or transfer reads it, so a seat with a closed leg whose feed is silent still cannot withdraw until the market opens and its mark is fresh. Test `a_closed_markets_frozen_mark_values_its_leg_and_the_seat_is_liquidated_elsewhere` (`crates/engine/tests/closed_valuation.rs`): a long of 50 lots on a crypto market and 2 on a closed stock market whose feed has been silent ten minutes is liquidated on the crypto market, and its stock leg is left as it was.
+
+What stays exposed: the frozen mark can be wrong by the gap at the next open. A seat judged healthy at the frozen mark may be under at the open, and one judged under may not be; the gap is then a loss of the market's own liquidation, bounded as 2.3 and 3 say.
+
+### 6.2 While a market settles (bit 11)
+
+After a confirmed gap a market is `ORACLE_SETTLING` for the settle window (900 s at launch, file 05) and today every liquidation on it, or by a liquidator holding it, is `StalePrice` (`MarketRisk::usable_mark` needs a healthy market). With bit 11 set, a liquidation may act on a settling mark that is fresh (`MarketRisk::liquidation_mark`), at the confirmed price, with every other protection unchanged: worst price, penalty capped by equity, the liquidator's initial margin, the group cap. A dislocated mark, before the gap confirms, never acts.
+
+## 7. A dead-feed wind-down (bit 14, `wind_down`)
+
+Not built. Bit 14 is defined and `dead_after` (2.1) can be set, but no instruction reads them. What happens instead: a market whose feed stops keeps its last mark; once that mark is older than `max_price_age`, orders and liquidations on it refuse as stale and withdrawals of seats holding it refuse at the freshness check. The admin's only paths are `restrict_market_v4` (reduce-only or paused) and, on a test network build, `reset_price_v4`.
+
+## 8. The same owner on both sides of a gap
+
+No check links two seats of one owner, and none is possible. What bounds such a pair: the group rule of 2.3 bounds what a gap of its markets can cost at their caps; the group cap of 3.1 bounds what the fund pays for the losing seat to the group's room, the rest recorded; with bit 12 the winning seat's gain waits (4.2) while its principal may leave. Worked example (test `two_seats_across_a_gap_cost_the_fund_no_more_than_the_group_cap`): two seats of 5,000 atoms each, long and short 50 lots at 1,000 at ten times, the mark gaps 25% to 750; the long is 7,500 short, the fund of 10,000 with a 3,000 bp share pays 3,000, 4,500 is recorded, and the short's 12,500 gain cannot leave beyond its 5,000 principal. Residual exposure: the pair takes at most its group's room from the fund per clear of the spend, and while the recorded shortfall stays uncovered every seat's profit waits.
+
+## 9. Operations
 
 - `make mainnet-next-admin ACTION=sizing KEEPER_STEPS=<steps> GAPS=<crypto,stocks,metals> SHARES=<crypto,stocks,metals>` (and the `local-` and `rehearsal-` targets) reads every perp market's settings and risk row and the insurance seat, prints each market's margin use over the keeper's steps and what a gap of its group costs at its cap and mark, and each group's loss against its share of insurance, then shows `set_sizing_v4` with the figures given; it sends only with `APPLY=yes`. Figures outside the bounds of 2.1 are refused before anything is read. A ledger the rollup does not serve is said so, and the shares are then not read.
 - With bit 10 set, `ACTION=update-market` names the ledger and every perp market's risk page, which the check reads.
 
-## 4. Not built
+## 10. With the bits clear
 
-These loss bounds are not built. What the program does instead:
+With bits 11 to 13 clear, which is the default: a shortfall draws on the whole insurance seat, then the fee seat, and records the rest (file 02); every collateral withdrawal is refused while any market records a shortfall or any perp market's price is not healthy (`seats::withdraw`); no seat's principal is read; a bankrupt position is taken by a liquidator at the mark with no bonus; and for the settle window a liquidation on the market is `StalePrice`. The loss rules then change nothing: the engine's wrappers with no rules are the calls they wrap (test `without_a_room_the_liquidation_is_the_current_one`). The risk row still counts insurance spend and stamps `settled_at`, so setting a bit later starts from true figures.
 
-- **Per-group insurance spend.** A shortfall on any market draws on the whole insurance seat, then the fee seat, and records the rest (file 02, liquidation). The group shares of 2.1 bound only the caps.
-- **A withdrawal hold scoped to a group.** Every collateral withdrawal is refused while any market records a shortfall or any perp market's price is not healthy (`seats::withdraw`), whichever group it is in.
-- **Principal tracking and a profit wait.** No seat records what its owner paid in. A winner on a gap may withdraw its profit, at fresh marks and with its margin met, once the hold above lifts, which can be before the loss on the other side is recorded.
-- **The house taking bankrupt positions first, and the designed backstop.** A bankrupt position is taken by a liquidator at the mark with no bonus, the insurance seat pays the deficit, and what it cannot pay is recorded as the market's shortfall. The backstop of file 02 is not built.
-- **Liquidation while a market settles.** For the settle window after a confirmed gap (900 s at launch) a liquidation on the market is `StalePrice` (file 05, `sync_price_v4`).
-- **A dead-feed wind-down.** A market whose feed stops stays where it is; there is no admin path to settle it at a stated price.
-- **The same owner on both sides of a gap.** No check links two seats of one owner, and none is possible. The group rule bounds what such a pair can take from the fund: at most its group's allowance, whatever the pair does.
+## 11. Errors
+
+| Code | Name | When |
+| --- | --- | --- |
+| 311 | `ProfitWaiting` | A collateral withdrawal above the seat's principal, or a move from collateral to spot, while profit waits (4.2) |
+| 312 | `LossSettingsInvalid` | `set_loss_settings_v4` outside the bounds of 2.1, or bit 12 set before the pool is on |
+| 313 | `PrincipalUnnamed` | Bit 12 set and a collateral deposit or withdrawal does not name the sidecar writable |
+| 314 to 316 | `WindDownEarly`, `WindDownState`, `WindDownPrice` | Reserved for the wind-down of 7; nothing returns them yet |

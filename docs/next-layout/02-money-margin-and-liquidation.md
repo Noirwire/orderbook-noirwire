@@ -528,6 +528,8 @@ Rules:
 
 ## 10. Liquidation, the insurance seat, and the socialised-loss scan
 
+As built, file 08 changes this section in four places, each behind its own gate bit and none by default: with bit 11 the insurance seat pays a market's shortfalls only up to its group's room and a liquidation may act on a settling mark (08 3.1 and 6.2); with bit 12 a collateral withdrawal above the seat's principal waits after an incident (08 4); with bit 13 the house seat takes a bankrupt position at its bankruptcy price before any liquidator or the insurance seat (08 5); and with no bit, a closed market's frozen mark values a target's leg there in a liquidation on another market (08 6.1). The backstop of 10.3 to 10.5 is not built (08 5.3).
+
 ### 10.1 The insurance seat
 
 Seat 1 is the backstop. Money rules:
