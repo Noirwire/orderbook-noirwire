@@ -192,7 +192,7 @@ const opening = (owner: Keypair, keys: PublicKey[]) =>
  * transaction or, with `signed`, on a message the gate relays. It holds the four order
  * keys of a fresh manager and no seat.
  */
-async function openedOnNext(
+export async function openedOnNext(
   signed = false,
 ): Promise<{ trader: Trader; signature: string }> {
   const owner = Keypair.generate();

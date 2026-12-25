@@ -1,22 +1,41 @@
 import { expect } from "chai";
-import { Keypair } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
 import {
+  ATTACHED_EXITS,
+  CORE4,
   COUNT_SEATS_PER_CALL,
+  EXCHANGE_LAYOUT_NEXT,
+  GROUP_CAPS,
+  HOUSE_FIRST,
+  Instructions,
   MIGRATION_STEP,
   MIGRATION_STEPS_ALL,
   MigrationInstructionsV4,
+  NEW_CLAIMS,
+  PROFIT_WAIT,
+  PROGRAM_ID,
+  SESSIONS,
+  wireTransaction,
   type MigrationState,
 } from "../sdk/dist/index.js";
 import {
+  activateRefusal,
   censusCallSize,
   instructionLines,
   nextLayoutRequest,
   nextMove,
   recordShows,
   refusalText,
+  rollupTransaction,
+  unpauseRefusal,
   type Move,
 } from "../ops/next-layouting";
-import { gateNames, nextAdminRequest } from "../ops/next-admin-request";
+import {
+  gateNames,
+  gatesAfter,
+  nextAdminRequest,
+} from "../ops/next-admin-request";
+import { resumeNamed } from "../ops/administering";
 
 const RISK_PAGES = 0b111_1111;
 const POOL_PAGES = 0x01fe;
@@ -114,6 +133,7 @@ describe("the next-layout command", () => {
     expect(refusalText(6_280)).to.equal("MigrationNotPaused (6280)");
     expect(refusalText(6_283)).to.equal("MigrationSeatUnconvertible (6283)");
     expect(refusalText(6_293)).to.equal("MigrationInboxMoved (6293)");
+    expect(refusalText(6_332)).to.equal("MigrationInboxReleased (6332)");
     expect(refusalText(6_101)).to.equal("error 6101");
     expect(refusalText(null)).to.equal("an error with no program number");
   });
@@ -140,6 +160,10 @@ describe("the next-layout command", () => {
     expect(() => nextLayoutRequest({ ACTIVATE: "yes" })).to.throw(
       /APPLY=yes too/,
     );
+    expect(nextLayoutRequest({ ABORT: "yes" })).to.include({
+      apply: false,
+      abort: true,
+    });
     expect(() => nextLayoutRequest({ APPLY: "yes", CAP: "1.5" })).to.throw(
       /CAP is 1.5/,
     );
@@ -151,14 +175,93 @@ describe("the next-layout command", () => {
       countPerCall: COUNT_SEATS_PER_CALL,
     });
   });
+
+  it("switches only from a run that starts frozen with every step done, so the decide step always comes first", () => {
+    const done = frozen({
+      cleared: 0b11,
+      ...built,
+      steps: MIGRATION_STEPS_ALL,
+      counted: 2_048,
+      finished: true,
+    });
+    expect(activateRefusal(true, nextMove(done))).to.equal(null);
+    expect(activateRefusal(false, null)).to.match(/run with APPLY=yes alone/);
+    expect(activateRefusal(true, nextMove(frozen()))).to.match(
+      /every step is done/,
+    );
+    const metered = {
+      ...done,
+      steps: MIGRATION_STEPS_ALL & ~MIGRATION_STEP.meter,
+    };
+    expect(activateRefusal(true, nextMove(metered))).to.not.equal(null);
+  });
+});
+
+describe("the pause command", () => {
+  const instructions = new Instructions(PROGRAM_ID);
+  const everyExtension = Array.from({ length: 56 }, (_, id) => id);
+  const named = resumeNamed(PROGRAM_ID, EXCHANGE_LAYOUT_NEXT, everyExtension);
+  const latest = {
+    blockhash: PublicKey.default.toBase58(),
+    lastValidBlockHeight: 0,
+  };
+
+  it("builds and signs the unpause that names the root record and 56 extensions, which one base-chain packet cannot hold", () => {
+    expect(named).to.have.length(57);
+    const admin = Keypair.generate();
+    const setPaused = instructions.setPaused(admin.publicKey, false, named);
+    expect(() =>
+      wireTransaction([setPaused], admin, [], latest, "baseChain", "legacy"),
+    ).to.throw(/too large/);
+    const raw = rollupTransaction(setPaused, admin, latest);
+    expect(raw.length).to.be.above(1_232);
+    expect(unpauseRefusal(instructions, named)).to.equal(null);
+  });
+
+  it("refuses a pause whose unpause could not be built", () => {
+    const tooMany = Array.from(
+      { length: 300 },
+      () => Keypair.generate().publicKey,
+    );
+    expect(unpauseRefusal(instructions, tooMany)).to.match(
+      /could not be undone from here/,
+    );
+  });
 });
 
 describe("the admin command of the next layout", () => {
   it("reads each step with its figures, and sends only on APPLY=yes", () => {
-    expect(nextAdminRequest({ ACTION: "features", GATES: "3" })).to.deep.equal({
+    expect(
+      nextAdminRequest({ ACTION: "features", OPEN: "new_claims" }),
+    ).to.deep.equal({
       action: "features",
       apply: false,
-      gates: 3,
+      open: NEW_CLAIMS,
+      close: 0,
+    });
+    expect(
+      nextAdminRequest({
+        ACTION: "features",
+        CLOSE: "attached_exits, sessions",
+        APPLY: "yes",
+      }),
+    ).to.deep.equal({
+      action: "features",
+      apply: true,
+      open: 0,
+      close: ATTACHED_EXITS | SESSIONS,
+    });
+    expect(
+      nextAdminRequest({
+        ACTION: "features",
+        CLOSE: "group_caps, profit_wait, house_first",
+      }),
+      "the loss bounds' bits by name",
+    ).to.deep.equal({
+      action: "features",
+      apply: false,
+      open: 0,
+      close: GROUP_CAPS | PROFIT_WAIT | HOUSE_FIRST,
     });
     expect(
       nextAdminRequest({
@@ -256,12 +359,68 @@ describe("the admin command of the next layout", () => {
     expect(() => sizing({ SHARES: "4000,x,2000" })).to.throw(/SHARES is x/);
   });
 
+  it("reads the loss settings, the insurance spend to clear and the session key, and refuses what the program would", () => {
+    const loss = (over: Record<string, string>) =>
+      nextAdminRequest({
+        ACTION: "loss-settings",
+        PROFIT_WAIT: "3600",
+        DEAD_AFTER: "0",
+        ...over,
+      });
+    expect(loss({})).to.deep.equal({
+      action: "loss-settings",
+      apply: false,
+      settings: { profitWait: 3_600, deadAfter: 0 },
+    });
+    expect(() => loss({ PROFIT_WAIT: "604801" })).to.throw(
+      /outside the program's bounds/,
+    );
+    expect(() => loss({ DEAD_AFTER: "3599" })).to.throw(
+      /outside the program's bounds/,
+    );
+    expect(
+      nextAdminRequest({ ACTION: "insurance-spent", MARKET: "3" }),
+    ).to.deep.equal({ action: "insurance-spent", apply: false, marketId: 3 });
+    const authority = Keypair.generate().publicKey.toBase58();
+    expect(
+      nextAdminRequest({
+        ACTION: "session-authority",
+        AUTHORITY: authority,
+        APPLY: "yes",
+      }),
+    ).to.deep.equal({ action: "session-authority", apply: true, authority });
+    expect(() =>
+      nextAdminRequest({ ACTION: "session-authority", AUTHORITY: "nobody" }),
+    ).to.throw(
+      /Set AUTHORITY to the public key of the session key, not nobody/,
+    );
+  });
+
   it("refuses an unknown step, a bit no feature uses, a missing figure and an APPLY that is not yes", () => {
     expect(() => nextAdminRequest({})).to.throw(/Set ACTION to one of/);
     expect(() => nextAdminRequest({ ACTION: "freeze" })).to.throw(/not freeze/);
+    expect(() => nextAdminRequest({ ACTION: "features", GATES: "3" })).to.throw(
+      /GATES is not read/,
+    );
+    expect(() => nextAdminRequest({ ACTION: "features" })).to.throw(
+      /Set OPEN=<a feature> or CLOSE/,
+    );
     expect(() =>
-      nextAdminRequest({ ACTION: "features", GATES: String(1 << 5) }),
-    ).to.throw(/sets a bit no feature uses/);
+      nextAdminRequest({ ACTION: "features", OPEN: "core" }),
+    ).to.throw(/names core, which is not a feature/);
+    expect(() =>
+      nextAdminRequest({ ACTION: "features", OPEN: "toString" }),
+    ).to.throw(/not a feature/);
+    expect(() =>
+      nextAdminRequest({ ACTION: "features", OPEN: "core4,new_claims" }),
+    ).to.throw(/OPEN names one feature a run/);
+    expect(() =>
+      nextAdminRequest({
+        ACTION: "features",
+        OPEN: "sessions",
+        CLOSE: "sessions",
+      }),
+    ).to.throw(/name the same feature/);
     expect(() =>
       nextAdminRequest({ ACTION: "update-market", MARKET: "0" }),
     ).to.throw(/Set OPEN_INTEREST_CAP/);
@@ -314,5 +473,16 @@ describe("the admin command of the next layout", () => {
       "sessions",
     ]);
     expect(gateNames(1 << 10)).to.deep.equal(["sizing"]);
+  });
+
+  it("changes only the bits a run names, so a typo never closes a feature it did not name", () => {
+    const open = CORE4 | NEW_CLAIMS | SESSIONS;
+    expect(gatesAfter(open, { open: ATTACHED_EXITS, close: 0 })).to.equal(
+      open | ATTACHED_EXITS,
+    );
+    expect(gatesAfter(open, { open: 0, close: SESSIONS })).to.equal(
+      CORE4 | NEW_CLAIMS,
+    );
+    expect(gatesAfter(open, { open: 0, close: ATTACHED_EXITS })).to.equal(open);
   });
 });

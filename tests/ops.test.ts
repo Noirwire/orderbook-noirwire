@@ -266,6 +266,7 @@ import {
   refusalOutcome,
   releaseDue,
   rangesAfterFailure,
+  pausedRefusal,
   rangeIsClear,
   restOfRange,
   retriedOnPageMismatch,
@@ -273,6 +274,7 @@ import {
   roundErrorKind,
   roundWasGood,
   seatRanges,
+  sweepRangeSeats,
   slotsFullAlert,
   staleSince,
   staleTooLong,
@@ -2646,8 +2648,14 @@ describe("what the ops scripts decide and report, without a network", () => {
       named(client.placeOrder(call, unwind), "place_order_v4");
       expect(
         flat(client.extendCompute()),
-        "the same on both layouts",
-      ).to.deep.equal(flat(instructions.extendCompute()));
+        "the whole compute budget, which a metered range ends within",
+      ).to.deep.equal(
+        flat(
+          ComputeBudgetProgram.setComputeUnitLimit({
+            units: MAX_COMPUTE_UNITS,
+          }),
+        ),
+      );
       expect(
         flat(calls.reconcileShortfall([1], RECONCILE_SEATS_PER_CALL)),
         "every perp market of the root record, swept or not",
@@ -3679,6 +3687,19 @@ describe("what the ops scripts decide and report, without a network", () => {
     }
   });
 
+  it("splits each market's table into one range per order key where a range meters itself, and keeps the keeper's range elsewhere", () => {
+    expect(sweepRangeSeats(false, 2_048, 64, 4)).to.equal(64);
+    expect(sweepRangeSeats(true, 2_048, 64, 4)).to.equal(512);
+    expect(
+      seatRanges(2_048, sweepRangeSeats(true, 2_048, 64, 4)),
+    ).to.have.length(4);
+    expect(
+      seatRanges(34_492, sweepRangeSeats(true, 34_492, 64, 4)),
+    ).to.have.length(4);
+    expect(sweepRangeSeats(true, 3, 64, 4)).to.equal(1);
+    expect(sweepRangeSeats(true, 2, 64, 4)).to.equal(1);
+  });
+
   it("sends again only what a ranged call left unvisited, and always moves on", () => {
     const range = { start: 258, count: 256 };
     const stopped = (orderSeq: bigint, status: number, code = 0) => ({
@@ -3762,6 +3783,16 @@ describe("what the ops scripts decide and report, without a network", () => {
     expect(rangeIsClear(refused(6064)), "ShortfallOutstanding").to.equal(false);
     expect(
       rangeIsClear("Program failed: Computational budget exceeded"),
+    ).to.equal(false);
+  });
+
+  it("takes a sweep call refused because the exchange is paused as expected, and nothing else", () => {
+    const refused = (code: number) =>
+      `{"InstructionError":[0,{"Custom":${code}}]}\nProgram log: ...`;
+    expect(pausedRefusal(refused(6030)), "ExchangePaused").to.equal(true);
+    expect(pausedRefusal(refused(6031))).to.equal(false);
+    expect(
+      pausedRefusal("Program failed: Computational budget exceeded"),
     ).to.equal(false);
   });
 

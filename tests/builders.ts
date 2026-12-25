@@ -234,6 +234,7 @@ export function builtInstructions(
       1n,
     ),
     close_trader_v4: next.closeTrader(admin),
+    release_empty_seats_v4: next.releaseEmptySeats(admin, 2, 2048),
     update_market_v4: next.updateMarket(admin, 7, limits),
     set_market_access_v4: next.setMarketAccess(admin, 7, {
       makersListed: true,
@@ -281,6 +282,8 @@ export function builtInstructions(
       multPpm: 500_000,
     }),
     set_sizing_v4: next.setSizing(admin, LAUNCH_SIZING),
+    set_loss_settings_v4: next.setLossSettings(admin, 3_600, 0),
+    clear_insurance_spent_v4: next.clearInsuranceSpent(admin, 1),
     reset_price: instructions.resetPrice(admin, 1, 1n, 1n),
     sync_price: instructions.syncPrice(1, other),
     sync_quote: instructions.syncQuote(other),
@@ -370,6 +373,9 @@ export function builtInstructions(
     set_inbox_mode_v4: inbox.setInboxMode(admin, 1),
     dev_cursor_v4: inbox.devCursor(admin),
     inbox_skip_v4: inbox.inboxSkip(admin, other),
+    inbox_claim_v4: inbox.inboxClaim(other),
+    credit_claim_v4: inbox.creditClaim(other),
+    refund_claim_v4: inbox.refundClaim(other, other, token),
     freeze_v4: migration.freeze(admin),
     abort_migration_v4: migration.abort(admin),
     migrate_root_v4: declaredOnly(

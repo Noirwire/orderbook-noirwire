@@ -78,7 +78,7 @@ import {
   riskPagesOf,
 } from "../../ops/keeper-layout";
 import { send as sentAsTheCrankSends, until } from "../../ops/sending";
-import { isComputeFailure } from "../../ops/upkeep";
+import { restOfRange, type SeatRange } from "../../ops/upkeep";
 import {
   addresses,
   admin,
@@ -302,7 +302,7 @@ const RESERVE_OPEN_MARKET = MEASURED_ONLY[5];
 /** Seats that each hold twelve markets, the most a seat may; the last four fall below maintenance. */
 const CROWD_SEATS = 40;
 const UNDERWATER_SEATS = 4;
-/** The seats a keeper's `liquidate_range_v4` call looks at, and the takeovers it makes before it ends. */
+/** The seats a keeper asks of a `liquidate_range_v4` range, and the takeovers a call makes before it ends. */
 const KEEPER_RANGE_SEATS = 64;
 const KEEPER_TAKEOVERS = 4;
 /** The pool market whose mark falls under the underwater seats, and the one 32 of the crowd offer on. */
@@ -327,8 +327,6 @@ const DEALER_COLLATERAL = 60n * USD;
 const MAKER_ASK = PRICE + 500n;
 /** Crowd orders sent at once. */
 const CROWD_BATCH = 8;
-/** A range call's units with `extend_compute`, as the keeper sends it. */
-const KEEPER_UNITS = 400_000;
 /**
  * The pool market a reduce-only sale walks under a pause, past bids of one lot at
  * `WALL_BID` from crowd seats that are long there, to the dealer's bid at `DEALER_BID`.
@@ -343,8 +341,9 @@ const WALL_MIN_NOTIONAL = 100_000n;
 const CALIBRATION_SKIPS = 16;
 /**
  * The markets where one fire is measured: one the crowd holds in a seat's slots and one
- * it holds in the pool. Two holders buy to `HOLDER_LOTS`, more than a
- * fired order fills, from the dealer at `DEALER_PRICE`, and ten crowd seats sell twice
+ * it holds in the pool. The first holder buys to `HOLDER_LOTS`, more than a fired order
+ * fills, and the second to `STOPPED_HOLDER_LOTS`, more than its two fired orders fill,
+ * from the dealer at `DEALER_PRICE`, and ten crowd seats sell twice
  * their lots to the dealer there to go short. Their one-lot bids at `FILLED_BID`, which a
  * fill shrinks, and the long seats' at `BLOCKING_BID` above them, which a fill grows, sit
  * above every bid earlier steps leave at `PRICE`.
@@ -352,20 +351,22 @@ const CALIBRATION_SKIPS = 16;
 const FIRED_INLINE = A;
 const FIRED_POOLED = MEASURED_ONLY[1];
 const HOLDER_LOTS = 2n * MEASURED_LOTS;
+const STOPPED_HOLDER_LOTS = 3n * MEASURED_LOTS;
 const DEALER_PRICE = PRICE + 1_500n;
 const BLOCKING_BID = PRICE + 1_000n;
 const FILLED_BID = PRICE + 500n;
+/** A bid a fired order holds back to remove costs a quarter of one of its steps (the engine's `HOLDS_PER_STEP`). */
+const HOLDS_PER_STEP = 4;
+/** The long seats whose bids a fired order on a reduce-only market removes, four each: two steps of its budget. */
+const BLOCKING_MAKERS = 2;
+const BIDS_PER_BLOCKING_MAKER = 4;
+const WALL_BIDS = BLOCKING_MAKERS * BIDS_PER_BLOCKING_MAKER;
 /**
  * The bids behind the wall a fired order on a reduce-only market fills in the attempt
- * that removes the wall: it removes a bid it could only grow only when that same attempt
- * fills behind it.
+ * that removes the wall, the rest of its step budget: it removes a bid it could only grow
+ * only when that same attempt fills behind it.
  */
-const FILLED_BEHIND_THE_WALL = 2;
-/** The long seats whose bids a fired order on a reduce-only market removes, the rest of its step budget between them. */
-const BLOCKING_MAKERS = 2;
-const BIDS_PER_BLOCKING_MAKER =
-  (FIRED_ORDER_STEPS - FILLED_BEHIND_THE_WALL) / BLOCKING_MAKERS;
-const WALL_BIDS = BLOCKING_MAKERS * BIDS_PER_BLOCKING_MAKER;
+const FILLED_BEHIND_THE_WALL = FIRED_ORDER_STEPS - WALL_BIDS / HOLDS_PER_STEP;
 /** The first holder's stop fires on an open market, the second's on a reduce-only one. */
 const OPEN_STOP = PRICE - 1_000n;
 const OPEN_FALL = PRICE - 1_500n;
@@ -1922,7 +1923,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     );
   });
 
-  it("measures a keeper's range liquidation over 64 seats, 40 of them at twelve positions, with and without takeovers, and an order that fills 32 such makers", async function () {
+  it("measures a keeper's range liquidation over 64 seats, 40 of them at twelve positions, with and without takeovers, each call ending where its compute ends and the next going on from there, and an order sent to 32 such makers", async function () {
     this.timeout(1_800_000);
     const { liquidator } = story;
     const avoided = homePageOf(story.trader.seat);
@@ -2011,52 +2012,54 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
             maxTakeovers: KEEPER_TAKEOVERS,
           },
         );
-    /** The range of `count` seats that ends at the last underwater seat, measured; null when it ran out of compute. */
-    const rangeMeasured = async (count: number, what: string) => {
-      const start = end - count;
-      const twelve = crowd.filter(
-        ({ seat }) => seat >= start && seat < end,
-      ).length;
-      const label = `liquidate_range_v4, ${what}, ${count} seats from ${start}, ${twelve} of them at twelve positions`;
-      try {
-        const swept = await measured(liquidator, ranging(start, count));
+    /**
+     * The range of `count` seats that ends at the last underwater seat, as the keeper
+     * sends it: each call ends where its compute ends and the next goes on from its
+     * `next_start`, every call measured. A call never runs out of compute.
+     */
+    const rangeFollowed = async (count: number, what: string) => {
+      const calls: Awaited<ReturnType<typeof measured>>[] = [];
+      let range: SeatRange | null = { start: end - count, count };
+      while (range !== null) {
+        const { start } = range;
+        const twelve = crowd.filter(
+          ({ seat }) => seat >= start && seat < end,
+        ).length;
+        const label = `liquidate_range_v4, ${what}, call ${calls.length + 1} of a range of ${count} seats, asked for ${range.count} seats from ${start}, ${twelve} of them at twelve positions`;
+        const swept = await measured(liquidator, ranging(start, range.count));
         const writable = swept.keys.filter((key) => key.isWritable).length + 1;
         const loaded = await loadedBytes(swept.keys);
         expect(writable).to.be.at.most(MAX_WRITABLE);
         expect(loaded).to.be.below(MAX_LOADED_BYTES);
         await reportedUnits(
-          `${label}, ${swept.result.code} takeovers, ${swept.accounts} accounts, ${writable} writable, ${loaded} bytes`,
+          `${label}, ending before seat ${swept.result.orderSeq}, ${swept.result.code} takeovers, ${swept.accounts} accounts, ${writable} writable, ${loaded} bytes`,
           swept.signature,
         );
-        const units = await computeUnits(swept.signature);
-        console.log(
-          `      CU | ${label}: ${units <= KEEPER_UNITS ? "within" : "over"} the ${KEEPER_UNITS} units a keeper's call has`,
-        );
-        return swept;
-      } catch (error) {
-        const why = error instanceof Error ? error.message : String(error);
-        expect(isComputeFailure(why), why).to.equal(true);
-        console.log(`      CU | ${label}: out of compute at 1,400,000`);
-        return null;
+        calls.push(swept);
+        range = restOfRange(range, swept.result);
       }
+      return calls;
     };
 
     for (const count of [KEEPER_RANGE_SEATS, 32, 16, 8]) {
-      const looked = await rangeMeasured(count, "nothing to take");
-      if (looked !== null) {
-        expect(looked.result.code, "no takeover yet").to.equal(0);
-      }
+      const looked = await rangeFollowed(count, "nothing to take");
+      expect(
+        looked.map(({ result }) => result.code),
+        "no takeover yet",
+      ).to.deep.equal(looked.map(() => 0));
     }
 
     await walkedTo(SWEPT, SWEPT_FALL);
-    let taken = null;
-    for (const count of [KEEPER_RANGE_SEATS, 32, 16, 8]) {
-      taken = await rangeMeasured(count, "four underwater at its end");
-      if (taken !== null) break;
-    }
-    expect(taken, "a range that fits").to.not.equal(null);
+    const followed = await rangeFollowed(
+      KEEPER_RANGE_SEATS,
+      "four underwater at its end",
+    );
+    const taken = followed[followed.length - 1];
     expect(
-      [taken?.result.kind, taken?.result.code],
+      [
+        taken.result.kind,
+        followed.reduce((sum, { result }) => sum + result.code, 0),
+      ],
       "the four underwater seats taken over",
     ).to.deep.equal([RESULT_KIND.liquidateRange, KEEPER_TAKEOVERS]);
 
@@ -2076,6 +2079,10 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       ).to.equal(RESULT_STATUS.rested);
     });
     const fills = NEXT_LAYOUT_MAX_STEPS;
+    const lotsBefore = new Map<Trader, bigint>();
+    await inBatches(makers, async (maker) => {
+      lotsBefore.set(maker, await lotsOn(maker, OFFERED));
+    });
     const placed = await measured(
       dealer,
       ordering(
@@ -2103,7 +2110,15 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       admin,
     );
 
-    await inBatches(makers.slice(fills), async (maker) => {
+    const filled: Trader[] = [];
+    await inBatches(makers, async (maker) => {
+      if ((await lotsOn(maker, OFFERED)) !== lotsBefore.get(maker)) {
+        filled.push(maker);
+      }
+    });
+    expect(filled.length, "the makers the call reached").to.equal(fills);
+    const left = makers.filter((maker) => !filled.includes(maker));
+    await inBatches(left, async (maker) => {
       const cancel = await resultOf(maker, (use, clientOrderId, expiresAt) =>
         next.cancelAll(
           {
@@ -2125,7 +2140,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       ).status,
       "the dealer's offer the filled makers buy back from",
     ).to.equal(RESULT_STATUS.rested);
-    await inBatches(makers.slice(0, fills), async (maker) => {
+    await inBatches(filled, async (maker) => {
       const bought = await ordered(
         maker,
         OFFERED,
@@ -2296,20 +2311,27 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
           await ordered(
             dealer,
             marketId,
-            offer(DEALER_PRICE, 2n * MEASURED_LOTS),
+            offer(
+              DEALER_PRICE,
+              HOLDER_LOTS + STOPPED_HOLDER_LOTS - 2n * MEASURED_LOTS,
+            ),
           )
         ).status,
         "the dealer's offer",
       ).to.equal(RESULT_STATUS.rested);
-      for (const holder of [openHolder, stoppedHolder]) {
+      for (const [holder, lots] of [
+        [openHolder, HOLDER_LOTS],
+        [stoppedHolder, STOPPED_HOLDER_LOTS],
+      ] as const) {
+        const buying = lots - MEASURED_LOTS;
         const bought = await ordered(
           holder,
           marketId,
-          bid(DEALER_PRICE, MEASURED_LOTS),
+          bid(DEALER_PRICE, buying),
         );
         expect([bought.status, bought.filled]).to.deep.equal([
           RESULT_STATUS.filled,
-          MEASURED_LOTS,
+          buying,
         ]);
       }
       expect(
@@ -2359,7 +2381,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       }
       expect(await lotsOf([openHolder, stoppedHolder])).to.deep.equal([
         HOLDER_LOTS,
-        HOLDER_LOTS,
+        STOPPED_HOLDER_LOTS,
       ]);
       expect(
         await lotsOf(filling),
@@ -2428,7 +2450,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         expect(
           await lotsOn(stoppedHolder, marketId),
           "the step budget spent on the removals and the fills behind them",
-        ).to.equal(HOLDER_LOTS - BigInt(FILLED_BEHIND_THE_WALL));
+        ).to.equal(STOPPED_HOLDER_LOTS - BigInt(FILLED_BEHIND_THE_WALL));
         expect(
           [await lotsOf(blocking), await openBidsOf(blocking)],
           "the long seats keep their lots and their bids are gone",
@@ -2472,7 +2494,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         await lotsOn(stoppedHolder, marketId),
         "the whole fill budget at the next attempt",
       ).to.equal(
-        HOLDER_LOTS - BigInt(FILLED_BEHIND_THE_WALL + FIRED_ORDER_STEPS),
+        STOPPED_HOLDER_LOTS -
+          BigInt(FILLED_BEHIND_THE_WALL + FIRED_ORDER_STEPS),
       );
       expect(
         await lotsOf(filling),

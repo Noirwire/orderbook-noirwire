@@ -36,3 +36,6 @@ import "./v4/vault";
 import "./v4/funding";
 import "./v4/deposits";
 import "./v4/sizing";
+import "./v4/loss";
+import "./v4/bots";
+import "./v4/release";

@@ -12,7 +12,9 @@
  * once `inbox_credit` is open and the cursor reads the inbox, anyone credits each record
  * bound for credit to the depositor's seat once and passes each refundable one, which is
  * refunded on Solana to a token account its depositor holds. The exchange admin skips a
- * record bound for credit that no credit can pass. Runs after the funding story.
+ * record bound for credit that no credit can pass while the route is closed; while it is
+ * open anyone moves one that waits on its depositor to that depositor's claim, which the
+ * depositor alone takes back. Runs after the funding story.
  */
 import { expect } from "chai";
 import {
@@ -42,6 +44,7 @@ import {
   SCAN_SEATS_PER_CALL,
   associatedTokenAddress,
   decodeCursor,
+  decodeDepositClaim,
   decodeInbox,
   decodeMeter,
   dispositionOf,
@@ -69,6 +72,7 @@ import {
 } from "../support";
 import {
   custodyOf,
+  funded,
   fundedWith,
   mints,
   perpMarket,
@@ -727,7 +731,7 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
     );
   });
 
-  it("skips into custody, with the cursor closed and signed by the exchange admin, a record bound for credit that no credit can pass", async () => {
+  it("skips to its depositor's claim, with the cursor closed and signed by the exchange admin, a record bound for credit that no credit can pass, so the deposit is never forfeit", async () => {
     const viewless = Keypair.generate();
     await minted(solana, admin, mints.nUSD, viewless.publicKey, DEPOSIT);
     await depositing(viewless, DEPOSIT);
@@ -755,16 +759,101 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
     await skipping(admin);
     const cursor = await cursorOnChain();
     expect(cursor.nextSeq).to.equal(5n);
-    expect(dispositionOf(cursor, 4n)).to.equal(DISPOSITION.skipped);
+    expect(dispositionOf(cursor, 4n)).to.equal(DISPOSITION.credited);
     expect(cursor.creditedTotal).to.equal(3n * DEPOSIT);
-    expect((await meterOnChain()).booked, "no seat is credited").to.equal(
-      booked,
+    expect(
+      (await meterOnChain()).booked,
+      "booked as the claim's, as a credit is",
+    ).to.equal(booked + DEPOSIT);
+    const claim = decodeDepositClaim(
+      await throughThePort(inbox.depositClaim(viewless.publicKey)),
     );
+    expect(
+      [String(claim.depositor), claim.amount, claim.records],
+      "the deposit waits in its depositor's claim",
+    ).to.deep.equal([String(viewless.publicKey), DEPOSIT, 1n]);
     await refuses(skipping(admin), "InboxNotStuck");
     await send(
       rollup,
       inbox.setInboxMode(admin.publicKey, INBOX_MODE.readsInbox),
       admin,
     );
+  });
+
+  it("moves to its depositor's claim, by anyone and with the route open, a record bound for credit whose depositor holds no view, and pays the claim out only to that depositor, booked once into the meter and once out", async () => {
+    const viewless = Keypair.generate();
+    await minted(solana, admin, mints.nUSD, viewless.publicKey, DEPOSIT);
+    await depositing(viewless, DEPOSIT);
+    await send(
+      solana,
+      inbox.ackInbox(admin.publicKey, 5n, packedMarks([RECORD_STATE.credited])),
+      admin,
+    );
+    await finalInTheRollup(5n);
+    await markedInTheRollup(5n);
+    const claiming = (depositor: PublicKey) =>
+      send(rollup, inbox.inboxClaim(depositor), stranger);
+    await refuses(
+      claiming(stranger.publicKey),
+      "InboxViewMismatch",
+      "a claim names the record's own depositor",
+    );
+    const booked = (await meterOnChain()).booked;
+    const creditedTotal = (await cursorOnChain()).creditedTotal;
+    await claiming(viewless.publicKey);
+    const cursor = await cursorOnChain();
+    expect(cursor.nextSeq).to.equal(6n);
+    expect(dispositionOf(cursor, 5n)).to.equal(DISPOSITION.credited);
+    expect(cursor.creditedTotal).to.equal(creditedTotal + DEPOSIT);
+    expect(
+      (await meterOnChain()).booked,
+      "booked as it leaves the queue",
+    ).to.equal(booked + DEPOSIT);
+    const claim = decodeDepositClaim(
+      await throughThePort(inbox.depositClaim(viewless.publicKey)),
+    );
+    expect([
+      String(claim.depositor),
+      claim.amount,
+      claim.records,
+    ]).to.deep.equal([String(viewless.publicKey), DEPOSIT, 1n]);
+    await refuses(claiming(viewless.publicKey), "InboxNotStuck");
+
+    const payee = await funded(viewless, mints.nUSD, 1n);
+    const strangers = await funded(stranger, mints.nUSD, 1n);
+    const refunding = (owner: Keypair, to: PublicKey) =>
+      send(
+        rollup,
+        inbox.refundClaim(owner.publicKey, to, custodyOf(mints.nUSD)),
+        owner,
+      );
+    const forged = inbox.refundClaim(
+      stranger.publicKey,
+      strangers,
+      custodyOf(mints.nUSD),
+    );
+    forged.keys[3] = {
+      ...forged.keys[3],
+      pubkey: inbox.depositClaim(viewless.publicKey),
+    };
+    await refuses(
+      send(rollup, forged, stranger),
+      "ConstraintSeeds",
+      "only the depositor signs for its claim",
+    );
+    await refuses(
+      refunding(viewless, strangers),
+      "WrongTokenAccountOwner",
+      "the claim goes to an account its depositor holds",
+    );
+    await refunding(viewless, payee);
+    expect(await balanceOf(payee)).to.equal(1n + DEPOSIT);
+    expect((await meterOnChain()).booked, "booked out once").to.equal(booked);
+    expect(
+      decodeDepositClaim(
+        await throughThePort(inbox.depositClaim(viewless.publicKey)),
+      ).amount,
+    ).to.equal(0n);
+    await refuses(refunding(viewless, payee), "DepositClaimEmpty");
   });
 });

@@ -1,0 +1,638 @@
+import { mkdtempSync, readFileSync, statSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { expect } from "chai";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import {
+  ASSET_CLASS,
+  EXCHANGE_LAYOUT,
+  EXCHANGE_LAYOUT_NEXT,
+  Instructions,
+  SESSION,
+  type MeterState,
+  type RiskRow,
+} from "../sdk/dist/index.js";
+import { Health, healthFile, usedPercent } from "../ops/bot-health";
+import { groupShortfalls, markAges, sessionStatesOf } from "../ops/bot-reads";
+import { afterHeld, countedByHours } from "../ops/crank-hours";
+import { keeperCalls } from "../ops/keeper-layout";
+import {
+  RANGE_CLEAN_PASSES_BEFORE_GROWING,
+  afterPassRanges,
+  initialRangeWindow,
+  meterCallsPerPass,
+  meterRefusal,
+  nextMeterStep,
+  passBudgetSeconds,
+  passOrder,
+  rangesFrom,
+  scanCount,
+  staleAfterPass,
+  staleCounted,
+  startSeat,
+} from "../ops/keeper-pass";
+import {
+  CALENDAR,
+  checkedCalendar,
+  coverageAlert,
+  localTime,
+  openedWithin,
+  scheduleOf,
+  sessionAt,
+  type Calendar,
+} from "../ops/session-calendar";
+import {
+  afterDisagreement,
+  authorityRefusal,
+  disagreements,
+  marketHours,
+  sessionPlan,
+  type MarketSessionState,
+} from "../ops/session-plan";
+import { afterOutcome, floatAlert, givenUp } from "../ops/upkeep";
+
+const NEW_YORK = "America/New_York";
+const HOUR_MS = 3_600_000;
+
+/** The instant a New York wall clock reads `time` on `date`, under either of its offsets. */
+function newYork(date: string, time: string): number {
+  for (const offset of [4, 5]) {
+    const ms = Date.parse(`${date}T${time}:00Z`) + offset * HOUR_MS;
+    const local = localTime(ms, NEW_YORK);
+    if (local.date === date && local.time === time) return ms;
+  }
+  throw new Error(`${date} ${time} is not a New York time`);
+}
+
+const equity = (date: string, time: string) =>
+  sessionAt(CALENDAR.usEquity, newYork(date, time));
+const metals = (date: string, time: string) =>
+  sessionAt(CALENDAR.metals, newYork(date, time));
+
+/** Every date from `from` to `to`, both kept, as `YYYY-MM-DD`. */
+function datesBetween(from: string, to: string): string[] {
+  const dates: string[] = [];
+  for (
+    let ms = Date.parse(`${from}T12:00:00Z`);
+    ms <= Date.parse(`${to}T12:00:00Z`);
+    ms += 24 * HOUR_MS
+  ) {
+    dates.push(new Date(ms).toISOString().slice(0, 10));
+  }
+  return dates;
+}
+
+/** The New York exchange's full closures from 2026-12-26 to the end of 2027, kept here apart from the data file so a slip in either shows. */
+const EQUITY_HOLIDAYS_2027 = [
+  "2027-01-01",
+  "2027-01-18",
+  "2027-02-15",
+  "2027-03-26",
+  "2027-05-31",
+  "2027-06-18",
+  "2027-07-05",
+  "2027-09-06",
+  "2027-11-25",
+  "2027-12-24",
+];
+
+const stock = (
+  session: number,
+  sessionChangedAt = 0,
+  marketId = 4,
+): MarketSessionState => ({
+  marketId,
+  assetClass: ASSET_CLASS.stock,
+  session,
+  sessionChangedAt,
+});
+
+describe("the trading calendar", () => {
+  it("is read from the repo's data, and refuses a schedule it cannot read", () => {
+    expect(() => checkedCalendar(CALENDAR)).not.to.throw();
+    const broken = JSON.parse(JSON.stringify(CALENDAR)) as Calendar;
+    broken.usEquity.weekly[1] = [["16:00", "09:30"]];
+    broken.metals.closures.push({ from: "2027-01-01", to: "2027-01-02" });
+    expect(() => checkedCalendar(broken)).to.throw(
+      /usEquity: weekly day 1.*metals: closure 2027-01-01 to 2027-01-02/,
+    );
+    expect(() => checkedCalendar({ usEquity: CALENDAR.usEquity })).to.throw(
+      /metals: missing/,
+    );
+  });
+
+  it("covers the next twelve months from 2026-12-25 for both schedules, and says so before its dates run out", () => {
+    const from = Date.parse("2026-12-25T12:00:00Z");
+    for (const name of ["usEquity", "metals"] as const) {
+      expect(CALENDAR[name].coveredFrom <= "2026-12-25").to.equal(true);
+      expect(CALENDAR[name].coveredUntil >= "2027-12-25").to.equal(true);
+      expect(coverageAlert(name, CALENDAR[name], from)).to.equal(null);
+    }
+    const near = Date.parse("2028-12-01T12:00:00Z");
+    expect(coverageAlert("usEquity", CALENDAR.usEquity, near)).to.match(
+      /ALERT calendar usEquity: its dates end on 2028-12-31, in 30 days/,
+    );
+    const after = Date.parse("2029-01-03T12:00:00Z");
+    expect(coverageAlert("metals", CALENDAR.metals, after)).to.match(
+      /its dates ended on 2028-12-31, so no market of it is opened or closed/,
+    );
+    expect(sessionAt(CALENDAR.usEquity, after)).to.equal("unknown");
+  });
+
+  it("opens US equities 09:30 to 16:00 New York time on every trading day of the next twelve months, and on no holiday or weekend", () => {
+    const holidays = new Set(EQUITY_HOLIDAYS_2027);
+    const closedDays: string[] = [];
+    for (const date of datesBetween("2026-12-26", "2027-12-31")) {
+      const weekday = localTime(newYork(date, "10:00"), NEW_YORK).weekday;
+      const trading = weekday >= 1 && weekday <= 5 && !holidays.has(date);
+      expect(equity(date, "10:00"), `${date} 10:00`).to.equal(
+        trading ? "open" : "closed",
+      );
+      expect(equity(date, "09:29"), `${date} 09:29`).to.equal("closed");
+      expect(equity(date, "16:00"), `${date} 16:00`).to.equal("closed");
+      if (weekday >= 1 && weekday <= 5 && !trading) closedDays.push(date);
+    }
+    expect(closedDays).to.deep.equal(EQUITY_HOLIDAYS_2027);
+  });
+
+  it("closes US equities at 13:00 on an early close, and follows New York's clock through both changes of daylight saving", () => {
+    expect(equity("2027-11-26", "12:59")).to.equal("open");
+    expect(equity("2027-11-26", "13:00")).to.equal("closed");
+    expect(equity("2027-11-29", "15:59")).to.equal("open");
+    const at = (iso: string) => sessionAt(CALENDAR.usEquity, Date.parse(iso));
+    expect(at("2027-01-15T14:29:00Z")).to.equal("closed");
+    expect(at("2027-01-15T14:30:00Z")).to.equal("open");
+    expect(at("2027-03-15T13:30:00Z")).to.equal("open");
+    expect(at("2027-11-08T14:29:00Z")).to.equal("closed");
+  });
+
+  it("runs metals Sunday 18:00 to Friday 17:00 New York time with the daily break, and closes them on their holidays", () => {
+    expect(metals("2027-02-09", "16:59")).to.equal("open");
+    expect(metals("2027-02-09", "17:00")).to.equal("closed");
+    expect(metals("2027-02-09", "17:59")).to.equal("closed");
+    expect(metals("2027-02-09", "18:00")).to.equal("open");
+    expect(metals("2027-02-12", "17:00")).to.equal("closed");
+    expect(metals("2027-02-13", "12:00")).to.equal("closed");
+    expect(metals("2027-02-14", "17:59")).to.equal("closed");
+    expect(metals("2027-02-14", "18:00")).to.equal("open");
+    expect(metals("2027-03-25", "20:00"), "Good Friday's eve").to.equal(
+      "closed",
+    );
+    expect(metals("2027-03-26", "10:00"), "Good Friday").to.equal("closed");
+    expect(metals("2027-01-18", "13:29")).to.equal("open");
+    expect(metals("2027-01-18", "14:00"), "a holiday's halt").to.equal(
+      "closed",
+    );
+    expect(metals("2027-01-18", "18:00")).to.equal("open");
+    expect(metals("2026-12-25", "10:00"), "Christmas").to.equal("closed");
+  });
+
+  it("says a schedule opened within a span only while it is open and was closed in it", () => {
+    const opening = newYork("2027-02-10", "09:31");
+    expect(openedWithin(CALENDAR.usEquity, opening, 1_800)).to.equal(true);
+    expect(
+      openedWithin(CALENDAR.usEquity, newYork("2027-02-10", "10:31"), 1_800),
+    ).to.equal(false);
+    expect(
+      openedWithin(CALENDAR.usEquity, newYork("2027-02-10", "09:00"), 1_800),
+    ).to.equal(false);
+  });
+
+  it("names a schedule for stocks and metals only: crypto and the index never close", () => {
+    expect(scheduleOf(ASSET_CLASS.stock)).to.equal("usEquity");
+    expect(scheduleOf(ASSET_CLASS.metal)).to.equal("metals");
+    expect(scheduleOf(ASSET_CLASS.crypto)).to.equal(null);
+    expect(scheduleOf(ASSET_CLASS.index)).to.equal(null);
+  });
+});
+
+describe("the session bot's rounds", () => {
+  const open = newYork("2027-02-10", "11:00");
+  const evening = newYork("2027-02-10", "16:00");
+  const of = (
+    marketId: number,
+    assetClass: number,
+    session: number,
+  ): MarketSessionState => ({
+    marketId,
+    assetClass,
+    session,
+    sessionChangedAt: 0,
+  });
+  const markets = (session: number): MarketSessionState[] => [
+    of(0, ASSET_CLASS.crypto, SESSION.open),
+    of(8, ASSET_CLASS.index, SESSION.open),
+    stock(session),
+    of(9, ASSET_CLASS.metal, session),
+  ];
+
+  it("closes a stock at the close and opens it at the open, and never names a crypto or index market", () => {
+    const closing = sessionPlan(markets(SESSION.open), CALENDAR, evening, true);
+    expect(closing.steps).to.deep.equal([{ marketId: 4, to: SESSION.closed }]);
+    expect([...closing.wanted.keys()]).to.deep.equal([4, 9]);
+    const opening = sessionPlan(
+      markets(SESSION.closed),
+      CALENDAR,
+      newYork("2027-02-11", "09:30"),
+      true,
+    );
+    expect(opening.steps).to.deep.equal([
+      { marketId: 4, to: SESSION.open },
+      { marketId: 9, to: SESSION.open },
+    ]);
+    const weekend = sessionPlan(
+      markets(SESSION.open),
+      CALENDAR,
+      newYork("2027-02-13", "12:00"),
+      true,
+    );
+    expect(weekend.steps.map(({ marketId }) => marketId)).to.deep.equal([4, 9]);
+  });
+
+  it("sends nothing in steady state, so any number of restarts sends only what is due", () => {
+    const steady = [
+      stock(SESSION.open),
+      of(9, ASSET_CLASS.metal, SESSION.open),
+    ];
+    expect(sessionPlan(steady, CALENDAR, open, true).steps).to.deep.equal([]);
+    expect(sessionPlan(steady, CALENDAR, open, false).steps).to.deep.equal([]);
+  });
+
+  it("waits to close while the sessions bit is clear, but opens whatever the bit says, and leaves a market the calendar has no answer for", () => {
+    const held = sessionPlan([stock(SESSION.open)], CALENDAR, evening, false);
+    expect(held.steps).to.deep.equal([]);
+    expect(held.lines[0]).to.match(/sessions bit is clear/);
+    const opened = sessionPlan([stock(SESSION.closed)], CALENDAR, open, false);
+    expect(opened.steps).to.deep.equal([{ marketId: 4, to: SESSION.open }]);
+    const beyond = sessionPlan(
+      [stock(SESSION.closed)],
+      CALENDAR,
+      Date.parse("2029-02-01T16:00:00Z"),
+      true,
+    );
+    expect(beyond.steps).to.deep.equal([]);
+    expect(beyond.lines[0]).to.match(/has no answer for now/);
+  });
+
+  it("alerts only once a market has differed from its calendar for longer than the bound, again every three minutes, and says when it ends", () => {
+    const states = [stock(SESSION.open)];
+    const { wanted } = sessionPlan(states, CALENDAR, evening, true);
+    const now = disagreements(states, wanted);
+    let step = afterDisagreement(new Map(), now, 0, 120_000);
+    expect(step.lines).to.deep.equal([]);
+    step = afterDisagreement(step.after, now, 119_000, 120_000);
+    expect(step.lines).to.deep.equal([]);
+    step = afterDisagreement(step.after, now, 120_000, 120_000);
+    expect(step.lines[0]).to.match(
+      /ALERT market 4: its session on chain is open but the calendar says closed, for 120 s/,
+    );
+    step = afterDisagreement(step.after, now, 200_000, 120_000);
+    expect(step.lines).to.deep.equal([]);
+    step = afterDisagreement(step.after, now, 300_000, 120_000);
+    expect(step.lines).to.have.length(1);
+    const kept = afterDisagreement(step.after, new Map(), 310_000, 120_000);
+    expect(kept.after.get(4)?.since).to.equal(0);
+    const ended = afterDisagreement(
+      step.after,
+      new Map([[4, null]]),
+      320_000,
+      120_000,
+    );
+    expect(ended.lines[0]).to.match(/RECOVERED market 4/);
+    expect(ended.after.size).to.equal(0);
+    expect(
+      afterDisagreement(new Map(), new Map([[4, null]]), 0, 1).lines,
+    ).to.deep.equal([]);
+  });
+
+  it("sends nothing unless the root record names its key as the session authority", () => {
+    const key = Keypair.generate().publicKey;
+    expect(authorityRefusal(key, key)).to.equal(null);
+    expect(authorityRefusal(null, key)).to.match(/no session authority/);
+    expect(authorityRefusal(PublicKey.unique(), key)).to.match(
+      /SessionSignerInvalid/,
+    );
+  });
+});
+
+describe("a market's hours to the crank and the keeper", () => {
+  const nowMs = newYork("2027-02-10", "11:00");
+  const clock = Math.floor(nowMs / 1_000);
+
+  it("reads crypto and the index as always open, and a stock as closed while its session or its calendar says so", () => {
+    const night = newYork("2027-02-10", "22:00");
+    for (const assetClass of [ASSET_CLASS.crypto, ASSET_CLASS.index]) {
+      expect(
+        marketHours(
+          { marketId: 0, assetClass, session: 0, sessionChangedAt: 0 },
+          CALENDAR,
+          clock,
+          night,
+          1_800,
+        ),
+      ).to.equal("open");
+    }
+    const hours = (state: MarketSessionState, at: number) =>
+      marketHours(state, CALENDAR, clock, at, 1_800);
+    expect(hours(stock(SESSION.closed), nowMs)).to.equal("closed");
+    expect(hours(stock(SESSION.open), night)).to.equal("closed");
+    expect(hours(stock(SESSION.open), nowMs)).to.equal("open");
+  });
+
+  it("reads a market as reopening for the grace after its session or its calendar turned open", () => {
+    const hours = (state: MarketSessionState) =>
+      marketHours(state, CALENDAR, clock, nowMs, 1_800);
+    expect(hours(stock(SESSION.open, clock - 60))).to.equal("reopening");
+    expect(hours(stock(SESSION.open, clock - 1_800))).to.equal("open");
+    const justOpened = newYork("2027-02-10", "09:40");
+    expect(
+      marketHours(
+        stock(SESSION.open),
+        CALENDAR,
+        Math.floor(justOpened / 1_000),
+        justOpened,
+        1_800,
+      ),
+    ).to.equal("reopening");
+  });
+});
+
+describe("the crank on a closed market", () => {
+  it("counts a closed market's silence and incidents as nothing, an incident in the grace after its open as nothing, and every fault as a fault", () => {
+    expect(countedByHours("silent", "open")).to.deep.equal({
+      counted: "silent",
+      silent: true,
+      held: null,
+    });
+    expect(countedByHours("silent", "closed")).to.deep.equal({
+      counted: "unchanged",
+      silent: false,
+      held: { kind: "quiet", outcome: "silent" },
+    });
+    expect(countedByHours("dislocated", "closed").held?.kind).to.equal(
+      "closed incident",
+    );
+    expect(countedByHours("settling", "reopening")).to.deep.equal({
+      counted: "unchanged",
+      silent: false,
+      held: { kind: "reopening gap", outcome: "settling" },
+    });
+    expect(countedByHours("silent", "reopening").counted).to.equal("silent");
+    expect(countedByHours("dislocated", "open").counted).to.equal("dislocated");
+    expect(countedByHours("refused", "closed").counted).to.equal("refused");
+    expect(countedByHours("unreadable", "reopening").counted).to.equal(
+      "unreadable",
+    );
+  });
+
+  it("never gives up over a market that stays closed and silent, or settles a gap at its open, however long", () => {
+    let streaks = new Map<string, number>();
+    for (let round = 0; round < 10_000; round += 1) {
+      streaks = afterOutcome(
+        streaks,
+        "market 4",
+        countedByHours(
+          round % 2 ? "silent" : "settling",
+          round < 5_000 ? "closed" : "reopening",
+        ).counted,
+      );
+    }
+    expect(streaks.get("market 4")).to.equal(0);
+    expect(
+      givenUp(streaks, new Map([["market 4", 0]]), 10_000_000, 6_000),
+    ).to.equal(null);
+  });
+
+  it("says a quiet feed once, an incident when it begins and every three minutes, and each when it ends", () => {
+    const quiet = countedByHours("silent", "closed").held;
+    const gap = countedByHours("dislocated", "reopening").held;
+    const held = (detail: typeof gap) => new Map([["market 4", detail]]);
+    let step = afterHeld(new Map(), held(quiet), 0, 1_800);
+    expect(step.lines).to.have.length(1);
+    expect(step.lines[0]).to.match(/expected while closed, so not counted/);
+    step = afterHeld(step.after, held(quiet), 600_000, 1_800);
+    expect(step.lines).to.deep.equal([]);
+    step = afterHeld(step.after, held(gap), 610_000, 1_800);
+    expect(step.lines[0]).to.match(/ALERT market 4: dislocated at its open/);
+    step = afterHeld(step.after, held(gap), 700_000, 1_800);
+    expect(step.lines).to.deep.equal([]);
+    step = afterHeld(step.after, held(gap), 790_000, 1_800);
+    expect(step.lines[0]).to.match(/, still: the reopening gap/);
+    const kept = afterHeld(step.after, new Map(), 800_000, 1_800);
+    expect(kept.after.has("market 4")).to.equal(true);
+    step = afterHeld(step.after, held(null), 820_000, 1_800);
+    expect(step.lines[0]).to.match(/reopening gap ended after about 210 s/);
+    expect(step.after.size).to.equal(0);
+  });
+});
+
+describe("the keeper's pass bounds", () => {
+  it("starts the next pass at half the smallest range that ran out of compute, and wins the size back only after clean passes, up to the configured range", () => {
+    let window = initialRangeWindow(64);
+    window = afterPassRanges(window, [64, 32, 16], 64);
+    expect(window).to.deep.equal({ seats: 8, cleanPasses: 0 });
+    window = afterPassRanges(window, [8], 64);
+    expect(window.seats).to.equal(4);
+    const one = afterPassRanges({ seats: 1, cleanPasses: 0 }, [1], 64);
+    expect(one.seats).to.equal(1);
+    for (let pass = 1; pass < RANGE_CLEAN_PASSES_BEFORE_GROWING; pass += 1) {
+      window = afterPassRanges(window, [], 64);
+      expect(window.seats).to.equal(4);
+    }
+    window = afterPassRanges(window, [], 64);
+    expect(window).to.deep.equal({ seats: 8, cleanPasses: 0 });
+    let full = initialRangeWindow(64);
+    for (let pass = 0; pass < 100; pass += 1) {
+      full = afterPassRanges(full, [], 64);
+    }
+    expect(full.seats).to.equal(64);
+  });
+
+  it("starts each pass where the last one stopped, round the markets, from the seat it had not swept", () => {
+    expect(passOrder([3, 1, 2, 10], null)).to.deep.equal([1, 2, 3, 10]);
+    const third = { marketId: 3, seat: 40 };
+    expect(passOrder([1, 2, 3, 10], third)).to.deep.equal([3, 10, 1, 2]);
+    expect(passOrder([1, 2, 10], third)).to.deep.equal([10, 1, 2]);
+    expect(passOrder([1, 2], { marketId: 9, seat: 0 })).to.deep.equal([1, 2]);
+    expect(startSeat({ marketId: 3, seat: 40 }, 3)).to.equal(40);
+    expect(startSeat({ marketId: 3, seat: 40 }, 10)).to.equal(0);
+    expect(startSeat(null, 3)).to.equal(0);
+    expect(
+      rangesFrom(
+        [
+          { start: 2, count: 8 },
+          { start: 10, count: 8 },
+          { start: 18, count: 8 },
+        ],
+        12,
+      ),
+    ).to.deep.equal([
+      { start: 12, count: 6 },
+      { start: 18, count: 8 },
+    ]);
+  });
+
+  it("gives the liquidation step two thirds of the pass's deadline unless named, never more than the deadline", () => {
+    expect(passBudgetSeconds(null, 180)).to.equal(120);
+    expect(passBudgetSeconds(30, 180)).to.equal(30);
+    expect(passBudgetSeconds(600, 180)).to.equal(180);
+    expect(passBudgetSeconds(null, 1)).to.equal(1);
+  });
+
+  it("keeps the staleness of a market the pass did not reach, and gives none to a closed market", () => {
+    const before = new Map([
+      [1, 100],
+      [2, 200],
+      [3, 300],
+    ]);
+    const after = staleAfterPass(before, [2, 5], [1, 2, 5], 1_000);
+    expect([...after].sort(([a], [b]) => a - b)).to.deep.equal([
+      [2, 200],
+      [3, 300],
+      [5, 1_000],
+    ]);
+    expect(staleCounted([2, 4, 5], new Set([4]))).to.deep.equal([2, 5]);
+  });
+
+  it("scans until the meter's sweep is set, then applies page by page, in a bounded number of calls", () => {
+    const meter: MeterState = {
+      ready: true,
+      booked: 0n,
+      cap: 0n,
+      highWater: 0n,
+      inflowTotal: 0n,
+      outflowTotal: 0n,
+      sweepSurplus: 0n,
+      sweepEpoch: 0,
+      stage: 0,
+      sweepNext: 0,
+    };
+    expect(nextMeterStep(meter, 2_048)).to.deep.equal({
+      kind: "scan",
+      count: 2_048,
+    });
+    expect(nextMeterStep({ ...meter, sweepNext: 3 }, 2_048)).to.deep.equal({
+      kind: "apply",
+      page: 2,
+    });
+    expect(meterCallsPerPass(4_096, 2_048, [0, 1, 9, 17])).to.equal(16 + 3 + 1);
+    expect(scanCount(0)).to.equal(1);
+    expect(scanCount(9_000)).to.equal(4_096);
+  });
+
+  it("reads a refused meter call: compute halves the scan, another caller's move rereads, nothing recorded ends the sweep", () => {
+    const custom = (code: number) =>
+      `failed: {"InstructionError":[1,{"Custom":${code}}]}`;
+    expect(meterRefusal("exceeded CUs meter at BPF instruction")).to.equal(
+      "compute",
+    );
+    expect(meterRefusal(custom(6266))).to.equal("reread");
+    expect(meterRefusal(custom(6267))).to.equal("reread");
+    expect(meterRefusal(custom(6202))).to.equal("clear");
+    expect(meterRefusal(custom(6265))).to.equal("scan range");
+    expect(meterRefusal(custom(6000))).to.equal("failed");
+  });
+
+  it("builds the meter's scan and apply on the next layout and none on the current one", () => {
+    const instructions = new Instructions(PublicKey.unique());
+    expect(keeperCalls(instructions, EXCHANGE_LAYOUT, [1]).meter).to.equal(
+      null,
+    );
+    const calls = keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, [1, 9, 10]);
+    const scan = calls.meter?.scan(2_048);
+    const apply = calls.meter?.apply(1);
+    expect(scan?.data.subarray(0, 8).toString("hex")).to.equal(
+      "77d7915ae9b94776",
+    );
+    expect(apply?.data.subarray(0, 8).toString("hex")).to.equal(
+      "cf186ea64ecc3fa0",
+    );
+  });
+
+  it("alerts on the exchange's float only under its floor", () => {
+    expect(floatAlert(1_000n, 1_000n)).to.equal(null);
+    expect(floatAlert(999n, 1_000n)).to.match(/ALERT the exchange's float/);
+  });
+});
+
+describe("the bots' health", () => {
+  const row = (assetClass: number, uncoveredShortfall: bigint): RiskRow => ({
+    mark: 1_000n,
+    publishTime: 90n,
+    uncoveredShortfall,
+    fundingIndex: 0n,
+    reopenUntil: 0n,
+    sessionChangedAt: 50n,
+    maxPriceAge: 10,
+    imBps: 0,
+    mmBps: 0,
+    closeGuardBps: 0,
+    kind: 0,
+    status: 0,
+    oracleHealth: 0,
+    session: SESSION.closed,
+    incidentOpen: 0,
+    assetClass,
+    openInterestCap: 0n,
+    liqPenaltyBps: 0,
+    lossCapped: 0,
+    insuranceSpent: 0n,
+    settledAt: 0n,
+  });
+
+  it("keeps each duty's last success and failure, each market's fields, each group's shortfall and custody against its cap", () => {
+    const health = new Health("keeper", "devnet");
+    health.duty("pass", true, 10);
+    health.duty("pass", false, 20);
+    health.market(9, { hours: "closed" });
+    health.market(4, { markAgeSeconds: 3 });
+    health.market(4, { hours: "open" });
+    const rows = new Map([
+      [0, row(ASSET_CLASS.crypto, 5n)],
+      [4, row(ASSET_CLASS.stock, 7n)],
+      [8, row(ASSET_CLASS.index, 1n)],
+      [9, row(ASSET_CLASS.metal, 0n)],
+    ]);
+    health.shortfalls(groupShortfalls(rows));
+    health.custodyOf(750n, 1_000n);
+    expect(health.report(30)).to.deep.equal({
+      v: 1,
+      bot: "keeper",
+      network: "devnet",
+      writtenAtMs: 30,
+      duties: { pass: { lastSuccessMs: 10, lastFailureMs: 20 } },
+      markets: {
+        4: { markAgeSeconds: 3, hours: "open" },
+        9: { hours: "closed" },
+      },
+      groups: { crypto: "5", "stocks and index": "8", metals: "0" },
+      custody: { booked: "750", cap: "1000", usedPercent: 75 },
+    });
+    expect(usedPercent(1n, 0n)).to.equal(100);
+    expect(markAges(rows, 100).get(4)).to.equal(10);
+    expect(sessionStatesOf(rows)[1]).to.deep.equal({
+      marketId: 4,
+      assetClass: ASSET_CLASS.stock,
+      session: SESSION.closed,
+      sessionChangedAt: 50,
+    });
+  });
+
+  it("writes the report readable by all, whole, and says a failing write once", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bot-health-"));
+    const path = join(dir, "health.json");
+    const write = healthFile(path, "TEST_HEALTH_FILE");
+    write(new Health("crank", "devnet").report(5));
+    expect(JSON.parse(readFileSync(path, "utf8")).writtenAtMs).to.equal(5);
+    expect(statSync(path).mode & 0o777).to.equal(0o644);
+    const said: string[] = [];
+    const failing = healthFile(join(dir, "missing", "h.json"), "X", (line) =>
+      said.push(line),
+    );
+    failing(new Health("crank", "devnet").report(6));
+    failing(new Health("crank", "devnet").report(7));
+    expect(said).to.have.length(1);
+    expect(said[0]).to.match(/health to X failed/);
+    healthFile(undefined, "X")(new Health("crank", "devnet").report(8));
+  });
+});
