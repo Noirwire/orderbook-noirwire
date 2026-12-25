@@ -125,6 +125,17 @@
  * setup (a key file that cannot be read, an exchange not in the rollup, no
  * market bound to a price) stops it at once.
  *
+ * On the next layout a stock or metal market may be closed (its session on
+ * chain, or its schedule in `ops/session-calendar-data.json`). The program syncs a
+ * closed market's price like an open one's, so the crank goes on syncing it,
+ * but its silent feed is said once instead of alerted every three minutes,
+ * and a price incident there, or within `CRANK_REOPEN_GRACE` seconds (1,800 by
+ * default) after it opens, is alerted and not counted toward the give-up
+ * (`ops/crank-hours.ts`): a gap at an open never restarts the crank and stops
+ * every other market's sync. `CRANK_HEALTH_FILE`, when set, takes its health
+ * (`ops/bot-health.ts`): each source's last sync, each market's mark age,
+ * funding age and hours.
+ *
  * The Makefile is the way in (`make rehearsal-crank`).
  */
 import {
@@ -165,6 +176,16 @@ import {
 } from "./crank-funding";
 import { firePass, priceSync } from "./keeper-layout";
 import { finishedPerps, marketsWithHeaps, perpMarketIds } from "./keeper-reads";
+import { Health, healthFile } from "./bot-health";
+import { fundingAges, riskRows, sessionStatesOf } from "./bot-reads";
+import { afterHeld, countedByHours, type Held } from "./crank-hours";
+import { CALENDAR } from "./session-calendar";
+import {
+  REOPEN_GRACE_SECONDS,
+  marketHours,
+  type Hours,
+  type MarketSessionState,
+} from "./session-plan";
 import { keyAt } from "./keys";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
@@ -222,13 +243,17 @@ const SOCKET = "Rollup websocket";
 /** A good round pings the dead-man's switch at most this often, since rounds come as fast as accounts change. */
 const PING_EVERY_MS = 5_000;
 
-/** What a round works with: the target, the held accounts and clock, and the crank's key. */
+/** What a round works with: the target, the held accounts and clock, the crank's key, its reopening grace and its health. */
 type Rig = {
   on: Target;
   watch: AccountWatch;
   clock: RollupClock;
   key: Keypair;
+  reopenGraceSeconds: number;
+  health: Health;
 };
+/** A good round writes the health file at most this often. */
+const HEALTH_EVERY_MS = 5_000;
 /**
  * The longest a round may take (`CRANK_DEADLINE`). A request that never
  * answers in an outage would otherwise hold the loop for as long as it hangs;
@@ -249,6 +274,8 @@ type Settings = {
   deadlineSeconds: number;
   healthcheck: string | null;
   phaseSeed: string;
+  reopenGraceSeconds: number;
+  healthPath: string | undefined;
 };
 
 function settings(): Settings {
@@ -270,6 +297,12 @@ function settings(): Settings {
     ),
     healthcheck: heartbeatUrl(process.env.HEALTHCHECK_URL),
     phaseSeed: process.env.CRANK_PHASE_SEED ?? "",
+    reopenGraceSeconds: positiveInteger(
+      "CRANK_REOPEN_GRACE",
+      process.env.CRANK_REOPEN_GRACE,
+      REOPEN_GRACE_SECONDS,
+    ),
+    healthPath: process.env.CRANK_HEALTH_FILE,
   };
 }
 
@@ -344,6 +377,8 @@ async function sources(rig: Rig): Promise<{
   layout: number;
   heaped: number[];
   funding: FundingTarget[];
+  extended: number[];
+  sessions: MarketSessionState[];
 }> {
   const { on, watch } = rig;
   const { addresses } = on.instructions;
@@ -422,7 +457,19 @@ async function sources(rig: Rig): Promise<{
     finished.map(({ id }) => id),
     extended,
   );
-  return { found, unreadable, perp, layout, heaped, funding };
+  const sessions = sessionStatesOf(
+    await riskRows(addresses.programId, watch, extended),
+  );
+  return {
+    found,
+    unreadable,
+    perp,
+    layout,
+    heaped,
+    funding,
+    extended,
+    sessions,
+  };
 }
 
 /**
@@ -753,8 +800,23 @@ type RoundResult = {
   streaks: Map<string, number>;
   /** Each source the round read: its oracle's silence, or null while it publishes. */
   silent: Map<string, Silent | null>;
+  /** Each source the round read: what its market's hours explain of it (`countedByHours`), or null. */
+  held: Map<string, Held | null>;
   errored: boolean;
 };
+
+/** Each extended market's hours at `clock` and now, by id; a market not named is open. */
+const hoursOf = (
+  sessions: MarketSessionState[],
+  clock: number,
+  graceSeconds: number,
+): Map<number, Hours> =>
+  new Map(
+    sessions.map((state) => [
+      state.marketId,
+      marketHours(state, CALENDAR, clock, Date.now(), graceSeconds),
+    ]),
+  );
 
 /**
  * One round: every bound source read from what is held, a sync sent for each
@@ -777,11 +839,14 @@ async function round(
 ): Promise<RoundResult> {
   let streaks = new Map(before);
   const silent = new Map<string, Silent | null>();
+  const held = new Map<string, Held | null>();
   let errored = false;
   let found: Source[] = [];
   let perp: number[] = [];
   let heaped: number[] = [];
   let funding: FundingTarget[] = [];
+  let extended: number[] = [];
+  let hours = new Map<number, Hours>();
   let layout: number | null = null;
   let clock = 0;
   try {
@@ -801,6 +866,8 @@ async function round(
     perp = read.perp;
     heaped = read.heaped;
     funding = read.funding;
+    extended = read.extended;
+    hours = hoursOf(read.sessions, clock, rig.reopenGraceSeconds);
     layout = read.layout;
     for (const name of read.unreadable) {
       console.log(
@@ -830,17 +897,42 @@ async function round(
       passed: result.passed,
       saturated: result.saturated,
     });
+    const counted = countedByHours(
+      result.outcome,
+      (source.marketId === null ? undefined : hours.get(source.marketId)) ??
+        "open",
+    );
     silent.set(
       source.name,
-      result.outcome === "silent"
+      counted.silent
         ? { oracle: source.oracle, seconds: result.ageSeconds ?? 0 }
         : null,
     );
-    streaks = afterOutcome(streaks, source.name, result.outcome);
+    held.set(source.name, counted.held);
+    streaks = afterOutcome(streaks, source.name, counted.counted);
     errored ||= result.errored;
+    rig.health.duty(
+      `sync ${source.name}`,
+      streaks.get(source.name) === 0,
+      Date.now(),
+    );
+    if (source.marketId !== null) {
+      rig.health.market(source.marketId, {
+        markAgeSeconds: clock - source.recorded,
+        hours: hours.get(source.marketId) ?? "open",
+      });
+    }
   }
   const now = Date.now();
-  if (layout === null) return { streaks, silent, errored };
+  if (layout === null) return { streaks, silent, held, errored };
+  for (const [marketId, age] of await fundingAges(
+    rig.on.instructions.programId,
+    rig.watch,
+    extended,
+    clock,
+  ).catch(() => new Map<number, number | null>())) {
+    rig.health.market(marketId, { fundingAgeSeconds: age });
+  }
   for (const { marketId, passed } of results) {
     if (!passed || marketId === null) continue;
     firedAtMs.set(marketId, now);
@@ -871,7 +963,7 @@ async function round(
       (line) => console.log(`${at()} ${line}`),
     );
   }
-  return { streaks, silent, errored };
+  return { streaks, silent, held, errored };
 }
 
 async function crank(on: Target): Promise<void> {
@@ -881,16 +973,23 @@ async function crank(on: Target): Promise<void> {
     deadlineSeconds,
     healthcheck,
     phaseSeed,
+    reopenGraceSeconds,
+    healthPath,
   } = settings();
   if (on.profile === "mainnet") await deployedAsBuilt(on);
   await rollupIsRunBy(on);
   const everyMs = crankEveryMs(configured);
   console.log(
     `cranking ${on.network} on every change to the rollup's accounts over its websocket, and at least every ${everyMs} ms; giving up after ${giveUpSeconds} s of failures or incident rounds in a row; a round that takes more than ${deadlineSeconds} s counts as failed` +
-      `${healthcheck ? `; pinging ${HEARTBEAT_LABEL} after good rounds` : ""}`,
+      `${healthcheck ? `; pinging ${HEARTBEAT_LABEL} after good rounds` : ""}` +
+      `; a closed market's silent feed or price incident, and an incident within ${reopenGraceSeconds} s of its open, is said and not counted` +
+      `${healthPath ? "; writing its health to CRANK_HEALTH_FILE" : ""}`,
   );
   const crankKey = keyAt(keyPath(on, "crank"));
   const alive = heartbeatTo(healthcheck);
+  const writeHealth = healthFile(healthPath, "CRANK_HEALTH_FILE");
+  let healthAtMs = -Infinity;
+  let holds = new Map<string, Standing<Held>>();
   const socket = new Connection(on.rollupUrl, {
     commitment: "confirmed",
     wsEndpoint: process.env.ROLLUP_WS_URL || undefined,
@@ -906,6 +1005,8 @@ async function crank(on: Target): Promise<void> {
       () => performance.now(),
     ),
     key: crankKey,
+    reopenGraceSeconds,
+    health: new Health("crank", on.network),
   };
   const delayMs = crankPhaseMs(
     crankKey.publicKey.toBytes(),
@@ -932,6 +1033,14 @@ async function crank(on: Target): Promise<void> {
       const silence = afterSilence(silences, result.silent, Date.now());
       silences = silence.after;
       for (const line of silence.lines) console.log(`${at()} ${line}`);
+      const hold = afterHeld(
+        holds,
+        result.held,
+        Date.now(),
+        reopenGraceSeconds,
+      );
+      holds = hold.after;
+      for (const line of hold.lines) console.log(`${at()} ${line}`);
     } catch (error) {
       if (roundErrorKind(error) === "fatal") throw error;
       console.log(`${at()} round failed: ${errorLine(error)}`);
@@ -952,6 +1061,11 @@ async function crank(on: Target): Promise<void> {
     ) {
       pingedAtMs = now;
       void alive();
+    }
+    rig.health.duty("round", !errored, now);
+    if (errored || now - healthAtMs >= HEALTH_EVERY_MS) {
+      healthAtMs = now;
+      writeHealth(rig.health.report(now));
     }
     erroredInARow = errored ? erroredInARow + 1 : 0;
     if (errored) {

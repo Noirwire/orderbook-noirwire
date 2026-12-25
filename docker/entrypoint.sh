@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs one of the operator processes, `crank` or `keeper`, after checking
+# Runs one of the operator processes, `crank`, `keeper` or `sessions` (whose
+# key is the session key, `<network>-session.json`), after checking
 # everything it needs is in place, so a missing mount stops here with a
 # message that says what to mount, and never as a key made on the spot: the
 # tools make a key file they cannot find.
@@ -17,8 +18,9 @@ fail() {
 
 tool="${1:-}"
 case "$tool" in
-  crank | keeper) ;;
-  *) fail "This image runs one process, named by its command, and '${tool}' is not one of them: run it with 'crank' or 'keeper'." 64 ;;
+  crank | keeper) role="$tool" ;;
+  sessions) role="session" ;;
+  *) fail "This image runs one process, named by its command, and '${tool}' is not one of them: run it with 'crank', 'keeper' or 'sessions'." 64 ;;
 esac
 [ "$#" -eq 1 ] || fail "The ${tool} takes no arguments: it is set by environment variables." 64
 
@@ -38,7 +40,7 @@ if [ -z "${SOLANA_URL:-}" ]; then
     fail "$SOLANA_URL_FILE holds no address. Put the private RPC address in it, one line."
 fi
 
-key="$KEYS_DIR/$NETWORK-$tool.json"
+key="$KEYS_DIR/$NETWORK-$role.json"
 [ -s "$key" ] ||
   fail "The ${tool}'s key is missing: expected the file $key. Mount it there, read-only. Without it the ${tool} would make a new key of its own, which holds nothing."
 [ "$(stat -c %u "$key")" = "$(id -u)" ] ||

@@ -19,11 +19,18 @@
  * next, and without APPLY=yes it loads no key and sends nothing. With it, it
  * runs every step up to the switch and stops. A census call that is refused is
  * sent again one seat at a time until the seat it stops on is named, with the
- * program's error. The switch needs ACTIVATE=yes as well: it is the point of
- * no return, after which there is no abort; a switch refused because the
- * deposit inbox moved since the meter step sends the meter step again (it
- * needs CAP) and then the switch. ABORT=yes with APPLY=yes gives
- * back the current layout, still paused, at any point before the switch.
+ * program's error. The run that builds stops at the decide step with the
+ * custody balance read then, and the switch needs a later run with
+ * ACTIVATE=yes as well, which is refused unless that run starts frozen with
+ * every step done: it is the point of no return, after which there is no
+ * abort. A switch refused because the cursor is not the one the meter step
+ * writes sends the meter step again (it needs CAP) and then the switch. An
+ * inbox that released a record refuses the meter step and the switch with
+ * `MigrationInboxReleased`, and the way on is the abort, so the run that
+ * would freeze reads the inbox on Solana first and refuses, with nothing
+ * sent, when it has released a record. ABORT=yes with
+ * APPLY=yes gives back the current layout, still paused, at any point before
+ * the switch, and without APPLY=yes shows the abort it would send.
  * docs/LAUNCH.md is the runbook.
  *
  * The Makefile is the way in (`make rehearsal-next-layout`,
@@ -33,8 +40,10 @@ import {
   ASSET_CLASS,
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
+  InboxInstructionsV4,
   LAYOUT_FROZEN,
   MigrationInstructionsV4,
+  decodeInbox,
   decodeMigration,
   launchExtSettings,
   migrationCalls,
@@ -48,6 +57,7 @@ import { DRY_RUN_LINE, adminSigner } from "./administering";
 import { shown } from "./leaving";
 import { exchangeInRollup } from "./market";
 import {
+  activateRefusal,
   censusCallSize,
   idsOf,
   instructionLines,
@@ -66,7 +76,7 @@ import type { Target } from "./deployment";
 
 /** Calls past the move's own count before the run stops as stuck. */
 const SPARE_CALLS = 16;
-/** `MigrationInboxMoved`: the switch found the inbox moved since the meter step. */
+/** `MigrationInboxMoved`: the switch found a cursor other than the one the meter step writes. */
 const INBOX_MOVED = 6293;
 
 async function recordNow(
@@ -97,6 +107,40 @@ async function createdMarkets(on: Target): Promise<number[]> {
 }
 
 type Context = { created: number[]; token: CustodyToken };
+
+/**
+ * The collateral custody balance as the rollup serves it now, for the decide
+ * step: the figure from before the window is stale. A rollup that does not
+ * serve the custody account says so, and the meter step's own check, which
+ * refused a balance below what it books, is the comparison.
+ */
+async function custodyNow(on: Target, token: CustodyToken): Promise<string> {
+  const balance = await on.rollup
+    .getTokenAccountBalance(on.instructions.addresses.custody(token))
+    .catch(() => null);
+  return balance === null
+    ? "not readable here: the meter step read it and refused a balance below what it books"
+    : `${balance.value.amount} atoms, read now`;
+}
+
+/**
+ * Refuses the freeze when the deposit inbox on Solana has released a record: the
+ * meter step and the switch would then refuse with `MigrationInboxReleased`, and
+ * the move could only be aborted. An inbox not yet created has released nothing.
+ */
+async function inboxUnreleased(on: Target): Promise<void> {
+  const account = await on.solana.getAccountInfo(
+    new InboxInstructionsV4(on.instructions.programId).inbox,
+  );
+  if (account === null) return;
+  const { released } = decodeInbox(account.data);
+  if (released !== 0n) {
+    throw new Error(
+      `The deposit inbox has released ${released} records (a sweep or a refund ran), so the meter step and the switch would refuse with MigrationInboxReleased and the move could only be aborted. Do not freeze. Nothing was sent.`,
+    );
+  }
+  shown("inbox", "no record released");
+}
 
 /** Says what the meter step needs, and refuses it without CAP. */
 function capFor(request: NextLayoutRequest, state: MigrationState): bigint {
@@ -178,12 +222,14 @@ run(async (on) => {
         "The exchange is not frozen: there is nothing to abort. Nothing was sent.",
       );
     }
+    if (request.activate) throw new Error(activateRefusal(false, null) ?? "");
     if (!exchange.paused) {
       throw new Error(
         "The exchange is not paused: pause it first (make mainnet-pause APPLY=yes). Nothing was sent.",
       );
     }
     shown("layout", "current, paused");
+    await inboxUnreleased(on);
     shown("next", "freeze, then every step of the move up to the switch");
     if (!request.apply) {
       wouldSend(moves.freeze(exchange.admin));
@@ -203,6 +249,14 @@ run(async (on) => {
     const state = await until(() => recordNow(on, moves), "the move's record");
     shown("layout", "frozen");
     shown("record", progressText(state));
+    if (request.abort) {
+      shown(
+        "next",
+        "abort_migration_v4: back to the current layout, still paused",
+      );
+      wouldSend(moves.abort(exchange.admin));
+      return;
+    }
     const move = nextMove(state);
     shown("next", moveText(move));
     const census = censusCallSize(state.counted, request.countPerCall, 0);
@@ -228,6 +282,10 @@ run(async (on) => {
   let state = await until(() => recordNow(on, moves), "the move's record");
   shown("layout", "frozen");
   shown("record", progressText(state));
+  if (request.activate) {
+    const refusal = activateRefusal(true, nextMove(state));
+    if (refusal) throw new Error(refusal);
+  }
 
   if (request.abort) {
     shown(
@@ -260,6 +318,11 @@ run(async (on) => {
   for (let call = 0; call < most; call += 1) {
     const move = nextMove(state);
     if (move.step === "activate_layout_v4" && !request.activate) {
+      shown("custody", await custodyNow(on, context.token));
+      shown(
+        "decide",
+        `the meter books ${state.booked} atoms. Compare it with the custody balance above, read now; if anything is not as expected, abort (ABORT=yes).`,
+      );
       shown(
         "switch",
         "every step is done. Switch with APPLY=yes ACTIVATE=yes: it is the point of no return.",
@@ -290,7 +353,7 @@ run(async (on) => {
       if (move.step === "activate_layout_v4" && code === INBOX_MOVED) {
         shown(
           "inbox",
-          "deposits moved the inbox since the meter step: writing the cursor again",
+          "the cursor is not the one the meter step writes: writing it again",
         );
         shown(
           "migrate_meter_v4",

@@ -10,7 +10,10 @@
  * resume is not safe, in a dry run as well. On the next layout a resume names the
  * root record and every market extension, and the program refuses it with
  * `PauseNotSettled` until every running funding clock has settled since the pause,
- * which the crank's funding update does each minute.
+ * which the crank's funding update does each minute. That list grows past one
+ * base-chain packet, so the unpause is sent as the rollup's larger transaction,
+ * and a pause is refused, in a dry run as well, when the unpause it calls for
+ * could not be built.
  *
  * `RUNNING_BUILD=<the program file mainnet runs>` (pausing only) checks the
  * deployed program against that file instead of this checkout's build, for the
@@ -20,6 +23,11 @@
  * The Makefile is the way in (`make rehearsal-pause`, `make mainnet-pause`).
  */
 import { AddressesV4 } from "../sdk/dist/index.js";
+import type {
+  Connection,
+  Keypair,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import { extendedMarkets } from "./crank-funding";
 import { rollupIsRunBy, run, sendingAs, type Target } from "./deployment";
 import {
@@ -32,8 +40,35 @@ import {
 import { shown } from "./leaving";
 import { resumeRefusal } from "./markchecking";
 import { exchangeInRollup } from "./market";
+import { rollupTransaction, unpauseRefusal } from "./next-layouting";
 import { deployedAsBuilt } from "./program";
 import { send, until } from "./sending";
+
+/** Sends `setPaused` as the rollup's larger transaction and waits for its status. */
+async function sentToRollup(
+  connection: Connection,
+  setPaused: TransactionInstruction,
+  admin: Keypair,
+): Promise<string> {
+  const raw = rollupTransaction(
+    setPaused,
+    admin,
+    await connection.getLatestBlockhash("confirmed"),
+  );
+  const signature = await connection.sendRawTransaction(raw, {
+    skipPreflight: true,
+  });
+  const status = await until(async () => {
+    const { value } = await connection.getSignatureStatus(signature);
+    return value && value.confirmationStatus !== "processed" ? value : null;
+  }, `transaction ${signature} to confirm`);
+  if (status.err) {
+    throw new Error(
+      `The program refused set_paused: ${JSON.stringify(status.err)}. Nothing changed.`,
+    );
+  }
+  return signature;
+}
 
 /** The root record's data as the rollup holds it, or null where there is none. */
 async function root4InRollup(on: Target): Promise<Uint8Array | null> {
@@ -64,6 +99,17 @@ run(async (on) => {
     "exchange",
     `${exchange.paused ? "paused" : "not paused"} -> ${request.paused ? "paused" : "not paused"}`,
   );
+  const unpauseNames = resumeNamed(
+    on.instructions.programId,
+    exchange.layout,
+    extendedMarkets(exchange.layout, await root4InRollup(on)),
+  );
+  const unbuildable = unpauseRefusal(on.instructions, unpauseNames);
+  if (unbuildable) {
+    throw new Error(
+      `The exchange is not ${request.paused ? "paused" : "unpaused"}: ${unbuildable}`,
+    );
+  }
   if (!request.paused) {
     const why = await resumeRefusal(on);
     if (why) {
@@ -79,20 +125,20 @@ run(async (on) => {
   }
 
   const admin = adminSigner(on, exchange.admin);
-  const named = request.paused
-    ? []
-    : resumeNamed(
-        on.instructions.programId,
-        exchange.layout,
-        extendedMarkets(exchange.layout, await root4InRollup(on)),
-      );
+  const connection = await sendingAs(on, admin);
   shown(
     "signature",
-    await send(
-      await sendingAs(on, admin),
-      on.instructions.setPaused(admin.publicKey, request.paused, named),
-      admin,
-    ),
+    request.paused
+      ? await send(
+          connection,
+          on.instructions.setPaused(admin.publicKey, true),
+          admin,
+        )
+      : await sentToRollup(
+          connection,
+          on.instructions.setPaused(admin.publicKey, false, unpauseNames),
+          admin,
+        ),
   );
   await until(
     async () => (await exchangeInRollup(on)).paused === request.paused,

@@ -352,6 +352,17 @@ export function errorCode(message: string): number | null {
   return found ? Number(found[1]) : null;
 }
 
+/** `ExchangePaused`: the exchange was paused between the sweep's read and its call. */
+const EXCHANGE_PAUSED = 6030;
+
+/**
+ * Whether a refused sweep call met a paused exchange: every call of the sweep
+ * would be refused the same way until the unpause, so it is expected and is not
+ * a failure that counts toward the give-up.
+ */
+export const pausedRefusal = (message: string) =>
+  errorCode(message) === EXCHANGE_PAUSED;
+
 /** `RiskPageMismatch`: the risk pages a call named are not those of every perp market the root record holds. */
 export const RISK_PAGE_MISMATCH = 6192;
 
@@ -667,6 +678,23 @@ export function seatRanges(capacity: number, size: number): SeatRange[] {
   return ranges;
 }
 
+/**
+ * The seats each `liquidate_range` call of one market's sweep is asked for. On
+ * the next layout (`metered`) a call ends at the first seat its compute cannot
+ * pay for and says where (`next_start`), so the trader seats below `capacity`
+ * are split once into `orderKeys` parts, one call each in flight, and each part
+ * goes on from where its call ended (`restOfRange`); elsewhere `rangeSeats`.
+ */
+export function sweepRangeSeats(
+  metered: boolean,
+  capacity: number,
+  rangeSeats: number,
+  orderKeys: number,
+): number {
+  if (!metered) return rangeSeats;
+  return Math.max(1, Math.ceil((capacity - FIRST_TRADER_SEAT) / orderKeys));
+}
+
 /** What the result of a `liquidate_range` call says about where the sweep stood. */
 export type RangeResult = { orderSeq: bigint; status: number; code: number };
 
@@ -697,9 +725,9 @@ export function restOfRange(
  * its two halves, the lower first, when it ran out of compute and holds more
  * than one seat, else nothing, and the failure stands. Such a call reverted
  * whole, so sending the same range again would fail the same way. On the next
- * layout the keeper's 400,000 units cover about 8 seats that each hold twelve
- * markets, and 64 of them exceed even 1,400,000, while one seat with a
- * takeover always fits, so halving reaches a call that goes through.
+ * layout a call ends where its compute ends instead, so none should run out;
+ * one seat with a takeover always fits, so halving reaches a call that goes
+ * through either way.
  */
 export function rangesAfterFailure(
   range: SeatRange,
@@ -1429,4 +1457,18 @@ function earlySweepLine(
 ): string | null {
   if (!progress?.early) return null;
   return `market ${marketId} trigger sweep read ${progress.read} of ${asked} slots and stopped at ${progress.from + progress.read} of ${capacity}; the next call resumes there`;
+}
+
+/**
+ * The alert for an exchange float on the rollup below `floor` lamports
+ * (`KEEPER_FLOAT_FLOOR_LAMPORTS`), or null at or above it. The float pays the rent of
+ * every view the gate opens and of the ledger's growth, and only a funded
+ * wallet can top it up, so the keeper says it and never sends one.
+ */
+export function floatAlert(lamports: bigint, floor: bigint): string | null {
+  if (lamports >= floor) return null;
+  return (
+    `ALERT the exchange's float on the rollup is ${lamports} lamports, under the floor of ${floor}: ` +
+    "a view the gate opens or a ledger growth it cannot pay is refused. Top it up from a funded wallet with the float-topup target"
+  );
 }

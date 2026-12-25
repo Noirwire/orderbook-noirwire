@@ -3,11 +3,18 @@
  * checked without one: what the operator asked for, which step of the move
  * comes next from the record the program keeps, and what a refusal means.
  */
-import type { TransactionInstruction } from "@solana/web3.js";
+import {
+  Keypair,
+  PublicKey,
+  type BlockhashWithExpiryBlockHeight,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import {
   COUNT_SEATS_PER_CALL,
   MIGRATION_STEP,
   POOL_PAGE_NUMBERS,
+  wireTransaction,
+  type Instructions,
   type MigrationState,
 } from "../sdk/dist/index.js";
 import { applyRequested } from "./administering";
@@ -53,9 +60,10 @@ function capOf(value: string | undefined): bigint | null {
 
 /**
  * `APPLY=yes` runs the move up to the switch, `ACTIVATE=yes` with it switches,
- * `ABORT=yes` with it aborts. Anything else that is set is refused rather than
- * read as a dry run, and so is `POOL_SLOTS`: the move takes each pool page to
- * the seats homed on it, and the pages grow after the switch.
+ * `ABORT=yes` with it aborts and without it shows the abort it would send.
+ * Anything else that is set is refused rather than read as a dry run, and so is
+ * `POOL_SLOTS`: the move takes each pool page to the seats homed on it, and the
+ * pages grow after the switch.
  */
 export function nextLayoutRequest(settings: {
   APPLY?: string;
@@ -68,9 +76,9 @@ export function nextLayoutRequest(settings: {
   const apply = applyRequested(settings);
   const activate = yesOrNothing("ACTIVATE", settings.ACTIVATE);
   const abort = yesOrNothing("ABORT", settings.ABORT);
-  if ((activate || abort) && !apply) {
+  if (activate && !apply) {
     throw new Error(
-      `${activate ? "ACTIVATE" : "ABORT"}=yes sends: run it with APPLY=yes too. Nothing was sent.`,
+      "ACTIVATE=yes sends: run it with APPLY=yes too. Nothing was sent.",
     );
   }
   if (activate && abort) {
@@ -155,6 +163,20 @@ export function nextMove(state: MigrationState): Move {
   return { step: "activate_layout_v4" };
 }
 
+/**
+ * Why `ACTIVATE=yes` is refused, or null. The switch is sent only by a run that
+ * starts `frozen` with every step done (`next` the switch), so a run that
+ * freezes or builds always stops at the decide step before the point of no
+ * return, whatever is on its line.
+ */
+export function activateRefusal(
+  frozen: boolean,
+  next: Move | null,
+): string | null {
+  if (frozen && next?.step === "activate_layout_v4") return null;
+  return "ACTIVATE=yes switches only a move whose every step is done, once the decide step is behind you: run with APPLY=yes alone first, then decide, then switch. Nothing was sent.";
+}
+
 /** The move as one line of the command's output. */
 export function moveText(move: Move): string {
   switch (move.step) {
@@ -203,11 +225,61 @@ const MIGRATION_ERRORS = [
   "MigrationInboxMoved",
 ];
 
+/** The move's errors numbered apart from the others. */
+const OTHER_MIGRATION_ERRORS: Record<number, string> = {
+  6332: "MigrationInboxReleased",
+};
+
 /** The move's error `code` by name and number, as docs/LAUNCH.md lists what to do for each. */
 export function refusalText(code: number | null): string {
   if (code === null) return "an error with no program number";
-  const name = MIGRATION_ERRORS[code - FIRST_MIGRATION_ERROR];
+  const name =
+    MIGRATION_ERRORS[code - FIRST_MIGRATION_ERROR] ??
+    OTHER_MIGRATION_ERRORS[code];
   return name === undefined ? `error ${code}` : `${name} (${code})`;
+}
+
+/**
+ * The `set_paused` instruction as the rollup takes it, signed by `admin`. On the
+ * next layout an unpause names the root record and every market extension, up
+ * to 56, past what one base-chain packet holds, so it is written for the
+ * rollup's larger transaction. Throws when even that cannot hold it.
+ */
+export function rollupTransaction(
+  setPaused: TransactionInstruction,
+  admin: Keypair,
+  latest: BlockhashWithExpiryBlockHeight,
+): Buffer {
+  return wireTransaction([setPaused], admin, [], latest, "rollup", "legacy");
+}
+
+/** A blockhash for a transaction that is built only to be measured, never sent. */
+const MEASURED_ONLY = {
+  blockhash: PublicKey.default.toBase58(),
+  lastValidBlockHeight: 0,
+};
+
+/**
+ * Why the unpause that names `named` cannot be built, or null. A pause is
+ * refused while the unpause it calls for could not be sent from here, so the
+ * exchange is never paused past what this tooling can undo. The unpause is
+ * built and signed as it will be, by a key made only for the measure.
+ */
+export function unpauseRefusal(
+  instructions: Instructions,
+  named: PublicKey[],
+): string | null {
+  const measured = Keypair.generate();
+  try {
+    rollupTransaction(
+      instructions.setPaused(measured.publicKey, false, named),
+      measured,
+      MEASURED_ONLY,
+    );
+    return null;
+  } catch (error) {
+    return `the unpause this pause calls for names ${named.length} accounts after the exchange and cannot be built (${error instanceof Error ? error.message : String(error)}), so a pause now could not be undone from here. Nothing was sent.`;
+  }
 }
 
 const progressOf = (state: MigrationState) =>

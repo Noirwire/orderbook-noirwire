@@ -7,16 +7,23 @@
 import {
   ATTACHED_EXITS,
   CORE4,
+  GROUP_CAPS,
+  HOUSE_FIRST,
   INBOX_CREDIT,
   ISOLATED_MARGIN,
   LAUNCH_MARKETS,
+  MAX_PROFIT_WAIT,
+  MIN_DEAD_AFTER,
   NEW_CLAIMS,
   NEW_FUNDING,
+  PROFIT_WAIT,
   SESSIONS,
   SHARED_BUDGET,
   SIZING,
   VAULT,
+  lossSettingsInBounds,
   sizingInBounds,
+  type LossSettings,
   type SizingSettings,
 } from "../sdk/dist/index.js";
 import {
@@ -37,6 +44,9 @@ export const NEXT_ADMIN_ACTIONS = [
   "custody-cap",
   "inbox-skip",
   "sizing",
+  "loss-settings",
+  "insurance-spent",
+  "session-authority",
 ] as const;
 export type NextAdminAction = (typeof NEXT_ADMIN_ACTIONS)[number];
 
@@ -46,7 +56,7 @@ const BPS_MAX = 10_000n;
 const MARKET_IDS = 56;
 
 export type NextAdminRequest = { apply: boolean } & (
-  | { action: "features"; gates: number }
+  | { action: "features"; open: number; close: number }
   | {
       action: "update-market";
       marketId: number;
@@ -62,7 +72,43 @@ export type NextAdminRequest = { apply: boolean } & (
   | { action: "custody-cap"; cap: bigint; stage: number | null }
   | { action: "inbox-skip"; depositor: string }
   | { action: "sizing"; settings: SizingSettings }
+  | { action: "loss-settings"; settings: LossSettings }
+  | { action: "insurance-spent"; marketId: number }
+  | { action: "session-authority"; authority: string }
 );
+
+/** The loss settings `PROFIT_WAIT` and `DEAD_AFTER` ask for, refused unless within the program's bounds. */
+function lossSettingsFrom(settings: Settings): LossSettings {
+  const loss: LossSettings = {
+    profitWait: Number(
+      wholeNumber("PROFIT_WAIT", settings.PROFIT_WAIT, 0xffff_ffffn),
+    ),
+    deadAfter: Number(
+      wholeNumber("DEAD_AFTER", settings.DEAD_AFTER, 0xffff_ffffn),
+    ),
+  };
+  if (!lossSettingsInBounds(loss)) {
+    throw new Error(
+      `The loss settings are outside the program's bounds: PROFIT_WAIT 0 to ${MAX_PROFIT_WAIT} seconds, DEAD_AFTER 0 or at least ${MIN_DEAD_AFTER} seconds. Nothing was sent.`,
+    );
+  }
+  return loss;
+}
+
+/** A public key named by `name`, refused unless it reads as one. */
+function publicKeyNamed(
+  name: string,
+  value: string | undefined,
+  what: string,
+): string {
+  const key = value ?? "";
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(key)) {
+    throw new Error(
+      `Set ${name} to the public key of ${what}${key ? `, not ${key}` : ""}. Nothing was sent.`,
+    );
+  }
+  return key;
+}
 
 /** Three whole numbers, comma separated, each at most `most`: one a sizing group. */
 function perGroup(
@@ -142,24 +188,61 @@ export const FEATURE_BITS: Record<string, number> = {
   inbox_credit: INBOX_CREDIT,
   sessions: SESSIONS,
   sizing: SIZING,
+  group_caps: GROUP_CAPS,
+  profit_wait: PROFIT_WAIT,
+  house_first: HOUSE_FIRST,
 };
 
-/** Every bit `FEATURE_BITS` names; a request for any other is refused here, before the program refuses it. */
-const DEFINED_BITS = Object.values(FEATURE_BITS).reduce(
-  (all, bit) => all | bit,
-  0,
-);
+const featureNames = () => Object.keys(FEATURE_BITS).join(", ");
 
-/** The gates `GATES` asks for: a whole number whose every bit is a feature the program defines. */
-function gatesOf(settings: Settings): number {
-  const gates = Number(wholeNumber("GATES", settings.GATES, 0xffffffffn));
-  if ((gates & ~DEFINED_BITS) !== 0) {
+/** The bits the comma separated feature names of `name` set; a name that is not a feature is refused. */
+function bitsNamed(name: string, value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return 0;
+  return value.split(",").reduce((bits, part) => {
+    const feature = part.trim();
+    if (!Object.prototype.hasOwnProperty.call(FEATURE_BITS, feature)) {
+      throw new Error(
+        `${name} names ${feature || "nothing"}, which is not a feature: ${featureNames()}. Nothing was sent.`,
+      );
+    }
+    return bits | FEATURE_BITS[feature];
+  }, 0);
+}
+
+/**
+ * The features `OPEN` and `CLOSE` name. Only the bits named change, so a run
+ * never clears a bit it did not name; the program opens one newly set bit a
+ * call, so `OPEN` names one feature. The whole gate word is not taken.
+ */
+function featureChange(settings: Settings): { open: number; close: number } {
+  if (settings.GATES !== undefined && settings.GATES !== "") {
     throw new Error(
-      `GATES is ${gates}, which sets a bit no feature uses. Nothing was sent.`,
+      `GATES is not read: name the feature to open with OPEN=<name>, or those to close with CLOSE=<name,name>, from ${featureNames()}. Nothing was sent.`,
     );
   }
-  return gates;
+  const open = bitsNamed("OPEN", settings.OPEN);
+  const close = bitsNamed("CLOSE", settings.CLOSE);
+  if (open === 0 && close === 0) {
+    throw new Error(
+      `Set OPEN=<a feature> or CLOSE=<features>, from ${featureNames()}. Nothing was sent.`,
+    );
+  }
+  if ((open & (open - 1)) !== 0) {
+    throw new Error(
+      "OPEN names one feature a run: the program opens one newly set bit a call. Nothing was sent.",
+    );
+  }
+  if ((open & close) !== 0) {
+    throw new Error("OPEN and CLOSE name the same feature. Nothing was sent.");
+  }
+  return { open, close };
 }
+
+/** The gate word once `change` is made on `current`: only the bits it names differ. */
+export const gatesAfter = (
+  current: number,
+  change: { open: number; close: number },
+): number => (current | change.open) & ~change.close;
 
 /** The names of the bits set in `gates`, in bit order. */
 export function gateNames(gates: number): string[] {
@@ -180,7 +263,7 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
   const apply = applyRequested(settings);
   switch (action) {
     case "features":
-      return { action, apply, gates: gatesOf(settings) };
+      return { action, apply, ...featureChange(settings) };
     case "update-market": {
       const optional = (name: string, most: bigint) =>
         settings[name] === undefined || settings[name] === ""
@@ -242,16 +325,31 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
             ? null
             : Number(wholeNumber("STAGE", settings.STAGE, 255n)),
       };
-    case "inbox-skip": {
-      const depositor = settings.DEPOSITOR ?? "";
-      if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(depositor)) {
-        throw new Error(
-          `Set DEPOSITOR to the public key of the stuck record's depositor${depositor ? `, not ${depositor}` : ""}. Nothing was sent.`,
-        );
-      }
-      return { action, apply, depositor };
-    }
+    case "inbox-skip":
+      return {
+        action,
+        apply,
+        depositor: publicKeyNamed(
+          "DEPOSITOR",
+          settings.DEPOSITOR,
+          "the stuck record's depositor",
+        ),
+      };
     case "sizing":
       return { action, apply, settings: sizingOf(settings) };
+    case "loss-settings":
+      return { action, apply, settings: lossSettingsFrom(settings) };
+    case "insurance-spent":
+      return { action, apply, marketId: marketOf(settings) };
+    case "session-authority":
+      return {
+        action,
+        apply,
+        authority: publicKeyNamed(
+          "AUTHORITY",
+          settings.AUTHORITY,
+          "the session key",
+        ),
+      };
   }
 }

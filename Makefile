@@ -95,6 +95,11 @@
 #   make rehearsal-keeper  blind liquidation sweeps from the keeper's seat over every
 #                          seat of the ledger (the exchange's seat capacity),
 #                          shortfall covers, and the release of empty seats
+#   make rehearsal-sessions   on the next layout, opens and closes each stock and metal
+#                          market's session by ops/session-calendar-data.json, signed by
+#                          the session key the admin names (set_session_authority_v4);
+#                          never a crypto or index market; SESSIONS_EVERY,
+#                          SESSIONS_ALERT_AFTER, SESSIONS_HEALTH_FILE
 #   make rehearsal-drills  price incidents on purpose, each proved against RULES and
 #                          undone: guard-trip, stale-price and rebind, as the smoke's
 #                          traders; DRILLS=a,b picks some; never on mainnet
@@ -232,18 +237,21 @@
 #                          that is refused is narrowed to the one seat it stops on.
 #                          COUNT_SEATS=<1 to 1024>. Runbook: docs/LAUNCH.md
 #   make rehearsal-next-admin   the admin's steps once the next layout is active, one a
-#                          run, by ACTION: features GATES=<gate word> (set_features_v4, one
-#                          new bit a call), update-market MARKET=<id> with OPEN_INTEREST_CAP,
+#                          run, by ACTION: features OPEN=<feature> or CLOSE=<features>
+#                          (set_features_v4, one new bit a call, read back), update-market MARKET=<id> with OPEN_INTEREST_CAP,
 #                          POSITION_CAP or MAX_PRICE_AGE, market-status MARKET=<id>
 #                          STATUS=paused|reduce-only|active, create-market MARKET=<launch id>
 #                          OPEN_INTEREST_CAP=<lots> (created, grown and finalised),
 #                          heap MARKET=<id> (created, then a step a run), market-ext
 #                          MARKET=<launch id>, custody-cap CAP=<atoms> [STAGE=<stage>], inbox-skip
-#                          DEPOSITOR=<public key>. Shows the instruction, loads no key and
+#                          DEPOSITOR=<public key>, sizing KEEPER_STEPS=<steps> GAPS=<bp,bp,bp>
+#                          SHARES=<bp,bp,bp>, loss-settings PROFIT_WAIT=<s> DEAD_AFTER=<s>,
+#                          insurance-spent MARKET=<id>, session-authority AUTHORITY=<public
+#                          key>. Shows the instruction, loads no key and
 #                          sends nothing without APPLY=yes; with it, simulates first and a
 #                          refusal stops the run. Runbook: docs/LAUNCH.md
 #   make mainnet-setup, mainnet-status, mainnet-smoke, mainnet-crank, mainnet-keeper,
-#   make mainnet-access, mainnet-propose-admin, mainnet-upgrade-authority,
+#   make mainnet-sessions, mainnet-access, mainnet-propose-admin, mainnet-upgrade-authority,
 #   make mainnet-update-market, mainnet-set-price-source, mainnet-trigger-books, mainnet-layout,
 #   make mainnet-seat, mainnet-exit, mainnet-round-trip, mainnet-markcheck, mainnet-keeper-deposit,
 #   make mainnet-float-topup, mainnet-pause, mainnet-market-status, mainnet-pool-pages,
@@ -282,7 +290,7 @@ STACK_PID := $(LOCALNET)/stack.pid
 STACK_READY := MagicBlock stack is ready
 LOCAL_VALIDATOR := mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev
 TESTS := tests/orderbook.test.ts
-UNIT_TESTS := tests/instructions.test.ts tests/orderKeys.test.ts tests/client.test.ts tests/viewFeed.test.ts tests/ops.test.ts tests/mcp.test.ts tests/seats.test.ts tests/triggers.test.ts tests/layout-ops.test.ts tests/next-layout-ops.test.ts tests/local-oracle.test.ts tests/rebind-setup.test.ts tests/wireTransaction.test.ts
+UNIT_TESTS := tests/instructions.test.ts tests/orderKeys.test.ts tests/client.test.ts tests/viewFeed.test.ts tests/ops.test.ts tests/mcp.test.ts tests/seats.test.ts tests/triggers.test.ts tests/layout-ops.test.ts tests/next-layout-ops.test.ts tests/local-oracle.test.ts tests/rebind-setup.test.ts tests/wireTransaction.test.ts tests/bots.test.ts
 MOCHA := NODE_OPTIONS=--no-experimental-strip-types npx ts-mocha -p ./tsconfig.json
 RUN := node_modules/.bin/ts-node -P tsconfig.json
 # lsof exits non-zero when any one of the ports is free, so its output is what counts.
@@ -319,12 +327,12 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 
 .PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-wire probe-create test-v4 test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
-	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
+	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
 	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
 	rehearsal-next-layout mainnet-next-layout rehearsal-next-admin mainnet-next-admin local-next-admin \
-	mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-access \
+	mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
 	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages local-pool-pages
@@ -801,6 +809,16 @@ local-oracle: sdk-build
 # GET ?nonce= request with its last sweep's status over HTTP, as
 # KEEPER_STATUS_ID, signed with KEEPER_STATUS_SECRET (32 or more characters),
 # on KEEPER_STATUS_HOST (default 127.0.0.1);
+# on the next layout, CRANK_REOPEN_GRACE (seconds after a market opens in which
+# a price incident there is said and not counted, 1800) for the crank;
+# KEEPER_PASS_SECONDS (seconds the liquidation step of a pass may take, two
+# thirds of its deadline; past it the next pass resumes at the market and seat
+# it stopped at), KEEPER_SCAN_SEATS (seats one reconcile_scan_v4 reads, 2048)
+# and KEEPER_FLOAT_FLOOR_LAMPORTS (optional: an ALERT while the exchange's
+# float on the rollup is under it) for the keeper; CRANK_HEALTH_FILE,
+# KEEPER_HEALTH_FILE and SESSIONS_HEALTH_FILE (optional, a path) for each bot's
+# health as JSON (ops/bot-health.ts); the arithmetic behind each default is in
+# docs/next-layout/README.md, 5.1;
 # DRILLS for the drills, which have no mainnet target and refuse a mainnet
 # genesis in ops/drills.ts as well. Stop the crank before the guard-trip and
 # stale-price drills: a guard or mark it syncs makes their checks skips, and a
@@ -852,6 +870,7 @@ TOOL_status := $(OPS) status
 TOOL_smoke := $(RUN) ops/smoke.ts
 TOOL_crank := $(RUN) ops/crank.ts
 TOOL_keeper := $(RUN) ops/keeper.ts
+TOOL_sessions := $(RUN) ops/sessions.ts
 TOOL_drills := $(RUN) ops/drills.ts
 TOOL_access := $(RUN) ops/access.ts
 TOOL_fund := $(RUN) ops/fund.ts
@@ -880,7 +899,7 @@ PROGRAM_KEY_ID = [ -f $(1) ] || { echo "$(1) is missing: its public key is the p
 	id=$$(solana-keygen pubkey $(1))
 DEPLOYED_AS = PROGRAM_ID=$$id BUILT_PROGRAM=$(CURDIR)/target/mainnet/$$id/noirwire_orderbook.so
 
-rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
+rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
 	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
@@ -888,7 +907,7 @@ rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keepe
 	@$(call PROGRAM_KEY_ID,$(REHEARSAL_PROGRAM_KEY)); \
 	$(REHEARSAL) $(DEPLOYED_AS) $(TOOL_$*)
 
-mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-access \
+mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
 	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages \

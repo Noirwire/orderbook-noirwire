@@ -39,11 +39,13 @@ import {
   Instructions,
   InstructionsV4,
   MAX_COMPUTE_UNITS,
+  MeterInstructionsV4,
   POOL_PAGE_NUMBERS,
   REAP_MAX,
   RISK_ROWS_PER_PAGE,
   SEAT_SLOTS,
   homePageOf,
+  perpMarketsOfPage,
   type LiquidationRange,
   type OrderInput,
   type OrderKeyCall,
@@ -170,6 +172,17 @@ class NextLayoutKeyCalls extends Instructions {
   override liquidateRange(call: OrderKeyCall, range: LiquidationRange) {
     return this.v4.liquidateRange(this.valued(call), range);
   }
+
+  /**
+   * The whole compute budget in place of `extend_compute`'s 400,000 units: a
+   * range values up to `RANGE_VALUED_PER_CALL` seats of twelve markets and
+   * ends where the next would be, so one call goes as far as the budget lets.
+   */
+  override extendCompute() {
+    return ComputeBudgetProgram.setComputeUnitLimit({
+      units: MAX_COMPUTE_UNITS,
+    });
+  }
 }
 
 export type KeeperCalls = {
@@ -228,6 +241,16 @@ export type KeeperCalls = {
   otherReaps(pairs: ReapPair[]): TransactionInstruction[];
   /** The perp markets whose trigger heap exists, which every reap names. */
   heaped: number[];
+  /**
+   * On the next layout, the custody meter's sweep (`MeterInstructionsV4`): a
+   * scan of `count` seats, naming every perp market's page and the pool's
+   * while it is on, and the apply of risk page `page` over the perp markets of
+   * the root record on it. Null on the current layout, which has no meter.
+   */
+  meter: {
+    scan(count: number): TransactionInstruction;
+    apply(page: number): TransactionInstruction;
+  } | null;
 };
 
 /** The keeper's seat as its view reads, with how many positions the seat keeps in the pool, which the view's snapshot counts. */
@@ -407,11 +430,13 @@ export function keeperCalls(
       ownReaps: () => [],
       otherReaps: () => [],
       heaped: [],
+      meter: null,
     };
   }
   const riskPages = riskPagesOf(perpIds);
   const poolPages = poolOn ? POOL_PAGE_NUMBERS : undefined;
   const next = new InstructionsV4(current.programId);
+  const meter = new MeterInstructionsV4(current.programId);
   const client = new NextLayoutKeyCalls(
     current.programId,
     riskPages,
@@ -449,5 +474,10 @@ export function keeperCalls(
         ? pairs.map(({ seat, marketId }) => reapOf(next, seat, marketId))
         : [],
     heaped: poolOn ? heaped : [],
+    meter: {
+      scan: (count) => meter.reconcileScan(count, riskPages, poolPages),
+      apply: (page) =>
+        meter.reconcileApply(page, perpMarketsOfPage(perpIds, page)),
+    },
   };
 }

@@ -112,6 +112,20 @@
  * slots are tagged, so such a slot is free for a takeover. Each sweep reads
  * the layout afresh.
  *
+ * The pass is bounded (`ops/keeper-pass.ts`). The liquidation step takes at
+ * most `KEEPER_PASS_SECONDS` (two thirds of the pass's deadline unless set);
+ * past it the step stops at a market and seat that the next pass starts from,
+ * so the last markets of a long pass are never starved. The seats a range call
+ * asks for start at `KEEPER_RANGE` and learn from compute: the next pass
+ * starts at half the smallest range that ran out, and the size doubles again
+ * after 30 clean passes. Once the custody meter exists, the reconcile is its
+ * scan of `KEEPER_SCAN_SEATS` seats a call (2,048 unless set) and an apply per
+ * risk page, in a bounded number of calls a pass. A market whose session is
+ * closed (on chain or by its calendar) and reads "stale price" is said, and
+ * not counted toward `KEEPER_STALE_GIVE_UP`. `KEEPER_HEALTH_FILE`, when set,
+ * takes its health (`ops/bot-health.ts`): the last good pass, each market's
+ * hours, each group's recorded shortfall and custody against its cap.
+ *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
  *
@@ -127,6 +141,7 @@ import {
   EXCHANGE_LAYOUT_NEXT,
   InstructionsV4,
   MARKET_STATUS,
+  MeterInstructionsV4,
   ORDER_KEYS,
   ORDER_TYPE,
   OrderKeyManager,
@@ -134,17 +149,42 @@ import {
   RECONCILE_SEATS_PER_CALL,
   RELEASE_SEATS_PER_CALL,
   RESULT_STATUS,
+  SCAN_SEATS_PER_CALL,
   SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TraderClient,
   clockOf,
+  decodeMeter,
   decodeRoot4,
   decodeView,
+  marketsWithExt,
   positionOn,
   viewOverflow,
+  type MeterState,
   type OrderResult,
   type Root4,
 } from "../sdk/dist/index.js";
+import { Health, healthFile } from "./bot-health";
+import { groupShortfalls, riskRows, sessionStatesOf } from "./bot-reads";
+import {
+  DEFAULT_SCAN_SEATS,
+  afterPassRanges,
+  initialRangeWindow,
+  meterCallsPerPass,
+  meterRefusal,
+  nextMeterStep,
+  passBudgetSeconds,
+  passOrder,
+  rangesFrom,
+  scanCount,
+  staleAfterPass,
+  staleCounted,
+  startSeat,
+  type MeterRefusal,
+  type PassCursor,
+} from "./keeper-pass";
+import { CALENDAR } from "./session-calendar";
+import { REOPEN_GRACE_SECONDS, marketHours } from "./session-plan";
 import {
   errorLine,
   keeperKeysPath,
@@ -195,11 +235,13 @@ import { send, sleep, withFullBudget } from "./sending";
 import { sweepCursorOf } from "./triggercursor";
 import {
   SetupError,
+  afterSweepCall,
   attemptOf,
   backoffMs,
   dustAlert,
   emptySeatRefusal,
   endsSweep,
+  floatAlert,
   heapRoomAlerts,
   initialSweepWindow,
   marginAlert,
@@ -208,6 +250,7 @@ import {
   reconcileCalls,
   positiveInteger,
   releaseDue,
+  pausedRefusal,
   rangesAfterFailure,
   rangeIsClear,
   restOfRange,
@@ -215,7 +258,6 @@ import {
   roundErrorKind,
   seatRanges,
   slotsFullAlert,
-  staleSince,
   staleTooLong,
   MAX_DEADLINE_SECONDS,
   oneAtATime,
@@ -227,6 +269,7 @@ import {
   sweepFailed,
   sweepHealthy,
   sweepOnce,
+  sweepRangeSeats,
   unwindAlert,
   unwindOrder,
   withDeadline,
@@ -248,6 +291,10 @@ type Settings = {
   deadlineSeconds: number | null;
   healthcheck: string | null;
   heartbeatPath: string | undefined;
+  passSeconds: number | null;
+  scanSeats: number;
+  healthPath: string | undefined;
+  floatFloor: bigint | null;
 };
 
 /**
@@ -266,10 +313,11 @@ const DEADLINE_SECONDS = 180;
  * The seats one `liquidate_range` call looks at first, unless `KEEPER_RANGE`
  * says another number. The call has the 400,000 units `extend_compute` gives:
  * on the current layout 64 seats with four takeovers measure about 250,000,
- * while 128 already exceed it. On the next layout a seat holding twelve
- * markets costs about 33,000 units to value and 39,000 more to take over, so
- * a range of such seats fits at about 8 and 64 of them exceed even 1,400,000;
- * a range that runs out of compute is sent again in halves, down to one seat.
+ * while 128 already exceed it; a range that runs out of compute is sent again
+ * in halves, down to one seat. The next layout does not read it: a call there
+ * has the whole budget and ends where its compute ends, so each market's
+ * table is split into `ORDER_KEYS` parts that follow `next_start`
+ * (`sweepRangeSeats`).
  */
 const DEFAULT_RANGE_SEATS = 64;
 /** The most takeovers one `liquidate_range` call makes before it ends. */
@@ -322,7 +370,46 @@ function settings(): Settings {
       : null,
     healthcheck: heartbeatUrl(process.env.HEALTHCHECK_URL),
     heartbeatPath: process.env.KEEPER_HEARTBEAT_FILE,
+    passSeconds: process.env.KEEPER_PASS_SECONDS
+      ? positiveInteger(
+          "KEEPER_PASS_SECONDS",
+          process.env.KEEPER_PASS_SECONDS,
+          null,
+          MAX_DEADLINE_SECONDS,
+        )
+      : null,
+    scanSeats: positiveInteger(
+      "KEEPER_SCAN_SEATS",
+      process.env.KEEPER_SCAN_SEATS,
+      DEFAULT_SCAN_SEATS,
+      SCAN_SEATS_PER_CALL,
+    ),
+    healthPath: process.env.KEEPER_HEALTH_FILE,
+    floatFloor: process.env.KEEPER_FLOAT_FLOOR_LAMPORTS
+      ? BigInt(
+          positiveInteger(
+            "KEEPER_FLOAT_FLOOR_LAMPORTS",
+            process.env.KEEPER_FLOAT_FLOOR_LAMPORTS,
+            null,
+          ),
+        )
+      : null,
   };
+}
+
+/**
+ * With `KEEPER_FLOAT_FLOOR_LAMPORTS` set, on the release sweep's cadence,
+ * reads the exchange's lamports on the rollup and says `floatAlert` when they
+ * are under the floor. Resolves to whether they are. The watch holds account
+ * data only, so this one balance is asked for directly, once a release cadence.
+ */
+async function floatShort(on: Target, floor: bigint): Promise<boolean> {
+  const lamports = await on.rollup.getBalance(
+    on.instructions.addresses.exchange,
+  );
+  const line = floatAlert(BigInt(lamports), floor);
+  if (line) console.log(`${at()} ${line}`);
+  return line !== null;
 }
 
 /**
@@ -553,16 +640,34 @@ async function swept(
   capacity: number,
   rangeSeats: number,
   signal: AbortSignal,
-): Promise<{ counts: Map<string, number>; alert: boolean }> {
+  bound: { fromSeat: number; endsAtMs: number } = {
+    fromSeat: 0,
+    endsAtMs: Infinity,
+  },
+): Promise<{
+  counts: Map<string, number>;
+  alert: boolean;
+  outOfCompute: number[];
+  stoppedAt: number | null;
+}> {
   const began = Date.now();
   let alert = false;
   const counts = new Map<string, number>();
   const counted = (what: string, by = 1) =>
     counts.set(what, (counts.get(what) ?? 0) + by);
-  const pending = seatRanges(capacity, rangeSeats);
+  const pending = rangesFrom(seatRanges(capacity, rangeSeats), bound.fromSeat);
+  const outOfCompute: number[] = [];
+  let stoppedAt: number | null = null;
   let mark = market.mark;
   while (pending.length > 0) {
     signal.throwIfAborted();
+    if (Date.now() >= bound.endsAtMs) {
+      stoppedAt = Math.min(...pending.map(({ start }) => start));
+      console.log(
+        `${at()} market ${market.id}: the pass's liquidation time is spent, so the sweep stops at seat ${stoppedAt} and the next pass resumes there`,
+      );
+      break;
+    }
     mark = await markOf(on, market.id);
     signal.throwIfAborted();
     const batch = pending.splice(0, ORDER_KEYS);
@@ -600,9 +705,17 @@ async function swept(
             const again = rangesAfterFailure(range, error.message);
             if (again.length > 0) {
               counted("halved");
+              outOfCompute.push(range.count);
               halves.push(...again);
               console.log(
                 `${at()} market ${market.id} ${seats}: out of compute, sent again as ${again.map(({ count }) => count).join(" and ")} seats`,
+              );
+              return null;
+            }
+            if (pausedRefusal(error.message)) {
+              counted("paused");
+              console.log(
+                `${at()} market ${market.id} ${seats}: the exchange is paused, so liquidation is refused: expected`,
               );
               return null;
             }
@@ -638,7 +751,7 @@ async function swept(
   console.log(
     `${at()} market ${market.id} swept in ${Date.now() - began} ms, last at mark ${mark}: ${summary || "nothing tried"}`,
   );
-  return { counts, alert };
+  return { counts, alert, outOfCompute, stoppedAt };
 }
 
 /**
@@ -753,10 +866,21 @@ async function reconciled(
   owed: number[],
   capacity: number,
   signal: AbortSignal,
+  scanSeats: number,
 ): Promise<boolean> {
   let failed = false;
   const built = await callsNow(on);
   const sender = await sendingAs(on, owner);
+  if (built.meter && (await meterNow(on))?.ready) {
+    return reconciledByMeter(
+      on,
+      owner,
+      built.meter,
+      capacity,
+      signal,
+      scanSeats,
+    );
+  }
   const calls = reconcileCalls(capacity);
   const ranges = built.reconcileRanges(
     markets.map(({ id }) => id),
@@ -786,6 +910,134 @@ async function reconciled(
     }
   }
   return failed;
+}
+
+/**
+ * On the next layout, the markets whose hours are closed now (their session
+ * on chain, or their calendar), whose staleness the keeper does not give up
+ * on, and what the health file says of the pass: each extended market's
+ * hours, and, when `withHealth`, each group's recorded shortfall and custody
+ * against its cap. Nothing on the current layout.
+ */
+async function closedNow(
+  on: Target,
+  health: Health,
+  withHealth: boolean,
+): Promise<Set<number>> {
+  const { programId, addresses } = on.instructions;
+  const root4 = await rollupWatch.get(new AddressesV4(programId).root4);
+  if (!root4) return new Set();
+  const { ids } = await heldPerpMarketIds(addresses, rollupWatch);
+  const rows = await riskRows(programId, rollupWatch, ids);
+  const extended = new Set(marketsWithExt(root4.data));
+  await rollupClock.ready();
+  const clock = rollupClock.seconds();
+  const closed = new Set<number>();
+  for (const state of sessionStatesOf(rows)) {
+    if (!extended.has(state.marketId)) continue;
+    const hours = marketHours(
+      state,
+      CALENDAR,
+      clock,
+      Date.now(),
+      REOPEN_GRACE_SECONDS,
+    );
+    if (hours === "closed") closed.add(state.marketId);
+    health.market(state.marketId, { hours });
+  }
+  if (withHealth) {
+    health.shortfalls(groupShortfalls(rows));
+    const meter = await meterNow(on);
+    health.custodyOf(meter?.booked ?? null, meter?.cap ?? null);
+  }
+  return closed;
+}
+
+/** The custody meter as the rollup holds it now, or null where it does not exist. */
+async function meterNow(on: Target): Promise<MeterState | null> {
+  const { meter } = new MeterInstructionsV4(on.instructions.programId);
+  await rollupWatch.fresh([meter]);
+  const account = await rollupWatch.get(meter);
+  return account ? decodeMeter(account.data) : null;
+}
+
+/** The scan's window, kept between passes: it halves when a scan runs out of compute and is won back after clean scans. */
+let scanWindow: SweepWindow | null = null;
+
+/** What a scan came to, for its window. */
+const scanResult = (
+  refusal: { kind: MeterRefusal } | null,
+): "ok" | "compute" | "failed" => {
+  if (refusal === null) return "ok";
+  return refusal.kind === "compute" ? "compute" : "failed";
+};
+
+/**
+ * Once the custody meter exists, the reconcile that replaces the range form
+ * (docs/next-layout/02-money-margin-and-liquidation.md, 10.7): scans of the
+ * seats until the sweep is set, then one apply per risk page in the order the
+ * meter names, each read fresh from the meter before it is sent, at most
+ * `meterCallsPerPass` calls a pass. The sweep's cursor is kept on chain, so a
+ * pass that stops at its bound is resumed by the next. A scan that runs out of
+ * compute is sent again at half; a sweep pending or an apply out of order
+ * (another caller moved the meter) reads the meter again; nothing recorded
+ * any more ends it. Resolves to whether any of it failed.
+ */
+async function reconciledByMeter(
+  on: Target,
+  owner: Keypair,
+  meter: NonNullable<KeeperCalls["meter"]>,
+  capacity: number,
+  signal: AbortSignal,
+  scanSeats: number,
+): Promise<boolean> {
+  const sender = await sendingAs(on, owner);
+  const { ids } = await heldPerpMarketIds(
+    on.instructions.addresses,
+    rollupWatch,
+  );
+  scanWindow ??= initialSweepWindow(scanSeats);
+  const most = meterCallsPerPass(capacity, scanSeats, ids);
+  let applied = false;
+  for (let call = 1; call <= most; call += 1) {
+    signal.throwIfAborted();
+    const state = await meterNow(on);
+    if (!state) throw new SetupError("The custody meter is not in the rollup.");
+    const step = nextMeterStep(state, scanCount(scanWindow.slots));
+    if (step.kind === "scan" && applied) return false;
+    const instruction =
+      step.kind === "scan" ? meter.scan(step.count) : meter.apply(step.page);
+    const refusal = await send(sender, withFullBudget(instruction), owner).then(
+      () => null,
+      (error: Error) => ({ kind: meterRefusal(error.message), error }),
+    );
+    if (step.kind === "scan") {
+      scanWindow = afterSweepCall(scanWindow, scanResult(refusal), scanSeats);
+    } else if (refusal === null) {
+      applied = true;
+    }
+    if (refusal === null || refusal.kind === "reread") continue;
+    if (refusal.kind === "compute" && step.kind === "scan") {
+      console.log(
+        `${at()} reconcile scan of ${step.count} seats ran out of compute: the next asks for ${scanWindow.slots}`,
+      );
+      continue;
+    }
+    if (refusal.kind === "clear") {
+      console.log(
+        `${at()} reconcile: no market records a shortfall now, the meter's sweep stops`,
+      );
+      return false;
+    }
+    console.log(
+      `${at()} reconcile ${step.kind === "scan" ? `scan of ${step.count} seats` : `apply of page ${step.page}`} failed: ${errorLine(refusal.error)}`,
+    );
+    return true;
+  }
+  console.log(
+    `${at()} reconcile: ${most} meter calls this pass, the most it sends; the next pass resumes where the meter stands`,
+  );
+  return false;
 }
 
 /**
@@ -1032,6 +1284,21 @@ type SweepOutcome = {
   stale: number[];
   alert: boolean;
   markets: PerpMarket[];
+} & PassReach;
+
+/** The markets the liquidation step reached, the seat counts of the ranges that ran out of compute, and where it stopped. */
+type PassReach = {
+  visited: number[];
+  outOfCompute: number[];
+  cursor: PassCursor;
+};
+
+/** What bounds a pass's liquidation step: its range, where it starts, and how long it may take. */
+type PassBound = {
+  rangeSeats: number;
+  cursor: PassCursor;
+  budgetSeconds: number;
+  scanSeats: number;
 };
 
 /**
@@ -1045,15 +1312,22 @@ async function sweptAll(
   on: Target,
   owner: Keypair,
   capacity: number,
-  rangeSeats: number,
+  bound: PassBound,
   first: boolean,
   held: HeldKeys,
   signal: AbortSignal,
 ): Promise<SweepOutcome> {
   checkpointFailed = false;
   const calls = await callsNow(on);
+  const rangeSeats = sweepRangeSeats(
+    calls.meter !== null,
+    capacity,
+    bound.rangeSeats,
+    ORDER_KEYS,
+  );
   const { client, reader } = await signedIn(on, owner, held, signal, calls);
-  let outcome: SweepOutcome;
+  let outcome: Omit<SweepOutcome, keyof PassReach>;
+  let reach: PassReach = { visited: [], outOfCompute: [], cursor: null };
   try {
     signal.throwIfAborted();
     const { markets, unreadable } = await perpMarkets(on);
@@ -1114,13 +1388,41 @@ async function sweptAll(
     await refreshed(on, owner, calls, markets, signal);
     const reconcileRan = passSteps(owed)[0] === "reconcile";
     if (reconcileRan) {
-      if (await reconciled(on, owner, markets, owed, capacity, signal)) {
+      if (
+        await reconciled(
+          on,
+          owner,
+          markets,
+          owed,
+          capacity,
+          signal,
+          bound.scanSeats,
+        )
+      ) {
         failed = true;
       }
     }
     const stale: number[] = [];
     let alert = false;
+    const visited: number[] = [];
+    const outOfCompute: number[] = [];
+    let cursor: PassCursor = null;
+    const endsAtMs = Date.now() + bound.budgetSeconds * 1_000;
+    const order = passOrder(
+      markets.map(({ id }) => id),
+      bound.cursor,
+    );
+    markets.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     for (const market of markets) {
+      const { id } = market;
+      if (Date.now() >= endsAtMs) {
+        cursor = { marketId: id, seat: 0 };
+        console.log(
+          `${at()} the pass's liquidation time (${bound.budgetSeconds} s, KEEPER_PASS_SECONDS) is spent before market ${id}: the next pass starts there`,
+        );
+        break;
+      }
+      visited.push(id);
       if (market.params.status === MARKET_STATUS.paused) {
         console.log(
           `${at()} market ${market.id} is paused, so liquidation is refused there: skipped`,
@@ -1142,11 +1444,17 @@ async function sweptAll(
         capacity,
         rangeSeats,
         signal,
+        { fromSeat: startSeat(bound.cursor, id), endsAtMs },
       );
       const { counts } = result;
       if (result.alert) alert = true;
       if (sweepFailed(counts)) failed = true;
       if ((counts.get("stale price") ?? 0) > 0) stale.push(market.id);
+      outOfCompute.push(...result.outOfCompute);
+      if (result.stoppedAt !== null) {
+        cursor = { marketId: id, seat: result.stoppedAt };
+        break;
+      }
     }
     let toCover = markets;
     if (reconcileRan) {
@@ -1165,12 +1473,13 @@ async function sweptAll(
     }
     if (await covered(on, owner, toCover, capacity, signal)) failed = true;
     outcome = { failed, stale, alert, markets };
+    reach = { visited, outOfCompute, cursor };
   } finally {
     keptKeys(on, client);
     client.close();
   }
   if (checkpointFailed) outcome.failed = true;
-  return outcome;
+  return { ...outcome, ...reach };
 }
 
 async function keeper(on: Target): Promise<void> {
@@ -1185,6 +1494,10 @@ async function keeper(on: Target): Promise<void> {
     deadlineSeconds,
     healthcheck,
     heartbeatPath,
+    passSeconds,
+    scanSeats,
+    healthPath,
+    floatFloor,
   } = settings();
   if (on.profile === "mainnet") await deployedAsBuilt(on);
   await rollupIsRunBy(on);
@@ -1211,6 +1524,10 @@ async function keeper(on: Target): Promise<void> {
   );
   const alive = heartbeatTo(healthcheck);
   const stamp = heartbeatFile(heartbeatPath);
+  const health = new Health("keeper", on.network);
+  const writeHealth = healthFile(healthPath, "KEEPER_HEALTH_FILE");
+  let rangeWindow = initialRangeWindow(rangeSeats);
+  let cursor: PassCursor = null;
   let lastSweep: SweepRecord | null = null;
   if (status) serveKeeperStatus(status, on.network, () => lastSweep);
   let failedInARow = 0;
@@ -1222,6 +1539,7 @@ async function keeper(on: Target): Promise<void> {
   let releaseBeganAt: number | null = null;
   let poolLow = false;
   let heapShort = false;
+  let floatLow = false;
   const triggerSweep = { inFlight: false, failing: false };
   const sweepWindows = new Map<number, SweepWindow>();
   for (;;) {
@@ -1245,14 +1563,34 @@ async function keeper(on: Target): Promise<void> {
         deadlineSeconds,
         DEADLINE_SECONDS,
         capacity,
-        rangeSeats,
+        rangeWindow.seats,
         ORDER_KEYS,
         read.markets,
       );
       const passBegan = Date.now();
-      const sweep = await withDeadline("The sweep", passDeadline, (signal) =>
-        sweptAll(on, owner, capacity, rangeSeats, first, held, signal),
+      const bound: PassBound = {
+        rangeSeats: rangeWindow.seats,
+        cursor,
+        budgetSeconds: passBudgetSeconds(passSeconds, passDeadline),
+        scanSeats,
+      };
+      const sweep: SweepOutcome = await withDeadline(
+        "The sweep",
+        passDeadline,
+        (signal) => sweptAll(on, owner, capacity, bound, first, held, signal),
       );
+      const window = afterPassRanges(
+        rangeWindow,
+        sweep.outOfCompute,
+        rangeSeats,
+      );
+      if (window.seats !== rangeWindow.seats) {
+        console.log(
+          `${at()} liquidation ranges of ${window.seats} seats from the next pass (KEEPER_RANGE ${rangeSeats})`,
+        );
+      }
+      rangeWindow = window;
+      cursor = sweep.cursor;
       const took = Date.now() - passBegan;
       if (passIsSlow(took, passDeadline)) {
         console.log(
@@ -1317,11 +1655,40 @@ async function keeper(on: Target): Promise<void> {
             console.log(`${at()} heap room read failed: ${errorLine(error)}`);
             heapShort = true;
           });
+        if (floatFloor !== null) {
+          void floatShort(on, floatFloor)
+            .then((short) => {
+              floatLow = short;
+            })
+            .catch((error: Error) => {
+              console.log(`${at()} float read failed: ${errorLine(error)}`);
+              floatLow = true;
+            });
+        }
       }
       failed = sweep.failed || socketFault;
       alert = sweep.alert || triggerSweep.failing;
       if (poolLow || heapShort) alert = true;
-      stale = staleSince(stale, sweep.stale, Date.now());
+      if (floatLow) alert = true;
+      const closed = await closedNow(
+        on,
+        health,
+        healthPath !== undefined,
+      ).catch((error: Error) => {
+        console.log(`${at()} session read failed: ${errorLine(error)}`);
+        return new Set<number>();
+      });
+      for (const id of sweep.stale.filter((each) => closed.has(each))) {
+        console.log(
+          `${at()} market ${id} reads "stale price" while closed: not counted toward KEEPER_STALE_GIVE_UP`,
+        );
+      }
+      stale = staleAfterPass(
+        stale,
+        staleCounted(sweep.stale, closed),
+        sweep.visited,
+        Date.now(),
+      );
       first = false;
       erroredInARow = 0;
     } catch (error) {
@@ -1353,6 +1720,9 @@ async function keeper(on: Target): Promise<void> {
       void alive();
       stamp();
     }
+    health.duty("pass", !failed, Date.now());
+    health.duty("no alert", healthy, Date.now());
+    writeHealth(health.report(Date.now()));
     const pause = backoffMs(everySeconds * 1_000, erroredInARow);
     if (erroredInARow > 0) {
       console.log(`${at()} next sweep in ${pause / 1_000} s`);

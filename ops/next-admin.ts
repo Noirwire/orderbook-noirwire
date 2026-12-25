@@ -1,7 +1,7 @@
 /**
  * The admin's steps on the next layout once it is active, one a run:
  *
- *   ACTION=features GATES=<the whole gate word>
+ *   ACTION=features OPEN=<a feature> | CLOSE=<feature,feature>
  *   ACTION=update-market MARKET=<id> [OPEN_INTEREST_CAP=<lots>] [POSITION_CAP=<lots>]
  *     [MAX_PRICE_AGE=<seconds>]
  *   ACTION=market-status MARKET=<id> STATUS=paused|reduce-only|active
@@ -11,15 +11,23 @@
  *   ACTION=custody-cap CAP=<atoms> [STAGE=<the meter's stage, or one above>]
  *   ACTION=inbox-skip DEPOSITOR=<public key>
  *   ACTION=sizing KEEPER_STEPS=<steps> GAPS=<bp,bp,bp> SHARES=<bp,bp,bp>
+ *   ACTION=loss-settings PROFIT_WAIT=<seconds> DEAD_AFTER=<seconds>
+ *   ACTION=insurance-spent MARKET=<id>
+ *   ACTION=session-authority AUTHORITY=<public key>
  *   [APPLY=yes]
  *
- * `features` sets the root record's gates (`set_features_v4`: one newly set bit
- * a call, each with its prerequisites). `update-market` writes a market's limits
+ * `features` opens the feature `OPEN` names or closes those `CLOSE` names, by the
+ * contract's feature names, and changes no other bit of the root record's gates
+ * (`set_features_v4`: one newly set bit a call, each with its prerequisites);
+ * after sending it reads the gates back and fails unless they are the word it
+ * sent. `update-market` writes a market's limits
  * back with the figures given (`update_market_v4`), `market-status` restricts or
  * resumes a market (`restrict_market_v4`, `resume_market_v4`), each naming the
  * market's extension when it has one. `create-market` creates a launch market
  * with the launch's settings and the cap given (`create_market_v4`), grows its
- * book and tape and finalises it. `heap` creates a perp market's trigger heap
+ * book and tape and finalises it; a market a run created and did not finalise
+ * is taken up where it stands, its book and tape grown and it finalised, with
+ * nothing created again. `heap` creates a perp market's trigger heap
  * (`add_heap_v4`) or, once it has one, grows it by a step (`grow_heap_v4`), and
  * `market-ext` gives a launch market its extension with the launch's funding
  * settings for its class (`attach_market_ext_v4`). `custody-cap` sets the custody meter's cap
@@ -31,6 +39,10 @@
  * group costs at its cap and mark, and each group's loss against its share of
  * the insurance seat. While the sizing bit is set, `update-market` names the
  * ledger and every perp market's risk page, which the check reads.
+ * `loss-settings` writes the profit wait and the dead-feed age
+ * (`set_loss_settings_v4`), `insurance-spent` zeroes a market's insurance spend
+ * (`clear_insurance_spent_v4`) and `session-authority` names the key that may
+ * open and close sessions beside the admin (`set_session_authority_v4`).
  *
  * The command shows the instruction it would send, and without APPLY=yes it
  * loads no key and sends nothing. With it, it loads the admin key, simulates the
@@ -66,6 +78,7 @@ import {
   launchExtSettings,
   launchLimits,
   launchMarketSettings,
+  lossSettingsOf,
   marginUsedBps,
   marketsWithExt,
   type Exchange,
@@ -78,11 +91,31 @@ import { riskPagesOf } from "./keeper-layout";
 import { shown } from "./leaving";
 import { limitsOf } from "./limits";
 import { exchangeInRollup } from "./market";
-import { gateNames, nextAdminRequest } from "./next-admin-request";
+import { gateNames, gatesAfter, nextAdminRequest } from "./next-admin-request";
 import type { NextAdminRequest } from "./next-admin-request";
 import { instructionLines } from "./next-layouting";
 import { deployedAsBuilt } from "./program";
-import { send, simulatedError, withFullBudget } from "./sending";
+import { send, simulatedError, until, withFullBudget } from "./sending";
+
+const namesOf = (gates: number) => gateNames(gates).join(", ") || "none";
+
+/** Whether market `marketId` is missing, created but not finalised, or ready. */
+async function marketStanding(
+  on: Target,
+  marketId: number,
+): Promise<"missing" | "unfinished" | "ready"> {
+  const account = await on.rollup.getAccountInfo(
+    on.instructions.addresses.market(marketId),
+  );
+  if (account === null) return "missing";
+  return decodeMarket(account.data).header.ready ? "ready" : "unfinished";
+}
+
+/** The root record's gates as the rollup serves them now. */
+async function gatesNow(on: Target): Promise<number> {
+  const root4 = new AddressesV4(on.instructions.programId).root4;
+  return decodeRoot4(await accountData(on, root4, "The root record")).gates;
+}
 
 async function accountData(on: Target, address: PublicKey, what: string) {
   const account = await on.rollup.getAccountInfo(address);
@@ -187,12 +220,19 @@ async function built(
       ),
     ).params;
   switch (request.action) {
-    case "features":
+    case "features": {
+      const gates = gatesAfter(root.gates, request);
+      if (gates === root.gates) {
+        throw new Error(
+          `The gates are ${root.gates} (${namesOf(root.gates)}) already. Nothing was sent.`,
+        );
+      }
       shown(
         "gates",
-        `${root.gates} (${gateNames(root.gates).join(", ") || "none"}) to ${request.gates} (${gateNames(request.gates).join(", ") || "none"})`,
+        `${root.gates} (${namesOf(root.gates)}) to ${gates} (${namesOf(gates)})`,
       );
-      return next.setFeatures(admin, request.gates);
+      return next.setFeatures(admin, gates);
+    }
     case "update-market": {
       const found = await marketParams(request.marketId);
       const kept = limitsOf(found);
@@ -250,13 +290,18 @@ async function built(
           );
     }
     case "create-market": {
-      const exists = await on.rollup.getAccountInfo(
-        on.instructions.addresses.market(request.marketId),
-      );
-      if (exists !== null) {
+      const standing = await marketStanding(on, request.marketId);
+      if (standing === "ready") {
         throw new Error(
-          `Market ${request.marketId} exists already. Nothing was sent.`,
+          `Market ${request.marketId} exists already and is finalised. Nothing was sent.`,
         );
+      }
+      if (standing === "unfinished") {
+        shown(
+          "market",
+          `market ${request.marketId} was created by a run that stopped before finalising it: its book and tape are grown to full size and it is finalised, and nothing is created again`,
+        );
+        return next.finalizeMarket(admin, request.marketId);
       }
       const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
       if (!market) throw new Error("Not a launch market. Nothing was sent.");
@@ -327,6 +372,24 @@ async function built(
         admin,
         new PublicKey(request.depositor),
       );
+    case "loss-settings": {
+      const before = lossSettingsOf(rootData);
+      shown(
+        "loss settings",
+        `profit wait ${before.profitWait} s to ${request.settings.profitWait} s, dead after ${before.deadAfter} s to ${request.settings.deadAfter} s`,
+      );
+      return next.setLossSettings(
+        admin,
+        request.settings.profitWait,
+        request.settings.deadAfter,
+      );
+    }
+    case "insurance-spent":
+      shown("insurance spent", `market ${request.marketId} back to zero`);
+      return next.clearInsuranceSpent(admin, request.marketId);
+    case "session-authority":
+      shown("session authority", request.authority);
+      return next.setSessionAuthority(admin, new PublicKey(request.authority));
   }
 }
 
@@ -351,16 +414,33 @@ run(async (on) => {
   }
   const admin = adminSigner(on, exchange.admin);
   const connection = await sendingAs(on, admin);
+  const resuming =
+    request.action === "create-market" &&
+    (await marketStanding(on, request.marketId)) === "unfinished";
+  const gatesBefore = request.action === "features" ? await gatesNow(on) : null;
   const instructions = withFullBudget(
     await built(on, request, exchange, admin.publicKey),
   );
-  const refusal = await simulatedError(connection, instructions, admin);
-  if (refusal) {
-    throw new Error(
-      `The program refuses ${request.action}: ${refusal}. Nothing was sent.`,
-    );
+  if (!resuming) {
+    const refusal = await simulatedError(connection, instructions, admin);
+    if (refusal) {
+      throw new Error(
+        `The program refuses ${request.action}: ${refusal}. Nothing was sent.`,
+      );
+    }
+    shown(request.action, await send(connection, instructions, admin));
   }
-  shown(request.action, await send(connection, instructions, admin));
+  if (request.action === "features" && gatesBefore !== null) {
+    const sent = gatesAfter(gatesBefore, request);
+    const read = await until(
+      async () => {
+        const gates = await gatesNow(on);
+        return gates === sent ? gates : null;
+      },
+      `the gates to read back ${sent} (${namesOf(sent)})`,
+    );
+    shown("gates", `${read} (${namesOf(read)}), read back`);
+  }
   if (request.action === "create-market") {
     const programId = on.instructions.programId;
     const addresses = on.instructions.addresses;
