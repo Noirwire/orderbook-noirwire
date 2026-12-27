@@ -43,7 +43,7 @@ Rollup unless the last column says base chain. "Seats" is the ledger seat count 
 | Migration | `nwmigrat` | `["migration"]` | 576 (rent 20,352) | 06 | rollup |
 | Sidecar | `nwside__` | `["sidecar"]` | `96 + 128 * seats` (262,240 at 2,048; 4,415,072 at 34,492) | 01 | rollup |
 | Pool page (1 to 8) | `nwpool__` | `["pool", page u32 LE]` | `64 + 128 * slots + tail` (563,328 at 4,400 with its 64-byte tail; 4,194,432 at 32,768) | 01 | rollup |
-| Trigger heap (per market) | `nwheap__` | `["heap", market u8]` | `64 + 52 * cap + tail` (30,588 at 587, 30,624 with its 36-byte tail; 426,048 at 8,192) | 01 | rollup |
+| Trigger heap (per market) | `nwheap__` | `["heap", market u8]` | `64 + 52 * cap + tail` (30,588 at 587, 30,624 with its 36-byte tail; 856,140 at 16,463, two entries a seat of 8,192 seats; 3,587,596 at 68,991, two a seat of 34,492) | 01 | rollup |
 | Custody meter | `nwmeter_` | `["meter"]` | 88 | 02 | rollup |
 | House registry | `nwhouse_` | `["house"]` | 280 | 02 | rollup |
 | Maker budget (per seat) | `nwbudget` | `["budget", seat u32 LE]` | 128 | 02 | rollup |
@@ -97,7 +97,7 @@ A clear bit refuses with `FeatureGateClosed` (194). Clearing an optional bit nev
 | Pool page launch size, max slots | 4,400, `MAX_PAGE_SLOTS` 32,768 | 01 |
 | `POOL_RESERVE` | 64 slots per page (Root4 `pool_reserve`, immutable) | 01 |
 | Protection places per market slot | 2 (claimed with the slot, `records + 2 <= cap`) | 01 |
-| Heap entry, default cap, max cap | 32 bytes, 587, 8,192 | 01 |
+| Heap entry, default cap, max cap | 32 bytes, 587, 8,192 as proposed; as built 52 bytes an entry with its five ids, created at 195 and grown 196 a step to at most 68,991 (`HEAP_MAX_ENTRIES`, two a seat of 34,492) | 01 |
 | `TIE_NEW_BASE` | 2^50 | 01 |
 | `exit_limit_max`, `exit_limit_default` | 63, 8 (default settable 2 to 63) | 06 Root4, 05 `MarketExt`, rule 01 |
 | `max_heap_ops`, `MAX_LIST_VISITS` | 64 (settable 16 to 64), 512 | 06 Root4, 01 |
@@ -117,20 +117,20 @@ A clear bit refuses with `FeatureGateClosed` (194). Clearing an optional bit nev
 
 ## 5. Worst-case transactions
 
-W counts writable accounts including the fee payer, Keys counts every account key including the program. Loaded bytes are the owner files' own figures: ledger and sidecar at 34,492 seats, eight pool pages at 4,400 slots (4,506,624 bytes) at launch and at 32,768 slots (33,555,456 bytes) at maximum, the trigger heap at 587 (30,588) and at 8,192 (426,048) entries. Compute is not measured.
+W counts writable accounts including the fee payer, Keys counts every account key including the program. Loaded bytes are the owner files' own figures: ledger and sidecar at 34,492 seats, eight pool pages at 4,400 slots (4,506,624 bytes) at launch and at 32,768 slots (33,555,456 bytes) at maximum, the trigger heap at 587 (30,588) and at 68,991 (3,587,596) entries, the most, two a seat of 34,492 (it was 8,192 entries, 426,048 bytes, which held only 4,096 seats; each maximum below rose by 3,161,548 with it, the largest now 52,216,784, 78 percent of 67,108,864). Compute is not measured.
 
 | Instruction | File | W | Keys | Loaded at launch | Loaded at maximum |
 | --- | --- | --- | --- | --- | --- |
-| `fire_triggers_v4` | 01 | 18 | 28 | 19,605,744 | 49,050,036 |
-| `set_trigger_v4` | 01 | 5 | 11 | 15,501,368 | 19,527,932 |
-| `cancel_trigger_v4` | 01 | 6 | 9 | 15,500,312 | 19,526,876 |
-| `reap_exits_v4` | 01 | 5 | 9 | 15,495,712 | 19,522,276 |
-| `audit_heap_v4` | 01 | 1 | up to 11 | heap and up to eight pages: 4,537,212 | 33,981,504 |
+| `fire_triggers_v4` | 01 | 18 | 28 | 19,605,744 | 52,211,584 |
+| `set_trigger_v4` | 01 | 5 | 11 | 15,501,368 | 22,689,480 |
+| `cancel_trigger_v4` | 01 | 6 | 9 | 15,500,312 | 22,688,424 |
+| `reap_exits_v4` | 01 | 5 | 9 | 15,495,712 | 22,683,824 |
+| `audit_heap_v4` | 01 | 1 | up to 11 | heap and up to eight pages: 4,537,212 | 37,143,052 |
 | `add_pool_page_v4`, `grow_pool_page_v4`, `add_heap_v4`, `grow_heap_v4` | 01 | 4 | 8, 7, 8, 7 | small | n/a |
 | `withdraw_v4`, `withdraw_by_key_v4` | 02 | 7 | 22 | 16,039,158 | 23,301,366 |
-| `liquidate_v4` (3 pages, heap) | 02 | 13 | 22 | 16,765,072 | 28,053,844 |
-| `liquidate_range_v4` (8 pages, heap) | 02 | 18 | 27 | 19,581,712 | 49,026,004 |
-| `backstop_reduce_v4` (8 pages, heap) | 02 | up to 18 | up to 27 | 19,605,568 | 49,049,860 |
+| `liquidate_v4` (3 pages, heap) | 02 | 13 | 22 | 16,765,072 | 31,215,392 |
+| `liquidate_range_v4` (8 pages, heap) | 02 | 18 | 27 | 19,581,712 | 52,187,552 |
+| `backstop_reduce_v4` (8 pages, heap) | 02 | up to 18 | up to 27 | 19,605,568 | 52,211,408 |
 | `cover_shortfall_v4`, `cover_shortfall_range_v4` | 02 | 4 | 15 | not stated by the owner (ledger and sidecar alone are 14,900,688) | n/a |
 | `reconcile_scan_v4` | 02 | 3 | 14 | 14,907,228 | unchanged |
 | `reconcile_apply_v4` | 02 | 11 | 15 | 10,488,636 | unchanged |
@@ -145,11 +145,11 @@ W counts writable accounts including the fee payer, Keys counts every account ke
 | `count_v4` seats, records | 06 | 2 | 8, 7 | 10,618,364, 17,661,340 | unchanged |
 | `convert_globals_v4`, `verify_v4` globals | 06 | 17, 2 | 23 | 15,604,164 | 19,235,268 |
 | `init_root4_v4` | 06 | 16 | 19 | under 0.1 MB | n/a |
-| `place_order_v4` (8 pages, budget) | 07 | 18 | 29 (28 without a budget) | 19,610,552 | 49,054,844 |
-| `vault_place_v4` (8 pages) | 07 | 17 | 28 | 19,610,944 | 49,055,236 |
-| `cancel_order_v4`, `cancel_all_v4` | 07 | 7 | 11 | 15,631,632 | 19,658,196 |
-| `vault_cancel_v4` | 07 | 6 | 11 | 15,632,152 | 19,658,716 |
-| `sync_view_v4` | 07 | 2 | 13 | 15,632,688 | 19,659,252 |
+| `place_order_v4` (8 pages, budget) | 07 | 18 | 29 (28 without a budget) | 19,610,552 | 52,216,392 |
+| `vault_place_v4` (8 pages) | 07 | 17 | 28 | 19,610,944 | 52,216,784 |
+| `cancel_order_v4`, `cancel_all_v4` | 07 | 7 | 11 | 15,631,632 | 22,819,744 |
+| `vault_cancel_v4` | 07 | 6 | 11 | 15,632,152 | 22,820,264 |
+| `sync_view_v4` | 07 | 2 | 13 | 15,632,688 | 22,820,800 |
 | `open_trader_v4`, `open_trader_signed_v4` | 07 | 5 | 10, 11 | under 0.1 MB | n/a |
 | `close_trader_v4` | 07 | 7 | 11 | 14,906,396 plus the permission account | n/a |
 | `set_order_keys_v4`, `set_order_keys_signed_v4` | 07 | 3 | 6, 8 | 10,491,324 | n/a |
@@ -218,11 +218,14 @@ As built, measured by `make test-v4` and `make test-migration` on the local vali
 | `reconcile_apply_v4` | not reached: the scan found nothing beyond what seats owe | | | |
 | `inbox_credit_v4` | 1 record; 3 records | 33,725; 44,985 (about 5,600 a record, so about 73,000 for the most of 8, derived) | 5 | 408; 442 |
 | `update_funding_v4` | with the extension, seconds behind | 35,657 to 36,221 | | |
-| `freeze_v4`; `abort_migration_v4` | the costliest call of each (`make test-migration`, on the order book story's set-up) | 52,334; 17,313 | 6; 2 | 442; 211 |
-| `clear_triggers_v4`; `migrate_root_v4` | | 36,573; 139,761 | 3; 7 | 278; 1,102 |
-| `migrate_risk_page_v4`; `migrate_pool_page_v4` | | 37,137; 57,521 | 5; 6 | 344; 413 |
-| `migrate_sidecar_v4`; `migrate_heap_v4`; `migrate_market_ext_v4` | | 67,173; 52,653; 57,915 | 7; 7; 7 | 739; 443; 497 |
-| `count_seats_v4`; `migrate_meter_v4`; `activate_layout_v4` | `count_seats_v4` at half its seats a call | 226,751; 49,501; 57,971 | 5; 6; 2 | 444; 450; 475 |
+| `freeze_v4`; `abort_migration_v4` | the costliest call of each (`make test-migration`, on the order book story's set-up, 2,048 seats) | 52,509; 17,513 | 6; 2 | 442; 211 |
+| `clear_triggers_v4`; `migrate_root_v4` | | 36,816; 141,819 | 3; 7 | 278; 1,102 |
+| `migrate_risk_page_v4`; `migrate_pool_page_v4` | | 37,377; 57,761 | 5; 6 | 344; 413 |
+| `migrate_sidecar_v4`; `migrate_heap_v4`; `migrate_market_ext_v4` | | 67,422; 53,791; 58,081 | 7; 7; 7 | 739; 443; 497 |
+| `count_seats_v4`; `migrate_meter_v4`; `activate_layout_v4` | `count_seats_v4` at 512 seats a call, each seat's principal written | 312,078; 49,741; 58,343 | 6; 6; 2 | 477; 450; 475 |
+| `close_moved_account_v4` | after an abort, the costliest of eight kinds, sealed ones with their permission | 32,622 | 5 | 378 |
+| The same steps on a ledger of 8,192 seats (`make test-migration-8192`, 3 to 4 minutes) | freeze; abort; clear; root; risk page; pool page; sidecar; heap; extension; census at 512 seats a call; meter; switch; close after the abort | 52,509; 17,513; 36,821; 141,819; 37,377; 57,761; 70,567; 53,791; 58,081; 312,215; 49,741; 58,343; 32,622 | as above | as above |
+| `set_features_v4` to `attached_exits`; `fire_triggers_v4` over a heap of 16,463 entries | after that switch, two perps, nothing due | 15,918; 104,759 | 2; 18 | 248; 872 |
 | `deposit_v4`, `open_trader_v4`, `close_trader_v4` | | 31,827; 39,201; 47,890 (53,337 with the pool) | | |
 | `publish_pool_supply_v4` | eight pages | 34,309 | | |
 
@@ -251,7 +254,7 @@ The bots' bounds, derived from the table above (each is a setting; the default i
 
 All figures are lamports in the rollup, `(length + 60) * 32`, derived. They cover new accounts only; the ledger, the exchange and the existing market, book, tape and price accounts of SOL-PERP already exist. The pool page and the heap include their tails (file 01 4 and 7.1).
 
-Per-account rents: Root4 10,112; Migration 20,352; meter 4,736; house 10,880; budget 6,016 each; MarketExt 10,112; risk page 27,520 (7 pages 192,640); Stats4 31,616; cursor 4,736; Vault 173,952; heap at cap 587 981,888 (cap 8,192: 13,636,608); sidecar 8,393,600 at 2,048 seats and 141,284,224 at 34,492; pool page of 4,400 slots 18,028,416 (8 pages 144,227,328; each further 80 slots of one page 327,680).
+Per-account rents: Root4 10,112; Migration 20,352; meter 4,736; house 10,880; budget 6,016 each; MarketExt 10,112; risk page 27,520 (7 pages 192,640); Stats4 31,616; cursor 4,736; Vault 173,952; heap at cap 587 981,888 (cap 16,463, two entries a seat of 8,192 seats: 27,399,552, eleven perps 301,395,072; cap 68,991: 114,806,144); sidecar 8,393,600 at 2,048 seats and 141,284,224 at 34,492; pool page of 4,400 slots 18,028,416 (8 pages 144,227,328; each further 80 slots of one page 327,680).
 
 New market: market 7,040 + book 4,199,040 + tape 920,704 + price 7,552 + MarketExt 10,112 + heap 981,888 = **6,126,336**. The migrated market needs only MarketExt and a heap: **992,000**. Permission accounts of sealed kinds are not counted (open point 8.2).
 
@@ -305,7 +308,7 @@ Grouped by who can close them. Each carries its recommendation and where it come
 6. **Isolated margin on overflow positions and isolated stop entries are cut.** A seat cannot hold isolated positions in more than four markets. Recommendation: confirm the cut (02 15.7; 07 0.3).
 7. **Backstop and insurance.** The admin key operates `backstop_reduce_v4` (designed, not built: file 08 5.3 says what happens instead); no keeper incentive; an insurance seat below zero holds withdrawals until topped up by hand (the weaker guarantee in section 7); per-market attribution of debts unchanged; strict initial margin for shared fills. Recommendation: as written (02 15.4 to 15.6, 15.8, 15.10).
 8. **Deposit economics.** Flat user fee 0.05 USDC; ring capacity 128; no unilateral exit for an undecided record; the meter's `unswept` field stays reserved; a second checker for acknowledgments. Recommendation: as written, review after 100 real deposits (03 16.3 to 16.8).
-9. **Vault policy.** Keep the withdrawal gate (not pro-rata); `floor` 100,000 atoms and bootstrap 1,000,000 atoms; placeholder caps (total 1,000 USDC, holder 400, minimum 50); mode 1 for the pilot; a public holder table; crypto markets only at first with a 24-hour impair grace. Recommendation: as written (04 15.1, 15.4 to 15.8).
+9. **Vault policy.** Keep the withdrawal gate (not pro-rata); `floor` 100,000 atoms and bootstrap 1,000,000 atoms (as built at most `VAULT_BOOT_EQUITY_MAX` 10,000,000 atoms, locked for ever; working capital goes in as an allowlisted deposit request, 04 R5); placeholder caps (total 1,000 USDC, holder 400, minimum 50); mode 1 for the pilot; a public holder table; crypto markets only at first with a 24-hour impair grace. Recommendation: as written (04 15.1, 15.4 to 15.8).
 10. **Market policy.** Ids of the ten new markets are the lowest free ids in table order; session authority is the admin plus one keeper key at Root4 offset 96; stock thresholds start at the stated defaults; closed-market funding stays suspended; `FUNDING_GRACE` and `close_age_max` 900 s; stock leverage 5x only with a sized `open_interest_cap`; the vault stays stricter than ordinary seats in a closed market; the reopening valuation branch stays; a leverage change grandfathers existing positions and resting orders. Recommendation: as written (05 14.1, 14.3 to 14.10).
 11. **Cutover policy.** Wait for the old funding interval and settle it before the pause (F1); keep the new funding rule on (it cannot be gated; as built it is bit 3, off by default, 05 6.9); keep 56 market ids; the same-transaction rule for a cap change and a feature change is tooling, not program; the pool size at the freeze (one home page carries at most 2,168 migrated positions at launch size). Recommendation: as written (06 18.4, 18.6, 18.9 to 18.11).
 12. **Order details.** A zero trigger expiry on a stop entry must be valid in file 01, or `expiry` must be required non-zero for stop entries (07 16.4); `InsufficientMargin` 24 for a too-small isolated fund with 191 kept for an empty bucket (07 16.5; 02 4.1). Recommendation: confirm both with the owner files as written.

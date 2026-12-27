@@ -702,6 +702,7 @@ Loaded account data, launch sizes (pool page 563,328 at 4,400 slots with its 64-
 - `liquidate_v4`: ledger + sidecar 14,900,688; market 160, market_ext 256, book 131,160, stats4 928, risk 5,600, view 4,856, exchange 596, root4 256 = 143,812; three pages 1,689,984; heap 30,588: **16,765,072**; three pages at maximum 12,583,296 and heap 426,048: **28,053,844**.
 - `liquidate_range_v4`: 14,900,688 + 143,812 + eight pages 4,506,624 + heap 30,588 = **19,581,712**; eight pages at maximum 33,555,456 and heap 426,048: **49,026,004** (below 64 MiB = 67,108,864).
 - `backstop_reduce_v4`: 14,900,688 + market 160, market_ext 256, book 131,160, tape 28,712, stats4 928, risk 5,600, exchange 596, root4 256 = 167,668; up to eight pages 4,506,624 and the heap 30,588: **19,605,568**; at maximum (eight pages 33,555,456, heap 426,048) **49,049,860** (derived).
+- With the as-built largest heap, 3,587,596 bytes (68,991 entries, two a seat of 34,492; file 01 7.4) in place of 426,048, each maximum above that loads a heap is 3,161,548 more: `liquidate_v4` 31,215,392, `liquidate_range_v4` 52,187,552, `backstop_reduce_v4` 52,211,408 (derived), all under 67,108,864.
 - `reconcile_scan_v4` (last call): 14,900,688 + seven risk pages 5,600 + exchange 596 + root4 256 + meter 88 = **14,907,228**.
 - `reconcile_apply_v4`: ledger 10,485,616 + meter 88 + eight markets 1,280 + risk page 800 + exchange 596 + root4 256 = **10,488,636**.
 
