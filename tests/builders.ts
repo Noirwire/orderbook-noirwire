@@ -13,6 +13,7 @@ import {
   InstructionsV4,
   LAUNCH_SIZING,
   MARKET_KIND,
+  MOVED_KIND,
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
   MAX_MARKETS,
@@ -389,6 +390,11 @@ export function builtInstructions(
     refund_claim_v4: inbox.refundClaim(other, other, token),
     freeze_v4: migration.freeze(admin),
     abort_migration_v4: migration.abort(admin),
+    close_moved_account_v4: migration.closeMovedAccount(
+      admin,
+      MOVED_KIND.riskPage,
+      1,
+    ),
     migrate_root_v4: declaredOnly(
       migration.migrateRoot(admin, []),
       MAX_MARKETS,

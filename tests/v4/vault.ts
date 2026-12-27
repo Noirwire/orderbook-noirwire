@@ -4,7 +4,7 @@
  * section 6). Both are off until the admin opens them: with `vault` and `shared_budget`
  * clear no vault can be created and no budget given. Once `vault` is open the admin creates
  * the vault, and it is closed: every deposit request is refused, the operator's own
- * included, and the operator funds it through the bootstrap, signed by the admin and by
+ * included, and the operator puts in its token bootstrap, signed by the admin and by
  * the operator's seat. With the door an allowlist only an allowed owner may ask to
  * deposit, and the door never opens to everyone; the money waits in the escrow seat until
  * a close the cutoff has not reached, and a cancel returns it as a claim. While the

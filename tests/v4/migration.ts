@@ -5,12 +5,14 @@
  * sized by the steps themselves, every seat counted, the meter written from the count,
  * and the switch. Before the switch an abort gives the current layout back as the freeze
  * found it, but for the take profits and stop losses already dropped, which stay
- * dropped; after it no step runs again. A balance of a token other than the collateral
- * rides the move untouched and is paid out after it.
+ * dropped, and the admin alone then closes the accounts the steps created; after the
+ * switch no step runs again. A balance of a token other than the collateral rides the
+ * move untouched and is paid out after it.
  *
- * It runs on its own (`tests/v4-migration.test.ts`, `make test-migration`), not where
- * the test seam that moves the exchange in one call (`devActivate` in `./tracer`) runs:
- * the steps also create the pool, the sidecar, each perp market's heap and extension,
+ * It runs on its own (`tests/v4-migration.test.ts`, `make test-migration`; on a ledger
+ * grown to 8,192 seats, `tests/v4-migration-8192.test.ts`,
+ * `make test-migration-8192`), not where the test seam that moves the exchange in one
+ * call (`devActivate` in `./tracer`) runs: the steps also create the pool, the sidecar, each perp market's heap and extension,
  * which the stories after that seam create themselves. It ends as the seam does: every
  * feature gate closed, the exchange unpaused, a row for every market.
  */
@@ -19,10 +21,13 @@ import { expect } from "chai";
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
   ASSET_CLASS,
+  ATTACHED_EXITS,
   AddressesV4,
+  CORE4,
   COUNT_SEATS_PER_CALL,
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
+  HEAP_GROW_ENTRIES,
   HOME_PAGES_ON,
   InstructionsV4,
   LAYOUT_FROZEN,
@@ -30,7 +35,9 @@ import {
   MIGRATION_RISK_PAGES_ALL,
   MIGRATION_STEP,
   MIGRATION_STEPS_ALL,
+  MOVED_KIND,
   MigrationInstructionsV4,
+  NEW_CLAIMS,
   ORDER_TYPE,
   POOL_PAGE_NUMBERS,
   RESULT_STATUS,
@@ -49,7 +56,9 @@ import {
   transactionBytes,
   type AssetKind,
   type MigrationState,
+  type MovedKind,
 } from "../../sdk/dist/index.js";
+import { riskPagesOf } from "../../ops/keeper-layout";
 import { decodeTriggerBook } from "../trigger-book";
 import {
   PROGRAM_ID,
@@ -100,6 +109,8 @@ const EXISTING = [SPOT, PERP, TINY, UNFINISHED, BOUND, VIA_FILTER];
 const PERPS = [PERP, UNFINISHED];
 /** The most the meter books on the local network. */
 const CAP = 1n << 60n;
+/** The most exits one `fire_triggers_v4` fires. */
+const FIRES_PER_PASS = 4;
 /** Fewer seats a call than the most, so the census leaves compute to spare on a test build. */
 const COUNT = COUNT_SEATS_PER_CALL / 2;
 /** A balance of a token other than the collateral, which the meter does not book. */
@@ -133,6 +144,7 @@ const token = () => custodyOf(mints.nUSD);
 const STEPS = [
   "freeze_v4",
   "abort_migration_v4",
+  "close_moved_account_v4",
   "migrate_root_v4",
   "migrate_risk_page_v4",
   "migrate_pool_page_v4",
@@ -143,6 +155,8 @@ const STEPS = [
   "count_seats_v4",
   "migrate_meter_v4",
   "activate_layout_v4",
+  "set_features_v4",
+  "fire_triggers_v4",
 ];
 const stepOf = (built: TransactionInstruction) =>
   STEPS.find((name) =>
@@ -318,6 +332,60 @@ describe("the move to the next layout", () => {
     );
   });
 
+  it("closes after an abort, for the admin alone, the accounts the move created, sealed or not, and gives their rent back to the exchange", async () => {
+    await asAdmin(moves.migrateRoot(admin.publicKey, EXISTING));
+    await asAdmin(moves.migratePoolPage(admin.publicKey, 1));
+    await asAdmin(moves.migrateHeap(admin.publicKey, PERP));
+    await asAdmin(
+      moves.migrateMarketExt(
+        admin.publicKey,
+        PERP,
+        launchExtSettings(ASSET_CLASS.crypto),
+      ),
+    );
+    const created: [MovedKind, number][] = [
+      [MOVED_KIND.record, 0],
+      [MOVED_KIND.census, 0],
+      [MOVED_KIND.root4, 0],
+      [MOVED_KIND.stats4, 0],
+      [MOVED_KIND.riskPage, 0],
+      [MOVED_KIND.poolPage, 1],
+      [MOVED_KIND.heap, PERP],
+      [MOVED_KIND.marketExt, PERP],
+    ];
+    await refuses(
+      asAdmin(moves.closeMovedAccount(admin.publicKey, MOVED_KIND.root4)),
+      "LayoutNotActive",
+      "while frozen",
+    );
+    await asAdmin(moves.abort(admin.publicKey));
+    await refuses(
+      send(
+        rollup,
+        moves.closeMovedAccount(stranger.publicKey, MOVED_KIND.root4),
+        stranger,
+      ),
+      "NotAdmin",
+    );
+    const float = () => rollup.getBalance(addresses.exchange);
+    const before = await float();
+    let rent = 0;
+    for (const [kind, id] of created) {
+      const address = moves.movedAccount(kind, id);
+      const held = await rollup.getAccountInfo(address);
+      expect(held, `kind ${kind}, id ${id}`).to.not.equal(null);
+      rent += held?.lamports ?? 0;
+      await asAdmin(moves.closeMovedAccount(admin.publicKey, kind, id));
+      expect(
+        await rollup.getAccountInfo(address),
+        `kind ${kind}, id ${id}, closed`,
+      ).to.equal(null);
+    }
+    expect((await float()) - before).to.be.at.least(rent);
+    await asAdmin(moves.freeze(admin.publicKey));
+    expect((await record()).freezes, "a new record").to.equal(1);
+  });
+
   it("gives back on an abort every account as the freeze found it, paused, but the take profits and stop losses already dropped, which stay dropped, and freezes again with every step to do again", async () => {
     await asAdmin(moves.migrateRoot(admin.publicKey, EXISTING));
     const steps = MIGRATION_STEP.root4 | MIGRATION_STEP.stats4;
@@ -452,9 +520,12 @@ describe("the move to the next layout", () => {
 
     for (const marketId of PERPS) {
       const bit = 1 << marketId;
-      await repeated(
+      const heapCalls = await repeated(
         () => moves.migrateHeap(admin.publicKey, marketId),
         (state) => (state.heaps & bit) !== 0,
+        migrationCalls(seats).heap,
+      );
+      expect(heapCalls, "one call a growth step").to.equal(
         migrationCalls(seats).heap,
       );
       await asAdmin(
@@ -553,5 +624,37 @@ describe("the move to the next layout", () => {
     expect(decodeMeter(await throughThePort(moves.meter)).booked).to.equal(
       booked,
     );
+  });
+
+  it("builds each perp market's heap at two entries a seat in whole growth steps, on which attached exits open and a keeper's pass runs", async () => {
+    const { seats } = await record();
+    const { heapCapacities } = decodeRoot4(
+      await throughThePort(nextAddresses.root4),
+    );
+    for (const marketId of PERPS) {
+      expect(heapCapacities[marketId]).to.be.at.least(2 * seats);
+      expect(heapCapacities[marketId] - HEAP_GROW_ENTRIES).to.be.below(
+        2 * seats,
+      );
+    }
+    for (const gates of [
+      CORE4,
+      CORE4 | NEW_CLAIMS,
+      CORE4 | NEW_CLAIMS | ATTACHED_EXITS,
+    ]) {
+      await asAdmin(nextCalls.setFeatures(admin.publicKey, gates));
+    }
+    for (const marketId of PERPS) {
+      await asAdmin(
+        nextCalls.fireTriggers(
+          marketId,
+          FIRES_PER_PASS,
+          riskPagesOf(PERPS),
+          POOL_PAGE_NUMBERS,
+          true,
+        ),
+      );
+    }
+    await asAdmin(nextCalls.setFeatures(admin.publicKey, 0));
   });
 });

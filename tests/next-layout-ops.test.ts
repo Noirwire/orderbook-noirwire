@@ -1,33 +1,56 @@
 import { expect } from "chai";
+import { readFileSync } from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import {
+  ACCOUNT_TAG,
   ATTACHED_EXITS,
   CORE4,
   COUNT_SEATS_PER_CALL,
+  EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
   GROUP_CAPS,
+  HEAP_MAX_ENTRIES,
   HOUSE_FIRST,
   Instructions,
+  LAYOUT_FROZEN,
+  MAX_SEATS,
+  MOVED_KIND,
   MIGRATION_STEP,
   MIGRATION_STEPS_ALL,
   MigrationInstructionsV4,
   NEW_CLAIMS,
   PROFIT_WAIT,
   PROGRAM_ID,
+  RECORD_STATE,
+  ROOT4_LEN,
+  ROOT4_TAG,
   SESSIONS,
+  decodeExchange,
+  decodeRoot4,
+  ledgerLen,
   wireTransaction,
+  type InboxState,
   type MigrationState,
 } from "../sdk/dist/index.js";
 import {
   activateRefusal,
   censusCallSize,
+  cursorStart,
+  cursorStartText,
+  freezeFacts,
+  freezeRefusals,
+  idsOf,
   instructionLines,
+  ledgerFacts,
+  movedAccounts,
   nextLayoutRequest,
   nextMove,
   recordShows,
   refusalText,
   rollupTransaction,
   unpauseRefusal,
+  type FreezeFacts,
+  type LedgerFacts,
   type Move,
 } from "../ops/next-layouting";
 import {
@@ -71,6 +94,37 @@ const built = {
   heaps: 0b11,
   exts: 0b11,
 };
+
+/** A root record's bytes with market `id`'s heap published at `steps` growth steps. */
+function rootPublishing(published: Record<number, number>): Uint8Array {
+  const data = new Uint8Array(ROOT4_LEN);
+  data.set(new TextEncoder().encode(ROOT4_TAG));
+  data[8] = 1;
+  const view = new DataView(data.buffer);
+  let ninth = 0n;
+  for (const [id, steps] of Object.entries(published)) {
+    data[192 + Number(id)] = steps & 0xff;
+    if (steps > 0xff) ninth |= 1n << BigInt(id);
+  }
+  view.setBigUint64(248, ninth, true);
+  return data;
+}
+
+describe("the root record's heap capacities", () => {
+  it("are read past 255 growth steps, the ninth bit of each market at byte 248", () => {
+    expect(HEAP_MAX_ENTRIES, "two entries a seat of 34,492 seats").to.equal(
+      68_991,
+    );
+    const { heapCapacities } = decodeRoot4(
+      rootPublishing({ 0: 84, 3: 256, 40: 352, 55: 255 }),
+    );
+    expect(heapCapacities[0]).to.equal(16_463);
+    expect(heapCapacities[3]).to.equal(195 + 196 * 255);
+    expect(heapCapacities[40]).to.equal(HEAP_MAX_ENTRIES);
+    expect(heapCapacities[55]).to.equal(195 + 196 * 254);
+    expect(heapCapacities[1]).to.equal(0);
+  });
+});
 
 describe("the next-layout command", () => {
   it("drops every perp market's take profits and stop losses before any other step", () => {
@@ -133,7 +187,9 @@ describe("the next-layout command", () => {
     expect(refusalText(6_280)).to.equal("MigrationNotPaused (6280)");
     expect(refusalText(6_283)).to.equal("MigrationSeatUnconvertible (6283)");
     expect(refusalText(6_293)).to.equal("MigrationInboxMoved (6293)");
-    expect(refusalText(6_332)).to.equal("MigrationInboxReleased (6332)");
+    expect(refusalText(6_332), "a number no longer used").to.equal(
+      "error 6332",
+    );
     expect(refusalText(6_101)).to.equal("error 6101");
     expect(refusalText(null)).to.equal("an error with no program number");
   });
@@ -171,9 +227,34 @@ describe("the next-layout command", () => {
       apply: true,
       activate: false,
       abort: false,
+      close: false,
       cap: 9n,
       countPerCall: COUNT_SEATS_PER_CALL,
     });
+  });
+
+  it("closes after an abort every account the move can have created, and nothing with a switch or an abort", () => {
+    expect(nextLayoutRequest({ CLOSE: "yes" })).to.include({
+      apply: false,
+      close: true,
+    });
+    for (const other of [{ ABORT: "yes" }, { ACTIVATE: "yes" }]) {
+      expect(() =>
+        nextLayoutRequest({ APPLY: "yes", CLOSE: "yes", ...other }),
+      ).to.throw(/CLOSE=yes .* together/);
+    }
+    const accounts = movedAccounts([0, 3]);
+    expect(accounts).to.have.length(26);
+    expect(accounts.slice(-4)).to.deep.equal([
+      [MOVED_KIND.heap, 0],
+      [MOVED_KIND.marketExt, 0],
+      [MOVED_KIND.heap, 3],
+      [MOVED_KIND.marketExt, 3],
+    ]);
+    expect(
+      new Set(accounts.map(([kind]) => kind)),
+      "every kind",
+    ).to.have.length(Object.keys(MOVED_KIND).length);
   });
 
   it("switches only from a run that starts frozen with every step done, so the decide step always comes first", () => {
@@ -194,6 +275,221 @@ describe("the next-layout command", () => {
       steps: MIGRATION_STEPS_ALL & ~MIGRATION_STEP.meter,
     };
     expect(activateRefusal(true, nextMove(metered))).to.not.equal(null);
+  });
+});
+
+/** A ledger account's bytes as the rollup's port serves them: its header, then empty seats. */
+function ledgerBytes(seats: number, openSeats: number, reconcileCursor = 0) {
+  const data = new Uint8Array(ledgerLen(seats));
+  data.set(new TextEncoder().encode(ACCOUNT_TAG.ledger));
+  const view = new DataView(data.buffer);
+  view.setUint32(16, openSeats, true);
+  view.setUint32(28, reconcileCursor, true);
+  return data;
+}
+
+describe("the freeze check the preflight and the move share", () => {
+  const live = (ledger: LedgerFacts | null, paused = true): FreezeFacts => ({
+    layout: EXCHANGE_LAYOUT,
+    paused,
+    seatCapacity: 8_192,
+    ledger,
+  });
+  const idle = { seats: 8_192, openSeats: 900, reconcileCursor: 0 };
+
+  it("reads the ledger's header from the port's bytes, and nothing from bytes that are not a ledger", () => {
+    expect(ledgerFacts(ledgerBytes(8_192, 900, 17))).to.deep.equal({
+      seats: 8_192,
+      openSeats: 900,
+      reconcileCursor: 17,
+    });
+    expect(ledgerFacts(null)).to.equal(null);
+    expect(
+      ledgerFacts(new Uint8Array(ledgerLen(8_192))),
+      "zeros where the ledger is sealed",
+    ).to.equal(null);
+    expect(ledgerFacts(new Uint8Array(100))).to.equal(null);
+  });
+
+  it("passes a paused ledger of any size the program allows, 8,192 seats and the most", () => {
+    expect(freezeRefusals(live(idle))).to.deep.equal([]);
+    expect(
+      freezeRefusals({
+        ...live({ ...idle, seats: MAX_SEATS }),
+        seatCapacity: MAX_SEATS,
+      }),
+    ).to.deep.equal([]);
+    expect(
+      freezeRefusals(live(null)),
+      "a sealed ledger the endpoint does not serve",
+    ).to.deep.equal([]);
+  });
+
+  it("asks for the pause alone when the pause is all the freeze waits for", () => {
+    expect(freezeRefusals(live(idle, false))).to.deep.equal([
+      "the exchange is not paused: pause it first (make mainnet-pause APPLY=yes)",
+    ]);
+  });
+
+  it("names a sweep under way and an unfinished ledger before the pause", () => {
+    const refusals = freezeRefusals(
+      live({ seats: 6_000, openSeats: 900, reconcileCursor: 17 }, false),
+    );
+    expect(refusals).to.have.length(3);
+    expect(refusals[0]).to.match(
+      /sweep is under way at seat 17 \(MigrationLedgerBusy\)/,
+    );
+    expect(refusals[1]).to.match(
+      /holds 6000 seats, not the exchange's capacity of 8192 \(MigrationMarketMismatch\)/,
+    );
+    expect(refusals[2]).to.match(/not paused/);
+  });
+
+  it("names an exchange that is frozen or already moved", () => {
+    expect(
+      freezeRefusals({ ...live(idle), layout: LAYOUT_FROZEN })[0],
+    ).to.match(/frozen: the move is under way/);
+    expect(
+      freezeRefusals({ ...live(idle), layout: EXCHANGE_LAYOUT_NEXT })[0],
+    ).to.match(/nothing to move/);
+  });
+
+  it("is the one check of the move's run and of the preflight, which loads no key and sends nothing", () => {
+    const move = readFileSync("ops/next-layout.ts", "utf8");
+    const preflight = readFileSync("ops/next-layout-preflight.ts", "utf8");
+    for (const source of [move, preflight]) {
+      expect(source).to.include("freezeRefusals(");
+      expect(source).to.include("freezeFacts(exchange, ledger");
+      expect(source).to.include("cursorStartText(");
+    }
+    expect(move).to.not.include("pause it first");
+    for (const sending of [
+      "send(",
+      "sendTransaction",
+      "sendRawTransaction",
+      "Keypair",
+      "adminSigner",
+      "KEYFILE",
+    ]) {
+      expect(preflight, sending).to.not.include(sending);
+    }
+  });
+
+  it("reads a local exchange's recorded bytes: 2,048 seats, two perps, waiting only for the pause", () => {
+    const recorded = JSON.parse(
+      readFileSync("tests/fixtures/exchange-before-the-move.json", "utf8"),
+    );
+    const bytes = Buffer.from(recorded.exchange, "base64");
+    const ledger = new Uint8Array(recorded.ledgerLen);
+    ledger.set(Buffer.from(recorded.ledgerHeader, "base64"));
+    const exchange = decodeExchange(bytes);
+    expect([
+      exchange.layout,
+      exchange.seatCapacity,
+      idsOf(exchange.perpMarkets),
+    ]).to.deep.equal([EXCHANGE_LAYOUT, 2_048, [0, 1]]);
+    const facts = freezeFacts(exchange, ledger);
+    expect(facts.ledger).to.deep.equal({
+      seats: 2_048,
+      openSeats: 2,
+      reconcileCursor: 0,
+    });
+    expect(freezeRefusals(facts)).to.deep.equal([
+      "the exchange is not paused: pause it first (make mainnet-pause APPLY=yes)",
+    ]);
+    const pausedAt = 8 + 1 + 32 + 1 + 32 + 32;
+    const paused = decodeExchange(
+      bytes.map((byte, at) => (at === pausedAt ? 1 : byte)),
+    );
+    expect(paused.paused).to.equal(true);
+    expect(freezeRefusals(freezeFacts(paused, ledger))).to.deep.equal([]);
+    expect(freezeRefusals(freezeFacts(paused, null))).to.deep.equal([]);
+  });
+});
+
+/** An inbox's decoded state, `nextSeq - 1` deposits of one unit each, as `overrides` says. */
+const inboxWith = (
+  overrides: Partial<InboxState> & { nextSeq: bigint },
+): InboxState => ({
+  ready: true,
+  sweptSeq: 0n,
+  creditAck: 0n,
+  released: 0n,
+  depositedTotal: 0n,
+  creditedTotal: 0n,
+  refundedTotal: 0n,
+  sweptTotal: 0n,
+  minDeposit: 1n,
+  capacity: 128,
+  open: true,
+  admin: PublicKey.default,
+  sweepOwner: PublicKey.default,
+  mint: PublicKey.default,
+  records: [],
+  ...overrides,
+});
+
+const recordsFrom = (first: bigint, last: bigint, state: number) =>
+  Array.from({ length: Number(last - first + 1n) }, (_, nth) => ({
+    seq: first + BigInt(nth),
+    depositor: PublicKey.default,
+    amount: 1_000_000n,
+    time: 0n,
+    state,
+  }));
+
+describe("where the deposit cursor starts", () => {
+  it("starts at record 1 with no inbox, and while the ring has not lapped, whatever was swept or refunded", () => {
+    expect(cursorStart(null)).to.deep.equal({
+      nextSeq: 1n,
+      owedBeforeWindow: 0n,
+    });
+    const released = inboxWith({
+      nextSeq: 4n,
+      creditAck: 3n,
+      sweptSeq: 1n,
+      released: 2n,
+      creditedTotal: 1_000_000n,
+      sweptTotal: 1_000_000n,
+      records: [
+        ...recordsFrom(1n, 1n, RECORD_STATE.credited),
+        ...recordsFrom(2n, 2n, RECORD_STATE.refunded),
+        ...recordsFrom(3n, 3n, RECORD_STATE.refundable),
+      ],
+    });
+    expect(cursorStart(released)).to.deep.equal({
+      nextSeq: 1n,
+      owedBeforeWindow: 0n,
+    });
+    expect(cursorStartText(released)).to.equal(
+      "the cursor starts at record 1; 2 records released, none of them owed to a seat",
+    );
+  });
+
+  it("starts at the window once the ring lapped past refunds alone, and behind it past a record bound for credit", () => {
+    const refundsOnly = inboxWith({
+      nextSeq: 200n,
+      creditAck: 199n,
+      sweptSeq: 71n,
+      released: 71n,
+      creditedTotal: 3_000_000n,
+      records: [
+        ...recordsFrom(72n, 74n, RECORD_STATE.credited),
+        ...recordsFrom(75n, 199n, RECORD_STATE.refundable),
+      ],
+    });
+    expect(cursorStart(refundsOnly)).to.deep.equal({
+      nextSeq: 72n,
+      owedBeforeWindow: 0n,
+    });
+    const owed = { ...refundsOnly, creditedTotal: 5_000_000n };
+    expect(cursorStart(owed)).to.deep.equal({
+      nextSeq: 1n,
+      owedBeforeWindow: 2_000_000n,
+    });
+    expect(cursorStartText(owed)).to.match(
+      /^ALERT: 2000000 atoms bound for credit left the ring.*ACTION=inbox-skip/,
+    );
   });
 });
 
