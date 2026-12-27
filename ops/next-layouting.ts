@@ -10,12 +10,23 @@ import {
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
+  ACCOUNT_TAG,
   COUNT_SEATS_PER_CALL,
+  EXCHANGE_LAYOUT,
+  EXCHANGE_LAYOUT_NEXT,
+  INBOX_CAPACITY,
+  LAYOUT_FROZEN,
   MIGRATION_STEP,
+  MOVED_KIND,
   POOL_PAGE_NUMBERS,
+  RECORD_STATE,
+  ledgerSeats,
   wireTransaction,
+  type Exchange,
+  type InboxState,
   type Instructions,
   type MigrationState,
+  type MovedKind,
 } from "../sdk/dist/index.js";
 import { applyRequested } from "./administering";
 import { positiveInteger } from "./upkeep";
@@ -33,6 +44,8 @@ export type NextLayoutRequest = {
   activate: boolean;
   /** `ABORT=yes` as well: back to the current layout, still paused. */
   abort: boolean;
+  /** `CLOSE=yes`: on the current layout, after an abort, close every account the move created. */
+  close: boolean;
   /** `CAP`, in collateral atoms: the most the meter books. Only the meter step needs it. */
   cap: bigint | null;
   /** `COUNT_SEATS`: the seats one census call reads. */
@@ -69,6 +82,7 @@ export function nextLayoutRequest(settings: {
   APPLY?: string;
   ACTIVATE?: string;
   ABORT?: string;
+  CLOSE?: string;
   CAP?: string;
   POOL_SLOTS?: string;
   COUNT_SEATS?: string;
@@ -76,6 +90,7 @@ export function nextLayoutRequest(settings: {
   const apply = applyRequested(settings);
   const activate = yesOrNothing("ACTIVATE", settings.ACTIVATE);
   const abort = yesOrNothing("ABORT", settings.ABORT);
+  const close = yesOrNothing("CLOSE", settings.CLOSE);
   if (activate && !apply) {
     throw new Error(
       "ACTIVATE=yes sends: run it with APPLY=yes too. Nothing was sent.",
@@ -83,6 +98,11 @@ export function nextLayoutRequest(settings: {
   }
   if (activate && abort) {
     throw new Error("ACTIVATE=yes and ABORT=yes together. Nothing was sent.");
+  }
+  if (close && (activate || abort)) {
+    throw new Error(
+      `CLOSE=yes and ${activate ? "ACTIVATE" : "ABORT"}=yes together: close after the abort, in a run of its own. Nothing was sent.`,
+    );
   }
   if (settings.POOL_SLOTS !== undefined && settings.POOL_SLOTS !== "") {
     throw new Error(
@@ -93,6 +113,7 @@ export function nextLayoutRequest(settings: {
     apply,
     activate,
     abort,
+    close,
     cap: capOf(settings.CAP),
     countPerCall: positiveInteger(
       "COUNT_SEATS",
@@ -114,6 +135,33 @@ export type Move =
   | { step: "count_seats_v4" }
   | { step: "migrate_meter_v4" }
   | { step: "activate_layout_v4" };
+
+/**
+ * Every account the move's steps can have created on an exchange whose perp markets are
+ * `perps`, by its kind and page or market id: what `close_moved_account_v4` closes.
+ */
+export const movedAccounts = (perps: number[]): [MovedKind, number][] => [
+  [MOVED_KIND.record, 0],
+  [MOVED_KIND.census, 0],
+  [MOVED_KIND.root4, 0],
+  [MOVED_KIND.stats4, 0],
+  [MOVED_KIND.riskPage, 0],
+  ...RISK_PAGES_AFTER_ROOT.map((page): [MovedKind, number] => [
+    MOVED_KIND.riskPage,
+    page,
+  ]),
+  [MOVED_KIND.meter, 0],
+  [MOVED_KIND.cursor, 0],
+  [MOVED_KIND.sidecar, 0],
+  ...POOL_PAGE_NUMBERS.map((page): [MovedKind, number] => [
+    MOVED_KIND.poolPage,
+    page,
+  ]),
+  ...perps.flatMap((id): [MovedKind, number][] => [
+    [MOVED_KIND.heap, id],
+    [MOVED_KIND.marketExt, id],
+  ]),
+];
 
 /** The ids whose bit `mask` sets, rising. */
 export const idsOf = (mask: number): number[] =>
@@ -206,6 +254,133 @@ export function instructionLines(
   ];
 }
 
+/** The ledger's header as `freeze_v4` reads it: the seats its length holds and its sweep cursor. */
+export type LedgerFacts = {
+  seats: number;
+  /** Counts the two reserved seats too. */
+  openSeats: number;
+  /** The next seat a shortfall sweep reads; zero when none is under way. */
+  reconcileCursor: number;
+};
+
+const LEDGER_OPEN_SEATS_AT = 16;
+const LEDGER_RECONCILE_CURSOR_AT = 28;
+
+/**
+ * The ledger's header from the account's bytes, or null where the endpoint does
+ * not serve it: the ledger is sealed, and only the rollup's own port gives its
+ * bytes.
+ */
+export function ledgerFacts(data: Uint8Array | null): LedgerFacts | null {
+  const seats = data === null ? null : ledgerSeats(data.length);
+  if (data === null || seats === null) return null;
+  if (new TextDecoder().decode(data.subarray(0, 8)) !== ACCOUNT_TAG.ledger) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    seats,
+    openSeats: view.getUint32(LEDGER_OPEN_SEATS_AT, true),
+    reconcileCursor: view.getUint32(LEDGER_RECONCILE_CURSOR_AT, true),
+  };
+}
+
+/** What `freeze_v4` reads: the exchange, and its ledger where it is readable here. */
+export type FreezeFacts = {
+  layout: number;
+  paused: boolean;
+  seatCapacity: number | null;
+  ledger: LedgerFacts | null;
+};
+
+/** The facts `freeze_v4` reads, from the decoded exchange and the ledger's bytes where served. */
+export const freezeFacts = (
+  exchange: Pick<Exchange, "layout" | "paused" | "seatCapacity">,
+  ledger: Uint8Array | null,
+): FreezeFacts => ({
+  layout: exchange.layout,
+  paused: exchange.paused,
+  seatCapacity: exchange.seatCapacity,
+  ledger: ledgerFacts(ledger),
+});
+
+const NOT_PAUSED =
+  "the exchange is not paused: pause it first (make mainnet-pause APPLY=yes)";
+
+/**
+ * Why `freeze_v4` would refuse, as the program checks it, or none. A ledger not
+ * readable here is not a refusal: the freeze reads it and refuses then. The
+ * size of the ledger is never a refusal: a heap grows to two entries for every
+ * seat of the largest ledger.
+ */
+export function freezeRefusals(facts: FreezeFacts): string[] {
+  if (facts.layout === LAYOUT_FROZEN) {
+    return [
+      "the exchange is frozen: the move is under way; run it again to resume or abort",
+    ];
+  }
+  if (facts.layout === EXCHANGE_LAYOUT_NEXT) {
+    return ["the next layout is active: there is nothing to move"];
+  }
+  if (facts.layout !== EXCHANGE_LAYOUT) {
+    return [
+      `the exchange's layout is ${facts.layout.toString(16)}, which the move does not start from`,
+    ];
+  }
+  const refusals: string[] = [];
+  const { ledger } = facts;
+  if (ledger !== null && ledger.reconcileCursor !== 0) {
+    refusals.push(
+      `a shortfall sweep is under way at seat ${ledger.reconcileCursor} (MigrationLedgerBusy): let the keeper end it`,
+    );
+  }
+  if (ledger !== null && ledger.seats !== facts.seatCapacity) {
+    refusals.push(
+      `the ledger holds ${ledger.seats} seats, not the exchange's capacity of ${facts.seatCapacity} (MigrationMarketMismatch): finish growing it`,
+    );
+  }
+  if (!facts.paused) refusals.push(NOT_PAUSED);
+  return refusals;
+}
+
+/**
+ * Where the deposit cursor starts for `inbox`, as `Cursor::starting_at` decides
+ * it: record 1, or the oldest record the ring holds once every record that left
+ * it was refunded. `owedBeforeWindow` is what records bound for credit that left
+ * the ring were bound for: then the cursor starts at record 1, behind the ring,
+ * and the deposit route waits after the switch until the skip
+ * (`inbox_skip_v4`) moves it past them and counts them.
+ */
+export function cursorStart(inbox: InboxState | null): {
+  nextSeq: bigint;
+  owedBeforeWindow: bigint;
+} {
+  if (inbox === null || inbox.nextSeq <= BigInt(INBOX_CAPACITY) + 1n) {
+    return { nextSeq: 1n, owedBeforeWindow: 0n };
+  }
+  const windowStart = inbox.nextSeq - BigInt(INBOX_CAPACITY);
+  const inWindow = inbox.records
+    .filter(
+      (record) =>
+        record.seq <= inbox.creditAck && record.state === RECORD_STATE.credited,
+    )
+    .reduce((sum, record) => sum + record.amount, 0n);
+  const owedBeforeWindow = inbox.creditedTotal - inWindow;
+  return owedBeforeWindow === 0n
+    ? { nextSeq: windowStart, owedBeforeWindow }
+    : { nextSeq: 1n, owedBeforeWindow };
+}
+
+/** The deposit cursor's start for `inbox` as one line of output. */
+export function cursorStartText(inbox: InboxState | null): string {
+  const { nextSeq, owedBeforeWindow } = cursorStart(inbox);
+  if (inbox === null) return "no inbox: the cursor starts at record 1";
+  if (owedBeforeWindow === 0n) {
+    return `the cursor starts at record ${nextSeq}; ${inbox.released} records released, none of them owed to a seat`;
+  }
+  return `ALERT: ${owedBeforeWindow} atoms bound for credit left the ring before any cursor existed. The move is not stopped by it: the cursor starts at record 1, behind the ring, and after the switch the deposit route waits until make mainnet-next-admin ACTION=inbox-skip DEPOSITOR=<any key> moves it past them. Those deposits then sit in custody credited to no seat: make their depositors whole outside the program (docs/next-layout/03-deposits.md 5.5)`;
+}
+
 /** The program's number for the first error of the move, `MigrationNotPaused`. */
 const FIRST_MIGRATION_ERROR = 6280;
 const MIGRATION_ERRORS = [
@@ -225,17 +400,10 @@ const MIGRATION_ERRORS = [
   "MigrationInboxMoved",
 ];
 
-/** The move's errors numbered apart from the others. */
-const OTHER_MIGRATION_ERRORS: Record<number, string> = {
-  6332: "MigrationInboxReleased",
-};
-
 /** The move's error `code` by name and number, as docs/LAUNCH.md lists what to do for each. */
 export function refusalText(code: number | null): string {
   if (code === null) return "an error with no program number";
-  const name =
-    MIGRATION_ERRORS[code - FIRST_MIGRATION_ERROR] ??
-    OTHER_MIGRATION_ERRORS[code];
+  const name = MIGRATION_ERRORS[code - FIRST_MIGRATION_ERROR];
   return name === undefined ? `error ${code}` : `${name} (${code})`;
 }
 

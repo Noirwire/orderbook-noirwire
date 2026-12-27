@@ -61,8 +61,6 @@ export const COUNT_SEATS_PER_CALL = 1_024;
 export const CLEAR_SEATS_PER_CALL = 32;
 /** The take profit and stop loss entries a perp market's heap holds for each seat. */
 export const HEAP_ENTRIES_PER_SEAT = 2;
-/** The most seats a ledger may hold for the move: two heap entries a seat in a heap of 8,035. */
-export const MIGRATION_MAX_SEATS = 4_017;
 
 /** The steps the record counts in `steps`, one bit each. */
 export const MIGRATION_STEP = {
@@ -77,6 +75,29 @@ export const MIGRATION_STEPS_ALL = 31;
 export const MIGRATION_RISK_PAGES_ALL = (1 << RISK_PAGES) - 1;
 /** Every pool page, 1 to 8, in `poolPages`. */
 export const MIGRATION_POOL_PAGES_ALL = 0x01fe;
+
+/** Each kind of account the move's steps create, as `close_moved_account_v4` names it. */
+export const MOVED_KIND = {
+  record: 0,
+  census: 1,
+  root4: 2,
+  stats4: 3,
+  riskPage: 4,
+  meter: 5,
+  cursor: 6,
+  sidecar: 7,
+  poolPage: 8,
+  heap: 9,
+  marketExt: 10,
+} as const;
+export type MovedKind = (typeof MOVED_KIND)[keyof typeof MOVED_KIND];
+/** The kinds only the program reads, each with a permission its close closes too. */
+const SEALED_KINDS: MovedKind[] = [
+  MOVED_KIND.census,
+  MOVED_KIND.sidecar,
+  MOVED_KIND.poolPage,
+  MOVED_KIND.heap,
+];
 
 type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
 
@@ -279,9 +300,8 @@ export class MigrationInstructionsV4 {
 
   /**
    * On the current layout, while the exchange is paused and no shortfall sweep is under
-   * way, for a ledger of at most `MIGRATION_MAX_SEATS`: creates the record and the sealed
-   * census on the first freeze, clears what the steps found before and stamps the frozen
-   * layout.
+   * way, for a ledger of any size: creates the record and the sealed census on the first
+   * freeze, clears what the steps found before and stamps the frozen layout.
    */
   freeze(admin: PublicKey) {
     return this.instruction(
@@ -300,6 +320,58 @@ export class MigrationInstructionsV4 {
     return this.instruction(
       [signer(admin), writable(this.addresses.exchange)],
       instructionData("abort_migration_v4").build(),
+    );
+  }
+
+  /** The address of the account the move's steps create as `kind`, with its page or market `id`. */
+  movedAccount(kind: MovedKind, id = 0): PublicKey {
+    switch (kind) {
+      case MOVED_KIND.record:
+        return this.migration;
+      case MOVED_KIND.census:
+        return this.census;
+      case MOVED_KIND.root4:
+        return this.next.root4;
+      case MOVED_KIND.stats4:
+        return this.next.stats4;
+      case MOVED_KIND.riskPage:
+        return this.next.riskPage(id);
+      case MOVED_KIND.meter:
+        return this.meter;
+      case MOVED_KIND.cursor:
+        return this.cursor;
+      case MOVED_KIND.sidecar:
+        return this.next.sidecar;
+      case MOVED_KIND.poolPage:
+        return this.next.poolPage(id);
+      case MOVED_KIND.heap:
+        return this.next.heap(id);
+      case MOVED_KIND.marketExt:
+        return marketExtAddress(this.programId, id);
+    }
+  }
+
+  /**
+   * On the current layout, so after an abort: closes the account the move's steps created
+   * as `kind` with its page or market `id`, its permission with it when it is sealed, and
+   * gives its rent back to the exchange. A later freeze creates it again.
+   */
+  closeMovedAccount(admin: PublicKey, kind: MovedKind, id = 0) {
+    const account = this.movedAccount(kind, id);
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        ...(SEALED_KINDS.includes(kind)
+          ? sealed(account)
+          : [
+              writable(account),
+              readonly(permissionPdaFromAccount(account)),
+              readonly(PERMISSION_PROGRAM_ID),
+            ]),
+        ...rentPrograms,
+      ],
+      instructionData("close_moved_account_v4").u8(kind).u8(id).build(),
     );
   }
 

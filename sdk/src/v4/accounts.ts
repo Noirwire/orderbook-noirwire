@@ -68,6 +68,8 @@ const ROOT4_HOME_PAGES_AT = 36;
 const ROOT4_HOUSE_SEAT_AT = 40;
 const ROOT4_POOL_SUPPLY_AT = 128;
 const ROOT4_HEAP_STEPS_AT = 192;
+/** A u64 whose bit `m` is the ninth bit of market `m`'s heap growth steps. */
+const ROOT4_HEAP_STEPS_HIGH_AT = 248;
 const ROW_HEAD_AT = 96;
 const ROW_COUNT_AT = 120;
 const SLOT_BODY_AT = 16;
@@ -93,7 +95,8 @@ export const HEAP_BYTES_PER_ENTRY = 52;
 export const HEAP_TAIL_LEN = 36;
 export const HEAP_CREATE_ENTRIES = 195;
 export const HEAP_GROW_ENTRIES = 196;
-export const HEAP_MAX_ENTRIES = 8_192;
+/** 352 growth steps: two entries for every seat of the largest ledger, 34,492 seats. */
+export const HEAP_MAX_ENTRIES = 68_991;
 /** The most exit records one `reap_exits_v4` call releases. */
 export const REAP_MAX = 32;
 /** The heap's five regions, in the order its header counts them. */
@@ -240,9 +243,9 @@ export type Root4 = {
 };
 
 /**
- * The capacity of a heap of `steps` growth steps, as the root record keeps it: zero for
- * none, `HEAP_CREATE_ENTRIES` for the step it is created with, `HEAP_GROW_ENTRIES` more a
- * growth.
+ * The capacity of a heap of `steps` growth steps, as the root record keeps it (a byte a
+ * market and a ninth bit a market): zero for none, `HEAP_CREATE_ENTRIES` for the step it
+ * is created with, `HEAP_GROW_ENTRIES` more a growth.
  */
 const heapCapacityOf = (steps: number) =>
   steps === 0 ? 0 : HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES * (steps - 1);
@@ -296,9 +299,10 @@ export function decodeRoot4(data: Uint8Array): Root4 {
     capacity: reader.u32(),
     open: reader.u32(),
   }));
+  const ninth = reader.seek(ROOT4_HEAP_STEPS_HIGH_AT).u64();
   reader.seek(ROOT4_HEAP_STEPS_AT);
-  const heapCapacities = Array.from({ length: MARKET_IDS }, () =>
-    heapCapacityOf(reader.u8()),
+  const heapCapacities = Array.from({ length: MARKET_IDS }, (_, id) =>
+    heapCapacityOf(reader.u8() | (Number((ninth >> BigInt(id)) & 1n) << 8)),
   );
   return {
     ready,

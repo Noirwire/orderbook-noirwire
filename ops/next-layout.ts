@@ -4,7 +4,7 @@
  * creates and sizes every account the next layout reads, counts every seat,
  * writes the custody meter from the count, then switches.
  *
- *   [APPLY=yes] [ACTIVATE=yes | ABORT=yes] [CAP=<atoms>]
+ *   [APPLY=yes] [ACTIVATE=yes | ABORT=yes | CLOSE=yes] [CAP=<atoms>]
  *   [COUNT_SEATS=<seats a census call, 1024>]
  *
  * `freeze_v4` needs the exchange paused (`make mainnet-pause APPLY=yes`) and
@@ -24,13 +24,17 @@
  * ACTIVATE=yes as well, which is refused unless that run starts frozen with
  * every step done: it is the point of no return, after which there is no
  * abort. A switch refused because the cursor is not the one the meter step
- * writes sends the meter step again (it needs CAP) and then the switch. An
- * inbox that released a record refuses the meter step and the switch with
- * `MigrationInboxReleased`, and the way on is the abort, so the run that
- * would freeze reads the inbox on Solana first and refuses, with nothing
- * sent, when it has released a record. ABORT=yes with
+ * writes sends the meter step again (it needs CAP) and then the switch. No
+ * sweep or refund of the deposit inbox stops the move; the run shows where the
+ * cursor starts before the freeze, the meter step and the switch. On the
+ * current layout the run checks what the freeze checks, as the preflight
+ * (`make next-layout-preflight`) does, and asks for the pause only when the
+ * pause is all the freeze waits for. ABORT=yes with
  * APPLY=yes gives back the current layout, still paused, at any point before
- * the switch, and without APPLY=yes shows the abort it would send.
+ * the switch, and without APPLY=yes shows the abort it would send. After it,
+ * CLOSE=yes lists every account the move created that the rollup still holds,
+ * and with APPLY=yes closes each, its rent back to the exchange; a later
+ * freeze creates them again.
  * docs/LAUNCH.md is the runbook.
  *
  * The Makefile is the way in (`make rehearsal-next-layout`,
@@ -42,14 +46,17 @@ import {
   EXCHANGE_LAYOUT_NEXT,
   InboxInstructionsV4,
   LAYOUT_FROZEN,
+  MOVED_KIND,
   MigrationInstructionsV4,
   decodeInbox,
   decodeMigration,
   launchExtSettings,
   migrationCalls,
+  perpMarketIdsOf,
   type CustodyToken,
   type Exchange,
   type MigrationState,
+  type MovedKind,
 } from "../sdk/dist/index.js";
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { rollupIsRunBy, run, sendingAs } from "./deployment";
@@ -59,9 +66,13 @@ import { exchangeInRollup } from "./market";
 import {
   activateRefusal,
   censusCallSize,
+  cursorStartText,
+  freezeFacts,
+  freezeRefusals,
   idsOf,
   instructionLines,
   moveText,
+  movedAccounts,
   nextLayoutRequest,
   nextMove,
   recordShows,
@@ -124,22 +135,38 @@ async function custodyNow(on: Target, token: CustodyToken): Promise<string> {
 }
 
 /**
- * Refuses the freeze when the deposit inbox on Solana has released a record: the
- * meter step and the switch would then refuse with `MigrationInboxReleased`, and
- * the move could only be aborted. An inbox not yet created has released nothing.
+ * Shows where the deposit cursor starts for the inbox on Solana as it stands
+ * (`cursorStartText`). No sweep or refund stops the move; records bound for
+ * credit that left the ring are named, for the skip after the switch.
  */
-async function inboxUnreleased(on: Target): Promise<void> {
+async function showInbox(on: Target): Promise<void> {
   const account = await on.solana.getAccountInfo(
     new InboxInstructionsV4(on.instructions.programId).inbox,
   );
-  if (account === null) return;
-  const { released } = decodeInbox(account.data);
-  if (released !== 0n) {
-    throw new Error(
-      `The deposit inbox has released ${released} records (a sweep or a refund ran), so the meter step and the switch would refuse with MigrationInboxReleased and the move could only be aborted. Do not freeze. Nothing was sent.`,
-    );
+  shown(
+    "inbox",
+    cursorStartText(account === null ? null : decodeInbox(account.data)),
+  );
+}
+
+/**
+ * Refuses unless `freeze_v4` would pass for the exchange and its ledger as the
+ * rollup serves them (`freezeRefusals`). A freeze that only waits for the pause
+ * asks for it; one that would be refused for anything else says why and asks
+ * for no pause.
+ */
+async function freezeWouldPass(on: Target, exchange: Exchange): Promise<void> {
+  const ledger = await on.rollup.getAccountInfo(
+    on.instructions.addresses.ledger,
+  );
+  const refusals = freezeRefusals(freezeFacts(exchange, ledger?.data ?? null));
+  if (refusals.length === 0) return;
+  if (refusals.length === 1 && !exchange.paused) {
+    throw new Error(`${refusals[0]}. Nothing was sent.`);
   }
-  shown("inbox", "no record released");
+  throw new Error(
+    `The freeze would be refused: ${refusals.join("; ")}. Do not pause for the move until it would pass. Nothing was sent.`,
+  );
 }
 
 /** Says what the meter step needs, and refuses it without CAP. */
@@ -193,6 +220,47 @@ function built(
   }
 }
 
+/**
+ * After an abort, on the current layout: lists every account the move created that the
+ * rollup still holds, and with `apply` closes each, its rent back to the exchange.
+ */
+async function closeMoved(
+  on: Target,
+  moves: MigrationInstructionsV4,
+  exchange: Exchange,
+  apply: boolean,
+): Promise<void> {
+  const held: [MovedKind, number][] = [];
+  for (const [kind, id] of movedAccounts(perpMarketIdsOf(exchange))) {
+    if (await on.rollup.getAccountInfo(moves.movedAccount(kind, id))) {
+      held.push([kind, id]);
+    }
+  }
+  const named = ([kind, id]: [MovedKind, number]) =>
+    `${Object.keys(MOVED_KIND)[kind]} ${id}`;
+  shown(
+    "moved accounts",
+    held.length === 0 ? "none: nothing to close" : held.map(named).join(", "),
+  );
+  if (held.length === 0) return;
+  if (!apply) {
+    wouldSend(moves.closeMovedAccount(exchange.admin, ...held[0]));
+    return;
+  }
+  const admin = adminSigner(on, exchange.admin);
+  const connection = await sendingAs(on, admin);
+  for (const account of held) {
+    shown(
+      `close ${named(account)}`,
+      await send(
+        connection,
+        moves.closeMovedAccount(admin.publicKey, ...account),
+        admin,
+      ),
+    );
+  }
+}
+
 /** A dry run's last lines: the instruction it would send, as the exchange's admin, and nothing sent. */
 function wouldSend(instruction: TransactionInstruction) {
   for (const line of instructionLines(instruction)) shown("would send", line);
@@ -212,24 +280,29 @@ run(async (on) => {
   let exchange = await exchangeInRollup(on);
   shown("network", `${on.network}, program ${on.instructions.programId}`);
 
+  if (request.close && exchange.layout !== EXCHANGE_LAYOUT) {
+    throw new Error(
+      "CLOSE=yes runs only on the current layout, after an abort: the move or the next layout uses these accounts. Nothing was sent.",
+    );
+  }
   if (exchange.layout === EXCHANGE_LAYOUT_NEXT) {
     shown("layout", "the next layout is active. Nothing to do.");
     return;
   }
   if (exchange.layout === EXCHANGE_LAYOUT) {
+    if (request.close) {
+      await closeMoved(on, moves, exchange, request.apply);
+      return;
+    }
     if (request.abort) {
       throw new Error(
         "The exchange is not frozen: there is nothing to abort. Nothing was sent.",
       );
     }
     if (request.activate) throw new Error(activateRefusal(false, null) ?? "");
-    if (!exchange.paused) {
-      throw new Error(
-        "The exchange is not paused: pause it first (make mainnet-pause APPLY=yes). Nothing was sent.",
-      );
-    }
+    await freezeWouldPass(on, exchange);
     shown("layout", "current, paused");
-    await inboxUnreleased(on);
+    await showInbox(on);
     shown("next", "freeze, then every step of the move up to the switch");
     if (!request.apply) {
       wouldSend(moves.freeze(exchange.admin));
@@ -317,6 +390,12 @@ run(async (on) => {
   let narrowedUntil = 0;
   for (let call = 0; call < most; call += 1) {
     const move = nextMove(state);
+    if (
+      move.step === "migrate_meter_v4" ||
+      move.step === "activate_layout_v4"
+    ) {
+      await showInbox(on);
+    }
     if (move.step === "activate_layout_v4" && !request.activate) {
       shown("custody", await custodyNow(on, context.token));
       shown(

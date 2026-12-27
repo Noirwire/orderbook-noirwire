@@ -12,6 +12,8 @@
 #   make test-audit     the same, then the security audit's tests that need the network
 #   make test-migration the order book's set-up, then the move to the next layout through
 #                       the admin's steps alone (tests/v4/migration.ts)
+#   make test-migration-8192 the same move on a ledger first grown to 8,192 seats, with
+#                       the compute of every step measured at that size
 #   make test-wire     the same, then what one transaction can carry on the local network
 #   make probe-create   the same, then what the rollup does when a trader is opened at a
 #                       view address that already holds lamports, sent on the base chain
@@ -236,9 +238,19 @@
 #                          move stands and the instruction it would send, loads no key and
 #                          sends nothing without APPLY=yes; the switch needs ACTIVATE=yes as
 #                          well and is the point of no return; ABORT=yes with APPLY=yes gives
-#                          back the current layout, still paused, before it. A census call
+#                          back the current layout, still paused, before it, and after it
+#                          CLOSE=yes with APPLY=yes closes every account the move created,
+#                          its rent back to the exchange. A census call
 #                          that is refused is narrowed to the one seat it stops on.
 #                          COUNT_SEATS=<1 to 1024>. Runbook: docs/LAUNCH.md
+#   make next-layout-preflight RPC=<rollup endpoint> [SOLANA_RPC=<Solana endpoint>]
+#                          [PROGRAM_ID=<id>]   reads whether the move can start on that
+#                          exchange: layout word, pause, seat capacity, seats in use where
+#                          the endpoint serves the sealed ledger, perp markets and their
+#                          heaps, and with SOLANA_RPC where the deposit cursor starts. The
+#                          same check the move's run makes before it asks for the pause.
+#                          Loads no key and sends nothing; fails when the freeze would be
+#                          refused
 #   make rehearsal-next-admin   the admin's steps once the next layout is active, one a
 #                          run, by ACTION: features OPEN=<feature> or CLOSE=<features>
 #                          (set_features_v4, one new bit a call, read back), update-market MARKET=<id> with OPEN_INTEREST_CAP,
@@ -328,7 +340,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-wire probe-create test-v4 test-keeper-pass test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-migration-8192 next-layout-preflight test-wire probe-create test-v4 test-keeper-pass test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -458,6 +470,17 @@ test-audit:
 # create the next layout's accounts at the exchange's expense.
 test-migration:
 	STORY_EXCHANGE_FLOAT_SOL=$(V4_EXCHANGE_FLOAT_SOL) $(MAKE) test TESTS=tests/v4-migration.test.ts
+
+# The same move on a ledger the story first grows to 8,192 seats, the size the live
+# exchange holds, with the compute of every step measured there.
+test-migration-8192:
+	STORY_EXCHANGE_FLOAT_SOL=$(V4_EXCHANGE_FLOAT_SOL) $(MAKE) test TESTS=tests/v4-migration-8192.test.ts
+
+# Whether the move can start on the exchange of PROGRAM_ID behind RPC, read only:
+# no key is loaded and nothing is sent.
+next-layout-preflight: sdk-build
+	@[ -n "$(RPC)" ] || { echo "Set RPC, the rollup endpoint. Nothing was read." >&2; exit 1; }
+	@RPC="$(RPC)" SOLANA_RPC="$(SOLANA_RPC)" PROGRAM_ID=$(PROGRAM_ID) $(RUN) ops/next-layout-preflight.ts
 
 # What one transaction can carry on the local rollup and the local base chain,
 # measured: bytes, account keys, writable accounts, loaded account data,

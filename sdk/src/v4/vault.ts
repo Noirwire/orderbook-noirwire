@@ -465,7 +465,9 @@ export class VaultInstructionsV4 {
 
   /**
    * Admin only, once, signed by the admin and by `funder`, the owner of seat `funderSeat`:
-   * moves `bootEquity` atoms from that seat to the vault seat for `bootLocked` locked shares.
+   * moves `bootEquity` atoms from that seat to the vault seat for `bootLocked` locked shares,
+   * which nothing ever redeems. At most 10,000,000 atoms, with `bootLocked` at least
+   * `bootEquity`, else `VaultOutOfBounds`; working capital goes in as a deposit request.
    */
   bootstrap(
     admin: PublicKey,
