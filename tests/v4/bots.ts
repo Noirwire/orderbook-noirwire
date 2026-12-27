@@ -15,18 +15,31 @@ import { Keypair, PublicKey } from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT_NEXT,
   Instructions,
+  LIQUIDATION_STATUS,
   MARKET_STATUS,
   MAX_COMPUTE_UNITS,
   MeterInstructionsV4,
   ORDER_KEYS,
   POOL_PAGE_NUMBERS,
+  RESULT_KIND,
+  RESULT_STATUS,
   SESSION,
   SESSIONS,
+  accountsCursor,
   decodeMeter,
   marketsWithExt,
+  positionOn,
+  type OrderInput,
 } from "../../sdk/dist/index.js";
 import { readerOf, riskRows, sessionStatesOf } from "../../ops/bot-reads";
 import { countedByHours } from "../../ops/crank-hours";
+import {
+  accountsLanes,
+  afterAccountsCall,
+  spreadLanes,
+  sweepOf,
+  type AccountsLane,
+} from "../../ops/keeper-accounts";
 import {
   firePass,
   keeperCalls,
@@ -67,8 +80,8 @@ import {
   send,
   throughThePort,
 } from "../support";
-import { refuses, stranger } from "../orderbook/world";
-import { measured, reportedUnits } from "./markets";
+import { refuses, stranger, type Trader } from "../orderbook/world";
+import { bid, measured, offer, reportedUnits } from "./markets";
 import { ledgerSeats, perpsOnChain } from "./protection-support";
 import { seatedWith } from "./seats";
 import {
@@ -77,6 +90,8 @@ import {
   next,
   nextAddresses,
   riskRowOnChain,
+  seatOf,
+  type KeyedBuild,
 } from "./tracer";
 
 /** The stock market the funding story gave an extension, and its crypto neighbour. */
@@ -112,7 +127,17 @@ const story = {} as {
   gates: number;
   authority: Keypair;
   closed: number[];
+  rangeCalls: number;
 };
+
+/** The market the account-wide story's seat holds, at five times leverage with maintenance at 5%, and another it holds nothing on. */
+const OWN = 47;
+const OTHER = 52;
+const ENTRY = 150_000n;
+const VICTIM_LOTS = 10n;
+/** Buys ten lots at `ENTRY` for a fee of 750 and is left 399,250: sound there, and at `FALLEN` worth 49,250 against a maintenance of 57,500. */
+const VICTIM_COLLATERAL = 400_000n;
+const FALLEN = 115_000n;
 
 async function sessionsOnChain() {
   const ids = marketsWithExt(await throughThePort(nextAddresses.root4));
@@ -338,6 +363,164 @@ describe("the bots on the next layout", () => {
       "every range that landed fit one transaction",
     ).to.equal(true);
     expect(wholePassSeconds).to.be.below(deadline);
+    story.rangeCalls = calls;
+  });
+
+  it("sweeps the table account-wide: a seat under maintenance on one market is named to a call that acts on another and taken over by the call that acts on its own, and a whole pass, each seat valued once, is fewer calls than a sweep per market", async () => {
+    const perps = await perpsOnChain();
+    const pages = riskPagesOf(perps);
+    const extended = marketsWithExt(await throughThePort(nextAddresses.root4));
+    const capacity = await ledgerSeats();
+    const priced = async (id: number, price: bigint) => {
+      await send(
+        rollup,
+        [
+          next.resetPrice(
+            admin.publicKey,
+            id,
+            price,
+            BigInt(await rollupNow()),
+          ),
+          next.resumeMarket(admin.publicKey, id, pages),
+        ],
+        admin,
+      );
+      expect((await riskRowOnChain(id)).mark, `market ${id}`).to.equal(price);
+    };
+    const keyed = (
+      trader: Trader,
+      id: number,
+      [use, clientOrderId, expiresAt]: Parameters<KeyedBuild>,
+    ) => ({
+      ...keyedCall(trader, use, id, clientOrderId, expiresAt),
+      riskPages: pages,
+      poolPages: POOL_PAGE_NUMBERS,
+      withExt: extended.includes(id),
+    });
+    const ordered = async (trader: Trader, sample: OrderInput) =>
+      (
+        await measured(trader, (...call) =>
+          next.placeOrder(keyed(trader, OWN, call), sample),
+        )
+      ).result;
+    const sweeping = (liquidator: Trader, lane: AccountsLane, mark: bigint) =>
+      measured(liquidator, (...call) =>
+        next.liquidateAccounts(
+          keyed(liquidator, lane.acting, call),
+          sweepOf(lane, VICTIM_LOTS, worstPriceFor(mark), TAKEOVERS_PER_CALL),
+        ),
+      );
+
+    await priced(OWN, ENTRY);
+    await priced(OTHER, ENTRY);
+    const maker = await seatedWith(20_000_000n);
+    const liquidator = await seatedWith(20_000_000n);
+    const victim = await seatedWith(VICTIM_COLLATERAL);
+    expect((await ordered(maker, offer(ENTRY, VICTIM_LOTS))).status).to.equal(
+      RESULT_STATUS.rested,
+    );
+    expect((await ordered(victim, bid(ENTRY, VICTIM_LOTS))).filled).to.equal(
+      VICTIM_LOTS,
+    );
+    const alone = { start: victim.seat, count: 1, fromMarket: 0 };
+
+    const sound = await sweeping(
+      liquidator,
+      { ...alone, acting: OTHER },
+      ENTRY,
+    );
+    expect(
+      [sound.result.kind, sound.result.code, sound.result.status],
+      "a sound seat is passed",
+    ).to.deep.equal([RESULT_KIND.liquidateAccounts, 0, RESULT_STATUS.done]);
+    expect(accountsCursor(sound.result.orderSeq)).to.deep.equal({
+      nextStart: victim.seat + 1,
+      nextMarket: 0,
+      named: false,
+    });
+
+    await priced(OWN, FALLEN);
+    const named = await sweeping(
+      liquidator,
+      { ...alone, acting: OTHER },
+      ENTRY,
+    );
+    await reportedUnits(
+      "liquidate_accounts_v4, one seat named for another market",
+      named.signature,
+    );
+    expect(named.result.code, "nothing is taken on another market").to.equal(0);
+    expect(accountsCursor(named.result.orderSeq)).to.deep.equal({
+      nextStart: victim.seat,
+      nextMarket: OWN,
+      named: true,
+    });
+    expect(positionOn(await seatOf(victim), OWN).base).to.equal(VICTIM_LOTS);
+    const handed = afterAccountsCall(
+      { ...alone, acting: OTHER },
+      named.result,
+      [OWN, OTHER],
+    );
+    expect(handed).to.deep.equal({ ...alone, fromMarket: OWN, acting: OWN });
+
+    const taken = await sweeping(liquidator, handed as AccountsLane, FALLEN);
+    await reportedUnits(
+      "liquidate_accounts_v4, one seat taken over on its market",
+      taken.signature,
+    );
+    expect(taken.result.code, "one takeover").to.equal(1);
+    const lots = taken.result.filled;
+    expect(lots > 0n && lots <= VICTIM_LOTS, `${lots} lots`).to.equal(true);
+    expect(positionOn(await seatOf(victim), OWN).base).to.equal(
+      VICTIM_LOTS - lots,
+    );
+    expect(positionOn(await seatOf(liquidator), OWN).base).to.equal(lots);
+    expect(
+      afterAccountsCall(handed as AccountsLane, taken.result, [OWN, OTHER]),
+      "the seat is done",
+    ).to.equal(null);
+
+    const usable: number[] = [];
+    const marks = new Map<number, bigint>();
+    for (const id of perps) {
+      const row = await riskRowOnChain(id);
+      if (row.mark === 0n || row.status === MARKET_STATUS.paused) continue;
+      usable.push(id);
+      marks.set(id, row.mark);
+    }
+    const units: number[] = [];
+    let pending = accountsLanes(0, capacity, ORDER_KEYS, usable[0]);
+    const began = Date.now();
+    while (pending.length > 0 && usable.length > 0) {
+      expect(units.length, "the pass ends").to.be.below(2_000);
+      const after: AccountsLane[] = [];
+      for (const lane of spreadLanes(pending, ORDER_KEYS)) {
+        const swept = await sweeping(
+          liquidator,
+          lane,
+          marks.get(lane.acting) as bigint,
+        );
+        units.push(await computeUnits(swept.signature));
+        if (
+          swept.result.status === LIQUIDATION_STATUS.stalePrice &&
+          usable.includes(lane.acting)
+        ) {
+          usable.splice(usable.indexOf(lane.acting), 1);
+        }
+        const rest = afterAccountsCall(lane, swept.result, usable);
+        if (rest !== null) after.push(rest);
+      }
+      pending = after;
+    }
+    const seconds = (Date.now() - began) / 1_000;
+    console.log(
+      `      account-wide keeper pass over ${capacity} seats: ${units.length} calls where the sweep per market sent ${story.rangeCalls}, the most ${Math.max(0, ...units)} units, ${((seconds * 1_000) / Math.max(1, units.length)).toFixed(0)} ms a call, about ${(seconds / ORDER_KEYS).toFixed(1)} s ${ORDER_KEYS} calls at a time`,
+    );
+    expect(
+      units.every((each) => each <= MAX_COMPUTE_UNITS),
+      "every call fit one transaction",
+    ).to.equal(true);
+    expect(units.length).to.be.below(story.rangeCalls);
   });
 
   it("reconciles through the custody meter's scan and apply within the calls a pass may send, and only ever lowers what the markets record", async () => {

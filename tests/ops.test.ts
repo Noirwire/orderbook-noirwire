@@ -2638,6 +2638,15 @@ describe("what the ops scripts decide and report, without a network", () => {
         flat(next.liquidateRange(valued, range)),
       );
       named(client.liquidateRange(call, range), "liquidate_range_v4");
+      const sweep = { ...range, fromMarket: 3 };
+      expect(flat(client.liquidateAccounts(call, sweep))).to.deep.equal(
+        flat(next.liquidateAccounts(valued, sweep)),
+      );
+      named(client.liquidateAccounts(call, sweep), "liquidate_accounts_v4");
+      expect(
+        () => clientWith(undefined).liquidateAccounts(call, sweep),
+        "the current layout has no account-wide sweep",
+      ).to.throw("next layout only");
       expect(flat(client.syncView(call))).to.deep.equal(
         flat(next.syncView(call)),
       );
@@ -2898,6 +2907,9 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect([tries, rereads, error]).to.deep.equal([1, 0, other]);
       expect(readFileSync("ops/keeper.ts", "utf8")).to.match(
         /retriedOnPageMismatch\(\s*\(\) =>\s*client\.liquidateRange\([\s\S]*?\(\) => repaged\(on, calls\)/,
+      );
+      expect(readFileSync("ops/keeper.ts", "utf8")).to.match(
+        /retriedOnPageMismatch\(\s*\(\) =>\s*client\.liquidateAccounts\([\s\S]*?\(\) => repaged\(on, calls\)/,
       );
     });
 
@@ -4452,7 +4464,7 @@ describe("what the ops scripts decide and report, without a network", () => {
     }
     const keeper = readFileSync("ops/keeper.ts", "utf8");
     expect(keeper).to.match(
-      /covered\(on, owner, toCover, capacity, signal\)\) failed = true;\s*outcome = \{ failed, stale, alert, markets \};/,
+      /covered\(on, owner, toCover, capacity, signal\)\)\) \{\s*failed = true;\s*\}\s*outcome = \{ failed, stale, alert, markets \};/,
     );
     expect(keeper).to.match(
       /if \(!triggerSweep\.inFlight\) \{\s*triggerSweep\.inFlight = true;\s*startUntilSettled\(\s*"The trigger sweep",\s*passDeadline,/,

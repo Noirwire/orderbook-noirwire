@@ -8,6 +8,7 @@ import {
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
   Instructions,
+  LIQUIDATION_STATUS,
   SESSION,
   type MeterState,
   type RiskRow,
@@ -15,6 +16,14 @@ import {
 import { Health, healthFile, usedPercent } from "../ops/bot-health";
 import { groupShortfalls, markAges, sessionStatesOf } from "../ops/bot-reads";
 import { afterHeld, countedByHours } from "../ops/crank-hours";
+import {
+  accountsLanes,
+  afterAccountsCall,
+  keeperShard,
+  shardSeats,
+  spreadLanes,
+  type AccountsLane,
+} from "../ops/keeper-accounts";
 import { keeperCalls } from "../ops/keeper-layout";
 import {
   RANGE_CLEAN_PASSES_BEFORE_GROWING,
@@ -552,6 +561,246 @@ describe("the keeper's pass bounds", () => {
   it("alerts on the exchange's float only under its floor", () => {
     expect(floatAlert(1_000n, 1_000n)).to.equal(null);
     expect(floatAlert(999n, 1_000n)).to.match(/ALERT the exchange's float/);
+  });
+});
+
+describe("the keeper's account-wide pass", () => {
+  const DONE = 0;
+  const packed = (seat: number, market: number, named: boolean) =>
+    BigInt(seat) | (BigInt(market) << 32n) | (named ? 1n << 40n : 0n);
+
+  /**
+   * A table as the program sweeps it: `due` holds, for a seat, the markets a
+   * takeover is due on. A call passes at most `reach` seats, takes over what is
+   * due on its acting market, names the first seat due elsewhere, and stops at
+   * a takeover on a market of `noMargin`.
+   */
+  function table(due: Map<number, number[]>, reach: number, noMargin = -1) {
+    const taken: string[] = [];
+    const calls: AccountsLane[] = [];
+    const call = (lane: AccountsLane) => {
+      calls.push(lane);
+      const end = lane.start + lane.count;
+      let from = lane.fromMarket;
+      let passed = 0;
+      for (let seat = lane.start; seat < end; seat += 1, from = 0) {
+        if (passed === reach) {
+          return { orderSeq: packed(seat, from, false), status: DONE, code: 0 };
+        }
+        passed += 1;
+        for (;;) {
+          const market = (due.get(seat) ?? [])
+            .filter((id) => id >= from)
+            .sort((a, b) => a - b)[0];
+          if (market === undefined) break;
+          if (market !== lane.acting) {
+            return {
+              orderSeq: packed(seat, market, true),
+              status: DONE,
+              code: 0,
+            };
+          }
+          if (market === noMargin) {
+            return {
+              orderSeq: packed(seat, market, false),
+              status: LIQUIDATION_STATUS.liquidatorMarginInsufficient,
+              code: 0,
+            };
+          }
+          taken.push(`${seat}:${market}`);
+          due.set(
+            seat,
+            (due.get(seat) ?? []).filter((id) => id !== market),
+          );
+          from = market + 1;
+        }
+      }
+      return { orderSeq: packed(end, 0, false), status: DONE, code: 0 };
+    };
+    return { taken, calls, call };
+  }
+
+  /** A whole pass over the table, `width` lanes spread again before each round. */
+  function passOver(
+    on: ReturnType<typeof table>,
+    lanes: AccountsLane[],
+    usable: number[],
+    width = 4,
+  ) {
+    let pending = lanes;
+    for (let round = 0; pending.length > 0; round += 1) {
+      expect(round, "the pass ends").to.be.below(1_000);
+      pending = spreadLanes(pending, width).flatMap((lane) => {
+        const after = afterAccountsCall(lane, on.call(lane), usable);
+        return after === null ? [] : [after];
+      });
+    }
+  }
+
+  it("begins with one lane per order key over the trader seats, none for an empty span, and never asks a call for more seats than its count holds", () => {
+    expect(accountsLanes(0, 10, 4, 7)).to.deep.equal([
+      { start: 2, count: 2, fromMarket: 0, acting: 7 },
+      { start: 4, count: 2, fromMarket: 0, acting: 7 },
+      { start: 6, count: 2, fromMarket: 0, acting: 7 },
+      { start: 8, count: 2, fromMarket: 0, acting: 7 },
+    ]);
+    expect(accountsLanes(6, 9, 4, 1).map(({ start }) => start)).to.deep.equal([
+      6, 7, 8,
+    ]);
+    expect(accountsLanes(5, 5, 4, 1)).to.deep.equal([]);
+    expect(accountsLanes(0, 2, 4, 1)).to.deep.equal([]);
+    const wide = accountsLanes(0, 1_000_000, 4, 1);
+    expect(wide.every(({ count }) => count <= 0xffff)).to.equal(true);
+    expect(wide.reduce((sum, { count }) => sum + count, 0)).to.equal(999_998);
+  });
+
+  it("halves the longest lane while an order key stands idle, keeping the seat under way and its market with the lower half", () => {
+    const one = { start: 10, count: 9, fromMarket: 3, acting: 5 };
+    expect(spreadLanes([one], 2)).to.deep.equal([
+      { start: 10, count: 5, fromMarket: 3, acting: 5 },
+      { start: 15, count: 4, fromMarket: 0, acting: 5 },
+    ]);
+    const four = spreadLanes([one], 4);
+    expect(four.map(({ start, count }) => [start, count])).to.deep.equal([
+      [10, 3],
+      [15, 2],
+      [13, 2],
+      [17, 2],
+    ]);
+    expect(spreadLanes([{ ...one, count: 1 }], 4)).to.have.length(1);
+    expect(spreadLanes([], 4)).to.deep.equal([]);
+    expect(spreadLanes([one, one, one, one], 4)).to.have.length(4);
+  });
+
+  it("goes on from the call's cursor, acts on the market a seat was named for, and ends when the seats are done", () => {
+    const lane = { start: 2, count: 100, fromMarket: 0, acting: 1 };
+    const result = (orderSeq: bigint, status = DONE) => ({
+      orderSeq,
+      status,
+      code: 0,
+    });
+    expect(
+      afterAccountsCall(lane, result(packed(40, 0, false)), [1, 4]),
+    ).to.deep.equal({ start: 40, count: 62, fromMarket: 0, acting: 1 });
+    expect(
+      afterAccountsCall(lane, result(packed(40, 4, true)), [1, 4]),
+    ).to.deep.equal({ start: 40, count: 62, fromMarket: 4, acting: 4 });
+    expect(
+      afterAccountsCall(lane, result(packed(102, 0, false)), [1, 4]),
+    ).to.equal(null);
+  });
+
+  it("tries a seat from the next market up when the named one cannot be acted on, or the keeper's margin or slots refused the takeover", () => {
+    const lane = { start: 2, count: 100, fromMarket: 0, acting: 1 };
+    expect(
+      afterAccountsCall(
+        lane,
+        { orderSeq: packed(40, 4, true), status: DONE, code: 0 },
+        [1, 6],
+      ),
+    ).to.deep.equal({ start: 40, count: 62, fromMarket: 5, acting: 1 });
+    for (const status of [
+      LIQUIDATION_STATUS.liquidatorMarginInsufficient,
+      LIQUIDATION_STATUS.liquidatorSlotsFull,
+    ]) {
+      expect(
+        afterAccountsCall(
+          lane,
+          { orderSeq: packed(40, 1, false), status, code: 0 },
+          [1, 6],
+        ),
+      ).to.deep.equal({ start: 40, count: 62, fromMarket: 2, acting: 1 });
+    }
+  });
+
+  it("moves to another market when the one it acted on went stale, and ends the lane when none is left", () => {
+    const lane = { start: 2, count: 100, fromMarket: 3, acting: 3 };
+    const stale = {
+      orderSeq: packed(2, 3, false),
+      status: LIQUIDATION_STATUS.stalePrice,
+      code: 0,
+    };
+    expect(afterAccountsCall(lane, stale, [1, 6])).to.deep.equal({
+      start: 2,
+      count: 100,
+      fromMarket: 3,
+      acting: 1,
+    });
+    expect(afterAccountsCall(lane, stale, [])).to.equal(null);
+  });
+
+  it("takes over every seat on every market it is due on, each once, whatever a call reaches and wherever the seats sit", () => {
+    for (const reach of [1, 3, 50]) {
+      const due = new Map([
+        [2, [0, 5]],
+        [3, [5]],
+        [9, [0, 1, 5]],
+        [40, [1]],
+        [41, [0]],
+      ]);
+      const on = table(due, reach);
+      passOver(on, accountsLanes(0, 64, 4, 0), [0, 1, 5]);
+      expect([...on.taken].sort(), `reach ${reach}`).to.deep.equal(
+        ["2:0", "2:5", "3:5", "40:1", "41:0", "9:0", "9:1", "9:5"].sort(),
+      );
+    }
+  });
+
+  it("leaves what is due on a market it may not act on, or cannot carry, and still takes the seat's other markets", () => {
+    const stale = table(
+      new Map([
+        [2, [0, 3, 5]],
+        [7, [3]],
+      ]),
+      50,
+    );
+    passOver(stale, accountsLanes(0, 16, 4, 0), [0, 5]);
+    expect(stale.taken).to.deep.equal(["2:0", "2:5"]);
+    const short = table(new Map([[2, [0, 3, 5]]]), 50, 3);
+    passOver(short, accountsLanes(0, 16, 1, 0), [0, 3, 5], 1);
+    expect(short.taken).to.deep.equal(["2:0", "2:5"]);
+  });
+
+  it("sweeps a table that is empty above its seats in use in a call per order key, where a sweep per market sent one per market", () => {
+    const on = table(new Map(), 1_000_000);
+    passOver(on, accountsLanes(0, 4_096, 4, 0), [0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(on.calls).to.have.length(4);
+  });
+
+  it("gives each of several keepers its own equal run of the table's trader seats, and every seat to exactly one", () => {
+    expect(shardSeats({ index: 0, of: 1 }, 2_048)).to.deep.equal({
+      from: 0,
+      to: 2_048,
+    });
+    const parts = [0, 1, 2, 3].map((index) =>
+      shardSeats({ index, of: 4 }, 2_050),
+    );
+    expect(parts).to.deep.equal([
+      { from: 0, to: 514 },
+      { from: 514, to: 1_026 },
+      { from: 1_026, to: 1_538 },
+      { from: 1_538, to: 2_050 },
+    ]);
+    for (const of of [1, 2, 3, 7, 64]) {
+      const runs = Array.from({ length: of }, (_, index) =>
+        shardSeats({ index, of }, 2_048),
+      );
+      expect(runs[0].from).to.equal(0);
+      expect(runs[of - 1].to).to.equal(2_048);
+      runs
+        .slice(1)
+        .forEach((run, at) => expect(run.from).to.equal(runs[at].to));
+    }
+  });
+
+  it("reads KEEPER_SHARD as an index of a number of keepers, the whole table when unset, and refuses anything else", () => {
+    expect(keeperShard(undefined)).to.deep.equal({ index: 0, of: 1 });
+    expect(keeperShard("")).to.deep.equal({ index: 0, of: 1 });
+    expect(keeperShard("1/2")).to.deep.equal({ index: 1, of: 2 });
+    expect(keeperShard(" 63/64 ")).to.deep.equal({ index: 63, of: 64 });
+    for (const wrong of ["2/2", "0/0", "1", "-1/2", "a/b", "0/65", "1/2/3"]) {
+      expect(() => keeperShard(wrong), wrong).to.throw(/KEEPER_SHARD/);
+    }
   });
 });
 

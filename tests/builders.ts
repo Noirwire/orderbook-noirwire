@@ -206,6 +206,17 @@ export function builtInstructions(
       { ...use, riskPages: [] },
       { start: 2, count: 256, size: 1n, worstPrice: 1n, maxTakeovers: 4 },
     ),
+    liquidate_accounts_v4: next.liquidateAccounts(
+      { ...use, riskPages: [] },
+      {
+        start: 2,
+        count: 256,
+        fromMarket: 3,
+        size: 1n,
+        worstPrice: 1n,
+        maxTakeovers: 4,
+      },
+    ),
     cover_shortfall_v4: next.coverShortfall(7, 2),
     cover_shortfall_range_v4: next.coverShortfallRange(7, 2, 256),
     reconcile_shortfall_v4: next.reconcileShortfall([], [], 256),
