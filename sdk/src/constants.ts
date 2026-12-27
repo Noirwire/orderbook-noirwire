@@ -348,6 +348,7 @@ export const RESULT_KIND = {
   liquidate: 5,
   transfer: 6,
   liquidateRange: 9,
+  liquidateAccounts: 12,
 } as const;
 
 /** `OrderResult.status`: the engine's `PlaceStatus` codes, plus done and refused. */

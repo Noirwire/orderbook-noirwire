@@ -126,6 +126,14 @@
  * takes its health (`ops/bot-health.ts`): the last good pass, each market's
  * hours, each group's recorded shortfall and custody against its cap.
  *
+ * On the next layout the liquidation step is one account-wide sweep of the
+ * table (`ops/keeper-accounts.ts`). With `KEEPER_SHARD` set to `<index>/<keepers>`,
+ * several keepers split it: each sweeps its own equal run of the trader seats
+ * (`shardSeats`), and the first, index 0, alone also sends the reconcile and
+ * the covers. Each keeper runs with its own `KEYS_DIR`, so its own key and
+ * seat, funded with the keeper-deposit target (`KEEPER=<its public key>`). On
+ * the current layout every keeper sweeps every seat.
+ *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
  *
@@ -153,6 +161,7 @@ import {
   SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TraderClient,
+  accountsCursor,
   clockOf,
   decodeMeter,
   decodeRoot4,
@@ -229,6 +238,16 @@ import {
   type PerpMarket,
 } from "./keeper-reads";
 import { keepOrderKeys, keyAt, orderKeysFor, readingAs } from "./keys";
+import {
+  accountsLanes,
+  afterAccountsCall,
+  keeperShard,
+  shardSeats,
+  spreadLanes,
+  sweepOf,
+  type AccountsLane,
+  type KeeperShard,
+} from "./keeper-accounts";
 import { poolAlerts, publishedSupply } from "./pool-supply";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
@@ -295,6 +314,7 @@ type Settings = {
   scanSeats: number;
   healthPath: string | undefined;
   floatFloor: bigint | null;
+  shard: KeeperShard;
 };
 
 /**
@@ -394,6 +414,7 @@ function settings(): Settings {
           ),
         )
       : null,
+    shard: keeperShard(process.env.KEEPER_SHARD),
   };
 }
 
@@ -752,6 +773,168 @@ async function swept(
     `${at()} market ${market.id} swept in ${Date.now() - began} ms, last at mark ${mark}: ${summary || "nothing tried"}`,
   );
   return { counts, alert, outOfCompute, stoppedAt };
+}
+
+/**
+ * The next layout's sweep: one account-wide pass over the seats from
+ * `bound.fromSeat` to below `bound.toSeat` (`ops/keeper-accounts.ts`), `ORDER_KEYS`
+ * lanes in flight, each call valuing a seat once for all its markets and acting
+ * on one of `markets`, which the keeper may act on: none paused or without a
+ * mark. A market whose call ends at "stale price" is acted on no more this pass
+ * and is among `stale`; the seats due on it are tried on their other markets. A
+ * call that ran out of compute is sent again as its two halves, a refused one
+ * counts as `swept` counts it, and the pass stops at its time as a market's
+ * sweep does. The keeper's position is unwound on every market a batch took
+ * over on.
+ */
+async function sweptAccounts(
+  on: Target,
+  client: TraderClient,
+  calls: KeeperCalls,
+  markets: PerpMarket[],
+  signal: AbortSignal,
+  bound: { fromSeat: number; toSeat: number; endsAtMs: number },
+): Promise<{
+  counts: Map<string, number>;
+  alert: boolean;
+  outOfCompute: number[];
+  stoppedAt: number | null;
+  stale: number[];
+}> {
+  const began = Date.now();
+  let alert = false;
+  let sent = 0;
+  const counts = new Map<string, number>();
+  const counted = (what: string, by = 1) =>
+    counts.set(what, (counts.get(what) ?? 0) + by);
+  const byId = new Map(markets.map((market) => [market.id, market]));
+  const usable = markets.map(({ id }) => id).sort((a, b) => a - b);
+  const stale: number[] = [];
+  const outOfCompute: number[] = [];
+  let stoppedAt: number | null = null;
+  let pending = accountsLanes(
+    bound.fromSeat,
+    bound.toSeat,
+    ORDER_KEYS,
+    usable[0],
+  );
+  while (pending.length > 0 && usable.length > 0) {
+    signal.throwIfAborted();
+    if (Date.now() >= bound.endsAtMs) {
+      stoppedAt = Math.min(...pending.map(({ start }) => start));
+      console.log(
+        `${at()} the pass's liquidation time is spent, so the account-wide sweep stops at seat ${stoppedAt} and the next pass resumes there`,
+      );
+      break;
+    }
+    const batch = spreadLanes(pending, ORDER_KEYS);
+    const marks = new Map<number, bigint>();
+    for (const id of new Set(batch.map(({ acting }) => acting))) {
+      marks.set(id, await markOf(on, id));
+    }
+    signal.throwIfAborted();
+    sent += batch.length;
+    const results = await Promise.all(
+      batch.map((lane) => {
+        const market = byId.get(lane.acting) as PerpMarket;
+        const seats = `seats ${lane.start} to ${lane.start + lane.count - 1}`;
+        return retriedOnPageMismatch(
+          () =>
+            client.liquidateAccounts(
+              market.id,
+              sweepOf(
+                lane,
+                market.params.openInterestCap,
+                worstPriceFor(marks.get(market.id) as bigint),
+                TAKEOVERS_PER_CALL,
+              ),
+            ),
+          () => repaged(on, calls),
+        )
+          .then((result) => {
+            const attempt = attemptOf(result.status);
+            if (result.code > 0) counted("liquidated", result.code);
+            else if (attempt === "nothing to liquidate") counted("calls clear");
+            else counted(attempt);
+            if (result.code > 0 || attempt !== "nothing to liquidate") {
+              const stoppedAt = BigInt(
+                accountsCursor(result.orderSeq).nextStart,
+              );
+              console.log(
+                `${at()} market ${market.id} ${described(lane, attempt, { ...result, orderSeq: stoppedAt }, market.id)}`,
+              );
+            }
+            if (attempt === "margin insufficient" || attempt === "slots full") {
+              alert = true;
+            }
+            return { lane, result, attempt, halves: [] as AccountsLane[] };
+          })
+          .catch((error: Error) => {
+            const again = rangesAfterFailure(lane, error.message);
+            if (again.length > 0) {
+              counted("halved");
+              outOfCompute.push(lane.count);
+              console.log(
+                `${at()} market ${market.id} ${seats}: out of compute, sent again as ${again.map(({ count }) => count).join(" and ")} seats`,
+              );
+              const [lower, upper] = again;
+              return {
+                lane,
+                result: null,
+                attempt: null,
+                halves: [
+                  { ...lane, ...lower },
+                  { ...upper, fromMarket: 0, acting: lane.acting },
+                ],
+              };
+            }
+            if (pausedRefusal(error.message)) {
+              counted("paused");
+              console.log(
+                `${at()} ${seats}: the exchange is paused, so liquidation is refused: expected`,
+              );
+            } else {
+              counted("failed");
+              console.log(
+                `${at()} market ${market.id} ${seats}: failed, ${errorLine(error)}`,
+              );
+            }
+            return { lane, result: null, attempt: null, halves: [] };
+          });
+      }),
+    );
+    keptKeys(on, client);
+    for (const { lane, attempt } of results) {
+      if (attempt !== "stale price" || !usable.includes(lane.acting)) continue;
+      usable.splice(usable.indexOf(lane.acting), 1);
+      stale.push(lane.acting);
+      console.log(
+        `${at()} market ${lane.acting}: stale price, so nothing more is taken over on it this pass`,
+      );
+    }
+    const tookOver = new Set(
+      results.flatMap(({ lane, result }) =>
+        result !== null && result.code > 0 ? [lane.acting] : [],
+      ),
+    );
+    for (const id of tookOver) {
+      if (await unwound(on, client, byId.get(id) as PerpMarket, signal, true)) {
+        alert = true;
+      }
+    }
+    pending = results.flatMap(({ lane, result, halves }) => {
+      if (result === null) return halves;
+      const after = afterAccountsCall(lane, result, usable);
+      return after === null ? [] : [after];
+    });
+  }
+  const summary = [...counts]
+    .map(([what, count]) => `${count} ${what}`)
+    .join(", ");
+  console.log(
+    `${at()} seats ${bound.fromSeat} to ${bound.toSeat - 1} swept account-wide in ${Date.now() - began} ms, ${sent} calls: ${summary || "nothing tried"}`,
+  );
+  return { counts, alert, outOfCompute, stoppedAt, stale };
 }
 
 /**
@@ -1293,12 +1476,13 @@ type PassReach = {
   cursor: PassCursor;
 };
 
-/** What bounds a pass's liquidation step: its range, where it starts, and how long it may take. */
+/** What bounds a pass's liquidation step: its range, where it starts, how long it may take, and the keeper's share of the table. */
 type PassBound = {
   rangeSeats: number;
   cursor: PassCursor;
   budgetSeconds: number;
   scanSeats: number;
+  shard: KeeperShard;
 };
 
 /**
@@ -1386,7 +1570,9 @@ async function sweptAll(
       })),
     );
     await refreshed(on, owner, calls, markets, signal);
-    const reconcileRan = passSteps(owed)[0] === "reconcile";
+    const accountWide = calls.meter !== null;
+    const keepsTheRest = !accountWide || bound.shard.index === 0;
+    const reconcileRan = keepsTheRest && passSteps(owed)[0] === "reconcile";
     if (reconcileRan) {
       if (
         await reconciled(
@@ -1413,9 +1599,10 @@ async function sweptAll(
       bound.cursor,
     );
     markets.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    const actedOn: PerpMarket[] = [];
     for (const market of markets) {
       const { id } = market;
-      if (Date.now() >= endsAtMs) {
+      if (!accountWide && Date.now() >= endsAtMs) {
         cursor = { marketId: id, seat: 0 };
         console.log(
           `${at()} the pass's liquidation time (${bound.budgetSeconds} s, KEEPER_PASS_SECONDS) is spent before market ${id}: the next pass starts there`,
@@ -1435,6 +1622,10 @@ async function sweptAll(
       }
       if (positionOn(view.snapshot.seat, market.id).base !== 0n) {
         if (await unwound(on, client, market, signal, false)) alert = true;
+      }
+      if (accountWide) {
+        actedOn.push(market);
+        continue;
       }
       const result = await swept(
         on,
@@ -1456,6 +1647,22 @@ async function sweptAll(
         break;
       }
     }
+    if (actedOn.length > 0) {
+      const share = shardSeats(bound.shard, capacity);
+      const resumed = bound.cursor?.seat ?? share.from;
+      const result = await sweptAccounts(on, client, calls, actedOn, signal, {
+        fromSeat: Math.min(Math.max(resumed, share.from), share.to),
+        toSeat: share.to,
+        endsAtMs,
+      });
+      if (result.alert) alert = true;
+      if (sweepFailed(result.counts)) failed = true;
+      stale.push(...result.stale);
+      outOfCompute.push(...result.outOfCompute);
+      if (result.stoppedAt !== null) {
+        cursor = { marketId: actedOn[0].id, seat: result.stoppedAt };
+      }
+    }
     let toCover = markets;
     if (reconcileRan) {
       signal.throwIfAborted();
@@ -1471,7 +1678,9 @@ async function sweptAll(
       );
       toCover = fresh.filter(({ id }) => keep.has(id));
     }
-    if (await covered(on, owner, toCover, capacity, signal)) failed = true;
+    if (keepsTheRest && (await covered(on, owner, toCover, capacity, signal))) {
+      failed = true;
+    }
     outcome = { failed, stale, alert, markets };
     reach = { visited, outOfCompute, cursor };
   } finally {
@@ -1498,6 +1707,7 @@ async function keeper(on: Target): Promise<void> {
     scanSeats,
     healthPath,
     floatFloor,
+    shard,
   } = settings();
   if (on.profile === "mainnet") await deployedAsBuilt(on);
   await rollupIsRunBy(on);
@@ -1573,6 +1783,7 @@ async function keeper(on: Target): Promise<void> {
         cursor,
         budgetSeconds: passBudgetSeconds(passSeconds, passDeadline),
         scanSeats,
+        shard,
       };
       const sweep: SweepOutcome = await withDeadline(
         "The sweep",

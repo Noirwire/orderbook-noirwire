@@ -173,6 +173,13 @@ export type LiquidationRange = {
   maxTakeovers: number;
 };
 
+/**
+ * What an account-wide sweep asks (`liquidate_accounts_v4`, next layout): a range, whose
+ * size and worst price are for the market the call acts on, and for the seat at `start`
+ * the first market still to try.
+ */
+export type AccountsSweep = LiquidationRange & { fromMarket: number };
+
 export type OrderInput = {
   side: number;
   orderType: number;
@@ -1103,6 +1110,20 @@ export class Instructions {
         .u64(range.worstPrice)
         .u8(range.maxTakeovers)
         .build(),
+    );
+  }
+
+  /**
+   * The account-wide sweep runs on the next layout alone, where a client's builders
+   * replace this with `InstructionsV4.liquidateAccounts`; the current layout has no
+   * such instruction, so asking for it here is refused before anything is sent.
+   */
+  liquidateAccounts(
+    call: OrderKeyCall,
+    sweep: AccountsSweep,
+  ): TransactionInstruction {
+    throw new Error(
+      `liquidate_accounts_v4 runs on the next layout only: market ${call.marketId}, seat ${sweep.start}`,
     );
   }
 

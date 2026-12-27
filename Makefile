@@ -19,6 +19,9 @@
 #   make test-v4        the same, then the next layout: a second market with a
 #                       five-decimal price, valued across both markets through risk rows,
 #                       and markets bound to price accounts of five and three decimals
+#   make test-keeper-pass the next layout's story up to the bots, then every free seat
+#                       of the 2,048-seat table taken at twelve positions and one keeper's
+#                       account-wide liquidation pass over it measured; about 25 minutes
 #   make test-upgrade   an in-place upgrade from the build mainnet runs (UPGRADE_FROM=<its
 #                       .so>): a story on that build, the exchange and both markets
 #                       paused, this build deployed over it and every account compared,
@@ -325,7 +328,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-wire probe-create test-v4 test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-wire probe-create test-v4 test-keeper-pass test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -479,6 +482,7 @@ probe-create:
 # creates an extension, budget or record per feature, all paid by the exchange.
 V4_FIXTURES := $(LOCALNET)/fixtures-v4
 V4_EXCHANGE_FLOAT_SOL := 4
+V4_STORY := tests/v4.test.ts
 test-v4: STACK_ACCOUNTS = $$(for file in fixtures-v4/*.json; do printf -- '--account %s %s ' "$$(basename $$file .json)" "$$file"; done)
 test-v4: fresh unit
 	rm -rf $(V4_FIXTURES)
@@ -486,7 +490,16 @@ test-v4: fresh unit
 	( $(STACK) ) > $(STACK_LOG) 2>&1 & stack=$$!; \
 	trap 'kill $$stack 2>/dev/null || true; wait $$stack 2>/dev/null || true' EXIT; \
 	$(WAIT_FOR_STACK); \
-	STORY_EXCHANGE_FLOAT_SOL=$(V4_EXCHANGE_FLOAT_SOL) $(MOCHA) -t 600000 tests/v4.test.ts
+	STORY_EXCHANGE_FLOAT_SOL=$(V4_EXCHANGE_FLOAT_SOL) $(MOCHA) -t 600000 $(V4_STORY)
+
+# The next layout's story up to the bots (tests/v4-keeper-pass.test.ts), then one
+# keeper's account-wide liquidation pass over a full seat table: every free seat of the
+# 2,048-seat ledger taken by a new wallet at twelve positions, four in its own slots and
+# eight in the pool, and the pass of one keeper, its order keys' calls in flight at
+# once, timed beside the same pass split between two keepers by seat range. Its figures
+# are in docs/next-layout/README.md, 5.1.
+test-keeper-pass:
+	$(MAKE) test-v4 V4_STORY=tests/v4-keeper-pass.test.ts
 
 # An in-place upgrade from the build mainnet runs. The network starts with that
 # build at the program's address, the validator holding the Pyth and MagicBlock
@@ -815,7 +828,10 @@ local-oracle: sdk-build
 # thirds of its deadline; past it the next pass resumes at the market and seat
 # it stopped at), KEEPER_SCAN_SEATS (seats one reconcile_scan_v4 reads, 2048)
 # and KEEPER_FLOAT_FLOOR_LAMPORTS (optional: an ALERT while the exchange's
-# float on the rollup is under it) for the keeper; CRANK_HEALTH_FILE,
+# float on the rollup is under it) for the keeper; KEEPER_SHARD (optional,
+# <index>/<keepers>, index from 0) splits the next layout's account-wide sweep
+# between keepers by equal runs of seats, each keeper with its own KEYS_DIR and
+# so its own key and seat, and only index 0 sends the reconcile and the covers; CRANK_HEALTH_FILE,
 # KEEPER_HEALTH_FILE and SESSIONS_HEALTH_FILE (optional, a path) for each bot's
 # health as JSON (ops/bot-health.ts); the arithmetic behind each default is in
 # docs/next-layout/README.md, 5.1;

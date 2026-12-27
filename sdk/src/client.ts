@@ -26,6 +26,7 @@ import {
 } from "./constants.js";
 import {
   Instructions,
+  type AccountsSweep,
   type AssetKind,
   type LiquidationRange,
   type OrderInput,
@@ -602,6 +603,27 @@ export class TraderClient {
       RESULT_KIND.liquidateRange,
       marketId,
       (call) => this.instructions.liquidateRange(call, range),
+      true,
+      expirySeconds,
+    );
+  }
+
+  /**
+   * The account-wide sweep of the next layout: each seat from `sweep.start` is
+   * valued once for every market it holds, and a seat under maintenance is taken
+   * over when `marketId` is the lowest market it is due on. The result is a
+   * range's, and `accountsCursor(result.orderSeq)` says where the next call goes
+   * on and whether it must act on another market.
+   */
+  async liquidateAccounts(
+    marketId: number,
+    sweep: AccountsSweep,
+    expirySeconds?: number,
+  ): Promise<OrderResult & Timing> {
+    return this.keyed(
+      RESULT_KIND.liquidateAccounts,
+      marketId,
+      (call) => this.instructions.liquidateAccounts(call, sweep),
       true,
       expirySeconds,
     );

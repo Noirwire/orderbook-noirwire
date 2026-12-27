@@ -17,6 +17,7 @@ import {
   marketLimitsData,
   marketSettingsData,
   orderKeyCall,
+  type AccountsSweep,
   type AssetKind,
   type LiquidationRange,
   type MarketAccess,
@@ -708,6 +709,7 @@ export class InstructionsV4 {
       | "place_order_v4"
       | "liquidate_v4"
       | "liquidate_range_v4"
+      | "liquidate_accounts_v4"
       | "set_trigger_v4"
       | "cancel_trigger_v4",
     call: PlaceOrderV4Call,
@@ -938,6 +940,26 @@ export class InstructionsV4 {
         .u64(range.size)
         .u64(range.worstPrice)
         .u8(range.maxTakeovers)
+        .build(),
+    );
+  }
+
+  /**
+   * `liquidate_accounts_v4`, the account-wide sweep, with the accounts of
+   * `liquidateRange`: `call.marketId` is the market the call may take positions over
+   * on, and every seat is valued once from the risk pages for all its markets. Send
+   * it with the whole compute budget; `accountsCursor` reads where it ended.
+   */
+  liquidateAccounts(call: PlaceOrderV4Call, sweep: AccountsSweep) {
+    return this.instruction(
+      this.orderMetas(call),
+      this.keyedData("liquidate_accounts_v4", call)
+        .u32(sweep.start)
+        .u16(sweep.count)
+        .u8(sweep.fromMarket)
+        .u64(sweep.size)
+        .u64(sweep.worstPrice)
+        .u8(sweep.maxTakeovers)
         .build(),
     );
   }

@@ -46,6 +46,7 @@ import {
   SEAT_SLOTS,
   homePageOf,
   perpMarketsOfPage,
+  type AccountsSweep,
   type LiquidationRange,
   type OrderInput,
   type OrderKeyCall,
@@ -171,6 +172,10 @@ class NextLayoutKeyCalls extends Instructions {
 
   override liquidateRange(call: OrderKeyCall, range: LiquidationRange) {
     return this.v4.liquidateRange(this.valued(call), range);
+  }
+
+  override liquidateAccounts(call: OrderKeyCall, sweep: AccountsSweep) {
+    return this.v4.liquidateAccounts(this.valued(call), sweep);
   }
 
   /**
