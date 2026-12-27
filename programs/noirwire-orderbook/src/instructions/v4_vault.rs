@@ -6,8 +6,11 @@
 //!
 //! The vault ships closed: `vault_init_v4` leaves the door closed, and only the admin opens
 //! it, to an allowlist and never to everyone. While it is closed every deposit request is
-//! refused, the operator's included; the operator funds the vault through
-//! `vault_bootstrap_v4`. Only the bot key the admin names trades the vault seat.
+//! refused, the operator's included. `vault_bootstrap_v4` puts in a token amount, at most
+//! `VAULT_BOOT_EQUITY_MAX`, whose shares are locked for ever; working capital that can come
+//! out goes in as a holder's: the admin sets the allowlist mode, allows the operator's key
+//! and opens the `vault` gate, and the operator requests a deposit like any holder. Only
+//! the bot key the admin names trades the vault seat.
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::set_return_data;
@@ -323,8 +326,10 @@ impl<'a, 'info> Valued<'a, 'info> {
 /// the owner of seat `funder_seat`, the operator's seat that pays for it. `boot_equity`
 /// atoms move from that seat, through every check of a withdrawal, to the vault seat, and
 /// the supply and its permanent locked minimum become `boot_locked` shares no holder owns
-/// (R5). This is how the operator funds a closed vault. Refused while the exchange is
-/// paused (`ExchangePaused`).
+/// and nothing ever redeems (R5). It is a token amount: above `VAULT_BOOT_EQUITY_MAX` or
+/// at more than an atom a share it is `VaultOutOfBounds`. Working capital goes in as an
+/// allowed holder's deposit request, which redeems. Refused while the exchange is paused
+/// (`ExchangePaused`).
 pub fn vault_bootstrap_v4<'info>(
     ctx: Context<'info, VaultBootstrapV4<'info>>,
     funder_seat: u32,

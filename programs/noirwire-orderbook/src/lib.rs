@@ -1203,6 +1203,14 @@ pub mod noirwire_orderbook {
         instructions::abort_migration_v4(ctx)
     }
 
+    pub fn close_moved_account_v4(
+        ctx: Context<CloseMovedAccountV4>,
+        kind: u8,
+        id: u8,
+    ) -> Result<()> {
+        instructions::close_moved_account_v4(ctx, kind, id)
+    }
+
     pub fn migrate_root_v4(ctx: Context<MigrateRootV4>) -> Result<()> {
         instructions::migrate_root_v4(ctx)
     }

@@ -509,6 +509,39 @@ fn requests_close_at_the_cutoff_claims_never_do_and_the_close_waits_for_it() {
     assert_eq!(rig.vault.holder_count, 0);
 }
 
+/// Anyone may close, and a close strikes at the marks of the moment it is sent, from the
+/// cutoff to `mark_age` after it, so the closer chooses among the marks of that window: by
+/// design, and worth at most the price move within `mark_age`, never more than
+/// `VAULT_MARK_AGE_MAX`, 120 s. Requests end at the cutoff and none is cancelled after it,
+/// so the choice is the window's and no older.
+#[test]
+fn the_closer_chooses_among_the_marks_of_the_window_after_the_cutoff_and_no_other() {
+    let struck_at = |late: i64, mark: u64| {
+        let mut rig = Rig::new(10 * BOOT);
+        rig.open_door();
+        rig.vault_holds(5);
+        let holder = rig.holder(10 * BOOT);
+        rig.deposit(holder, 1_000).unwrap();
+        rig.w.now = rig.vault.next_cutoff + late;
+        rig.w.set_price(0, mark);
+        rig.close().map(|closed| closed.struck)
+    };
+    let mark_age = limits().mark_age;
+    let at_the_cutoff = struck_at(0, MARK).unwrap();
+    let at_the_end = struck_at(mark_age, MARK + 100).unwrap();
+    assert!(
+        at_the_end > at_the_cutoff,
+        "{at_the_end} against {at_the_cutoff}"
+    );
+    assert_eq!(
+        struck_at(mark_age + 1, MARK + 100),
+        Err(EngineError::StalePrice)
+    );
+    let mut longest = limits();
+    longest.mark_age = VAULT_MARK_AGE_MAX + 1;
+    assert_eq!(longest.check(), Err(EngineError::VaultOutOfBounds));
+}
+
 #[test]
 fn a_close_prices_every_request_at_one_price_and_moves_one_net_amount() {
     let mut rig = Rig::new(10 * BOOT);
@@ -667,8 +700,43 @@ fn a_bootstrap_runs_once_and_only_through_the_debit_check() {
     fresh.vault.locked = 0;
     let cash = fresh.w.seats[fresh.operator as usize].collateral as u64;
     assert_eq!(
-        fresh.bootstrap(cash + 1, 1),
+        fresh.bootstrap(cash + 1, cash + 1),
         Err(EngineError::InsufficientCollateral)
+    );
+}
+
+/// The bootstrap's shares are locked for ever and no holder owns them, so it is a token
+/// amount and never working capital: at most ten units of collateral, priced at no more
+/// than an atom a share. A refused bootstrap moves nothing and leaves the vault unfunded.
+#[test]
+fn a_bootstrap_is_a_token_amount_at_no_more_than_an_atom_a_share() {
+    const USDC: u64 = 1_000_000;
+    let mut fresh = Rig::new(2_000 * USDC);
+    fresh.vault.total = 0;
+    fresh.vault.locked = 0;
+    let cash = |rig: &Rig| rig.w.seats[rig.operator as usize].collateral;
+    let before = cash(&fresh);
+    for (equity, locked) in [
+        (1_000 * USDC, 1_000 * USDC),
+        (VAULT_BOOT_EQUITY_MAX + 1, VAULT_BOOT_EQUITY_MAX + 1),
+        (1_000 * USDC, 1),
+        (VAULT_BOOT_EQUITY_MAX, VAULT_BOOT_EQUITY_MAX - 1),
+    ] {
+        assert_eq!(
+            fresh.bootstrap(equity, locked),
+            Err(EngineError::VaultOutOfBounds),
+            "{equity} atoms for {locked} shares"
+        );
+        assert_eq!(cash(&fresh), before);
+        assert_eq!(fresh.vault.total, 0);
+    }
+    assert_eq!(VAULT_BOOT_EQUITY_MAX, 10 * USDC);
+    fresh
+        .bootstrap(VAULT_BOOT_EQUITY_MAX, VAULT_BOOT_EQUITY_MAX)
+        .unwrap();
+    assert_eq!(
+        before - cash(&fresh),
+        i64::try_from(VAULT_BOOT_EQUITY_MAX).unwrap()
     );
 }
 

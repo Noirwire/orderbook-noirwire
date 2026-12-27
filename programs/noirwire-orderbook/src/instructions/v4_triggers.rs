@@ -37,8 +37,8 @@ use crate::pool::{every_seat_pool, named_pool, split_remaining, PoolAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
     BookData, Exchange, OrderResult, RollupAccount, Statistics, TapeData, BOOK_SEED, EXCHANGE_SEED,
-    GROWTH_STEP, LEDGER_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED, RESULT_CANCEL_TRIGGER,
-    RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED, TRIGGER_RETRY_SECONDS,
+    GROWTH_STEP, LEDGER_SEED, MARKET_SEED, MAX_SEATS, PERMISSION_SEED, PRICE_SEED,
+    RESULT_CANCEL_TRIGGER, RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED, TRIGGER_RETRY_SECONDS,
 };
 use crate::v4::{
     create_sized_account, page_of, refresh_row, Root4Data, Stats4Data, ATTACHED_EXITS, CORE4,
@@ -51,10 +51,24 @@ pub const HEAP_SEED: &[u8] = b"heap";
 pub const HEAP_CREATE_ENTRIES: u32 = 195;
 /// Entries one `grow_heap_v4` adds: as many as one growth step holds.
 pub const HEAP_GROW_ENTRIES: u32 = 196;
-/// The most entries a heap grows to.
-pub const HEAP_MAX_ENTRIES: u32 = 8_192;
+/// The growth steps of the largest heap: the fewest that hold `EXITS_PER_POSITION` entries
+/// for every seat of the largest ledger (`MAX_SEATS`), so no ledger is too large to move or
+/// to protect.
+pub const HEAP_MAX_STEPS: u16 = 352;
+/// The most entries a heap grows to, 68,991.
+pub const HEAP_MAX_ENTRIES: u32 = heap_capacity_of(HEAP_MAX_STEPS);
 /// Bytes after a heap's last array that no entry uses.
 pub const HEAP_TAIL: usize = 36;
+/// The steps the root record can publish: eight bits a market and a ninth in
+/// `Root4Data::heap_steps_high`.
+const PUBLISHED_STEPS_MAX: u16 = 511;
+
+const _: () = assert!(
+    HEAP_MAX_ENTRIES as usize >= MAX_SEATS * EXITS_PER_POSITION as usize
+        && (heap_capacity_of(HEAP_MAX_STEPS - 1) as usize)
+            < MAX_SEATS * EXITS_PER_POSITION as usize
+);
+const _: () = assert!(HEAP_MAX_STEPS <= PUBLISHED_STEPS_MAX);
 
 /// A trigger heap's engine header after the account header. The entries and the five id
 /// arrays follow; the engine reads the whole account, header included.
@@ -82,23 +96,38 @@ pub fn heap_len(entries: u32) -> Option<usize> {
     TriggerHeap::byte_len(entries).ok()?.checked_add(HEAP_TAIL)
 }
 
-/// The capacity of a heap of `steps` growth steps, as `Root4Data::heap_steps` records it:
-/// none for zero.
-pub fn heap_capacity_of(steps: u8) -> u32 {
+/// The capacity of a heap of `steps` growth steps, as the root record publishes it
+/// (`published_steps`): none for zero.
+pub const fn heap_capacity_of(steps: u16) -> u32 {
     match steps.checked_sub(1) {
         None => 0,
-        Some(grown) => HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES * u32::from(grown),
+        Some(grown) => HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES * grown as u32,
+    }
+}
+
+/// The growth steps market `market`'s heap is published at: `Root4Data::heap_steps`, with
+/// bit `market` of `heap_steps_high` as its ninth bit; zero while the market has no heap.
+pub fn published_steps(root: &Root4Data, market: usize) -> u16 {
+    let low = u16::from(root.heap_steps.get(market).copied().unwrap_or(0));
+    let ninth = u32::try_from(market)
+        .ok()
+        .and_then(|bit| root.heap_steps_high.checked_shr(bit))
+        .is_some_and(|bits| bits & 1 == 1);
+    if ninth {
+        low | (1 << 8)
+    } else {
+        low
     }
 }
 
 /// The growth steps of a heap of `capacity` entries: `None` for a capacity no heap of
 /// this build has, which `heap_capacity_of` would not give back.
-fn heap_steps_of(capacity: u32) -> Option<u8> {
+fn heap_steps_of(capacity: u32) -> Option<u16> {
     let grown = capacity.checked_sub(HEAP_CREATE_ENTRIES)?;
-    let steps = u8::try_from(grown / HEAP_GROW_ENTRIES)
+    let steps = u16::try_from(grown / HEAP_GROW_ENTRIES)
         .ok()?
         .checked_add(1)?;
-    (heap_capacity_of(steps) == capacity).then_some(steps)
+    (steps <= HEAP_MAX_STEPS && heap_capacity_of(steps) == capacity).then_some(steps)
 }
 
 /// Refuses with `HeapShort` a heap of `capacity` entries that holds fewer than
@@ -118,8 +147,7 @@ pub fn require_heaps_hold(root: &Root4Data, seats: u32) -> Result<()> {
         if !has_market(root.created_mask & root.perp_mask, market) {
             return Ok(());
         }
-        let steps = root.heap_steps.get(id).copied().unwrap_or(0);
-        require_heap_room(heap_capacity_of(steps), seats)
+        require_heap_room(heap_capacity_of(published_steps(root, id)), seats)
     })
 }
 
@@ -138,10 +166,7 @@ pub fn open_places(
         return Ok(());
     };
     let root = load::<Root4Data>(root4, Scope::Global)?;
-    let heaped = root
-        .heap_steps
-        .get(usize::from(market_id))
-        .is_some_and(|steps| *steps != 0);
+    let heaped = published_steps(&root, usize::from(market_id)) != 0;
     if root.require_open(ATTACHED_EXITS).is_ok() && heaped {
         store.open_places();
     }
@@ -149,18 +174,29 @@ pub fn open_places(
 }
 
 /// Records in the root record the capacity market `market_id`'s heap has just been
-/// written with (`Root4Data::heap_steps`).
+/// written with, in growth steps (`published_steps`): the low eight bits in
+/// `Root4Data::heap_steps` and the ninth in `heap_steps_high`.
 pub(crate) fn publish_heap_capacity(
     root4: &AccountInfo,
     market_id: u8,
     capacity: u32,
 ) -> Result<()> {
-    let steps = heap_steps_of(capacity).ok_or(OrderbookError::InvalidGrowth)?;
+    let [low, ninth] = heap_steps_of(capacity)
+        .ok_or(OrderbookError::InvalidGrowth)?
+        .to_le_bytes();
+    let bit = 1u64
+        .checked_shl(u32::from(market_id))
+        .ok_or(engine(EngineError::RiskRowMissing))?;
     let mut root = load_mut::<Root4Data>(root4, Scope::Global)?;
     *root
         .heap_steps
         .get_mut(usize::from(market_id))
-        .ok_or(engine(EngineError::RiskRowMissing))? = steps;
+        .ok_or(engine(EngineError::RiskRowMissing))? = low;
+    if ninth == 0 {
+        root.heap_steps_high &= !bit;
+    } else {
+        root.heap_steps_high |= bit;
+    }
     Ok(())
 }
 

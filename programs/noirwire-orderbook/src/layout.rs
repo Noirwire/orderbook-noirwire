@@ -200,6 +200,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("liquidate_accounts_v4", Gate::NextOnly),
     ("freeze_v4", Gate::ActiveOnly),
     ("abort_migration_v4", Gate::Frozen),
+    ("close_moved_account_v4", Gate::ActiveOnly),
     ("migrate_root_v4", Gate::Frozen),
     ("migrate_risk_page_v4", Gate::Frozen),
     ("migrate_pool_page_v4", Gate::Frozen),
@@ -1411,6 +1412,7 @@ mod tests {
             .all(|(name, gate)| *gate == Gate::NextOnly
                 || *gate == Gate::Frozen
                 || *name == "dev_activate_v4"
-                || *name == "freeze_v4"));
+                || *name == "freeze_v4"
+                || *name == "close_moved_account_v4"));
     }
 }

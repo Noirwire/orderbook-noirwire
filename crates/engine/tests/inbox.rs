@@ -1463,13 +1463,85 @@ fn a_cursor_started_after_the_base_chain_marked_a_record_still_credits_it() {
 }
 
 #[test]
-fn no_cursor_starts_on_an_inbox_that_released_a_record_it_never_decided() {
+fn a_cursor_started_after_records_were_swept_and_refunded_decides_each_once() {
     let mut bytes = fresh_inbox();
     deposit(&mut bytes, 1, 10 * UNIT, 0).unwrap();
-    ack_all(&mut bytes, 1, 1);
+    deposit(&mut bytes, 2, 7 * UNIT, 0).unwrap();
+    open(&mut bytes)
+        .acknowledge(2, &pack(&[STATE_CREDITED, STATE_REFUNDABLE]))
+        .unwrap();
     assert_eq!(open(&mut bytes).sweep(1).unwrap(), 10 * UNIT);
-    assert_eq!(view(&bytes).released(), 1);
-    assert_eq!(Cursor::starting_at(&view(&bytes)), Err(InboxRefusal::Gap));
+    open(&mut bytes).refund(2).unwrap();
+    assert_eq!(view(&bytes).released(), 2);
+    let mut cursor = Cursor::starting_at(&view(&bytes)).unwrap();
+    assert_eq!(
+        cursor,
+        Cursor::new(),
+        "the ring still holds records 1 and 2"
+    );
+    cursor.set_mode(1).unwrap();
+    let batch = cursor
+        .credit(&view(&bytes), ctx(100, 0, u64::MAX), 8, seated)
+        .unwrap();
+    assert_eq!(
+        kinds(&batch),
+        vec![
+            (1, Decision::Credit { takes_seat: false }),
+            (2, Decision::Park(ParkReason::Refundable)),
+        ],
+        "the swept record is credited to its seat, the refunded one is passed"
+    );
+    assert_eq!(cursor.credited_total(), 10 * UNIT);
+}
+
+#[test]
+fn a_cursor_starts_at_the_window_past_refunds_only_and_behind_it_past_a_record_bound_for_credit() {
+    let mut refunded = fresh_inbox();
+    fill(&mut refunded, 128, UNIT, 0);
+    ack_all(&mut refunded, 128, STATE_REFUNDABLE);
+    for seq in 1..=3 {
+        open(&mut refunded).refund(seq).unwrap();
+    }
+    fill(&mut refunded, 3, UNIT, 0);
+    assert_eq!(view(&refunded).window_start(), 4);
+    let cursor = Cursor::starting_at(&view(&refunded)).unwrap();
+    assert_eq!(
+        (cursor.next_seq(), cursor.credited_total()),
+        (4, 0),
+        "records 1 to 3 were refunded and their slots hold later records"
+    );
+
+    let mut swept = fresh_inbox();
+    fill(&mut swept, 128, UNIT, 0);
+    let mut values = vec![STATE_REFUNDABLE; 128];
+    values[1] = STATE_CREDITED;
+    open(&mut swept).acknowledge(128, &pack(&values)).unwrap();
+    open(&mut swept).refund(1).unwrap();
+    assert_eq!(open(&mut swept).sweep(2).unwrap(), UNIT);
+    open(&mut swept).refund(3).unwrap();
+    fill(&mut swept, 2, UNIT, 0);
+    assert_eq!(view(&swept).window_start(), 3);
+    let mut behind = Cursor::starting_at(&view(&swept)).unwrap();
+    assert_eq!(
+        behind,
+        Cursor::new(),
+        "record 2 was bound for credit and no cursor credited it: the cursor does not pass it"
+    );
+    let mut reading = behind;
+    reading.set_mode(1).unwrap();
+    assert_eq!(
+        reading.credit(&view(&swept), ctx(100, 0, u64::MAX), 8, seated),
+        Err(InboxRefusal::Gap)
+    );
+    assert_eq!(
+        behind.skip(&view(&swept), ctx(100, 0, u64::MAX), unusable),
+        Ok(None)
+    );
+    assert_eq!(
+        (behind.next_seq(), behind.credited_total()),
+        (3, UNIT),
+        "the skip moves it to the window and counts record 2's amount"
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

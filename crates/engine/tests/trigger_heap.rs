@@ -591,6 +591,62 @@ fn growing_a_full_heap_makes_room_and_audits_clean() {
 }
 
 #[test]
+fn a_heap_grown_in_steps_to_two_entries_a_seat_of_the_largest_ledger_keeps_its_entries_and_fills() {
+    const CREATED: u32 = 195;
+    const STEP: u32 = 196;
+    const LARGEST_LEDGER: u32 = 34_492;
+    let most = CREATED + STEP * 351;
+    assert_eq!(most, 68_991);
+    assert!(most >= 2 * LARGEST_LEDGER && most - STEP < 2 * LARGEST_LEDGER);
+    assert_eq!(TriggerHeap::byte_len(most).unwrap(), 3_587_596);
+
+    let mut bytes = vec![0u8; TriggerHeap::byte_len(CREATED).unwrap()];
+    let mut heap = heap_over(&mut bytes, CREATED);
+    let early: Vec<u32> = HeapRegion::ALL
+        .iter()
+        .map(|region| fill(&mut heap, *region, &[7]).remove(0))
+        .collect();
+    let mut cap = CREATED;
+    while cap < most {
+        cap += STEP;
+        bytes.resize(TriggerHeap::byte_len(cap).unwrap(), 0);
+        TriggerHeap::grow(&mut bytes, cap).unwrap();
+    }
+    let mut heap = TriggerHeap::open(&mut bytes).unwrap();
+    assert_eq!(heap.capacity(), most);
+    assert!(heap.holds_ledger_of(LARGEST_LEDGER).unwrap());
+    for (region, id) in HeapRegion::ALL.iter().zip(&early) {
+        assert_eq!(heap.peek(*region).unwrap().map(|entry| entry.id), Some(*id));
+    }
+    let mut last = Vec::new();
+    for n in early.len() as u32..most {
+        let region = HeapRegion::ALL[n as usize % HeapRegion::ALL.len()];
+        let tie = heap.take_tie().unwrap();
+        let id = heap
+            .insert(region, u64::from(n % 1_000), tie, owner(n))
+            .unwrap();
+        if n + 3 >= most {
+            last.push((region, id, owner(n)));
+        }
+    }
+    let tie = heap.take_tie().unwrap();
+    assert_eq!(
+        heap.insert(HeapRegion::Retry, 1, tie, owner(1)),
+        Err(E::HeapFull)
+    );
+    assert!(last.iter().any(|(_, id, _)| *id == most - 1));
+    for (region, id, who) in last {
+        heap.remove(region, id, who).unwrap();
+    }
+    heap.audit().unwrap();
+    let total: u32 = HeapRegion::ALL
+        .iter()
+        .map(|region| heap.len(*region).unwrap())
+        .sum();
+    assert_eq!(total, most - 3);
+}
+
+#[test]
 fn growing_refuses_a_smaller_capacity_and_a_slice_of_the_wrong_length() {
     let mut bytes = bytes_for(4);
     heap_over(&mut bytes, 4);

@@ -901,38 +901,55 @@ mod heap_room {
     use super::*;
 
     use crate::instructions::v4_triggers::{
-        heap_capacity_of, require_heap_room, require_heaps_hold, HEAP_CREATE_ENTRIES,
-        HEAP_GROW_ENTRIES, HEAP_MAX_ENTRIES,
+        heap_capacity_of, publish_heap_capacity, published_steps, require_heap_room,
+        require_heaps_hold, HEAP_CREATE_ENTRIES, HEAP_GROW_ENTRIES, HEAP_MAX_ENTRIES,
+        HEAP_MAX_STEPS,
     };
     use crate::layout::gate_of;
-    use crate::state::MIN_SEATS;
+    use crate::state::{MAX_SEATS, MIN_SEATS};
     use noirwire_orderbook_engine::MARKET_IDS;
 
     const SEATS: u32 = MIN_SEATS as u32;
 
-    /// The fewest growth steps of a heap of two entries a seat of the test ledger.
-    fn steps_for_the_ledger() -> u8 {
-        (1..=u8::MAX)
-            .find(|steps| heap_capacity_of(*steps) >= 2 * SEATS)
+    /// The fewest growth steps of a heap of two entries a seat of a ledger of `seats`.
+    fn steps_for(seats: u32) -> u16 {
+        (1..=HEAP_MAX_STEPS)
+            .find(|steps| heap_capacity_of(*steps) >= 2 * seats)
             .unwrap()
     }
 
+    fn steps_for_the_ledger() -> u16 {
+        steps_for(SEATS)
+    }
+
     /// A root record with attached exits' prerequisites set, markets `perps` created as
-    /// perps and `spots` as spot markets, each perp's heap at the steps given.
-    fn root_with(perps: &[(u8, u8)], spots: &[u8]) -> AccountInfo<'static> {
+    /// perps and `spots` as spot markets, each perp's heap published at the steps given.
+    fn root_with(perps: &[(u8, u16)], spots: &[u8]) -> AccountInfo<'static> {
         let info = root4(CORE4 | NEW_CLAIMS);
-        {
-            let mut root = load_mut::<Root4Data>(&info, Scope::Global).unwrap();
-            for (id, steps) in perps {
+        for (id, steps) in perps {
+            {
+                let mut root = load_mut::<Root4Data>(&info, Scope::Global).unwrap();
                 root.created_mask |= 1 << id;
                 root.perp_mask |= 1 << id;
-                root.heap_steps[usize::from(*id)] = *steps;
             }
+            if *steps != 0 {
+                publish_heap_capacity(&info, *id, heap_capacity_of(*steps)).unwrap();
+            }
+        }
+        {
+            let mut root = load_mut::<Root4Data>(&info, Scope::Global).unwrap();
             for id in spots {
                 root.created_mask |= 1 << id;
             }
         }
         info
+    }
+
+    fn published(root: &AccountInfo, id: u8) -> u16 {
+        published_steps(
+            &load::<Root4Data>(root, Scope::Global).unwrap(),
+            usize::from(id),
+        )
     }
 
     fn gates_of(root: &AccountInfo) -> u32 {
@@ -1033,10 +1050,44 @@ mod heap_room {
     }
 
     #[test]
+    fn the_heap_of_the_largest_ledger_is_published_past_255_steps_and_holds_it() {
+        let most = steps_for(MAX_SEATS as u32);
+        assert_eq!(most, HEAP_MAX_STEPS);
+        assert_eq!(
+            (most, heap_capacity_of(most)),
+            (352, 68_991),
+            "two entries a seat of the largest ledger, in whole growth steps"
+        );
+        assert_eq!(steps_for(8_192), 84);
+        assert_eq!(heap_capacity_of(84), 16_463);
+        for steps in [1, 84, 255, 256, 257, 300, most] {
+            let root = root_with(&[(55, steps), (0, 2)], &[]);
+            assert_eq!(published(&root, 55), steps, "{steps} steps");
+            assert_eq!(published(&root, 0), 2, "the other market is untouched");
+        }
+        let root = root_with(&[(3, 256)], &[]);
+        assert_ne!(published(&root, 3), 0, "a heap at 256 steps is a heap");
+        publish_heap_capacity(&root, 3, heap_capacity_of(255)).unwrap();
+        assert_eq!(published(&root, 3), 255, "the ninth bit is cleared too");
+        assert!(publish_heap_capacity(&root, 3, heap_capacity_of(most + 1)).is_err());
+
+        let seats = MAX_SEATS as u32;
+        let load = |root: &AccountInfo| *load::<Root4Data>(root, Scope::Global).unwrap();
+        assert_eq!(
+            require_heaps_hold(&load(&root_with(&[(1, most), (40, most)], &[])), seats),
+            Ok(())
+        );
+        assert_eq!(
+            require_heaps_hold(&load(&root_with(&[(1, most), (40, most - 1)], &[])), seats),
+            Err(error!(OrderbookError::HeapShort))
+        );
+    }
+
+    #[test]
     fn the_published_steps_are_the_capacity_add_and_grow_write_and_nothing_else_writes_them() {
         assert_eq!(heap_capacity_of(0), 0);
         assert_eq!(heap_capacity_of(1), HEAP_CREATE_ENTRIES);
-        let mut steps = 1u8;
+        let mut steps = 1u16;
         while heap_capacity_of(steps) + HEAP_GROW_ENTRIES <= HEAP_MAX_ENTRIES {
             assert_eq!(
                 heap_capacity_of(steps + 1),
@@ -1046,22 +1097,22 @@ mod heap_room {
         }
         assert_eq!(
             (steps, heap_capacity_of(steps)),
-            (41, 8_035),
+            (HEAP_MAX_STEPS, HEAP_MAX_ENTRIES),
             "the largest heap a growth can reach"
         );
-        assert!(heap_capacity_of(steps) / 2 >= 4_017);
+        assert!(heap_capacity_of(steps) / 2 >= MAX_SEATS as u32);
         assert_eq!(MARKET_IDS, 56, "one byte a market id at 192 to 247");
 
         let source = include_str!("instructions/v4_triggers.rs");
-        let uses: Vec<_> = source.match_indices(".heap_steps").collect();
-        assert_eq!(
-            uses.len(),
-            3,
-            "two reads, by require_heaps_hold and open_places, and one write"
-        );
-        assert_eq!(source.matches(".heap_steps\n        .get_mut(").count(), 1);
+        let read = body_of(source, "pub fn published_steps(");
         let publish = body_of(source, "fn publish_heap_capacity(");
-        assert!(publish.contains("heap_steps_of(capacity).ok_or(OrderbookError::InvalidGrowth)?"));
+        assert_eq!(
+            source.matches(".heap_steps").count(),
+            read.matches(".heap_steps").count() + publish.matches(".heap_steps").count(),
+            "one read, published_steps, and one write, publish_heap_capacity"
+        );
+        assert!(publish
+            .contains("heap_steps_of(capacity)\n        .ok_or(OrderbookError::InvalidGrowth)?"));
         assert!(publish.contains(".heap_steps\n        .get_mut("));
         assert!(body_of(source, "pub fn add_heap_v4(")
             .contains("publish_heap_capacity(&accounts.root4, market_id, HEAP_CREATE_ENTRIES)"));
@@ -1081,7 +1132,14 @@ mod heap_room {
             include_str!("v4.rs"),
         ] {
             let code: String = file.split_whitespace().collect();
-            for write in ["heap_steps[", "heap_steps.get_mut", "heap_steps.iter_mut"] {
+            for write in [
+                "heap_steps[",
+                "heap_steps.get_mut",
+                "heap_steps.iter_mut",
+                "heap_steps_high=",
+                "heap_steps_high|=",
+                "heap_steps_high&=",
+            ] {
                 assert!(!code.contains(write), "nothing else writes it: {write}");
             }
         }
@@ -1126,8 +1184,7 @@ mod heap_room {
         let opening = body_of(triggers, "pub fn open_places(");
         for read in [
             "require_open(ATTACHED_EXITS).is_ok()",
-            ".heap_steps",
-            "*steps != 0",
+            "published_steps(&root, usize::from(market_id)) != 0",
         ] {
             assert!(opening.contains(read), "{read}");
         }

@@ -730,7 +730,7 @@ fn a_slot_a_spot_order_left_tagged_is_read_with_no_lots_and_only_its_orders_coun
 }
 
 #[test]
-fn the_cursor_starts_at_the_inbox_first_record_while_the_inbox_has_released_none() {
+fn the_cursor_starts_at_the_inbox_first_record_while_the_ring_holds_it() {
     let mut bytes = vec![0u8; INBOX_LEN];
     Inbox::init(&mut bytes, 1).unwrap();
     let fresh = InboxView::new(&bytes).unwrap();
@@ -755,11 +755,29 @@ fn the_cursor_starts_at_the_inbox_first_record_while_the_inbox_has_released_none
     let released = InboxView::new(&bytes).unwrap();
     assert_eq!(
         Cursor::starting_at(&released),
-        Err(InboxRefusal::Gap),
-        "record 1's slot may hold a later record"
+        Ok(Cursor::new()),
+        "record 1 is released, and its slot still holds it"
     );
-    bytes[24..32].copy_from_slice(&0u64.to_le_bytes());
-    bytes[40..48].copy_from_slice(&0u64.to_le_bytes());
+    for (at, value) in [(16, 200u64), (24, 71), (32, 71), (40, 71)] {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(
+        Cursor::starting_at(&InboxView::new(&bytes).unwrap()),
+        Ok(Cursor::new()),
+        "records bound for credit left the ring with no cursor to credit them: it starts behind it"
+    );
+    for at in [56, 72] {
+        bytes[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+    }
+    let refunds_only = Cursor::starting_at(&InboxView::new(&bytes).unwrap()).unwrap();
+    assert_eq!(
+        refunds_only.next_seq(),
+        72,
+        "only refunds left the ring: the cursor starts at the oldest record it holds"
+    );
+    for (at, value) in [(16, 6u64), (24, 0), (32, 3), (40, 0), (56, 700)] {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
     bytes[72..80].copy_from_slice(&701u64.to_le_bytes());
     let swept_past = InboxView::new(&bytes).unwrap();
     assert_eq!(Cursor::starting_at(&swept_past), Err(InboxRefusal::Corrupt));
@@ -839,26 +857,51 @@ const BOOKED: u64 = 83_004_534;
 /// The record of a move whose every step is done for a ledger of `SEATS` seats with one
 /// perp market, SOL, and the facts of the switch that go with it.
 fn ready() -> (Migration, Meter) {
-    let mut record = Migration::zeroed().freeze(SEATS, 0b1).unwrap();
+    ready_for(SEATS, 4_115)
+}
+
+/// `ready` for a ledger of `ledger` seats whose SOL heap holds `heap` entries.
+fn ready_for(ledger: u32, heap: u32) -> (Migration, Meter) {
+    let mut record = Migration::zeroed().freeze(ledger, 0b1).unwrap();
     record.markets = 0b1;
     record.steps = STEPS_ALL;
     record.risk_pages = RISK_PAGES_ALL;
     record.exts = 0b1;
-    record.sidecar_rows = SEATS;
-    record.record_heap(0, 4_115).unwrap();
+    record.sidecar_rows = ledger;
+    record.record_heap(0, heap).unwrap();
     for page in 1..=8 {
         record
-            .record_page(page, 4_400, homed_seats(page, SEATS).unwrap())
+            .record_page(page, 4_400, homed_seats(page, ledger).unwrap())
             .unwrap();
     }
-    record.record_cleared(0, SEATS).unwrap();
+    record.record_cleared(0, ledger).unwrap();
     let mut seats = small_exchange();
-    seats.resize(SEATS as usize, Seat::zeroed());
+    seats.resize(ledger as usize, Seat::zeroed());
     let mut census = census_of(&seats, &SOL_FUNDING);
     let mut held = [None; MARKETS];
     held[0] = Some(5);
     assert_eq!(record.finish_census(&mut census, &held), Ok(BOOKED));
     (record, meter_at_switch(BOOKED, 1 << 40).unwrap())
+}
+
+#[test]
+fn the_switch_takes_a_ledger_of_8192_seats_and_of_the_most_seats_with_their_heaps() {
+    for (ledger, heap) in [(8_192, 16_463), (34_492, 68_991)] {
+        let (record, meter) = ready_for(ledger, heap);
+        let mut at = switch(&meter);
+        at.seats = ledger;
+        at.published_heaps[0] = heap;
+        assert_eq!(record.require_switch(&at), Ok(()), "{ledger} seats");
+        let (short, meter) = ready_for(ledger, heap - 196);
+        let mut at = switch(&meter);
+        at.seats = ledger;
+        at.published_heaps[0] = heap - 196;
+        assert_eq!(
+            short.require_switch(&at),
+            Err(E::MigrationHeapShort),
+            "{ledger} seats, a step short"
+        );
+    }
 }
 
 fn switch(meter: &Meter) -> Switch<'_> {

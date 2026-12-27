@@ -34,6 +34,11 @@ pub const VAULT_EPOCH_MIN: i64 = 3_600;
 pub const VAULT_WINDOW_MAX: i64 = 604_800;
 /// The oldest a held market's mark may be at a close, at most.
 pub const VAULT_MARK_AGE_MAX: i64 = 120;
+/// The most a bootstrap moves into the vault seat: ten units of a six-decimal collateral.
+/// Its shares are locked for ever and no holder owns them, so it is a token amount, never
+/// working capital (docs/next-layout/04-vault.md, R5).
+pub const VAULT_BOOT_EQUITY_MAX: u64 = 10_000_000;
+const _: () = assert!(VAULT_BOOT_EQUITY_MAX <= BALANCE_CAP);
 
 /// `VaultState.mode`: deposit requests are refused.
 pub const VAULT_MODE_CLOSED: u8 = 0;
@@ -607,8 +612,10 @@ impl VaultState {
 
     /// R5 and R12: the once-only bootstrap, refused while the exchange is paused. `boot_equity`
     /// atoms move from the funder's seat, through the debit check, to the vault seat; the
-    /// vault's supply and its locked minimum become `boot_locked` shares that no holder owns.
-    /// `VaultOutOfBounds` when the equity is above the balance cap.
+    /// vault's supply and its locked minimum become `boot_locked` shares that no holder owns,
+    /// for ever. `VaultOutOfBounds` when the equity is above `VAULT_BOOT_EQUITY_MAX` or a
+    /// share would be priced above an atom (`boot_locked` below `boot_equity`), so a later
+    /// deposit never loses most of a share to rounding.
     #[allow(clippy::too_many_arguments)]
     pub fn bootstrap(
         &mut self,
@@ -627,7 +634,7 @@ impl VaultState {
         owned_seat(ledger.seats, funder)?;
         self.fill_model(core)?;
         accepted(core.bootstrap(boot_equity, boot_locked))?;
-        if boot_equity > BALANCE_CAP {
+        if boot_equity > VAULT_BOOT_EQUITY_MAX || boot_locked < boot_equity {
             return Err(EngineError::VaultOutOfBounds);
         }
         Self::move_cash(ledger, overflow, env, funder, self.seat, boot_equity)?;

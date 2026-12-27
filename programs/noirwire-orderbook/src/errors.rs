@@ -504,8 +504,8 @@ pub enum OrderbookError {
     WindDownPrice = 316,
     #[msg("The deposit claim holds nothing")]
     DepositClaimEmpty = 331,
-    #[msg("The deposit inbox released a record before the switch, and this build starts the deposit cursor at the inbox's first record, which it no longer holds: abort the migration (abort_migration_v4)")]
-    MigrationInboxReleased = 332,
+    // 332 was the refusal of an inbox that had released a record at the migration. The
+    // number stays unused, never reassigned.
 }
 
 /// Maps each engine error onto the program error of the same name, and fails

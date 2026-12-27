@@ -85,12 +85,14 @@ pub struct Root4Data {
     /// at index `p - 1`, all zero until the first. The one field anyone but the admin
     /// writes.
     pub pool_supply: [PageSupply; HOME_PAGES],
-    /// Byte 192: market `m`'s trigger heap at index `m`, in growth steps: zero while it has
-    /// none, one for the step it is created with and one more a growth
-    /// (`v4_triggers::heap_capacity_of`). Written by `add_heap_v4` and `grow_heap_v4` only,
-    /// from the heap each has just written.
+    /// Byte 192: market `m`'s trigger heap at index `m`, in growth steps, the low eight bits:
+    /// zero while it has none, one for the step it is created with and one more a growth
+    /// (`v4_triggers::heap_capacity_of`). Written by `add_heap_v4`, `grow_heap_v4` and
+    /// `migrate_heap_v4` only, from the heap each has just written.
     pub heap_steps: [u8; MARKET_IDS],
-    pub reserved_tail: [u8; 8],
+    /// Byte 248: bit `m` is the ninth bit of market `m`'s growth steps, set for a heap of
+    /// more than 255 steps (`v4_triggers::published_steps`). Written with `heap_steps`.
+    pub heap_steps_high: u64,
 }
 
 /// One pool page's supply, public in the root record: its capacity and the free slots
@@ -120,6 +122,7 @@ const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, dead_after) 
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, session_authority) == 96);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, pool_supply) == 128);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, heap_steps) == 192);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(Root4Data, heap_steps_high) == 248);
 
 /// Bit 0 of `Root4Data::gates`, the core switch: while it is clear the next layout admits
 /// nothing that opens risk, and every exit still runs.

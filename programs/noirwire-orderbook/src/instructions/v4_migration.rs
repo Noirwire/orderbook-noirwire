@@ -41,8 +41,8 @@ use crate::instructions::v4_inbox::{
 };
 use crate::instructions::v4_reconcile::METER_SEED;
 use crate::instructions::v4_triggers::{
-    heap_capacity_of, heap_len, publish_heap_capacity, HeapData, HEAP_CREATE_ENTRIES,
-    HEAP_GROW_ENTRIES, HEAP_MAX_ENTRIES, HEAP_SEED,
+    heap_capacity_of, heap_len, publish_heap_capacity, published_steps, HeapData,
+    HEAP_CREATE_ENTRIES, HEAP_GROW_ENTRIES, HEAP_MAX_ENTRIES, HEAP_SEED,
 };
 use crate::layout::require_gate;
 use crate::loader::{
@@ -56,9 +56,9 @@ use crate::pool::{
     SIDECAR_SEED,
 };
 use crate::state::{
-    BookData, Exchange, MarketData, PriceData, RollupAccount, StatsData, TriggerData, BOOK_SEED,
-    EXCHANGE_SEED, GROWTH_STEP, HEADER_LEN, LAYOUT_M4, LAYOUT_V3, LAYOUT_V4, LEDGER_SEED,
-    MARKET_SEED, MAX_MARKETS, PERMISSION_SEED, STATS_SEED, TRIGGER_SEED,
+    BookData, Exchange, Header, MarketData, PriceData, RollupAccount, StatsData, TriggerData,
+    BOOK_SEED, EXCHANGE_SEED, GROWTH_STEP, HEADER_LEN, LAYOUT_M4, LAYOUT_V3, LAYOUT_V4,
+    LEDGER_SEED, MARKET_SEED, MAX_MARKETS, PERMISSION_SEED, STATS_SEED, TRIGGER_SEED,
 };
 use crate::v4::{
     create_account, create_sized_account, put_row, refresh_row, RiskPageData, Root4Data,
@@ -84,23 +84,6 @@ const _: () = assert!(Migration::LEN == HEADER_LEN + noirwire_orderbook_engine::
 const _: () = assert!(Migration::LEN == 184);
 const _: () = assert!(Census::LEN == HEADER_LEN + noirwire_orderbook_engine::CENSUS_LEN);
 const _: () = assert!(MAX_MARKETS == MARKETS);
-
-/// The largest capacity a heap reaches in whole growth steps from the size it is created
-/// at without passing `HEAP_MAX_ENTRIES`: two entries a seat for 4,017 seats.
-const HEAP_MOST_ENTRIES: u32 = HEAP_CREATE_ENTRIES
-    + HEAP_GROW_ENTRIES * ((HEAP_MAX_ENTRIES - HEAP_CREATE_ENTRIES) / HEAP_GROW_ENTRIES);
-
-const _: () = assert!(HEAP_MOST_ENTRIES == 8_035);
-
-/// Refuses with `MigrationHeapShort` a ledger of `seats` whose perp markets need more
-/// heap entries than a heap reaches.
-fn require_heap_room(seats: u32) -> Result<()> {
-    require!(
-        heap_entries_needed(seats) <= u64::from(HEAP_MOST_ENTRIES),
-        OrderbookError::MigrationHeapShort
-    );
-    Ok(())
-}
 
 fn record_mut<'a>(account: &'a AccountInfo<'_>) -> Result<core::cell::RefMut<'a, Migration>> {
     load_mut::<Migration>(account, Scope::Global)
@@ -169,9 +152,9 @@ pub struct FreezeV4<'info> {
 
 /// Admin only, on the current layout, while the exchange is paused (`MigrationNotPaused`)
 /// and no shortfall sweep of the current layout is under way (`MigrationLedgerBusy`), for
-/// a ledger whose perp markets a heap can hold two entries a seat for, 4,017 seats at most
-/// (`MigrationHeapShort`): creates the move's record and the sealed census on the first
-/// freeze, clears what every step found before, records the ledger's seats and the
+/// a ledger of any size the program allows (a heap grows to two entries a seat of the
+/// largest, `HEAP_MAX_ENTRIES`): creates the move's record and the sealed census on the
+/// first freeze, clears what every step found before, records the ledger's seats and the
 /// exchange's perp markets, starts the census at its first seat and stamps the frozen
 /// layout. From here every instruction but the move's steps refuses with
 /// `LayoutNotActive`, `set_paused` included, so the exchange stays paused until the
@@ -181,9 +164,6 @@ pub fn freeze_v4(mut ctx: Context<FreezeV4>) -> Result<()> {
     require_gate!(accounts.exchange, "freeze_v4")?;
     require!(accounts.exchange.paused, OrderbookError::MigrationNotPaused);
     let seats = accounts.exchange.seat_capacity;
-    if accounts.exchange.perp_markets != 0 {
-        require_heap_room(seats)?;
-    }
     {
         let ledger = load_ledger(&accounts.exchange, &accounts.ledger)?;
         require!(
@@ -261,6 +241,106 @@ pub fn abort_migration_v4(mut ctx: Context<AbortMigrationV4>) -> Result<()> {
     require_gate!(accounts.exchange, "abort_migration_v4")?;
     accounts.exchange.layout = LAYOUT_V3;
     Ok(())
+}
+
+/// The accounts of `close_moved_account_v4`.
+#[derive(Accounts)]
+pub struct CloseMovedAccountV4<'info> {
+    pub admin: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [EXCHANGE_SEED],
+        bump = exchange.bump,
+        has_one = admin @ OrderbookError::NotAdmin
+    )]
+    pub exchange: Account<'info, Exchange>,
+    /// CHECK: An account the move's steps created, checked in the handler by its kind's tag
+    /// and its address from its kind's seeds and its stored bump.
+    #[account(mut)]
+    pub account: UncheckedAccount<'info>,
+    /// CHECK: The account's permission, at the one address the permission program derives
+    /// for it: named writable and closed for a sealed kind, read-only and not read otherwise,
+    /// since the rollup refuses a missing account named writable.
+    #[account(
+        seeds = [PERMISSION_SEED, account.key().as_ref()],
+        bump,
+        seeds::program = PERMISSION_PROGRAM_ID
+    )]
+    pub permission: UncheckedAccount<'info>,
+    /// CHECK: The permission program, by its fixed address.
+    #[account(address = PERMISSION_PROGRAM_ID)]
+    pub permission_program: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
+}
+
+/// Admin only, on the current layout, so after an abort: closes one account the move's
+/// steps created, with its permission when it is sealed, and gives its rent back to the
+/// exchange. `kind` names it, and `id` its page or market where it has one: 0 the record,
+/// 1 the census, 2 the root record, 3 Stats4, 4 risk page `id`, 5 the meter, 6 the deposit
+/// cursor, 7 the sidecar, 8 pool page `id`, 9 market `id`'s heap, 10 market `id`'s
+/// extension; any other `kind` is `InvalidSettings`. The account must carry its kind's tag
+/// at the address its kind's seeds and its stored bump derive (`WrongDerivation`). The
+/// current layout reads none of them, and a later freeze creates each again.
+pub fn close_moved_account_v4(ctx: Context<CloseMovedAccountV4>, kind: u8, id: u8) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "close_moved_account_v4")?;
+    let market = Scope::Market(id);
+    match kind {
+        0 => close_moved::<Migration>(accounts, Scope::Global, false),
+        1 => close_moved::<Census>(accounts, Scope::Global, true),
+        2 => close_moved::<Root4Data>(accounts, Scope::Global, false),
+        3 => close_moved::<Stats4Data>(accounts, Scope::Global, false),
+        4 => close_moved::<RiskPageData>(accounts, market, false),
+        5 => close_moved::<Meter>(accounts, Scope::Global, false),
+        6 => close_moved::<CursorData>(accounts, Scope::Global, false),
+        7 => close_moved::<SidecarData>(accounts, Scope::Global, true),
+        8 => close_moved::<PoolPageData>(accounts, page_scope(u32::from(id)), true),
+        9 => close_moved::<HeapData>(accounts, market, true),
+        10 => close_moved::<MarketExtData>(accounts, market, false),
+        _ => err!(OrderbookError::InvalidSettings),
+    }
+}
+
+/// Closes `accounts.account` as an account of kind `T` in `scope`, its permission first when
+/// it is `sealed`.
+fn close_moved<T: RollupAccount>(
+    accounts: &CloseMovedAccountV4,
+    scope: Scope,
+    sealed: bool,
+) -> Result<()> {
+    let header = {
+        let data = accounts.account.try_borrow_data()?;
+        let bytes = data
+            .get(..HEADER_LEN)
+            .ok_or(OrderbookError::AccountMissing)?;
+        *bytemuck::from_bytes::<Header>(bytes)
+    };
+    let bump = [header.bump];
+    let derived = Pubkey::create_program_address(&scope.seeds::<T>(&bump), &crate::ID);
+    require!(
+        header.tag == T::TAG && derived == Ok(accounts.account.key()),
+        OrderbookError::WrongDerivation
+    );
+    if sealed {
+        ephemeral::close_permission::<T>(
+            &accounts.exchange,
+            &accounts.account,
+            &PermissionAccounts {
+                permission: &accounts.permission,
+                permission_program: &accounts.permission_program,
+                vault: &accounts.vault,
+                magic_program: &accounts.magic_program,
+            },
+            scope,
+            header.bump,
+        )?;
+    }
+    ephemeral::close(&accounts.exchange, &accounts.account, &accounts.vault)
 }
 
 /// The accounts of `clear_triggers_v4`.
@@ -940,15 +1020,13 @@ pub struct MigrateHeapV4<'info> {
 /// trigger heap one growth step towards two entries for every seat of the ledger, creating
 /// it sealed, empty and ready when it is missing, and publishes the capacity it holds in
 /// the root record, as `add_heap_v4` and `grow_heap_v4` do. A market that is not a perp of
-/// the freeze is `MigrationMarketMismatch`; a ledger past 4,017 seats needs more than a
-/// heap reaches in whole growth steps, `MigrationHeapShort`, before anything is created.
+/// the freeze is `MigrationMarketMismatch`.
 pub fn migrate_heap_v4(ctx: Context<MigrateHeapV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "migrate_heap_v4")?;
     let record = record_of(&accounts.migration)?;
     record.require_steps(STEP_ROOT4).map_err(engine)?;
     record.require_perp(market_id).map_err(engine)?;
-    require_heap_room(record.seats)?;
     let needed = heap_entries_needed(record.seats);
     let scope = Scope::Market(market_id);
     if accounts.heap.data_is_empty() {
@@ -984,7 +1062,7 @@ pub fn migrate_heap_v4(ctx: Context<MigrateHeapV4>, market_id: u8) -> Result<()>
         if u64::from(capacity) < needed {
             let grown = capacity
                 .checked_add(HEAP_GROW_ENTRIES)
-                .filter(|grown| *grown <= HEAP_MOST_ENTRIES)
+                .filter(|grown| *grown <= HEAP_MAX_ENTRIES)
                 .ok_or(OrderbookError::InvalidGrowth)?;
             let len = heap_len(grown).ok_or(OrderbookError::MathOverflow)?;
             ephemeral::grow(
@@ -1328,16 +1406,10 @@ fn custody_balance(exchange: &Exchange, custody: &AccountInfo) -> Result<u64> {
     Ok(checked_custody(token, &token.custody_authority()?, custody)?.amount)
 }
 
-/// The deposit cursor the next layout starts with, from the inbox as the rollup reads it.
-/// An inbox that released a record is `MigrationInboxReleased`, whose remedy is the abort.
+/// The deposit cursor the next layout starts with, from the inbox as the rollup reads it
+/// (`Cursor::starting_at`).
 fn starting_cursor(exchange: &Exchange, inbox: &AccountInfo) -> Result<Cursor> {
-    cursor_at_inbox(inbox, &exchange.token(exchange.collateral_token)?.mint).map_err(|error| {
-        if error == OrderbookError::InboxGap.into() {
-            OrderbookError::MigrationInboxReleased.into()
-        } else {
-            error
-        }
-    })
+    cursor_at_inbox(inbox, &exchange.token(exchange.collateral_token)?.mint)
 }
 
 /// Admin only, while frozen, once the census has ended (`MigrationStepOrder`): writes the
@@ -1346,9 +1418,10 @@ fn starting_cursor(exchange: &Exchange, inbox: &AccountInfo) -> Result<Cursor> {
 /// flow counted, no sweep pending, under `cap` (`MigrationCapBelowBooked`), which custody
 /// must cover (`MigrationCustodyShort`); and the deposit cursor, closed, deciding from
 /// record 1, so a record the inbox marked before the cursor existed is still credited or
-/// passed. An inbox that has released a record is `MigrationInboxReleased`: that record's
-/// slot may hold a later one, and only the abort leads on. Each is created where it is
-/// missing and written whole.
+/// passed, swept, refunded or not, or from the oldest record the ring holds when every
+/// record that left it was refunded (`Cursor::starting_at`). No sweep or refund of the
+/// inbox stops this step or the switch. Each is created where it is missing and written
+/// whole.
 pub fn migrate_meter_v4(ctx: Context<MigrateMeterV4>, cap: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "migrate_meter_v4")?;
@@ -1438,9 +1511,8 @@ pub struct ActivateLayoutV4<'info> {
 /// layout only when every check of `Migration::require_switch` passes against the
 /// exchange, the root record, the meter and custody as they are now, the next layout's
 /// statistics hold the current layout's (`MigrationSumMismatch`), and the deposit cursor
-/// is still the one the meter step writes for the inbox as it stands (`MigrationInboxMoved`,
-/// or `MigrationInboxReleased` once the inbox released a record). The exchange stays
-/// paused with every feature gate closed; from here only the
+/// is still the one the meter step writes for the inbox as it stands (`MigrationInboxMoved`).
+/// The exchange stays paused with every feature gate closed; from here only the
 /// next layout's calls run, and a repair is forward only.
 pub fn activate_layout_v4(mut ctx: Context<ActivateLayoutV4>) -> Result<()> {
     let accounts = &mut ctx.accounts;
@@ -1468,8 +1540,8 @@ pub fn activate_layout_v4(mut ctx: Context<ActivateLayoutV4>) -> Result<()> {
         .map_err(engine)?;
     }
     let mut published_heaps = [0u32; MARKETS];
-    for (published, steps) in published_heaps.iter_mut().zip(root.heap_steps.iter()) {
-        *published = heap_capacity_of(*steps);
+    for (market, published) in published_heaps.iter_mut().enumerate() {
+        *published = heap_capacity_of(published_steps(&root, market));
     }
     let custody = custody_balance(&accounts.exchange, &accounts.custody)?;
     record

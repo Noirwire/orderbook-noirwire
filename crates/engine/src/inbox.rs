@@ -636,21 +636,28 @@ impl Cursor {
         }
     }
 
-    /// The closed cursor for `inbox`, `Cursor::new()`: it decides first the inbox's first
-    /// record. No cursor decided a record before it, so a record the base chain marked
-    /// bound for credit before the cursor existed is still credited to its seat, and one
-    /// marked refundable is passed; nothing is forfeit. Every record is still in the ring
-    /// only while the inbox has released none: an inbox that has released a record is
-    /// `Gap`, since that record's slot may hold a later one. An inbox that has swept more
-    /// than it credited is `Corrupt`.
+    /// The closed cursor for `inbox`. No cursor decided a record before it, so it decides
+    /// first record 1: a record the base chain marked bound for credit before the cursor
+    /// existed is still credited to its seat, swept or not, and one marked refundable or
+    /// refunded is passed; nothing is forfeit. Once the ring has lapped, a record whose
+    /// slot holds a later one was released, refunded or swept: when every such record was
+    /// refunded, nothing before the window is owed to a seat and the cursor starts at the
+    /// window (`InboxView::window_start`); otherwise it starts at record 1, behind the
+    /// window, where every credit is `Gap` until `skip` moves it past those records and
+    /// counts what they were bound for. An inbox that has swept more than it credited is
+    /// `Corrupt`.
     pub fn starting_at(inbox: &InboxView<'_>) -> Refusal<Self> {
         if inbox.swept_total() > inbox.credited_total() {
             return Err(InboxRefusal::Corrupt);
         }
-        if inbox.released() != 0 {
-            return Err(InboxRefusal::Gap);
+        let start = inbox.window_start();
+        if start == 1 || credited_before_window(inbox)? != 0 {
+            return Ok(Self::new());
         }
-        Ok(Self::new())
+        Ok(Self {
+            next_seq: start,
+            ..Self::new()
+        })
     }
 
     /// Reads the 88 bytes of a cursor account. The 16-byte header is not read.
@@ -908,17 +915,7 @@ impl Cursor {
         next.ack_seen = next.ack_seen.max(inbox.credit_ack());
         let window_start = inbox.window_start();
         if next.next_seq < window_start {
-            let mut in_window = 0u64;
-            for seq in window_start..=inbox.credit_ack() {
-                if inbox.state(seq) == Some(STATE_CREDITED) {
-                    let amount = inbox.record(seq).ok_or(InboxRefusal::Corrupt)?.amount;
-                    in_window = in_window.checked_add(amount).ok_or(InboxRefusal::Corrupt)?;
-                }
-            }
-            let before_window = inbox
-                .credited_total()
-                .checked_sub(in_window)
-                .ok_or(InboxRefusal::Corrupt)?;
+            let before_window = credited_before_window(inbox)?;
             if before_window < next.credited_total {
                 return Err(InboxRefusal::Corrupt);
             }
@@ -1014,6 +1011,22 @@ impl Cursor {
         self.swept_acked_total = swept_total;
         Ok(())
     }
+}
+
+/// What the base chain marked bound for credit before the ring's window: its credited
+/// total less the records bound for credit the window still holds.
+fn credited_before_window(inbox: &InboxView<'_>) -> Refusal<u64> {
+    let mut in_window = 0u64;
+    for seq in inbox.window_start()..=inbox.credit_ack() {
+        if inbox.state(seq) == Some(STATE_CREDITED) {
+            let amount = inbox.record(seq).ok_or(InboxRefusal::Corrupt)?.amount;
+            in_window = in_window.checked_add(amount).ok_or(InboxRefusal::Corrupt)?;
+        }
+    }
+    inbox
+        .credited_total()
+        .checked_sub(in_window)
+        .ok_or(InboxRefusal::Corrupt)
 }
 
 /// Whether booking `amount` on top of `booked` passes the custody cap or a balance's limit.

@@ -7,8 +7,8 @@ use anchor_lang::{Bumps, InstructionData};
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
     init_risk_page, principal_of, risk_row, Census, Cursor, Inbox, Kind, Meter, Migration,
-    PerpSlot, Seat, Trader, TriggerInput, TriggerSize, CLEAR_SEATS_PER_CALL, COUNT_SEATS_PER_CALL,
-    INBOX_LEN, POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_ROOT4,
+    PerpSlot, Seat, Trader, TriggerHeap, TriggerInput, TriggerSize, CLEAR_SEATS_PER_CALL,
+    COUNT_SEATS_PER_CALL, INBOX_LEN, POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_ROOT4,
 };
 
 use crate::custody::TOKEN_PROGRAM_ID;
@@ -17,15 +17,15 @@ use crate::growth_tests::{
     account, at, bytes_of, exchange_account, ledger_of, live_exchange, run, signer, write,
 };
 use crate::instructions::v4_inbox::{INBOX_SEED, INBOX_TAG};
-use crate::instructions::v4_triggers::HEAP_SEED;
+use crate::instructions::v4_triggers::{heap_capacity_of, heap_len, published_steps, HeapData};
 use crate::layout::{gate_of, Gate, INSTRUCTION_GATES};
 use crate::loader::active::load_ledger_mut;
 use crate::loader::{load, load_mut, load_triggers_mut, open_book, Scope};
 use crate::pool::{sidecar_len, SidecarData, SIDECAR_SEED};
 use crate::state::{
     BookData, Exchange, MarketData, PriceData, RollupAccount, StatsData, TokenInfo, CUSTODY_SEED,
-    LAYOUT_M4, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4, MARKET_SEED, MIN_SEATS, PERMISSION_SEED, TOKENS,
-    TRIGGER_SEED,
+    LAYOUT_M4, LAYOUT_V2, LAYOUT_V3, LAYOUT_V4, MARKET_SEED, MAX_SEATS, MIN_SEATS, PERMISSION_SEED,
+    TOKENS, TRIGGER_SEED,
 };
 use crate::trigger_tests::{book_account, global, market_stamped, perp_params, stamped};
 use crate::v4::{RiskPageData, Root4Data, Stats4Data, CORE4};
@@ -414,6 +414,100 @@ fn a_frozen_exchange_runs_the_moves_own_steps_and_nothing_else() {
     );
 }
 
+/// `close_moved_account_v4` for `account`, as kind `kind` with id `id`, on `exchange`.
+fn close_moved(
+    exchange: &AccountInfo<'static>,
+    signer_key: Pubkey,
+    account: &AccountInfo<'static>,
+    kind: u8,
+    id: u8,
+) -> core::result::Result<(), ProgramError> {
+    let permission = Pubkey::find_program_address(
+        &[PERMISSION_SEED, account.key.as_ref()],
+        &PERMISSION_PROGRAM_ID,
+    )
+    .0;
+    run(
+        vec![
+            signer(signer_key),
+            exchange.clone(),
+            account.clone(),
+            at(permission),
+            at(PERMISSION_PROGRAM_ID),
+            at(ephemeral_rollups_sdk::consts::EPHEMERAL_VAULT_ID),
+            at(ephemeral_rollups_sdk::consts::MAGIC_PROGRAM_ID),
+        ],
+        crate::instruction::CloseMovedAccountV4 { kind, id }.data(),
+    )
+}
+
+#[test]
+fn the_moves_accounts_close_for_the_admin_alone_on_the_current_layout_and_only_at_their_kinds_address(
+) {
+    let admin = Pubkey::new_unique();
+    let root4 = global::<Root4Data>();
+    let current = exchange_account(live_exchange(admin));
+    assert_eq!(
+        close_moved(&current, Pubkey::new_unique(), &root4, 2, 0),
+        refused(OrderbookError::NotAdmin)
+    );
+    for (layout, refusal) in [
+        (LAYOUT_M4, OrderbookError::LayoutNotActive),
+        (LAYOUT_V4, OrderbookError::LayoutAlreadyActive),
+    ] {
+        let exchange = exchange_account(Exchange {
+            layout,
+            ..live_exchange(admin)
+        });
+        assert_eq!(
+            close_moved(&exchange, admin, &root4, 2, 0),
+            refused(refusal),
+            "{layout:x}"
+        );
+    }
+    assert_eq!(gate_of("close_moved_account_v4"), Gate::ActiveOnly);
+    assert_eq!(
+        close_moved(&current, admin, &root4, 11, 0),
+        refused(OrderbookError::InvalidSettings)
+    );
+    assert_eq!(
+        close_moved(&current, admin, &global::<Stats4Data>(), 2, 0),
+        refused(OrderbookError::WrongDerivation),
+        "the statistics named as the root record"
+    );
+    assert_eq!(
+        close_moved(
+            &current,
+            admin,
+            &stamped(Root4Data::TAG, b"other", &[], 0, Root4Data::LEN),
+            2,
+            0
+        ),
+        refused(OrderbookError::WrongDerivation),
+        "a root record's tag at another address"
+    );
+    let source = include_str!("instructions/v4_migration.rs");
+    let kinds = |marker: &str| -> std::collections::BTreeSet<String> {
+        source
+            .split(marker)
+            .skip(1)
+            .map(|rest| rest.split('>').next().unwrap_or_default().to_string())
+            .collect()
+    };
+    let created: std::collections::BTreeSet<String> =
+        ["create_account::<", "create_sized_account::<", "ensure::<"]
+            .iter()
+            .flat_map(|marker| kinds(marker))
+            .filter(|kind| kind != "T")
+            .collect();
+    assert_eq!(
+        created,
+        kinds("close_moved::<"),
+        "every kind the steps create has a close"
+    );
+    assert_eq!(created.len(), 11);
+}
+
 #[test]
 fn every_step_of_the_move_is_the_admins_alone() {
     let source = include_str!("instructions/v4_migration.rs");
@@ -422,7 +516,7 @@ fn every_step_of_the_move_is_the_admins_alone() {
         .skip(1)
         .map(|rest| rest.split("\n}\n").next().unwrap_or_default())
         .collect();
-    assert_eq!(structs.len(), 12);
+    assert_eq!(structs.len(), 13);
     for block in structs {
         assert!(
             block.contains("pub admin: Signer<'info>,")
@@ -1328,51 +1422,71 @@ fn every_stop_loss_and_take_profit_is_dropped_before_the_census_and_a_repeat_cha
     assert_eq!(frozen.record().booked, 2_001_000);
 }
 
-#[test]
-fn a_ledger_past_4017_seats_is_refused_at_the_freeze_and_at_the_heap_step_before_anything_is_created(
-) {
-    const PAST: u32 = 4_018;
-    let base = Frozen::at(LAYOUT_V3);
-    let mut exchange = Frozen::exchange_with(base.admin, base.mint, base.custody, LAYOUT_V3);
-    exchange.seat_capacity = PAST;
-    let big = Frozen {
-        exchange: exchange_account(exchange),
-        ledger: ledger_of(PAST as usize),
-        ..base
-    };
-    assert_eq!(
-        big.freeze(big.admin),
-        refused(OrderbookError::MigrationHeapShort)
-    );
-    assert_eq!(big.layout(), LAYOUT_V3);
+/// The ledger the live exchange holds, and the largest the program allows.
+const WIDE_LEDGERS: [u32; 2] = [8_192, MAX_SEATS as u32];
 
-    let frozen = Frozen::cleared();
-    let mut record = Migration::zeroed().freeze(PAST, 1).unwrap();
-    record.steps = STEP_ROOT4;
-    frozen.set_record(record);
-    let heap = at(key_of(&[HEAP_SEED, &[0]]));
-    let mut accounts = vec![
-        signer(frozen.admin),
-        frozen.exchange.clone(),
-        frozen.migration.clone(),
-        global::<Root4Data>(),
-        heap.clone(),
-        permission_of(&heap),
-        permission_program(),
-    ];
-    accounts.extend(rollup_programs());
-    assert_eq!(
-        run(
-            accounts,
-            crate::instruction::MigrateHeapV4 { market_id: 0 }.data()
-        ),
-        refused(OrderbookError::MigrationHeapShort)
-    );
-    assert!(heap.data_is_empty());
+#[test]
+fn a_ledger_of_any_size_the_program_allows_freezes_with_a_perp_market() {
+    for seats in WIDE_LEDGERS {
+        let base = Frozen::at(LAYOUT_V3);
+        let mut exchange = Frozen::exchange_with(base.admin, base.mint, base.custody, LAYOUT_V3);
+        exchange.seat_capacity = seats;
+        let wide = Frozen {
+            exchange: exchange_account(exchange),
+            ledger: ledger_of(seats as usize),
+            ..base
+        };
+        wide.freeze(wide.admin).unwrap();
+        assert_eq!(wide.layout(), LAYOUT_M4, "{seats} seats");
+        assert_eq!(wide.record().seats, seats);
+        assert_eq!(wide.census(), Census::new(seats));
+    }
+}
+
+/// A ready, empty trigger heap of `capacity` entries for market 0.
+fn heap_of(capacity: u32) -> AccountInfo<'static> {
+    let info = market_stamped::<HeapData>(0, heap_len(capacity).unwrap());
+    TriggerHeap::init(&mut info.try_borrow_mut_data().unwrap(), capacity).unwrap();
+    info
 }
 
 #[test]
-fn the_cursor_decides_every_record_the_inbox_still_holds_and_the_switch_refuses_once_one_is_released(
+fn the_heap_step_takes_a_heap_of_two_entries_a_seat_of_a_wide_ledger_and_publishes_it() {
+    for seats in WIDE_LEDGERS {
+        let frozen = Frozen::cleared();
+        let mut record = Migration::zeroed().freeze(seats, 1).unwrap();
+        record.steps = STEP_ROOT4;
+        frozen.set_record(record);
+        let capacity = (1..)
+            .map(heap_capacity_of)
+            .find(|capacity| *capacity >= 2 * seats)
+            .unwrap();
+        let root4 = global::<Root4Data>();
+        let heap = heap_of(capacity);
+        let mut accounts = vec![
+            signer(frozen.admin),
+            frozen.exchange.clone(),
+            frozen.migration.clone(),
+            root4.clone(),
+            heap.clone(),
+            permission_of(&heap),
+            permission_program(),
+        ];
+        accounts.extend(rollup_programs());
+        run(
+            accounts,
+            crate::instruction::MigrateHeapV4 { market_id: 0 }.data(),
+        )
+        .unwrap();
+        assert_eq!(frozen.record().heap_capacity[0], capacity, "{seats} seats");
+        assert_eq!(frozen.record().heaps, 1);
+        let root = *load::<Root4Data>(&root4, Scope::Global).unwrap();
+        assert_eq!(heap_capacity_of(published_steps(&root, 0)), capacity);
+    }
+}
+
+#[test]
+fn the_cursor_passes_no_record_bound_for_credit_and_no_sweep_or_refund_stops_the_meter_step_or_the_switch(
 ) {
     let frozen = Frozen::cleared();
     let switched = steps_done(&frozen);
@@ -1393,25 +1507,38 @@ fn the_cursor_decides_every_record_the_inbox_still_holds_and_the_switch_refuses_
         Cursor::new(),
         "records 1 to 3 were marked before the cursor existed, and it still decides them"
     );
-    for (at, value) in [(24, 1u64), (40, 1), (72, 300)] {
+    let lapped = [(16, 200u64), (24, 71), (32, 71), (40, 71)];
+    for (at, value) in lapped.into_iter().chain([(56, 0), (72, 0)]) {
         write(&inbox, at, &value.to_le_bytes());
     }
     assert_eq!(
         frozen.activate(&switched, booked),
-        refused(OrderbookError::MigrationInboxReleased),
-        "record 1 was released after the meter step, and its slot may hold a later record"
+        refused(OrderbookError::MigrationInboxMoved),
+        "the ring lapped after the meter step, refunds alone leaving it"
     );
+    frozen
+        .meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED)
+        .unwrap();
     assert_eq!(
-        frozen.meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED),
-        refused(OrderbookError::MigrationInboxReleased),
-        "no cursor starts past a record it never decided"
+        cursor_of(&switched.cursor).next_seq(),
+        72,
+        "only refunds left the ring: the cursor starts at the oldest record it holds"
     );
-    for at in [24, 40] {
-        write(&inbox, at, &0u64.to_le_bytes());
+    for (at, value) in [(56, 700u64), (72, 300)] {
+        write(&inbox, at, &value.to_le_bytes());
     }
     frozen
         .meter_with(&switched.meter, &switched.cursor, &inbox, booked, BOOKED)
         .unwrap();
+    assert_eq!(
+        cursor_of(&switched.cursor),
+        Cursor::new(),
+        "records bound for credit left the ring: the cursor starts behind it, for the skip"
+    );
+
+    for (at, value) in [(16, 6u64), (24, 1), (32, 3), (40, 1)] {
+        write(&inbox, at, &value.to_le_bytes());
+    }
     assert_eq!(
         frozen.meter_with(
             &switched.meter,
@@ -1424,7 +1551,11 @@ fn the_cursor_decides_every_record_the_inbox_still_holds_and_the_switch_refuses_
         "the inbox of another token"
     );
     frozen.activate(&switched, booked).unwrap();
-    assert_eq!(frozen.layout(), LAYOUT_V4);
+    assert_eq!(
+        frozen.layout(),
+        LAYOUT_V4,
+        "record 1 was swept and released after the meter step, and the switch still passes"
+    );
 }
 
 /// The current layout's instruction files: every one but the next layout's `v4_` files.
