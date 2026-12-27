@@ -11,7 +11,8 @@ use noirwire_orderbook_engine::{
 
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::trading::{
-    key_call_of, liquidated_once, swept_range, Liquidation, LiquidationInput, RangeInput,
+    key_call_of, liquidated_once, swept_accounts, swept_range, AccountsInput, Liquidation,
+    LiquidationInput, RangeInput,
 };
 use crate::instructions::treasury::{every_perp_market, reconcile};
 use crate::instructions::v4_funding::{move_house, HouseCount};
@@ -109,6 +110,42 @@ pub fn liquidate_range_v4(
     };
     let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
         swept_range(liquidation, &request.to_engine())
+    })?;
+    let page = page_of(ctx.remaining_accounts, market_id)?;
+    mirror_market(
+        page,
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+        now,
+    )?;
+    record_liquidation(page, market_id, now, &loss)
+}
+
+/// The account-wide sweep (docs/next-layout/02-money-margin-and-liquidation.md, 10.8):
+/// the accounts of `liquidate_range_v4`, whose market is the one the call may take
+/// positions over on. Each seat of the range is valued once from the risk rows for every
+/// market it holds; a seat due a takeover on another market ends the call, which names
+/// that seat and market in the liquidator's view for the next call to act on.
+pub fn liquidate_accounts_v4(
+    ctx: Context<PlaceOrderV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+    request: AccountsInput,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "liquidate_accounts_v4")?;
+    let call = KeyedLiquidation {
+        expires_at,
+        replacement,
+        client_order_id,
+        market_id,
+    };
+    let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+        swept_accounts(liquidation, &request.to_engine())
     })?;
     let page = page_of(ctx.remaining_accounts, market_id)?;
     mirror_market(

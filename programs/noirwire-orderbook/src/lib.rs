@@ -677,6 +677,24 @@ pub mod noirwire_orderbook {
         )
     }
 
+    pub fn liquidate_accounts_v4(
+        ctx: Context<PlaceOrderV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        request: AccountsInput,
+    ) -> Result<()> {
+        instructions::liquidate_accounts_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            request,
+        )
+    }
+
     pub fn cover_shortfall_v4(
         ctx: Context<CoverShortfallV4>,
         market_id: u8,

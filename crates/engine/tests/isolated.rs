@@ -1274,6 +1274,73 @@ fn a_range_sweep_liquidates_each_bucket_on_its_own_numbers() {
     }
 }
 
+/// One account-wide call acting on market `acting` over the whole table.
+fn accounts_call(iso: &mut Iso, acting: usize, liquidator: u32) -> AccountsOutcome {
+    let key = iso.w.key(liquidator);
+    let request = AccountsRequest {
+        range: RangeRequest {
+            start: 0,
+            count: u16::MAX,
+            size: u64::MAX,
+            worst_price: u64::MAX,
+            max_takeovers: 8,
+        },
+        from_market: 0,
+    };
+    iso.guarded(|w, store, _| {
+        let risks = risks_of(w);
+        let env = env_of(w.now, &risks);
+        let mut view = w.markets[acting].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        let mut journal = Journal::new(&mut w.journal);
+        liquidate_accounts(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            Some(store),
+            &env,
+            Trader {
+                seat: liquidator,
+                owner: &key,
+            },
+            &request,
+        )
+    })
+    .unwrap()
+}
+
+#[test]
+fn an_account_wide_sweep_judges_each_bucket_and_the_cross_account_apart() {
+    let mut iso = Iso::new();
+    let maker = iso.funded(PLENTY);
+    let liquidator = iso.funded(PLENTY);
+    let trader = iso.funded(1_000);
+    iso.mode(trader, ISO, true).unwrap();
+    iso.fund(trader, ISO, 119).unwrap();
+    assert_eq!(iso.trade(ISO, trader, maker, 100, 5), 5);
+    assert_eq!(iso.trade(CROSS, trader, maker, 100, 5), 5);
+    iso.set_mark(ISO, 80);
+    let collateral = iso.collateral(trader);
+
+    let named = accounts_call(&mut iso, CROSS, liquidator);
+    assert!(
+        named.named,
+        "the bucket is under, the cross account is sound"
+    );
+    assert_eq!(
+        (named.range.next_start, usize::from(named.next_market)),
+        (trader, ISO)
+    );
+    assert_eq!(named.range.taken, 0);
+
+    let taken = accounts_call(&mut iso, ISO, liquidator);
+    assert_eq!(taken.range.taken, 1);
+    assert!(!taken.named, "the sound cross market is no candidate");
+    assert!(iso.wide(trader).slot(ISO).unwrap().base < 5);
+    assert_eq!(iso.wide(trader).slot(CROSS).unwrap().base, 5);
+    assert_eq!(iso.collateral(trader), collateral, "collateral never pays");
+}
+
 #[test]
 fn a_moving_funding_index_is_charged_to_the_bucket_and_never_to_collateral() {
     let (mut iso, trader, maker, _) = isolated_trader();

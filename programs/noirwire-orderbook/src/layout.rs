@@ -197,6 +197,7 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_sizing_v4", Gate::NextOnly),
     ("set_loss_settings_v4", Gate::NextOnly),
     ("clear_insurance_spent_v4", Gate::NextOnly),
+    ("liquidate_accounts_v4", Gate::NextOnly),
     ("freeze_v4", Gate::ActiveOnly),
     ("abort_migration_v4", Gate::Frozen),
     ("migrate_root_v4", Gate::Frozen),
@@ -854,7 +855,8 @@ mod tests {
 
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
-    const REWRITES_THE_ROW: [&str; 23] = [
+    const REWRITES_THE_ROW: [&str; 24] = [
+        "liquidate_accounts_v4",
         "create_market_v4",
         "publish_price_v4",
         "place_order_v4",
@@ -1400,6 +1402,7 @@ mod tests {
                 "set_sizing_v4",
                 "set_loss_settings_v4",
                 "clear_insurance_spent_v4",
+                "liquidate_accounts_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

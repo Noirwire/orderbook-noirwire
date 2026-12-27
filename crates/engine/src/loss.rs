@@ -7,8 +7,8 @@
 use crate::error::{EngineError, EngineResult};
 use crate::journal::Journal;
 use crate::liquidation::{
-    liquidate_range_ruled, liquidate_ruled, LiquidationOutcome, LiquidationRequest, RangeOutcome,
-    RangeRequest,
+    liquidate_accounts_ruled, liquidate_range_ruled, liquidate_ruled, AccountsOutcome,
+    AccountsRequest, LiquidationOutcome, LiquidationRequest, RangeOutcome, RangeRequest, SeatWork,
 };
 use crate::margin::MarketRisk;
 use crate::math::{index, BPS_DENOMINATOR};
@@ -213,6 +213,28 @@ pub fn liquidate_range_metered(
 ) -> EngineResult<(RangeOutcome, LossTally)> {
     let hidden = hide(ledger.seats, rules.insurance_room)?;
     let done = liquidate_range_ruled(
+        ledger, market, journal, overflow, env, liquidator, request, rules, afford,
+    );
+    restore(ledger.seats, hidden)?;
+    done
+}
+
+/// The account-wide sweep under `rules` and `afford`, as `liquidate_range_metered` is the
+/// range: the room is the acting market's group's, shared by every takeover of the call.
+#[allow(clippy::too_many_arguments)]
+pub fn liquidate_accounts_metered(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &AccountsRequest,
+    rules: &LossRules,
+    afford: &mut dyn FnMut(SeatWork) -> bool,
+) -> EngineResult<(AccountsOutcome, LossTally)> {
+    let hidden = hide(ledger.seats, rules.insurance_room)?;
+    let done = liquidate_accounts_ruled(
         ledger, market, journal, overflow, env, liquidator, request, rules, afford,
     );
     restore(ledger.seats, hidden)?;

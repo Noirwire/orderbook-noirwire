@@ -2,10 +2,11 @@ use anchor_lang::prelude::*;
 use bytemuck::Zeroable;
 use core::cell::RefMut;
 use noirwire_orderbook_engine::{
-    self as engine_api, Asset, EngineError, Env, Fill, Fills, Journal, JournalEntry,
-    LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind, MarketMut,
-    MinimumNotional, NewOrder, OrderType, OverflowStore, RangeOutcome, RangeRequest, Seat,
-    SeatSnapshot, Side, Trader, Trading, LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
+    self as engine_api, AccountsOutcome, AccountsRequest, Asset, EngineError, Env, Fill, Fills,
+    Journal, JournalEntry, LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind,
+    MarketMut, MinimumNotional, NewOrder, OrderType, OverflowStore, RangeOutcome, RangeRequest,
+    Seat, SeatSnapshot, SeatWork, Side, Trader, Trading, LIQUIDATION_JOURNAL_ENTRIES,
+    PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -17,12 +18,13 @@ use crate::loader::{
 use crate::market::{env, MarketAccounts};
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, OrderResult, Statistics, StatsData, TapeData, TapeFill, ViewData, BOOK_SEED,
-    EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, MAX_EXPIRY_AHEAD, PRICE_SEED, RANGE_MARKET_UNITS,
-    RANGE_PASS_UNITS, RANGE_VALUE_UNITS, RESULT_CANCEL, RESULT_CANCEL_ALL, RESULT_LIQUIDATE,
-    RESULT_LIQUIDATE_RANGE, RESULT_SYNC, RESULT_TRANSFER, STATS_SEED, STATUS_DONE,
-    STATUS_LIQUIDATOR_SLOTS_FULL, STATUS_NOTHING_TO_LIQUIDATE, STATUS_REFUSED, TAPE_FILLS,
-    TAPE_SEED, TRIGGER_SEED,
+    Exchange, OrderResult, Statistics, StatsData, TapeData, TapeFill, ViewData,
+    ACCOUNTS_MARKET_SHIFT, ACCOUNTS_NAMED_BIT, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED,
+    MAX_EXPIRY_AHEAD, PRICE_SEED, RANGE_MARKET_UNITS, RANGE_PASS_UNITS, RANGE_SKIP_UNITS,
+    RANGE_VALUE_UNITS, RESULT_CANCEL, RESULT_CANCEL_ALL, RESULT_LIQUIDATE,
+    RESULT_LIQUIDATE_ACCOUNTS, RESULT_LIQUIDATE_RANGE, RESULT_SYNC, RESULT_TRANSFER, STATS_SEED,
+    STATUS_DONE, STATUS_LIQUIDATOR_SLOTS_FULL, STATUS_NOTHING_TO_LIQUIDATE, STATUS_REFUSED,
+    TAPE_FILLS, TAPE_SEED, TRIGGER_SEED,
 };
 use crate::view::{
     is_seated, note_trigger_status, placed, push_result, refresh_seat, refused, seated_index,
@@ -760,6 +762,16 @@ fn seat_cost(markets: usize) -> u64 {
         .saturating_add(RANGE_VALUE_UNITS)
 }
 
+/// What an account-wide sweep pays for a step: `RANGE_SKIP_UNITS` for a seat it reads
+/// nothing of, else what a range pays (`seat_cost`).
+fn work_cost(work: SeatWork) -> u64 {
+    match work {
+        SeatWork::Skipped => RANGE_SKIP_UNITS,
+        SeatWork::Passed => seat_cost(0),
+        SeatWork::Valued(markets) => seat_cost(markets),
+    }
+}
+
 /// RULES 8 through the engine against one target, and the liquidator's view records the
 /// outcome. Every refusal that depends on the target is an outcome.
 #[inline(never)]
@@ -857,6 +869,103 @@ pub(crate) fn swept_range(
         liquidation.view,
         swept(liquidation.client_order_id, &outcome),
     )
+}
+
+/// What a liquidator asks of an account-wide sweep
+/// (docs/next-layout/02-money-margin-and-liquidation.md, 10.8).
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub struct AccountsInput {
+    /// The first seat index to try.
+    pub start: u32,
+    /// How many seats from `start` to try.
+    pub count: u16,
+    /// For the seat at `start`, the first market still to try.
+    pub from_market: u8,
+    /// The most lots to take over from each target on the market the call acts on.
+    pub size: u64,
+    /// The worst liquidation price the liquidator accepts there, as in `LiquidationInput`.
+    pub worst_price: u64,
+    /// The sweep ends after this many takeovers.
+    pub max_takeovers: u8,
+}
+
+impl AccountsInput {
+    pub(crate) fn to_engine(self) -> AccountsRequest {
+        AccountsRequest {
+            range: RangeRequest {
+                start: self.start,
+                count: self.count,
+                size: self.size,
+                worst_price: self.worst_price,
+                max_takeovers: self.max_takeovers,
+            },
+            from_market: self.from_market,
+        }
+    }
+}
+
+/// RULES 8 through the engine over a range of seats, each valued once for all its markets,
+/// and the liquidator's view records the takeovers, summed, and where the next call goes
+/// on. Every target the sweep passes over stays blind.
+#[inline(never)]
+pub(crate) fn swept_accounts(
+    liquidation: &mut Liquidation<'_, '_, '_, '_>,
+    request: &AccountsRequest,
+) -> Result<()> {
+    let mut entries = vec![JournalEntry::zeroed(); LIQUIDATION_JOURNAL_ENTRIES];
+    let mut journal = Journal::new(&mut entries);
+    let mut market = liquidation.loaded.as_engine();
+    let ledger = &mut *liquidation.ledger;
+    let mut left = liquidation.seat_units;
+    let (outcome, tally) = engine_api::liquidate_accounts_metered(
+        &mut ledger.engine(),
+        &mut market,
+        &mut journal,
+        liquidation.overflow.as_deref_mut(),
+        liquidation.env,
+        liquidation.liquidator,
+        request,
+        &liquidation.rules,
+        &mut |work| match left.as_mut() {
+            None => true,
+            Some(left) => left
+                .checked_sub(work_cost(work))
+                .map(|after| *left = after)
+                .is_some(),
+        },
+    )
+    .map_err(engine)?;
+    liquidation.tally = tally;
+    if outcome.range.taken > 0 {
+        publish_open_interest(
+            liquidation.stats,
+            liquidation.market_id,
+            market.book.open_interest,
+        )?;
+    }
+    snapshot(
+        &ledger.seats,
+        &market,
+        liquidation.overflow.as_deref(),
+        liquidation.liquidator,
+        &mut liquidation.view.snapshot,
+    )?;
+    push_result(
+        liquidation.view,
+        swept_account_wide(liquidation.client_order_id, &outcome),
+    )
+}
+
+/// What the liquidator's view records for an account-wide sweep: a range's sums, with
+/// `order_seq` packed as `RESULT_LIQUIDATE_ACCOUNTS` says.
+fn swept_account_wide(client_order_id: u64, outcome: &AccountsOutcome) -> OrderResult {
+    let named = if outcome.named { ACCOUNTS_NAMED_BIT } else { 0 };
+    let market = u64::from(outcome.next_market) << ACCOUNTS_MARKET_SHIFT;
+    OrderResult {
+        order_seq: u64::from(outcome.range.next_start) | market | named,
+        kind: RESULT_LIQUIDATE_ACCOUNTS,
+        ..swept(client_order_id, &outcome.range)
+    }
 }
 
 /// The result status of an engine liquidation status that is the liquidator's own state:
@@ -1189,5 +1298,50 @@ mod tests {
         let slots = swept_with(Some(LiquidationStatus::LiquidatorSlotsFull));
         assert_eq!(slots.status, STATUS_LIQUIDATOR_SLOTS_FULL);
         assert_eq!((slots.code, slots.order_seq), (2, 40));
+    }
+
+    #[test]
+    fn an_account_wide_sweep_reports_its_seat_its_market_and_whether_it_named_one() {
+        let swept_with = |next_market, named| {
+            swept_account_wide(
+                3,
+                &AccountsOutcome {
+                    range: RangeOutcome {
+                        taken: 2,
+                        lots: 5,
+                        notional: 50,
+                        paid: 4,
+                        uncovered: 1,
+                        cancelled: 6,
+                        stopped: Some(LiquidationStatus::LiquidatorMarginInsufficient),
+                        next_start: u32::MAX,
+                    },
+                    next_market,
+                    named,
+                },
+            )
+        };
+        let plain = swept_with(0, false);
+        assert_eq!(plain.kind, RESULT_LIQUIDATE_ACCOUNTS);
+        assert_eq!(plain.order_seq, u64::from(u32::MAX));
+        assert_eq!((plain.code, plain.status), (2, 7));
+        assert_eq!((plain.filled, plain.filled_notional, plain.fee), (5, 50, 4));
+        assert_eq!((plain.rested, plain.cancelled), (1, 6));
+        let named = swept_with(55, true);
+        assert_eq!(named.order_seq & 0xffff_ffff, u64::from(u32::MAX));
+        assert_eq!(named.order_seq >> ACCOUNTS_MARKET_SHIFT & 0xff, 55);
+        assert_eq!(named.order_seq & ACCOUNTS_NAMED_BIT, ACCOUNTS_NAMED_BIT);
+        assert_eq!(named.order_seq >> 41, 0);
+        assert_eq!(swept_with(55, false).order_seq & ACCOUNTS_NAMED_BIT, 0);
+    }
+
+    #[test]
+    fn a_sweep_pays_for_each_seat_by_what_it_reads_of_it() {
+        assert_eq!(work_cost(SeatWork::Skipped), RANGE_SKIP_UNITS);
+        assert_eq!(work_cost(SeatWork::Passed), RANGE_PASS_UNITS);
+        assert_eq!(
+            work_cost(SeatWork::Valued(12)),
+            RANGE_VALUE_UNITS + 12 * RANGE_MARKET_UNITS
+        );
     }
 }

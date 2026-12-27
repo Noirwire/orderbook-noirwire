@@ -13,6 +13,7 @@ use crate::math::{
     BPS_DENOMINATOR, BPS_DENOMINATOR_SIGNED,
 };
 use crate::overflow::{wide_of, OverflowStore, Wide};
+use crate::risk_page::market_bit;
 use crate::seats::{owned_seat, refuse_reserved_seat, seats_in_range, Env};
 use crate::state::{
     LedgerMut, MarketKind, MarketMut, MarketParams, Seat, Side, Trader, FEE_SEAT, INSURANCE_SEAT,
@@ -305,6 +306,71 @@ fn liquidation_size(
     }
 }
 
+/// RULES 8.1 and 8.2, the one decision of whether a seat is to be liquidated on a market:
+/// the account that carries the market, its bucket or the cross account, is brought into
+/// focus and its funding settled; it must hold a position on the market, every market it
+/// holds must have a mark a liquidation may value it at, and its equity must be below
+/// maintenance. Returns the position, or the status a single call ends with. A single
+/// liquidation and the account-wide sweep both decide here, so they cannot differ.
+fn liquidatable_in_focus(
+    seat: &mut Wide,
+    risk: &Risk<'_>,
+    market_index: usize,
+    now: i64,
+    settling: bool,
+) -> EngineResult<Result<i64, LiquidationStatus>> {
+    seat.focus(market_index)?;
+    settle_in_focus(seat, risk)?;
+    let position = seat.slot(market_index)?.base;
+    if position == 0 {
+        return Ok(Err(LiquidationStatus::NoPosition));
+    }
+    if !positions_are_usable_for_liquidation(seat, risk, now, settling)? {
+        return Ok(Err(LiquidationStatus::NotLiquidatable));
+    }
+    if !below_maintenance(seat, risk)? {
+        return Ok(Err(LiquidationStatus::NotLiquidatable));
+    }
+    Ok(Ok(position))
+}
+
+/// The markets a takeover of `seat` is due on, as a mask of market ids, valued from
+/// `risk` once: the cross account once for every market it carries, and each bucket on
+/// its own. A market counts when the seat holds a position there in an account
+/// `liquidatable_in_focus` finds under maintenance and the market's mark may act. An
+/// account that cannot be valued counts nowhere, as a single call passes it over.
+fn takeover_candidates(seat: &Wide, risk: &Risk<'_>, now: i64, settling: bool) -> u64 {
+    let due = |market: usize| {
+        let mut account = *seat;
+        matches!(
+            liquidatable_in_focus(&mut account, risk, market, now, settling),
+            Ok(Ok(_))
+        )
+    };
+    let mut cross = None;
+    let mut candidates = 0u64;
+    for (market, slot) in seat.positions() {
+        if slot.base == 0 {
+            continue;
+        }
+        let acts = risk
+            .priced(market)
+            .is_ok_and(|priced| priced.liquidation_mark(now, settling).is_some());
+        if !acts {
+            continue;
+        }
+        let under = if seat.holds_isolated(market) {
+            due(market)
+        } else {
+            *cross.get_or_insert_with(|| due(market))
+        };
+        if under {
+            candidates |= u8::try_from(market).ok().and_then(market_bit).unwrap_or(0);
+        }
+    }
+    candidates
+}
+
 /// RULES 8.1 to 8.3 on the target's seat alone, on the account that carries the market:
 /// its bucket when the market is held in isolated margin, else the cross account. Only
 /// that account's markets are read, so a market of the other one that cannot be priced
@@ -321,18 +387,10 @@ fn take_from_target(
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let target = request.target;
-    seat.focus(market_index)?;
-    settle_in_focus(seat, risk)?;
-    let position = seat.slot(market_index)?.base;
-    if position == 0 {
-        return Ok(Err(LiquidationStatus::NoPosition));
-    }
-    if !positions_are_usable_for_liquidation(seat, risk, now, settling)? {
-        return Ok(Err(LiquidationStatus::NotLiquidatable));
-    }
-    if !below_maintenance(seat, risk)? {
-        return Ok(Err(LiquidationStatus::NotLiquidatable));
-    }
+    let position = match liquidatable_in_focus(seat, risk, market_index, now, settling)? {
+        Ok(position) => position,
+        Err(status) => return Ok(Err(status)),
+    };
     let target_is_long = position > 0;
     let mark = risk.priced(market_index)?.mark;
     let liquidated = liquidation_size(seat, params, risk, request.size)?;
@@ -1073,6 +1131,262 @@ fn markets_valued(
     } else {
         0
     }
+}
+
+/// What a liquidator asks of an account-wide sweep
+/// (`docs/next-layout/02-money-margin-and-liquidation.md`, 10.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountsRequest {
+    /// The seats to sweep, and the size and worst price for the market the call acts on.
+    pub range: RangeRequest,
+    /// For the seat at `range.start`, the first market still to try: the call before
+    /// tried the ones below it. Zero starts the seat afresh.
+    pub from_market: u8,
+}
+
+/// What an account-wide sweep did, and where the next call goes on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountsOutcome {
+    /// The takeovers, summed, and `next_start`, as a range reports them.
+    pub range: RangeOutcome,
+    /// The first market still to try for the seat at `next_start`.
+    pub next_market: u8,
+    /// The sweep ended because the seat at `next_start` is due a takeover on
+    /// `next_market`, which is not the market this call acts on: the next call must.
+    pub named: bool,
+}
+
+impl AccountsOutcome {
+    fn stop_at(&mut self, seat: u32, market: u8) {
+        self.range.next_start = seat;
+        self.next_market = market;
+    }
+}
+
+/// The lowest market of `candidates` at or above `from`.
+fn lowest_from(candidates: u64, from: u8) -> Option<u8> {
+    let below = u32::from(from);
+    let left = candidates
+        .checked_shr(below)
+        .and_then(|rest| rest.checked_shl(below))
+        .unwrap_or(0);
+    if left == 0 {
+        None
+    } else {
+        u8::try_from(left.trailing_zeros()).ok()
+    }
+}
+
+/// The open seat `target` with its overflow positions, when a sweep may take from it.
+fn open_target(
+    target: u32,
+    seat: Option<&Seat>,
+    overflow: Option<&OverflowStore<'_>>,
+) -> Option<Wide> {
+    seat.filter(|seat| seat.is_open())
+        .and_then(|seat| wide_of(target, seat, overflow).ok())
+}
+
+/// What an account-wide sweep does with its next seat, which its caller pays for before
+/// the sweep does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatWork {
+    /// Nothing is read of it: a reserved seat, the liquidator's own, or one not open.
+    Skipped,
+    /// It is open and holds no position: it is read, with its pool positions.
+    Passed,
+    /// It is valued, or a takeover of it attempted: this many markets are read.
+    Valued(usize),
+}
+
+impl SeatWork {
+    fn of(seat: Option<&Wide>) -> SeatWork {
+        match seat {
+            None => SeatWork::Skipped,
+            Some(seat) if seat.positions().any(|(_, slot)| slot.base != 0) => {
+                SeatWork::Valued(seat.positions().count())
+            }
+            Some(_) => SeatWork::Passed,
+        }
+    }
+}
+
+/// The account-wide sweep with no loss rule and no meter: `liquidate_accounts_ruled`
+/// as `liquidate_range` is `liquidate_range_ruled`.
+pub fn liquidate_accounts(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &AccountsRequest,
+) -> EngineResult<AccountsOutcome> {
+    let rules = LossRules::default();
+    let ruled = liquidate_accounts_ruled(
+        ledger,
+        market,
+        journal,
+        overflow,
+        env,
+        liquidator,
+        request,
+        &rules,
+        &mut |_| true,
+    )?;
+    Ok(ruled.0)
+}
+
+/// RULES 8 over a range of seats, each valued once for every market it holds
+/// (`docs/next-layout/02-money-margin-and-liquidation.md`, 10.8). `market` is the market
+/// the call acts on. Each seat's accounts are valued from `env.markets` alone
+/// (`takeover_candidates`); a seat with no candidate is passed over without a journal
+/// entry; a seat whose lowest candidate is `market` is attempted there by
+/// `attempt_liquidation`, the single call, and valued again above that market; a seat
+/// whose lowest candidate is another market ends the sweep with that seat and market
+/// named, for the next call to act on. For the seat at `range.start` candidates below
+/// `from_market` are left out, so a sweep resumed from its own outcome tries no market
+/// twice.
+///
+/// It ends as `liquidate_range_ruled` ends, with the same errors, and `afford` is asked
+/// before each seat, each valuation and each attempt with the work it is (`SeatWork`), so
+/// a seat that is not open costs its caller next to nothing and a table that is mostly
+/// empty is swept in few calls.
+///
+/// Security: what does not depend on a target is checked once, before any seat is read.
+/// A seat passed over leaves no trace. A named seat tells the caller that it is under
+/// maintenance and holds the named market, which a single call tells a liquidator whose
+/// margin cannot carry the takeover; the caller stores it where only the liquidator
+/// reads it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn liquidate_accounts_ruled(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
+    env: &Env<'_>,
+    liquidator: Trader<'_>,
+    request: &AccountsRequest,
+    rules: &LossRules,
+    afford: &mut dyn FnMut(SeatWork) -> bool,
+) -> EngineResult<(AccountsOutcome, LossTally)> {
+    let mut tally = LossTally::default();
+    let acting = market.params.market_id;
+    let asked = &request.range;
+    let seats = seats_in_range(ledger.seats.len(), asked.start, asked.count);
+    let mut outcome = AccountsOutcome {
+        range: RangeOutcome {
+            next_start: seats.end.max(asked.start),
+            ..RangeOutcome::default()
+        },
+        ..AccountsOutcome::default()
+    };
+    let fresh = {
+        let mut tx = Tx {
+            seats: &mut *ledger.seats,
+            journal: &mut *journal,
+            overflow: overflow.as_deref_mut(),
+        };
+        admit_liquidator(
+            &mut tx,
+            market,
+            env,
+            liquidator,
+            asked.size,
+            None,
+            rules.settling,
+        )?
+    };
+    if !fresh {
+        outcome.range.stopped = Some(LiquidationStatus::StalePrice);
+        outcome.stop_at(asked.start, request.from_market);
+        return Ok((outcome, tally));
+    }
+    let rows = Risk::new(env.markets);
+    for target in seats {
+        let mut from = if target == asked.start {
+            request.from_market
+        } else {
+            0
+        };
+        if outcome.range.taken >= asked.max_takeovers {
+            outcome.stop_at(target, from);
+            break;
+        }
+        let at = index(target)?;
+        let passed_over = at < RESERVED_SEATS || target == liquidator.seat;
+        loop {
+            let seat = if passed_over {
+                None
+            } else {
+                open_target(target, ledger.seats.get(at), overflow.as_deref())
+            };
+            let work = SeatWork::of(seat.as_ref());
+            if !afford(work) {
+                outcome.stop_at(target, from);
+                return Ok((outcome, tally));
+            }
+            let candidates = match (seat, work) {
+                (Some(seat), SeatWork::Valued(_)) => {
+                    takeover_candidates(&seat, &rows, env.now, rules.settling)
+                }
+                _ => 0,
+            };
+            let Some(next) = lowest_from(candidates, from) else {
+                break;
+            };
+            if next != acting {
+                outcome.stop_at(target, next);
+                outcome.named = true;
+                return Ok((outcome, tally));
+            }
+            if !afford(work) {
+                outcome.stop_at(target, next);
+                return Ok((outcome, tally));
+            }
+            from = next.saturating_add(1);
+            let single = LiquidationRequest {
+                target,
+                size: asked.size,
+                worst_price: asked.worst_price,
+            };
+            let attempted = attempt_liquidation(
+                ledger,
+                market,
+                journal,
+                overflow.as_deref_mut(),
+                env,
+                liquidator,
+                &single,
+                rules,
+            )?;
+            let Ok((result, taken)) = attempted else {
+                continue;
+            };
+            tally.add(&taken)?;
+            match result.status {
+                LiquidationStatus::Liquidated => {
+                    add_takeover(&mut outcome.range, &result)?;
+                    if outcome.range.taken >= asked.max_takeovers {
+                        outcome.stop_at(target, from);
+                        return Ok((outcome, tally));
+                    }
+                }
+                LiquidationStatus::StalePrice
+                | LiquidationStatus::LiquidatorMarginInsufficient
+                | LiquidationStatus::LiquidatorSlotsFull => {
+                    outcome.range.stopped = Some(result.status);
+                    outcome.stop_at(target, next);
+                    return Ok((outcome, tally));
+                }
+                LiquidationStatus::TargetSeatNotOpen
+                | LiquidationStatus::NoPosition
+                | LiquidationStatus::NotLiquidatable
+                | LiquidationStatus::WorstPriceExceeded => {}
+            }
+        }
+    }
+    Ok((outcome, tally))
 }
 
 fn add_takeover(total: &mut RangeOutcome, taken: &LiquidationOutcome) -> EngineResult<()> {

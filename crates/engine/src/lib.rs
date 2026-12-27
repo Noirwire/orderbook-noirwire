@@ -91,14 +91,16 @@ pub use journal::{
     Journal, JournalEntry, LIQUIDATION_JOURNAL_ENTRIES, PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 pub use liquidation::{
-    liquidate, liquidate_range, LiquidationOutcome, LiquidationRequest, LiquidationStatus,
-    RangeOutcome, RangeRequest,
+    liquidate, liquidate_accounts, liquidate_range, AccountsOutcome, AccountsRequest,
+    LiquidationOutcome, LiquidationRequest, LiquidationStatus, RangeOutcome, RangeRequest,
+    SeatWork,
 };
 pub use loss::{
-    cover_shortfall_range_with, cover_shortfall_with, group_room, liquidate_range_metered,
-    liquidate_range_with, liquidate_with, principal_after_deposit, principal_after_withdrawal,
-    principal_of, set_principal, spent_by_group, withdraw_held, CoverTally, Hold, LossRules,
-    LossTally, ProfitWait, NO_GROUP, PRINCIPAL_HIGH_AT, PRINCIPAL_LOW_AT,
+    cover_shortfall_range_with, cover_shortfall_with, group_room, liquidate_accounts_metered,
+    liquidate_range_metered, liquidate_range_with, liquidate_with, principal_after_deposit,
+    principal_after_withdrawal, principal_of, set_principal, spent_by_group, withdraw_held,
+    CoverTally, Hold, LossRules, LossTally, ProfitWait, NO_GROUP, PRINCIPAL_HIGH_AT,
+    PRINCIPAL_LOW_AT,
 };
 pub use margin::MarketRisk;
 pub use meter::{

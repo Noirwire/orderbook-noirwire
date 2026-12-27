@@ -375,6 +375,7 @@ fn the_sdk_result_codes_are_the_programs() {
             ("liquidate", u64::from(RESULT_LIQUIDATE)),
             ("transfer", u64::from(RESULT_TRANSFER)),
             ("liquidateRange", u64::from(RESULT_LIQUIDATE_RANGE)),
+            ("liquidateAccounts", u64::from(RESULT_LIQUIDATE_ACCOUNTS)),
         ])
     );
     assert_eq!(

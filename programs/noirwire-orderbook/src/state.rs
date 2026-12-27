@@ -72,6 +72,10 @@ pub const STEPS_FOR_REDUCE_ONLY: u8 = 2;
 pub const RANGE_SEAT_UNITS: u64 = 900_000;
 /// What passing over a seat costs a range: reading it, and its pool positions.
 pub const RANGE_PASS_UNITS: u64 = 2_000;
+/// What a seat an account-wide sweep reads nothing of costs it: one that is not open, a
+/// reserved one or the liquidator's own.
+pub const RANGE_SKIP_UNITS: u64 = 400;
+const _: () = assert!(RANGE_SKIP_UNITS < RANGE_PASS_UNITS);
 /// What valuing a seat costs a range, and what each market it holds adds: a seat at
 /// twelve positions measures about 48,000.
 pub const RANGE_VALUE_UNITS: u64 = 10_000;
@@ -345,6 +349,13 @@ pub const RESULT_TRANSFER: u8 = 6;
 pub const RESULT_LIQUIDATE_RANGE: u8 = 9;
 pub const RESULT_SET_TRIGGER: u8 = 10;
 pub const RESULT_CANCEL_TRIGGER: u8 = 11;
+/// An account-wide sweep (docs/next-layout/02-money-margin-and-liquidation.md, 10.8). Its
+/// `order_seq` holds the seat the next call starts at in its low 32 bits, the market that
+/// seat goes on from in bits 32 to 39 (`ACCOUNTS_MARKET_SHIFT`), and in bit 40
+/// (`ACCOUNTS_NAMED_BIT`) whether the next call must act on that market.
+pub const RESULT_LIQUIDATE_ACCOUNTS: u8 = 12;
+pub const ACCOUNTS_MARKET_SHIFT: u32 = 32;
+pub const ACCOUNTS_NAMED_BIT: u64 = 1 << 40;
 
 /// The numbers say what happened. Cancels and syncs end here.
 pub const STATUS_DONE: u8 = 0;
