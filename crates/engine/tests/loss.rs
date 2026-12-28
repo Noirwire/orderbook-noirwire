@@ -13,6 +13,7 @@ const NO_ROOM: LossRules = LossRules {
     house: None,
     settling: false,
     paused: 0,
+    debt_marks: None,
 };
 
 fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
@@ -719,6 +720,274 @@ fn a_principal_follows_payments_and_never_exceeds_what_was_held() {
     assert_eq!(principal_after_withdrawal(500, 200, 100), 100);
 }
 
+/// A seat given back by a close or by the sweep has its principal set to zero, so its
+/// next owner starts from nothing even when its first credit is no payment; a seat kept,
+/// by the sweep's caller, by its balance or by an exit its row lists, keeps it.
+#[test]
+fn a_seat_given_back_has_its_principal_set_to_zero() {
+    const PAID: u64 = 9_000;
+    let mut w = World::new(12, 8);
+    let [closed, listing, swept, kept, funded] = [(); 5].map(|_| w.open());
+    w.deposit(funded, Asset::Collateral, 5).unwrap();
+    let mut rows = vec![0u8; SIDECAR_ROW_LEN * w.seats.len()];
+    for seat in [closed, listing, swept, kept, funded] {
+        set_principal(&mut rows, seat, PAID).unwrap();
+    }
+    let first_exit_count = listing as usize * SIDECAR_ROW_LEN + 16;
+    rows[first_exit_count] = 1;
+    let (closing, listed) = (w.key(closed), w.key(listing));
+    {
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        assert_eq!(
+            close_seat_pooled(
+                &mut ledger,
+                Trader {
+                    seat: listing,
+                    owner: &listed
+                },
+                &mut rows
+            ),
+            Err(EngineError::SeatNotEmpty)
+        );
+        close_seat_pooled(
+            &mut ledger,
+            Trader {
+                seat: closed,
+                owner: &closing,
+            },
+            &mut rows,
+        )
+        .unwrap();
+        release_empty_seats_listing(&mut ledger, 0, 64, Some(&mut rows), |seat, _| seat == kept)
+            .unwrap();
+    }
+    for given_back in [closed, swept] {
+        assert!(!w.seat(given_back).is_open(), "seat {given_back}");
+        assert_eq!(principal_of(&rows, given_back), Ok(0), "seat {given_back}");
+    }
+    for stays in [listing, kept, funded] {
+        assert!(w.seat(stays).is_open(), "seat {stays}");
+        assert_eq!(principal_of(&rows, stays), Ok(PAID), "seat {stays}");
+    }
+    w.check_free_list();
+}
+
+/// A seat holding `crypto_lots` of a crypto market (0) and `stock_lots` of a stock market
+/// (1), both bought at 1,000 from a seller, with `collateral`; then the stock's feed goes
+/// silent for ten minutes and its market closes thirty seconds into the silence, and the
+/// crypto mark falls to `crash`. Returns (world, crypto, stock, seat, keeper, rows), the
+/// rows reading the stock market closed.
+fn a_closed_leg_beside_a_crypto_leg(
+    collateral: u64,
+    crypto_lots: u64,
+    stock_lots: u64,
+    crash: u64,
+) -> (World, usize, usize, u32, u32, Vec<MarketRisk>) {
+    let (mut w, crypto) = perp_world(free_perp());
+    let mut params = free_perp();
+    params.market_id = 1;
+    let stock = w.add_market(params);
+    let seat = funded(&mut w, collateral);
+    let seller = funded(&mut w, 1_000_000);
+    let keeper = funded(&mut w, 1_000_000);
+    buy_from(&mut w, crypto, seat, seller, MARK, crypto_lots);
+    buy_from(&mut w, stock, seat, seller, MARK, stock_lots);
+    let silent_since = w.markets[stock].price.publish_time;
+    w.now += 600;
+    w.set_price(crypto, crash);
+    let mut risks = w.risks();
+    risks[stock].session = SESSION_CLOSED;
+    risks[stock].session_changed_at = silent_since + 30;
+    (w, crypto, stock, seat, keeper, risks)
+}
+
+/// The rules of a liquidation under bit 12: the crypto market in the first group and the
+/// stock market in the second, each group planned to gap `gap_bps`.
+fn marking(gap_bps: u16) -> LossRules {
+    LossRules {
+        debt_marks: Some(PlannedGaps {
+            gap_bps: [gap_bps; GROUPS],
+            markets: [1 << 0, 1 << 1, 0],
+        }),
+        ..NO_ROOM
+    }
+}
+
+/// The takeover of the crypto leg leaves the seat holding only its stock leg, on a market
+/// that is closed with a silent feed, so no liquidation can take it before the open. Below
+/// zero once that leg is valued as a withdrawal values it, the seat owes a debt nothing
+/// records: the takeover marks the stock market, and records no amount anywhere. Nothing
+/// is marked when the leg left survives its group's planned gap, when a leg whose mark
+/// may act is left, or with bit 12 clear.
+#[test]
+fn a_takeover_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
+    let (mut w, crypto, stock, seat, keeper, risks) =
+        a_closed_leg_beside_a_crypto_leg(6_000, 50, 2, 870);
+    let (outcome, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, &marking(2_500));
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    assert_eq!((base(&w, seat, crypto), base(&w, seat, stock)), (0, 2));
+    assert!(w.seat(seat).collateral < 0, "the seat owes what it lost");
+    assert_eq!(tally.debt_waits, 1 << 1, "the closed market is marked");
+    assert_eq!(outcome.uncovered, 0);
+    assert_eq!(w.markets[crypto].params.uncovered_shortfall, 0);
+    assert_eq!(w.markets[stock].params.uncovered_shortfall, 0);
+
+    let (mut w, crypto, _, seat, keeper, risks) =
+        a_closed_leg_beside_a_crypto_leg(6_000, 50, 2, 870);
+    let (_, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, &NO_ROOM);
+    assert_eq!(tally.debt_waits, 0, "with bit 12 clear nothing is marked");
+
+    for (gap_bps, marked) in [(2_500, 1 << 1), (200, 0)] {
+        let (mut w, crypto, stock, seat, keeper, risks) =
+            a_closed_leg_beside_a_crypto_leg(3_000, 4, 25, 400);
+        let (outcome, tally) =
+            liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, &marking(gap_bps));
+        assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+        assert_eq!((base(&w, seat, crypto), base(&w, seat, stock)), (0, 25));
+        assert!(w.seat(seat).collateral > 500, "gap {gap_bps}");
+        assert_eq!(tally.debt_waits, marked, "gap {gap_bps}");
+    }
+
+    let (mut w, crypto, _, seat, keeper, risks) =
+        a_closed_leg_beside_a_crypto_leg(7_000, 50, 2, 880);
+    let (outcome, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, &marking(2_500));
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    assert!(base(&w, seat, crypto) > 0, "a crypto leg is left to take");
+    assert_eq!(tally.debt_waits, 0);
+}
+
+/// A marked row reads unsettled, keeps its mark through every write while its market is
+/// closed, a fresh price included, and loses it at the first write that finds the market
+/// open at a fresh mark, which stamps the moment the wait runs from.
+#[test]
+fn a_marked_row_is_unsettled_until_a_write_finds_its_market_open_at_a_fresh_mark() {
+    const OPEN_AT: i64 = 9_000;
+    let closed = RiskRow {
+        kind: 2,
+        mark: 1_000,
+        max_price_age: 60,
+        session: SESSION_CLOSED,
+        ..RiskRow::default()
+    };
+    assert!(!closed.is_unsettled());
+    let marked = RiskRow {
+        debt_waits: 1,
+        ..closed
+    }
+    .stamped(&closed, 100);
+    assert!(marked.is_unsettled());
+    assert_eq!((marked.debt_waits, marked.settled_at), (1, 100));
+
+    let mut bytes = [0u8; RISK_ROW_SIZE];
+    marked.encode(&mut bytes).unwrap();
+    assert_eq!(bytes[75], 1);
+    assert_eq!(RiskRow::decode(&bytes), Ok(marked));
+    bytes[75] = 2;
+    assert_eq!(RiskRow::decode(&bytes), Err(EngineError::RiskPageCorrupt));
+
+    let synced = RiskRow {
+        mark: 1_010,
+        publish_time: 5_000,
+        ..marked
+    }
+    .stamped(&marked, 5_000);
+    assert_eq!((synced.debt_waits, synced.settled_at), (1, 5_000));
+
+    let opened = RiskRow {
+        publish_time: OPEN_AT,
+        session: SESSION_OPEN,
+        session_changed_at: OPEN_AT,
+        ..synced
+    }
+    .stamped(&synced, OPEN_AT);
+    assert!(!opened.is_unsettled());
+    assert_eq!((opened.debt_waits, opened.settled_at), (0, OPEN_AT));
+    let later = RiskRow {
+        mark: 1_020,
+        publish_time: OPEN_AT + 60,
+        ..opened
+    }
+    .stamped(&opened, OPEN_AT + 60);
+    assert_eq!(later.settled_at, OPEN_AT, "the wait runs from the open");
+}
+
+/// A market opened while its feed is still silent lets no takeover act, so its mark stays
+/// through the open and every write until a fresh price, and a stale, dislocated or
+/// future price clears nothing. The first write at a fresh mark clears it and stamps the
+/// moment the wait runs from.
+#[test]
+fn a_market_opened_while_its_feed_is_silent_keeps_its_mark_until_a_fresh_price() {
+    const LAST_PRICE: i64 = 100;
+    const OPEN_AT: i64 = 9_000;
+    const FRESH_AT: i64 = OPEN_AT + 600;
+    let marked = RiskRow {
+        kind: 2,
+        mark: 1_000,
+        publish_time: LAST_PRICE,
+        max_price_age: 60,
+        session: SESSION_CLOSED,
+        debt_waits: 1,
+        settled_at: LAST_PRICE,
+        ..RiskRow::default()
+    };
+    assert!(marked.is_unsettled());
+
+    let opened = RiskRow {
+        session: SESSION_OPEN,
+        session_changed_at: OPEN_AT,
+        ..marked
+    }
+    .stamped(&marked, OPEN_AT);
+    assert_eq!((opened.debt_waits, opened.settled_at), (1, OPEN_AT));
+    assert!(opened.is_unsettled(), "the open with a silent feed");
+
+    let funded = RiskRow {
+        funding_index: 7,
+        ..opened
+    }
+    .stamped(&opened, OPEN_AT + 30);
+    assert_eq!((funded.debt_waits, funded.settled_at), (1, OPEN_AT + 30));
+    let unfit = [
+        RiskRow {
+            publish_time: FRESH_AT - 61,
+            ..funded
+        },
+        RiskRow {
+            publish_time: FRESH_AT,
+            oracle_health: ORACLE_DISLOCATED,
+            incident_open: 1,
+            ..funded
+        },
+        RiskRow {
+            publish_time: FRESH_AT + 1,
+            ..funded
+        },
+        RiskRow { mark: 0, ..funded },
+    ];
+    for row in unfit {
+        assert_eq!(row.stamped(&funded, FRESH_AT).debt_waits, 1, "{row:?}");
+    }
+
+    let priced = RiskRow {
+        mark: 1_030,
+        publish_time: FRESH_AT,
+        ..funded
+    }
+    .stamped(&funded, FRESH_AT);
+    assert!(!priced.is_unsettled());
+    assert_eq!((priced.debt_waits, priced.settled_at), (0, FRESH_AT));
+    let later = RiskRow {
+        mark: 1_040,
+        publish_time: FRESH_AT + 60,
+        ..priced
+    }
+    .stamped(&priced, FRESH_AT + 60);
+    assert_eq!(
+        later.settled_at, FRESH_AT,
+        "the wait runs from the fresh price"
+    );
+}
+
 #[derive(Clone, Debug)]
 enum Payment {
     In(u64),
@@ -732,6 +1001,199 @@ fn payment() -> impl Strategy<Value = Payment> {
         (0u64..1_000_000).prop_map(Payment::Out),
         (-1_000_000i64..1_000_000).prop_map(Payment::Pnl),
     ]
+}
+
+/// The spot token the collateral mint is held as.
+const COLLATERAL_SPOT: u8 = 0;
+/// The profit wait of a seat's life.
+const WAIT: u32 = 3_600;
+
+/// One step of a seat's life once the pool is on. A share is in basis points of the
+/// balance the step draws on.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    PayIn(u64),
+    PayInSpot(u64),
+    TakeOut(u16),
+    TakeOutSpot(u16),
+    MoveOut(u16),
+    MoveIn(u16),
+    Gain(u64),
+    Lose(u16),
+    Park(u16),
+    Unpark(u16),
+    Incident,
+    Settle,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let share = || 1u16..=10_000;
+    prop_oneof![
+        (1u64..100_000).prop_map(Step::PayIn),
+        (1u64..100_000).prop_map(Step::PayInSpot),
+        share().prop_map(Step::TakeOut),
+        share().prop_map(Step::TakeOutSpot),
+        share().prop_map(Step::MoveOut),
+        share().prop_map(Step::MoveIn),
+        (1u64..100_000).prop_map(Step::Gain),
+        share().prop_map(Step::Lose),
+        share().prop_map(Step::Park),
+        share().prop_map(Step::Unpark),
+        Just(Step::Incident),
+        Just(Step::Settle),
+    ]
+}
+
+/// A seat once the pool is on: what has been paid into it and taken out of custody, the
+/// principal its payments and moves keep, and the most profit it has held at a moment when
+/// nothing waited. A counterparty seat takes the other side of every trade result, and a
+/// bucket seat holds the money the seat parks.
+struct Life {
+    w: World,
+    seat: u32,
+    counterparty: u32,
+    bucket: u32,
+    principal: u64,
+    last_unsettled: i64,
+    paid_in: u128,
+    taken_out: u128,
+    released: u128,
+}
+
+impl Life {
+    fn new() -> Life {
+        let (mut w, _) = perp_world(free_perp());
+        let seat = w.open();
+        let counterparty = funded(&mut w, 1_000_000_000);
+        let bucket = w.open();
+        let last_unsettled = w.now - i64::from(WAIT);
+        Life {
+            w,
+            seat,
+            counterparty,
+            bucket,
+            principal: 0,
+            last_unsettled,
+            paid_in: 0,
+            taken_out: 0,
+            released: 0,
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.w.now < self.last_unsettled + i64::from(WAIT)
+    }
+
+    fn collateral(&self) -> i64 {
+        self.w.collateral(self.seat)
+    }
+
+    fn spot(&self) -> u64 {
+        self.w.spot(self.seat, COLLATERAL_SPOT).available
+    }
+
+    /// Everything the seat could take out once nothing waits.
+    fn wealth(&self) -> u128 {
+        let held = self.collateral() + self.w.collateral(self.bucket);
+        u128::try_from(held).unwrap() + u128::from(self.spot())
+    }
+
+    /// `share` basis points of `balance`.
+    fn share_of(balance: i64, share: u16) -> u64 {
+        u64::try_from(balance).unwrap_or(0) * u64::from(share) / 10_000
+    }
+
+    /// Moves `amount` of collateral from seat `from` to seat `to`, as a trade result or a
+    /// bucket move does: no money enters or leaves custody.
+    fn shift(&mut self, from: u32, to: u32, amount: u64) {
+        let amount = i64::try_from(amount).unwrap();
+        self.w.seats[from as usize].collateral -= amount;
+        self.w.seats[to as usize].collateral += amount;
+    }
+
+    /// A move between the seat's balances as `transfer_between_balances_v4` makes it: the
+    /// engine's debit, then its credit. It refuses a move out of collateral while profit
+    /// waits, which the caller checks, and the principal moves with the money.
+    fn transfer(&mut self, to_collateral: bool, amount: u64) -> bool {
+        let spot = Asset::Spot(COLLATERAL_SPOT);
+        let (from, to) = if to_collateral {
+            (spot, Asset::Collateral)
+        } else {
+            (Asset::Collateral, spot)
+        };
+        if amount == 0 || self.w.withdraw(self.seat, from, amount).is_err() {
+            return false;
+        }
+        self.w.deposit(self.seat, to, amount).unwrap();
+        true
+    }
+
+    fn take(&mut self, step: Step) {
+        let before = self.collateral();
+        match step {
+            Step::PayIn(amount) => {
+                self.w
+                    .deposit(self.seat, Asset::Collateral, amount)
+                    .unwrap();
+                self.principal = principal_after_deposit(self.principal, before, amount);
+                self.paid_in += u128::from(amount);
+            }
+            Step::PayInSpot(amount) => {
+                let spot = Asset::Spot(COLLATERAL_SPOT);
+                self.w.deposit(self.seat, spot, amount).unwrap();
+                self.paid_in += u128::from(amount);
+            }
+            Step::TakeOut(share) => {
+                let amount = Self::share_of(before, share);
+                let hold = Hold {
+                    profit_wait: Some(ProfitWait {
+                        principal: self.principal,
+                        wait: WAIT,
+                        last_unsettled: self.last_unsettled,
+                    }),
+                    ..Hold::default()
+                };
+                if amount > 0 && withdraw_under(&mut self.w, self.seat, amount, &hold).is_ok() {
+                    self.principal = principal_after_withdrawal(self.principal, before, amount);
+                    self.taken_out += u128::from(amount);
+                }
+            }
+            Step::TakeOutSpot(share) => {
+                let amount = Self::share_of(i64::try_from(self.spot()).unwrap(), share);
+                let spot = Asset::Spot(COLLATERAL_SPOT);
+                if amount > 0 && self.w.withdraw(self.seat, spot, amount).is_ok() {
+                    self.taken_out += u128::from(amount);
+                }
+            }
+            Step::MoveOut(share) => {
+                let amount = Self::share_of(before, share);
+                if !self.waiting() && self.transfer(false, amount) {
+                    self.principal = principal_after_withdrawal(self.principal, before, amount);
+                }
+            }
+            Step::MoveIn(share) => {
+                let amount = Self::share_of(i64::try_from(self.spot()).unwrap(), share);
+                if self.transfer(true, amount) {
+                    self.principal = principal_after_deposit(self.principal, before, amount);
+                }
+            }
+            Step::Gain(amount) => self.shift(self.counterparty, self.seat, amount),
+            Step::Lose(share) => {
+                self.shift(self.seat, self.counterparty, Self::share_of(before, share))
+            }
+            Step::Park(share) => self.shift(self.seat, self.bucket, Self::share_of(before, share)),
+            Step::Unpark(share) => {
+                let parked = self.w.collateral(self.bucket);
+                self.shift(self.bucket, self.seat, Self::share_of(parked, share))
+            }
+            Step::Incident => self.last_unsettled = self.w.now,
+            Step::Settle => self.w.now += i64::from(WAIT),
+        }
+        if !self.waiting() {
+            let gain = (self.wealth() + self.taken_out).saturating_sub(self.paid_in);
+            self.released = self.released.max(gain);
+        }
+    }
 }
 
 proptest! {
@@ -762,6 +1224,29 @@ proptest! {
                 Payment::Pnl(change) => collateral += change,
             }
             prop_assert!(principal <= reference);
+        }
+    }
+
+    /// What a seat takes out of custody, by collateral or spot withdrawal, never exceeds
+    /// what was paid into it plus the most profit it held at a moment when nothing waited,
+    /// over any run of payments either way, moves between its balances, trade results,
+    /// money parked in a bucket or a vault and brought back, and incidents opening and
+    /// settling. Collateral withdrawals pass the profit wait as `withdraw_held` applies it,
+    /// and every payment and move keeps the principal as 08, 4.1 says.
+    #[test]
+    fn what_leaves_never_exceeds_what_was_paid_in_and_profit_that_finished_waiting(
+        steps in prop::collection::vec(step(), 1..48),
+    ) {
+        let mut life = Life::new();
+        for step in steps {
+            life.take(step);
+            prop_assert!(
+                life.taken_out <= life.paid_in + life.released,
+                "{} out against {} in and {} released",
+                life.taken_out,
+                life.paid_in,
+                life.released
+            );
         }
     }
 

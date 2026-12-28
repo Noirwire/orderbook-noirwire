@@ -2,7 +2,7 @@ use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
 use crate::isolated::settle_bucket_shortfall;
 use crate::journal::{Journal, Tx, LIQUIDATION_JOURNAL_ENTRIES};
-use crate::loss::{LossRules, LossTally};
+use crate::loss::{debt_waits_on, LossRules, LossTally};
 use crate::margin::{
     apply_trade, below_maintenance, equity_of, liquidator_markets_are_usable, margin_times_bps,
     meets_initial_margin, positions_are_usable_for_liquidation, positions_may_act, settle_in_focus,
@@ -116,6 +116,7 @@ struct LiquidationPlan {
     uncovered_shortfall: u64,
     open_interest: u64,
     house: HouseTake,
+    debt_waits: u64,
 }
 
 enum Planned {
@@ -889,6 +890,7 @@ fn plan_liquidation(
     let Ok(paid) = paid else {
         return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable));
     };
+    let debt_waits = debt_waits_on(&tx.wide(target)?, &risk, market_index, env.now, rules)?;
     let uncovered_shortfall = params.uncovered_shortfall.saturating_add(paid.uncovered);
     let longs_after = add(long_lots(tx, target)?, long_lots(tx, liquidator.seat)?)?;
     let longs_after = add(longs_after, house_longs(tx)?)?;
@@ -930,6 +932,7 @@ fn plan_liquidation(
         uncovered_shortfall,
         open_interest,
         house: took,
+        debt_waits,
     }))
 }
 
@@ -1038,6 +1041,7 @@ fn attempt_liquidation(
         insurance_spent: plan.outcome.insurance_paid,
         house_lots: plan.house.lots,
         house_price: plan.house.price,
+        debt_waits: plan.debt_waits,
     };
     Ok(Ok((plan.outcome, tally)))
 }

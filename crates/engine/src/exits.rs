@@ -105,22 +105,24 @@ pub const WAITING_POPS_PER_PASS: usize = 8;
 /// costliest single fire, every step spent on fills against makers at twelve positions,
 /// fits one transaction with room to spare. A fire that stops on it is a partial fill.
 pub const FIRED_ORDER_STEPS: u32 = 10;
-/// Under a stop, the resting orders whose maker a fill could only grow that an order a
-/// fire places holds back to remove for one of its steps: each costs a quarter of one.
-/// The first `FIRED_ORDER_REMOVALS` it holds back are removed once it fills behind them,
-/// or once its budget ends on them (`Blocked::Remove`), so an attempt removes only what
-/// stood between it and a fill or between it and the rest of the book, one that walks
-/// every order it crosses and fills nothing removes nothing, and an order resting under a
-/// shared budget is never removed. A wall of such orders deeper than `FIRED_ORDER_PASSES`
-/// thus loses `FIRED_ORDER_REMOVALS` at each attempt, and nobody can rest it again while
-/// the stop holds; every other such order the attempt passes it leaves, as an ordinary
-/// order skips one, at `SKIPS_PER_STEP` a step. A removal costs at most a quarter of a fill's compute and a
-/// skip at most a twelfth (`docs/next-layout/README.md`, 5.1), so the fire's cost stays
-/// within ten fills without their walks.
+/// Under a stop, the resting orders whose maker a fill could only grow that a reduce-only
+/// order, whatever placed it, holds back to remove for one of its steps: each costs a
+/// quarter of one. The first `FIRED_ORDER_REMOVALS` it holds back are removed once its
+/// budget ends on them, so an attempt removes only what stood between it and the rest of
+/// the book: one that fills behind them leaves them, one that walks every order it crosses
+/// and fills nothing removes nothing, and an order resting under a shared budget is never
+/// held back. A wall of such orders deeper than `FIRED_ORDER_PASSES` thus loses
+/// `FIRED_ORDER_REMOVALS` at each attempt, and nobody can rest it again while the stop
+/// holds; a shallower one leaves the attempt at least one fill. Every other such order the
+/// attempt passes it leaves, as an ordinary order skips one, at `SKIPS_PER_STEP` a step.
+/// A removal costs at most a quarter of a fill's compute
+/// and a skip at most a twelfth (`docs/next-layout/README.md`, 5.1), so the fire's cost
+/// stays within ten fills without their walks.
 pub const HOLDS_PER_STEP: u32 = 4;
-/// The held-back orders one fired order removes at most, each a journal entry.
+/// The held-back orders one reduce-only order under a stop removes at most, a fired one
+/// or a trader's alike, each a journal entry.
 pub const FIRED_ORDER_REMOVALS: usize = FIRED_ORDER_STEPS as usize;
-/// The units of a fired order's step (`Blocked::Remove`): a skip costs one, a removal a
+/// The units of a fired order's step (`FIRED_BLOCKED`): a skip costs one, a removal a
 /// quarter of a step and a fill a step and a half (`WALKS_PER_STEP`).
 const FIRED_UNITS_PER_STEP: u32 = SKIPS_PER_STEP;
 const FIRED_HOLD_UNITS: u32 = FIRED_UNITS_PER_STEP / HOLDS_PER_STEP;
@@ -140,11 +142,9 @@ const _: () = assert!(FIRED_ORDER_STEPS as usize <= MAX_FILLS);
 const _: () = assert!(FIRED_HOLD_UNITS * HOLDS_PER_STEP == FIRED_UNITS_PER_STEP);
 const _: () = assert!(FIRED_ORDER_PASSES <= MAX_SKIPS);
 
-/// What an order a fire places does with a resting order it cannot fill under a stop.
-const FIRED_BLOCKED: Blocked = Blocked::Remove {
+/// What a resting order an order a fire places cannot fill under a stop costs it.
+const FIRED_BLOCKED: Blocked = Blocked {
     per_step: FIRED_UNITS_PER_STEP,
-    hold: FIRED_HOLD_UNITS,
-    removals: FIRED_ORDER_REMOVALS,
 };
 
 /// The record's subtype at body byte 111, and its flag bits at byte 108.
@@ -2871,8 +2871,8 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// fill a step and a half (`FIRED_ORDER_FILLS`, `WALKS_PER_STEP`), where under a stop one
 /// resting order whose maker a fill could only grow is held back at
 /// a quarter of a step (`HOLDS_PER_STEP`), and the first `FIRED_ORDER_REMOVALS` held back
-/// are removed once the order fills behind them or its budget ends on them, never one
-/// under a shared budget (`Blocked::Remove`).
+/// are removed once its budget ends on them, never one under a shared budget, as for a
+/// trader's reduce-only order (`FIRED_BLOCKED`).
 ///
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
 /// region's root once its retry time has come, first in first out, and the depth lane,
@@ -3037,8 +3037,8 @@ where
 /// The journal entries `fire_exits` needs for a pass given the step limit `max_steps`: those
 /// of the order it places at `fired_order_steps`, with its removals.
 pub fn fire_journal_entries(max_steps: u32) -> usize {
-    let steps = usize::try_from(fired_order_steps(max_steps)).unwrap_or(usize::MAX);
-    place_journal_entries(steps, FIRED_BLOCKED).unwrap_or(usize::MAX)
+    place_journal_entries(fired_order_steps(max_steps), Trading::Stopped, true)
+        .unwrap_or(usize::MAX)
 }
 
 /// The step limit of an order a fire places: the caller's, at most `FIRED_ORDER_STEPS`. A

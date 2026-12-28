@@ -4,11 +4,12 @@ use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
 use crate::isolated::cover_buckets;
 use crate::journal::{commit_seat, commit_wide};
+use crate::loss::{set_principal, Hold};
 use crate::margin::{
     meets_initial_margin_to_withdraw, require_withdrawal_prices, settle_positions, MarketRisk, Risk,
 };
 use crate::math::{count, credit_signed, credit_token, debit, increment, index, signed, sub};
-use crate::overflow::{wide_of, OverflowStore, Wide};
+use crate::overflow::{exit_slots_of, release_listing, wide_of, OverflowStore, Wide};
 use crate::state::{
     listed_on, LedgerMut, MarketParams, Order, PerpBook, Seat, Side, Trader, ACCESS_MAKERS_LISTED,
     ACCESS_TAKERS_LISTED, FEE_SEAT, INSURANCE_SEAT, KIND_PERP, MARKETS, MAX_FREE_LINK,
@@ -224,6 +225,18 @@ pub fn close_seat_listing(
     close_seat(ledger, trader)
 }
 
+/// `close_seat_listing` once the pool is on, the seat's lists read from the sidecar's
+/// `rows`: the seat given back has its principal set to zero, so its next owner starts
+/// from nothing (`docs/next-layout/08-loss-bounds.md`, 4.1).
+pub fn close_seat_pooled(
+    ledger: &mut LedgerMut<'_>,
+    trader: Trader<'_>,
+    rows: &mut [u8],
+) -> EngineResult<()> {
+    close_seat_listing(ledger, trader, &exit_slots_of(rows, trader.seat)?)?;
+    set_principal(rows, trader.seat, 0)
+}
+
 /// RULES 12: `release_if_empty` for each seat of `start..start + count` that exists.
 /// Blind: it reports nothing, so a caller learns nothing about which seats it released,
 /// and a seat that does not qualify is passed over without a trace.
@@ -233,22 +246,38 @@ pub fn release_empty_seats(ledger: &mut LedgerMut<'_>, start: u32, count: u16) {
     }
 }
 
-/// `release_empty_seats` on the next layout: each seat goes through
-/// `release_if_empty_listing` with what `listing` says of it, given its index and its
-/// bytes, so a seat whose lists hold an exit, or that `listing` keeps with `None`, stays.
+/// `release_empty_seats` on the next layout: each seat that `keep`, given its index and
+/// its bytes, does not keep goes through `release_if_empty_listing`. Once the pool is on,
+/// `rows` holds the sidecar's rows: a seat whose row's flags keep it, or whose lists hold
+/// an exit or a placeholder, stays (`release_listing`), and each seat given back has its
+/// principal set to zero (`docs/next-layout/08-loss-bounds.md`, 4.1). Before, every seat's
+/// lists are empty. Blind, as `release_empty_seats` is.
 pub fn release_empty_seats_listing(
     ledger: &mut LedgerMut<'_>,
     start: u32,
     count: u16,
-    mut listing: impl FnMut(u32, &Seat) -> Option<[bool; SEAT_SLOTS]>,
-) {
+    mut rows: Option<&mut [u8]>,
+    mut keep: impl FnMut(u32, &Seat) -> bool,
+) -> EngineResult<()> {
     for seat in seats_in_range(ledger.seats.len(), start, count) {
-        let listed = index(seat)
+        let kept = index(seat)
             .ok()
             .and_then(|at| ledger.seats.get(at))
-            .and_then(|stored| listing(seat, stored));
-        release_if_empty_listing(ledger, seat, listed.as_ref());
+            .is_none_or(|stored| keep(seat, stored));
+        if kept {
+            continue;
+        }
+        let listing = match rows.as_deref() {
+            Some(rows) => release_listing(rows, seat).ok().flatten(),
+            None => Some([false; SEAT_SLOTS]),
+        };
+        if release_if_empty_listing(ledger, seat, listing.as_ref()) {
+            if let Some(rows) = rows.as_deref_mut() {
+                set_principal(rows, seat, 0)?;
+            }
+        }
     }
+    Ok(())
 }
 
 /// RULES 12: puts the never-used seats `from..to` on the free list, `to - 1` first, so
@@ -718,9 +747,10 @@ pub fn withdraw(
 }
 
 /// `withdraw` after its hold: the hold the caller applied instead (`loss::withdraw_held`)
-/// has passed, and the seat's own checks remain. With `valuation`, the settlement price
-/// of each wound-down market by id, a cross position is valued as file 05, 7.5 says for
-/// a withdrawal (`require_withdrawal_prices`, `meets_initial_margin_to_withdraw`).
+/// has passed, and the seat's own checks remain. With `valuation`, the hold that names
+/// each wound-down market's settlement price and each group's planned gap, a cross
+/// position is valued as file 05, 7.5 says for a withdrawal (`require_withdrawal_prices`,
+/// `meets_initial_margin_to_withdraw`).
 pub(crate) fn withdraw_unheld(
     ledger: &mut LedgerMut<'_>,
     overflow: Option<&mut OverflowStore<'_>>,
@@ -728,7 +758,7 @@ pub(crate) fn withdraw_unheld(
     trader: Trader<'_>,
     asset: Asset,
     amount: u64,
-    valuation: Option<&[u64]>,
+    valuation: Option<&Hold<'_>>,
 ) -> EngineResult<()> {
     if amount == 0 {
         return Err(EngineError::ZeroAmount);

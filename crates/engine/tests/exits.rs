@@ -216,6 +216,18 @@ impl Rig {
         order: NewOrder,
         max_steps: u32,
     ) -> EngineResult<PlaceOutcome> {
+        self.place_metered_under(m, seat, order, max_steps, Trading::Open)
+    }
+
+    /// `place_metered` while the exchange matches as `trading` says.
+    fn place_metered_under(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: NewOrder,
+        max_steps: u32,
+        trading: Trading,
+    ) -> EngineResult<PlaceOutcome> {
         let key = self.w.key(seat);
         let w = &mut self.w;
         let risks = risks_of(w);
@@ -239,7 +251,7 @@ impl Rig {
             Trader { seat, owner: &key },
             &order,
             MinimumNotional::EveryOrderAtItsPrice,
-            Trading::Open,
+            trading,
             SKIPS_PER_STEP,
             &mut w.fills,
         );
@@ -512,6 +524,18 @@ impl Rig {
     /// Runs one pass on market 0 as `call` says and returns what the engine answered,
     /// with every fill it made added to `fills`. Nothing is checked.
     fn fire_as(&mut self, max: usize, call: Call, fills: &mut Vec<Fill>) -> EngineResult<ExitPass> {
+        self.fire_seeing(max, call, |made, _| {
+            fills.extend_from_slice(made.as_slice())
+        })
+    }
+
+    /// `fire_as`, handing `after_each` the fills and the outcome of each order placed.
+    fn fire_seeing(
+        &mut self,
+        max: usize,
+        call: Call,
+        after_each: impl FnMut(&Fills, &PlaceOutcome),
+    ) -> EngineResult<ExitPass> {
         let w = &mut self.w;
         let mut risks = risks_of(w);
         if let Some(m) = call.without_market {
@@ -540,7 +564,7 @@ impl Rig {
                 max,
                 retry_delay: RETRY,
             },
-            |made, _| fills.extend_from_slice(made.as_slice()),
+            after_each,
         )
     }
 
@@ -2671,7 +2695,7 @@ fn stopped() -> Call {
 }
 
 #[test]
-fn under_a_stop_a_fired_order_removes_the_bids_it_cannot_fill_and_reaches_the_bids_behind_them() {
+fn under_a_stop_a_fired_order_passes_the_bids_it_cannot_fill_and_reaches_the_bids_behind_them() {
     let (mut r, a, short) = walled_stop(2, FIRED_STEPS - 2, 2);
     let walls: Vec<u32> = r.w.markets[0]
         .resting(Side::Bid)
@@ -2694,14 +2718,14 @@ fn under_a_stop_a_fired_order_removes_the_bids_it_cannot_fill_and_reaches_the_bi
     );
     assert_eq!(
         bids_at(&r, 950),
-        (0, 0),
-        "each blocking bid it met went, with its maker's open lots"
+        (walls.len(), walls.len() as u64),
+        "each blocking bid it filled behind stays, with its maker's open lots"
     );
     for (wall, before) in walls.iter().zip(before) {
         assert_eq!(
             money(&r, *wall),
             before,
-            "a removed order's maker keeps its money as it was"
+            "a passed order's maker keeps its money as it was"
         );
     }
     assert_eq!((r.base(a, 0), r.base(short, 0)), (0, 0));
@@ -2720,11 +2744,10 @@ fn a_fired_order_passes_every_order_two_seats_can_rest_and_fills_behind_them() {
         (1, 2),
         "both reducing bids behind two seats' whole walls fill"
     );
-    let left = wall - FIRED_ORDER_REMOVALS;
     assert_eq!(
         bids_at(&r, 950),
-        (left, left as u64),
-        "the first ones held back are removed, the rest stay as they were"
+        (wall, wall as u64),
+        "the ones it held back stay as they were once it fills behind them"
     );
     assert_eq!(
         (r.base(a, 0), r.base(short, 0)),
@@ -2746,7 +2769,8 @@ fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_fill() {
     );
     assert_eq!(
         bids_at(&r, 950).0,
-        FIRED_ORDER_PASSES - FIRED_ORDER_REMOVALS
+        FIRED_ORDER_PASSES,
+        "the wall stays once the fill behind it is made"
     );
     assert_eq!(r.base(a, 0), LOTS as i64 - 1);
     assert_eq!(r.exits_of(a), 1, "the rest of the stop is retried");
@@ -3293,7 +3317,7 @@ fn a_fired_order_walks_past_a_shared_budget_order_it_cannot_fill_and_never_remov
 }
 
 #[test]
-fn on_a_reduce_only_market_a_fired_order_removes_the_bids_it_cannot_fill_and_none_rests_again() {
+fn on_a_reduce_only_market_a_fired_order_passes_the_bids_it_cannot_fill_and_none_rests_again() {
     let (mut r, a, short) = walled_stop(LOTS, FIRED_STEPS - 2, 2);
     r.w.markets[0].params.status = STATUS_REDUCE_ONLY;
     let on_market = Call {
@@ -3315,7 +3339,12 @@ fn on_a_reduce_only_market_a_fired_order_removes_the_bids_it_cannot_fill_and_non
         (1, 2, LOTS as i64 - 2),
         "the attempt reaches both bids behind"
     );
-    assert_eq!(bids_at(&r, 950), (0, 0));
+    let walls = FIRED_STEPS - 2;
+    assert_eq!(
+        bids_at(&r, 950),
+        (walls, walls as u64),
+        "the bids it filled behind stay"
+    );
     assert_eq!(
         r.place_under(0, wall, limit(Side::Bid, 950, 1), on_market.trading),
         Err(EngineError::MarketReduceOnly),
@@ -3348,8 +3377,170 @@ fn under_a_stop_the_owners_own_order_still_walks_past_the_bids_it_cannot_fill_an
     assert_eq!(
         r.w.markets[0].resting(Side::Bid)[..FIRED_STEPS + 1],
         bids[..FIRED_STEPS + 1],
-        "an order no fire placed removes none of them"
+        "a reduce-only order leaves the bids it held back once it fills behind them"
     );
+}
+
+/// What one order on market 0 leaves for anyone but its owner to see: the book with its
+/// counters, the ledger header, every other seat, the owner's position and money on the
+/// market, the fills on the tape, and the order's status.
+#[derive(Debug, PartialEq)]
+struct LeftBehind {
+    book: BookHeader,
+    bids: Vec<Order>,
+    asks: Vec<Order>,
+    header: LedgerHeader,
+    others: Vec<Seat>,
+    owner: (PerpSlot, i64),
+    tape: Vec<Fill>,
+    status: PlaceStatus,
+}
+
+fn left_behind(r: &Rig, owner: u32, tape: Vec<Fill>, status: PlaceStatus) -> LeftBehind {
+    let market = &r.w.markets[0];
+    LeftBehind {
+        book: market.book,
+        bids: market.resting(Side::Bid),
+        asks: market.resting(Side::Ask),
+        header: r.w.header,
+        others: r
+            .w
+            .seats
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != owner as usize)
+            .map(|(_, seat)| *seat)
+            .collect(),
+        owner: (
+            *r.wide(owner).slot(0).unwrap(),
+            r.w.seats[owner as usize].collateral,
+        ),
+        tape,
+        status,
+    }
+}
+
+/// On copies of `book`, the stop of `owner` fired once and, in its place, the owner's own
+/// reduce-only market sale of `LOTS` at 940, a next-layout call of `ORDER_STEPS`, both
+/// while the exchange matches as `trading` says: what each leaves for others to see, and
+/// the copy the owner's sale ran on.
+fn by_fire_and_by_owner(book: &Rig, owner: u32, trading: Trading) -> (LeftBehind, LeftBehind, Rig) {
+    let mut fired = book.clone();
+    let mut tape = Vec::new();
+    let mut statuses = Vec::new();
+    let call = Call {
+        max_steps: PROGRAM_STEPS,
+        trading,
+        ..Call::default()
+    };
+    let pass = fired
+        .fire_seeing(1, call, |made, outcome| {
+            tape.extend_from_slice(made.as_slice());
+            statuses.push(outcome.status);
+        })
+        .unwrap();
+    fired.check();
+    assert_eq!((pass.placed, statuses.len()), (1, 1), "one fired order");
+    let by_fire = left_behind(&fired, owner, tape, statuses[0]);
+
+    let mut owned = book.clone();
+    let sold = owned
+        .place_metered_under(
+            0,
+            owner,
+            reduce_only(market(Side::Ask, 940, LOTS)),
+            ORDER_STEPS,
+            trading,
+        )
+        .unwrap();
+    let by_owner = left_behind(
+        &owned,
+        owner,
+        owned.w.fills.as_slice().to_vec(),
+        sold.status,
+    );
+    (by_fire, by_owner, owned)
+}
+
+const SAME: &str =
+    "the owner's reduce-only order and the fired close leave the same book, seats, tape, status and counters";
+
+#[test]
+fn a_wall_under_a_stop_loses_the_same_orders_to_a_fired_close_and_to_a_reduce_only_order() {
+    let (walled, a, _) = walled_stop(LOTS, MAX_SKIPS + 1, 2);
+    let wall = walled.w.markets[0].resting(Side::Bid);
+
+    let (by_fire, by_owner, owned) = by_fire_and_by_owner(&walled, a, Trading::Stopped);
+
+    assert_eq!(by_owner, by_fire, "{SAME}");
+    assert_eq!(by_fire.status, PlaceStatus::RemainderCancelledWalkLimit);
+    assert!(by_fire.tape.is_empty(), "nothing on the tape");
+    assert_eq!(
+        by_fire.bids,
+        wall[FIRED_ORDER_REMOVALS..],
+        "the first ten each held back go, best first, and the rest stay as they were"
+    );
+    assert_eq!(
+        bids_at(&owned, 950),
+        (
+            MAX_SKIPS + 1 - FIRED_ORDER_REMOVALS,
+            (MAX_SKIPS + 1 - FIRED_ORDER_REMOVALS) as u64
+        ),
+        "the removed bids' lots are back with their makers"
+    );
+}
+
+#[test]
+fn a_wall_a_close_fills_behind_is_treated_the_same_by_a_fired_close_and_a_reduce_only_order() {
+    let wall = 5;
+    let (walled, a, short) = walled_stop(LOTS, wall, 2);
+    let book = walled.w.markets[0].resting(Side::Bid);
+
+    let (by_fire, by_owner, _) = by_fire_and_by_owner(&walled, a, Trading::Stopped);
+
+    assert_eq!(by_owner, by_fire, "{SAME}");
+    let filled: Vec<(u64, u64, u32)> = by_fire
+        .tape
+        .iter()
+        .map(|fill| (fill.price, fill.size, fill.maker_seat))
+        .collect();
+    assert_eq!(
+        filled,
+        vec![(940, 1, short); 2],
+        "both reducing bids behind the wall fill"
+    );
+    assert_eq!(
+        by_fire.bids,
+        book[..wall],
+        "the wall it filled behind stays as it was, each bid in its place"
+    );
+}
+
+#[test]
+fn a_shared_order_whose_budget_fills_nothing_is_treated_the_same_by_a_fired_close_and_a_reduce_only_order(
+) {
+    let (mut book, a, short) = walled_stop(LOTS, 0, 2);
+    let house = book.funded(COUNTERPARTY);
+    assert_eq!(
+        book.place_shared(0, house, limit(Side::Bid, 950, 1))
+            .unwrap()
+            .rested,
+        1
+    );
+    book.w
+        .withdraw(house, Asset::Collateral, COUNTERPARTY)
+        .unwrap();
+
+    let (by_fire, by_owner, _) = by_fire_and_by_owner(&book, a, Trading::Open);
+
+    assert_eq!(by_owner, by_fire, "{SAME}");
+    assert_eq!(
+        by_fire.bids,
+        Vec::<Order>::new(),
+        "the shared order its budget cannot fill at all leaves the book, whoever meets it, and both bids behind it fill"
+    );
+    let makers: Vec<u32> = by_fire.tape.iter().map(|fill| fill.maker_seat).collect();
+    assert_eq!(makers, vec![short; 2]);
 }
 
 #[test]

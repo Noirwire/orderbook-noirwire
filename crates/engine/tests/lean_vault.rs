@@ -20,6 +20,7 @@ mod common;
 use common::lean::{lean_config, model_binary, LeanProcess};
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 
 const VARIABLE: &str = "NOIRWIRE_LEAN_VAULT";
@@ -27,6 +28,12 @@ const REGRESSIONS_FILE: &str = "proptest-regressions/lean_vault.txt";
 const CASES: u32 = 2_000;
 const MOST_OPERATIONS: usize = 40;
 const IDS: u64 = 16;
+const SEALS_PER_CASE: usize = 6;
+const HOLDERS_PER_CASE: usize = 4;
+const _: () = assert!(
+    SEALS_PER_CASE == 6 && HOLDERS_PER_CASE == 4,
+    "the bound the name of the test of the generator states"
+);
 
 #[derive(Clone, Debug)]
 struct Settings {
@@ -235,8 +242,15 @@ fn settings() -> impl Strategy<Value = Settings> {
     prop_oneof![5 => tight, 1 => wide]
 }
 
-fn id() -> impl Strategy<Value = u64> {
-    prop_oneof![4 => 0..4u64, 1 => 0..IDS]
+/// The holders of one case: a few ids from anywhere in the range, most often the lowest.
+fn holder_ids() -> impl Strategy<Value = Vec<u64>> {
+    let lowest: Vec<u64> = (0..HOLDERS_PER_CASE as u64).collect();
+    let anywhere = prop::sample::subsequence((0..IDS).collect::<Vec<_>>(), 1..=HOLDERS_PER_CASE);
+    prop_oneof![3 => Just(lowest), 2 => anywhere]
+}
+
+fn id(holders: &[u64]) -> BoxedStrategy<u64> {
+    pick(holders.to_vec())
 }
 
 fn amount(s: &Settings) -> BoxedStrategy<u64> {
@@ -352,7 +366,8 @@ fn limits(s: &Settings) -> BoxedStrategy<Op> {
         .boxed()
 }
 
-fn op(s: &Settings) -> BoxedStrategy<Op> {
+fn op(s: &Settings, holders: &[u64]) -> BoxedStrategy<Op> {
+    let id = || id(holders);
     prop_oneof![
         1 => boot(s),
         2 => (0..3u8).prop_map(Op::Mode),
@@ -371,6 +386,37 @@ fn op(s: &Settings) -> BoxedStrategy<Op> {
     .boxed()
 }
 
+impl Op {
+    fn seals(&self) -> bool {
+        matches!(self, Op::Seal(..) | Op::SealAtCap(..) | Op::SealAtCash(..))
+    }
+
+    fn holder(&self) -> Option<u64> {
+        match self {
+            Op::Allow(i)
+            | Op::Deposit(i, _)
+            | Op::Cancel(i)
+            | Op::Withdraw(i, _)
+            | Op::Claim(i)
+            | Op::DepositRoom(i, ..)
+            | Op::WithdrawRest(i, _) => Some(*i),
+            _ => None,
+        }
+    }
+}
+
+/// `operations` with every seal past the first `SEALS_PER_CASE` left out.
+fn within_seals(operations: Vec<Op>) -> Vec<Op> {
+    let mut seals = 0;
+    operations
+        .into_iter()
+        .filter(|op| {
+            seals += usize::from(op.seals());
+            !op.seals() || seals <= SEALS_PER_CASE
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct Case {
     settings: Settings,
@@ -378,21 +424,34 @@ struct Case {
 }
 
 fn case() -> impl Strategy<Value = Case> {
-    settings().prop_flat_map(|s| {
+    (settings(), holder_ids()).prop_flat_map(|(s, holders)| {
         let start = prop_oneof![
             4 => (sane_boot(&s), prop_oneof![Just(1u8), Just(2u8), Just(2u8)])
                 .prop_map(|(b, m)| vec![b, Op::Mode(m)]),
             1 => Just(Vec::new()),
         ];
-        let rest = prop::collection::vec(op(&s), 0..=MOST_OPERATIONS - 2);
+        let rest = prop::collection::vec(op(&s, &holders), 0..=MOST_OPERATIONS - 2);
         (Just(s), start, rest).prop_map(|(settings, mut operations, rest)| {
             operations.extend(rest);
             Case {
                 settings,
-                operations,
+                operations: within_seals(operations),
             }
         })
     })
+}
+
+impl Case {
+    fn seals(&self) -> usize {
+        self.operations.iter().filter(|op| op.seals()).count()
+    }
+
+    fn holders(&self) -> usize {
+        let mut ids: Vec<u64> = self.operations.iter().filter_map(Op::holder).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    }
 }
 
 impl LeanProcess {
@@ -435,6 +494,38 @@ fn compare(binary: &str, case: &Case) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_case_seals_at_most_six_times_over_at_most_four_holders_so_the_model_answers_in_seconds() {
+    let mut runner = TestRunner::deterministic();
+    let (mut most_seals, mut most_holders, mut highest_id) = (0, 0, 0);
+    for _ in 0..CASES {
+        let case = case().new_tree(&mut runner).unwrap().current();
+        let ids = case.operations.iter().filter_map(Op::holder);
+        highest_id = ids.fold(highest_id, u64::max);
+        assert!(
+            case.seals() <= SEALS_PER_CASE,
+            "a case seals at most {SEALS_PER_CASE} times: each seal of the model re-prices every \
+             holder through every earlier seal, so its work grows as the holders to the power \
+             of the seals: {case:?}"
+        );
+        assert!(
+            case.holders() <= HOLDERS_PER_CASE,
+            "a case names at most {HOLDERS_PER_CASE} holders, the base of that power: {case:?}"
+        );
+        most_seals = most_seals.max(case.seals());
+        most_holders = most_holders.max(case.holders());
+    }
+    assert!(
+        most_seals == SEALS_PER_CASE && most_holders == HOLDERS_PER_CASE,
+        "the cases still reach {SEALS_PER_CASE} seals and {HOLDERS_PER_CASE} holders, the \
+         largest shapes the bound keeps: {most_seals} seals, {most_holders} holders"
+    );
+    assert!(
+        highest_id == IDS - 1,
+        "the holders of a case still come from the whole range of ids: {highest_id}"
+    );
 }
 
 #[test]

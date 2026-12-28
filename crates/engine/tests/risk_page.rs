@@ -33,6 +33,7 @@ fn sample(n: u8) -> RiskRow {
         open_interest_cap: 4_000 + n64,
         liq_penalty_bps: 100 + u16::from(n),
         loss_capped: n % 2,
+        debt_waits: u8::from(n % 4 == 1),
         insurance_spent: 9 * n64,
         settled_at: 1_600_000_000 + i64::from(n),
     }
@@ -97,7 +98,8 @@ fn a_row_sits_at_the_fixed_offsets_and_widths() {
     assert_eq!(le64(&page, at + 64), row.open_interest_cap);
     assert_eq!(le16(&page, at + 72), row.liq_penalty_bps);
     assert_eq!(page[at + 74], row.loss_capped);
-    assert!(page[at + 75..at + 80].iter().all(|b| *b == 0));
+    assert_eq!(page[at + 75], row.debt_waits);
+    assert!(page[at + 76..at + 80].iter().all(|b| *b == 0));
     assert_eq!(le64(&page, at + 80), row.insurance_spent);
     assert_eq!(le64(&page, at + 88) as i64, row.settled_at);
 }
@@ -271,7 +273,8 @@ fn a_stored_row_that_breaks_the_layout_is_corrupt() {
         (61, 3),
         (62, 0),
         (74, 2),
-        (75, 1),
+        (75, 2),
+        (76, 1),
         (79, 1),
     ] {
         let mut broken = page.clone();
@@ -626,6 +629,7 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
             open_interest_cap: e.0,
             liq_penalty_bps: e.1,
             loss_capped: u8::from(e.2 % 2 == 1),
+            debt_waits: u8::from(e.3 % 2 == 1),
             insurance_spent: e.2,
             settled_at: e.3,
         })

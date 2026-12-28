@@ -1,5 +1,8 @@
 use crate::error::{EngineError, EngineResult};
-use crate::math::{add, credit_signed, i64_from, mul, signed, sub, BPS_DENOMINATOR_SIGNED};
+use crate::loss::Hold;
+use crate::math::{
+    add, bps_ceil, credit_signed, i64_from, mul, signed, sub, u64_from, BPS_DENOMINATOR_SIGNED,
+};
 use crate::overflow::{Wide, MAX_POSITIONS};
 use crate::session::{PriceFields, SessionFields, SESSION_CLOSED, SESSION_OPEN};
 use crate::state::{
@@ -124,15 +127,20 @@ impl MarketRisk {
     /// The price a withdrawal values a position on this market at
     /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5): `settlement`,
     /// the price a wound-down market settles at, when it is not zero; else a fresh mark;
-    /// else the frozen mark of a closed market. None when there is none of them.
-    fn withdrawal_price(&self, now: i64, settlement: u64) -> Option<WithdrawalPrice> {
+    /// else the frozen mark of a closed market, across `gap_bps`, its group's planned
+    /// gap, when that is not zero. None when there is none of them.
+    fn withdrawal_price(&self, now: i64, settlement: u64, gap_bps: u16) -> Option<WithdrawalPrice> {
         if settlement != 0 {
-            return Some(WithdrawalPrice::frozen(settlement));
+            return Some(WithdrawalPrice::unconfirmed(settlement, 0));
         }
         if self.is_fresh(now) {
             return Some(WithdrawalPrice::live(self.mark));
         }
-        self.frozen_mark(now).map(WithdrawalPrice::frozen)
+        if gap_bps == 0 {
+            return None;
+        }
+        self.frozen_mark(now)
+            .map(|mark| WithdrawalPrice::unconfirmed(mark, gap_bps))
     }
 
     fn has_mark(&self) -> bool {
@@ -153,7 +161,11 @@ pub(crate) fn is_fresh(publish_time: i64, max_age: i64, now: i64) -> bool {
 /// What a withdrawal values one position at (`MarketRisk::withdrawal_price`).
 #[derive(Clone, Copy)]
 struct WithdrawalPrice {
+    /// The price the position's initial margin is taken at.
     price: u64,
+    /// The planned gap the position is valued across, 0 at a fresh mark or a settlement
+    /// price.
+    gap_bps: u16,
     /// True at a fresh mark. At a frozen mark or a settlement price the position's loss
     /// counts in full and its profit as zero.
     profit_counts: bool,
@@ -163,15 +175,32 @@ impl WithdrawalPrice {
     fn live(price: u64) -> Self {
         WithdrawalPrice {
             price,
+            gap_bps: 0,
             profit_counts: true,
         }
     }
 
-    fn frozen(price: u64) -> Self {
+    /// A price no live mark has confirmed: a settlement price, or a frozen mark valued
+    /// across `gap_bps`.
+    fn unconfirmed(price: u64, gap_bps: u16) -> Self {
         WithdrawalPrice {
             price,
+            gap_bps,
             profit_counts: false,
         }
+    }
+
+    /// The price a position of `base` lots is valued at: this price moved its gap against
+    /// the position, down and rounded down for a long, up and rounded up for a short.
+    fn valued_at(self, base: i64) -> EngineResult<u64> {
+        let price = u128::from(self.price);
+        let gap = bps_ceil(price, self.gap_bps)?;
+        let moved = if base > 0 {
+            price.saturating_sub(gap)
+        } else {
+            price.checked_add(gap).ok_or(EngineError::MathOverflow)?
+        };
+        u64_from(moved)
     }
 
     /// What a position worth `value` at this price adds to equity.
@@ -431,20 +460,21 @@ pub(crate) fn meets_initial_margin(
     Ok(mul(equity, BPS_DENOMINATOR_SIGNED)? >= required)
 }
 
-/// RULES 6 for a withdrawal: `meets_initial_margin`, or with `valuation`, the settlement
-/// price of each wound-down market by id, each position of the account at its
-/// `MarketRisk::withdrawal_price`: at a fresh mark as `meets_initial_margin` counts it, at
-/// a frozen mark or a settlement price with its loss in full and its profit as zero, and
-/// its initial margin at that price either way
-/// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5). A slot with orders
-/// and no position counts at its mark, as it always does.
+/// RULES 6 for a withdrawal: `meets_initial_margin`, or with `valuation`, the hold that
+/// names each wound-down market's settlement price and each group's planned gap, each
+/// position of the account at its `MarketRisk::withdrawal_price`: at a fresh mark as
+/// `meets_initial_margin` counts it; at a settlement price, or at a frozen mark moved
+/// against it across its group's planned gap, with its loss there in full and its profit
+/// as zero; and its initial margin at the fresh mark, the settlement price or the frozen
+/// mark (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5). A slot with
+/// orders and no position counts at its mark, as it always does.
 pub(crate) fn meets_initial_margin_to_withdraw(
     seat: &Wide,
     risk: &Risk<'_>,
     now: i64,
-    valuation: Option<&[u64]>,
+    valuation: Option<&Hold<'_>>,
 ) -> EngineResult<bool> {
-    let Some(settlements) = valuation else {
+    let Some(hold) = valuation else {
         return meets_initial_margin(seat, risk, None);
     };
     let mut equity = i128::from(seat.money()?);
@@ -456,24 +486,68 @@ pub(crate) fn meets_initial_margin_to_withdraw(
             continue;
         }
         let priced = risk.priced(market)?;
-        let at = match slot.base {
-            0 => WithdrawalPrice::live(priced.mark),
-            _ => priced
-                .withdrawal_price(now, settlement_of(settlements, market))
-                .ok_or(EngineError::StalePrice)?,
-        };
+        let at = slot_withdrawal_price(slot, &priced, now, hold, market)?;
         if holds {
-            let value = slot_value(slot, at.price, priced.funding_index)?;
-            equity = add(equity, at.counted(value))?;
+            equity = add(equity, withdrawal_value(slot, &priced, at)?)?;
         }
         required = add(required, requirement_at(size, at.price, priced.im_bps)?)?;
     }
     Ok(mul(equity, BPS_DENOMINATOR_SIGNED)? >= required)
 }
 
-/// The settlement price `settlements` gives `market`, 0 when it gives none.
-fn settlement_of(settlements: &[u64], market: usize) -> u64 {
-    settlements.get(market).copied().unwrap_or(0)
+/// The account's equity as `meets_initial_margin_to_withdraw` counts it under `hold`;
+/// `StalePrice` when a position has no withdrawal price.
+pub(crate) fn withdrawal_equity(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    now: i64,
+    hold: &Hold<'_>,
+) -> EngineResult<i128> {
+    let mut equity = i128::from(seat.money()?);
+    for (market, slot) in seat.in_focus() {
+        if slot.base == 0 && slot.quote == 0 {
+            continue;
+        }
+        let priced = risk.priced(market)?;
+        let at = slot_withdrawal_price(slot, &priced, now, hold, market)?;
+        equity = add(equity, withdrawal_value(slot, &priced, at)?)?;
+    }
+    Ok(equity)
+}
+
+/// What a withdrawal under `hold` values `slot` on `market` at: its mark for a slot with
+/// no position, else `withdrawal_price_of`, `StalePrice` when there is none.
+fn slot_withdrawal_price(
+    slot: &PerpSlot,
+    priced: &MarketRisk,
+    now: i64,
+    hold: &Hold<'_>,
+    market: usize,
+) -> EngineResult<WithdrawalPrice> {
+    match slot.base {
+        0 => Ok(WithdrawalPrice::live(priced.mark)),
+        _ => withdrawal_price_of(priced, now, hold, market).ok_or(EngineError::StalePrice),
+    }
+}
+
+/// What `slot` adds to equity at withdrawal price `at`.
+fn withdrawal_value(
+    slot: &PerpSlot,
+    priced: &MarketRisk,
+    at: WithdrawalPrice,
+) -> EngineResult<i128> {
+    let value = slot_value(slot, at.valued_at(slot.base)?, priced.funding_index)?;
+    Ok(at.counted(value))
+}
+
+/// What a withdrawal under `hold` values a position on `market`, priced as `priced`, at.
+fn withdrawal_price_of(
+    priced: &MarketRisk,
+    now: i64,
+    hold: &Hold<'_>,
+    market: usize,
+) -> Option<WithdrawalPrice> {
+    priced.withdrawal_price(now, hold.settlement_of(market), hold.planned_gap(market))
 }
 
 /// RULES 8: liquidatable when equity is below maintenance margin.
@@ -500,22 +574,21 @@ pub(crate) fn positions_are_fresh(seat: &Wide, risk: &Risk<'_>, now: i64) -> Eng
     positions_fresh_by(seat, risk, |_, market| market.is_fresh(now))
 }
 
-/// RULES 9 for a withdrawal: `require_fresh_positions`, or with `valuation`, the
-/// settlement price of each wound-down market by id, every market where the account holds
-/// a position needs a `MarketRisk::withdrawal_price` (`StalePrice`).
+/// RULES 9 for a withdrawal: `require_fresh_positions`, or with `valuation`, the hold that
+/// names each wound-down market's settlement price and each group's planned gap, every
+/// market where the account holds a position needs a `MarketRisk::withdrawal_price`
+/// (`StalePrice`).
 pub(crate) fn require_withdrawal_prices(
     seat: &Wide,
     risk: &Risk<'_>,
     now: i64,
-    valuation: Option<&[u64]>,
+    valuation: Option<&Hold<'_>>,
 ) -> EngineResult<()> {
-    let Some(settlements) = valuation else {
+    let Some(hold) = valuation else {
         return require_fresh_positions(seat, risk, now);
     };
     let valued = positions_fresh_by(seat, risk, |market, priced| {
-        priced
-            .withdrawal_price(now, settlement_of(settlements, market))
-            .is_some()
+        withdrawal_price_of(priced, now, hold, market).is_some()
     })?;
     if valued {
         Ok(())

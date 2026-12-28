@@ -166,12 +166,10 @@ fn the_next_layouts_release_keeps_a_seat_its_row_flags_or_its_caller_keep_and_on
     let open_before = w.header.open_seats;
 
     let mut ledger = ledger(&mut w.header, &mut w.seats);
-    release_empty_seats_listing(&mut ledger, 0, 64, |seat, _| {
-        if seat == kept_by_the_caller {
-            return None;
-        }
-        release_listing(&rows, seat).ok().flatten()
-    });
+    release_empty_seats_listing(&mut ledger, 0, 64, Some(&mut rows), |seat, _| {
+        seat == kept_by_the_caller
+    })
+    .unwrap();
     for kept in [
         seats[0],
         seats[1],

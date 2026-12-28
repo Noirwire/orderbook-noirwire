@@ -5,7 +5,7 @@ use crate::book::{
     release_order, release_seat_orders, remove_at, remove_seat_orders, replace_at, truncate,
 };
 use crate::error::{EngineError, EngineResult};
-use crate::exits::credit_parent_fills;
+use crate::exits::{credit_parent_fills, FIRED_ORDER_REMOVALS, HOLDS_PER_STEP};
 use crate::journal::{commit_wide, Journal, Tx, PLACE_JOURNAL_EXTRA_ENTRIES};
 use crate::margin::{
     apply_trade, equity_of, fill_grows_position, is_fresh, margin_times_bps, meets_initial_margin,
@@ -91,43 +91,29 @@ impl Trading {
 }
 
 /// What an order matching under `Trading::Stopped` does with a resting order whose maker a
-/// fill could only grow, which cannot fill while the stop holds. Either way it is passed
-/// at a share of a step, `per_step` of them to one step of the call's step limit, so the
-/// steps and the passed orders of one call share one budget; `per_step` 0 passes them
-/// free of the step limit. A call passes at most `MAX_SKIPS` in all.
+/// fill could only grow, which cannot fill while the stop holds: it is passed at a share
+/// of a step, `per_step` of them to one step of the call's step limit, so the steps and the
+/// passed orders of one call share one budget; `per_step` 0 passes them free of the step
+/// limit. A call passes at most `MAX_SKIPS` in all. A reduce-only order (`holds_back`)
+/// holds back the first `FIRED_ORDER_REMOVALS` it passes, none resting under a shared
+/// budget (`ORDER_FLAG_SHARED`), at a quarter of a step each (`HOLDS_PER_STEP`), and once
+/// its budget ends with them still held back removes them, as an expired order is removed,
+/// the open lots back to their maker; an order that fills behind them leaves them, and one
+/// that walks every order it crosses and fills nothing removes nothing. The rule is the
+/// same whatever placed the order, a trader or a fire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Blocked {
-    /// Walks past it and leaves it on the book, at most `budget` in all: the order's walk
-    /// budget, at most `MAX_SKIPS`.
-    WalkPast { budget: usize, per_step: u32 },
-    /// Holds it back: the first `removals` held back are removed, as an expired order is,
-    /// the open lots back to their maker, once the order fills behind them or once its
-    /// budget ends with them still held back, so an order that walks every order it
-    /// crosses and fills nothing removes nothing; the others stay on the book as they
-    /// were. An order resting under a shared budget (`ORDER_FLAG_SHARED`) is held back and
-    /// never removed. Of the `per_step` units of a step, one to be removed costs `hold`
-    /// and any other passed costs one; `per_step` is at least 1.
-    Remove {
-        per_step: u32,
-        hold: u32,
-        removals: usize,
-    },
+pub(crate) struct Blocked {
+    pub(crate) per_step: u32,
 }
 
 impl Blocked {
-    fn per_step(self) -> u32 {
-        match self {
-            Blocked::WalkPast { per_step, .. } => per_step,
-            Blocked::Remove { per_step, .. } => per_step.max(1),
-        }
-    }
-
-    /// The units an order passed costs: `hold` for one held back to be removed, one for
-    /// any other.
+    /// The units an order passed costs: a quarter of a step, at least one, for one held
+    /// back to be removed, and one for any other.
     fn pass_cost(self, removable: bool) -> u32 {
-        match self {
-            Blocked::Remove { hold, .. } if removable => hold.max(1),
-            _ => 1,
+        if removable {
+            (self.per_step / HOLDS_PER_STEP).max(1)
+        } else {
+            1
         }
     }
 
@@ -135,10 +121,10 @@ impl Blocked {
     /// `max_steps`, so a call of one step still fills one order.
     fn fill_cost(self, max_steps: u32) -> EngineResult<u32> {
         let budget = self
-            .per_step()
+            .per_step
             .checked_mul(max_steps.max(1))
             .ok_or(EngineError::MathOverflow)?;
-        Ok(fill_units(self.per_step()).min(budget))
+        Ok(fill_units(self.per_step).min(budget))
     }
 
     /// Whether `steps` steps, `fills` of them fills with their walks, and `passed` passed
@@ -153,8 +139,8 @@ impl Blocked {
         held: usize,
         next: u32,
     ) -> EngineResult<bool> {
-        let per_step = u64::from(self.per_step());
-        let walk = u64::from(self.per_step() / WALKS_PER_STEP);
+        let per_step = u64::from(self.per_step);
+        let walk = u64::from(self.per_step / WALKS_PER_STEP);
         let hold_extra = u64::from(self.pass_cost(true).saturating_sub(1));
         let spent = u64::from(steps)
             .checked_mul(per_step)
@@ -168,6 +154,15 @@ impl Blocked {
             .ok_or(EngineError::MathOverflow)?;
         Ok(spent <= limit)
     }
+}
+
+/// Whether an order holds back the resting orders it passes whose makers a fill could only
+/// grow, to remove the first `FIRED_ORDER_REMOVALS` if its budget ends on them (`Blocked`):
+/// every reduce-only order while the market takes no new risk, whatever placed it, a
+/// trader or a fire, so such a wall loses the same orders to either
+/// (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, 12.5a).
+fn holds_back(trading: Trading, reduce_only: bool) -> bool {
+    trading == Trading::Stopped && reduce_only
 }
 
 /// RULES 2: a market order's price is its worst acceptable price.
@@ -842,10 +837,10 @@ fn checked_side(
     Ok(Some((reported, long_change)))
 }
 
-/// The order filled behind the orders it met and held back (`Blocked::Remove`), or its
-/// budget ended with them held back, at the depths set in `held_back`: each is removed
-/// now, as an expired order is, the open lots back to its maker. The order met at depth
-/// `k` sat at `len - 1 - k` of `makers`.
+/// The order's budget ended with the orders it met and held back (`holds_back`) still held
+/// back, at the depths set in `held_back`: each is removed now, as an expired order is, the
+/// open lots back to its maker. The order met at depth `k` sat at `len - 1 - k` of
+/// `makers`.
 #[inline(never)]
 fn remove_held_back(
     tx: &mut Tx<'_, '_, '_, '_>,
@@ -1334,13 +1329,14 @@ fn plan_place(
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let max_steps = index(env.max_steps)?;
-    let walk_too_long = matches!(blocked, Blocked::WalkPast { budget, .. } if budget > MAX_SKIPS);
-    if max_steps > MAX_FILLS || walk_too_long {
+    if max_steps > MAX_FILLS {
         return Err(EngineError::StepLimitTooLarge);
     }
     refuse_reserved_seat(trader.seat)?;
-    let entries = place_journal_entries(max_steps, blocked).ok_or(EngineError::MathOverflow)?;
-    tx.journal.require_capacity(entries)?;
+    tx.journal.require_capacity(
+        place_journal_entries(env.max_steps, trading, order.reduce_only)
+            .ok_or(EngineError::MathOverflow)?,
+    )?;
     owned_seat(tx.seats, trader)?;
     let seat = tx.wide(trader.seat)?;
     if params.taker_fee_bps > 0 && tx.seat(FEE_SEAT).is_err() {
@@ -1422,7 +1418,7 @@ fn plan_place(
     let mut held_back = 0u128;
     let mut held = 0usize;
     let mut walks = 0u32;
-    let metered = blocked.per_step() != 0;
+    let metered = blocked.per_step != 0;
     let shrink_only = trading == Trading::Stopped && kind == MarketKind::Perp;
     let mut next_fill_seq = market.book.next_fill_seq;
     let mut open_interest = market.book.open_interest;
@@ -1471,11 +1467,12 @@ fn plan_place(
         let unfillable = room == Some(0);
         let removable = unfillable
             && !maker.is_shared()
-            && matches!(blocked, Blocked::Remove { removals, .. } if held < removals);
+            && holds_back(trading, order.reduce_only)
+            && held < FIRED_ORDER_REMOVALS;
         let next = if unfillable {
             blocked.pass_cost(removable)
         } else if removed {
-            blocked.per_step()
+            blocked.per_step
         } else {
             blocked.fill_cost(env.max_steps)?
         };
@@ -1484,13 +1481,9 @@ fn plan_place(
             break;
         }
         if unfillable {
-            let budget = match blocked {
-                Blocked::WalkPast { budget, .. } => budget,
-                Blocked::Remove { .. } => MAX_SKIPS,
-            };
-            if skips >= budget {
+            if skips >= MAX_SKIPS {
                 truncated = true;
-                walk_spent = matches!(blocked, Blocked::WalkPast { .. });
+                walk_spent = true;
                 break;
             }
             skips = skips.checked_add(1).ok_or(EngineError::MathOverflow)?;
@@ -1523,11 +1516,6 @@ fn plan_place(
                 size,
                 env.now,
             );
-            if size == 0 && matches!(blocked, Blocked::Remove { .. }) {
-                passed.keep(depth)?;
-                cursor = position;
-                continue;
-            }
             if size == 0 {
                 release_on_seat(tx, params, maker_side, &maker)?;
                 cursor = position;
@@ -1568,7 +1556,6 @@ fn plan_place(
         })?;
         walks = walks.checked_add(1).ok_or(EngineError::MathOverflow)?;
         passed.fill(depth)?;
-        remove_held_back(tx, params, maker_side, makers, &mut passed, held_back)?;
         held_back = 0;
         next_fill_seq = increment(next_fill_seq)?;
         fee_paid = fee_paid.checked_add(fee).ok_or(EngineError::MathOverflow)?;
@@ -1767,7 +1754,8 @@ pub fn place_order(
 /// maker it would grow is skipped and stays on the book as it was, while matching goes on
 /// within the price and step limits. A skip writes nothing and is not a step: it spends
 /// the walk budget, `MAX_SKIPS` skips, and the order that would skip once more ends with
-/// `RemainderCancelledWalkLimit`.
+/// `RemainderCancelledWalkLimit`. A reduce-only order whose budget ends on the first
+/// `FIRED_ORDER_REMOVALS` it skipped removes them, as a fired close does (`holds_back`).
 ///
 /// With the pool, `overflow`, the sender and every maker it meets are valued with their
 /// overflow positions, and a market beyond the sender's inline slots opens an overflow
@@ -1817,8 +1805,9 @@ pub(crate) const fn fill_units(per_step: u32) -> u32 {
 /// `place_order_under`, where every `skips_per_step` skips under a stop also spend one step
 /// of `env.max_steps`, so the walk and the fills of one call share one budget and a long
 /// walk leaves fewer fills (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R1),
-/// and every fill also spends half a step for its walk (`WALKS_PER_STEP`, 3.6). Zero
-/// leaves both free of the step limit, as `place_order_under` does.
+/// and every fill also spends half a step for its walk (`WALKS_PER_STEP`, 3.6), and every
+/// order a reduce-only order holds back to remove a quarter of a step (`HOLDS_PER_STEP`).
+/// Zero leaves them all free of the step limit, as `place_order_under` does.
 #[allow(clippy::too_many_arguments)]
 pub fn place_order_within(
     ledger: &mut LedgerMut<'_>,
@@ -1843,8 +1832,7 @@ pub fn place_order_within(
         order,
         minimum,
         trading,
-        Blocked::WalkPast {
-            budget: MAX_SKIPS,
+        Blocked {
             per_step: skips_per_step,
         },
         fills,
@@ -1852,21 +1840,23 @@ pub fn place_order_within(
 }
 
 /// The journal entries a placement of at most `max_steps` steps needs: one a step, one
-/// each for the orders a fired order may remove (`Blocked::Remove`), and the extra ones of
-/// every placement. Checked before anything is read.
-pub(crate) fn place_journal_entries(max_steps: usize, blocked: Blocked) -> Option<usize> {
-    let removals = match blocked {
-        Blocked::WalkPast { .. } => 0,
-        Blocked::Remove { removals, .. } => removals,
+/// each for the orders it may remove when it holds them back under a stop (`holds_back`),
+/// and the extra ones of every placement. Checked before anything is read, and what a
+/// caller sizes the journal of one order with.
+pub fn place_journal_entries(max_steps: u32, trading: Trading, reduce_only: bool) -> Option<usize> {
+    let removals = if holds_back(trading, reduce_only) {
+        FIRED_ORDER_REMOVALS
+    } else {
+        0
     };
-    max_steps
+    usize::try_from(max_steps)
+        .ok()?
         .checked_add(removals)?
         .checked_add(PLACE_JOURNAL_EXTRA_ENTRIES)
 }
 
-/// `place_order_under`, with its two kinds of failure apart and what it does under a stop
-/// with a resting order it cannot fill, `blocked`: a walk budget of at most `MAX_SKIPS`
-/// (`StepLimitTooLarge` otherwise), or holding it back. The inner `Err` is an
+/// `place_order_under`, with its two kinds of failure apart and the share of a step a
+/// resting order it cannot fill under a stop costs, `blocked`. The inner `Err` is an
 /// order refused before the journal concluded, every seat and overflow position put back
 /// as it was and the book untouched; the outer one came once the journal concluded, from
 /// the commit of the seats and the pool or from writing the book, which may have left

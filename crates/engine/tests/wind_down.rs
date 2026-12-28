@@ -215,13 +215,18 @@ impl Desk {
         };
     }
 
-    /// The feed of market `WOUND` as the program reads it: silent since its mark.
+    /// The feed of market `WOUND` as the program reads it: silent since its mark, which
+    /// its bound account still holds, with no incident and a session never changed.
     fn feed(&self) -> DeadFeed {
+        let marked = self.w.markets[WOUND].price.publish_time;
         DeadFeed {
             now: self.w.now,
             dead_after: DEAD_AFTER,
-            source_publish_time: self.w.markets[WOUND].price.publish_time,
-            observed_publish_time: None,
+            source_publish_time: marked,
+            observed_publish_time: Some(marked),
+            incident_since: 0,
+            session: SESSION_OPEN,
+            session_changed_at: 0,
         }
     }
 
@@ -252,6 +257,16 @@ impl Desk {
     }
 
     fn settle_under(&mut self, seat: u32, room: Option<u64>) -> EngineResult<WindDownSettlement> {
+        self.settle_or_pass(seat, room).and_then(|settled| settled)
+    }
+
+    /// The settlement as the engine answers it: the outer error refuses the call, the
+    /// inner one the seat alone.
+    fn settle_or_pass(
+        &mut self,
+        seat: u32,
+        room: Option<u64>,
+    ) -> EngineResult<Result<WindDownSettlement, EngineError>> {
         let before = self.snapshot();
         let settled = {
             let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
@@ -269,17 +284,17 @@ impl Desk {
             )
         };
         match settled {
-            Err(_) => assert!(
+            Err(_) | Ok(Err(_)) => assert!(
                 before == self.snapshot(),
                 "a refused settlement changed state"
             ),
-            Ok(done) if done == WindDownSettlement::default() => {
+            Ok(Ok(done)) if done == WindDownSettlement::default() => {
                 assert!(
                     before == self.snapshot(),
                     "a settlement of nothing changed state"
                 )
             }
-            Ok(_) => {}
+            Ok(Ok(_)) => {}
         }
         self.check_money();
         settled
@@ -517,6 +532,72 @@ fn a_start_waits_until_the_feed_has_been_silent_for_dead_after() {
 }
 
 #[test]
+fn a_start_counts_silence_from_a_source_that_gave_an_observation_and_from_its_last_incident() {
+    let (desk, _, _) = pair();
+    let marked = desk.w.markets[WOUND].price.publish_time;
+    let now = desk.w.now;
+    let refused = Err(EngineError::WindDownEarly);
+    let at = |desk: &Desk, feed: DeadFeed| desk.clone().start_on(WOUND, &feed, 900);
+
+    let nothing_taken_since_bound = DeadFeed {
+        source_publish_time: 0,
+        observed_publish_time: Some(marked - 10_000),
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, nothing_taken_since_bound), refused);
+    let source_changed_within = DeadFeed {
+        incident_since: now - i64::from(DEAD_AFTER) + 1,
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, source_changed_within), refused);
+    let bound_to_nothing_changed_within = DeadFeed {
+        source_publish_time: 0,
+        observed_publish_time: None,
+        incident_since: now - i64::from(DEAD_AFTER) + 1,
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, bound_to_nothing_changed_within), refused);
+
+    let source_changed_dead_after_ago = DeadFeed {
+        incident_since: now - i64::from(DEAD_AFTER),
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, source_changed_dead_after_ago), Ok(()));
+    let bound_to_nothing = DeadFeed {
+        source_publish_time: 0,
+        observed_publish_time: None,
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, bound_to_nothing), Ok(()));
+}
+
+#[test]
+fn a_closed_session_proves_no_silence_and_an_opening_restarts_the_count() {
+    let (desk, _, _) = pair();
+    let now = desk.w.now;
+    let refused = Err(EngineError::WindDownEarly);
+    let at = |desk: &Desk, feed: DeadFeed| desk.clone().start_on(WOUND, &feed, 900);
+
+    let closed_long_ago = DeadFeed {
+        session: SESSION_CLOSED,
+        session_changed_at: now - 10 * i64::from(DEAD_AFTER),
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, closed_long_ago), refused);
+    let opened_within = DeadFeed {
+        session_changed_at: now - i64::from(DEAD_AFTER) + 1,
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, opened_within), refused);
+
+    let opened_dead_after_ago = DeadFeed {
+        session_changed_at: now - i64::from(DEAD_AFTER),
+        ..desk.feed()
+    };
+    assert_eq!(at(&desk, opened_dead_after_ago), Ok(()));
+}
+
+#[test]
 fn the_settlement_price_lies_within_the_move_band_of_the_last_mark() {
     let (desk, _, _) = pair();
     let refused = Err(EngineError::WindDownPrice);
@@ -664,6 +745,26 @@ fn a_cross_debt_takes_insurance_up_to_the_room_then_the_fee_seat() {
 }
 
 #[test]
+fn a_seat_its_own_numbers_refuse_is_left_as_it_was_and_the_call_goes_on() {
+    let (mut desk, long, short) = pair();
+    desk.start(900).unwrap();
+    let near_cap = (1i64 << 62) - 500;
+    desk.w.custody_collateral += i128::from(near_cap - desk.collateral(short));
+    desk.w.seats[short as usize].collateral = near_cap;
+
+    assert_eq!(
+        desk.settle_or_pass(short, None),
+        Ok(Err(EngineError::BalanceCapExceeded)),
+        "a gain of 1,050 beyond the balance cap"
+    );
+    assert_eq!(desk.collateral(short), near_cap);
+    assert_eq!(desk.wind_down.short_lots, 10);
+    assert_eq!(desk.settle(long).unwrap().base, 10);
+    assert_eq!(desk.w.markets[WOUND].book.open_interest, 0);
+    assert_eq!(desk.wind_down.short_lots, 10, "the short still waits");
+}
+
+#[test]
 fn resting_orders_are_released_by_a_settlement_even_without_a_position() {
     let (mut desk, long, short) = pair();
     let quoting = desk.funded(5_000);
@@ -712,6 +813,98 @@ fn a_cross_seat_with_another_leg_keeps_its_loss_for_that_leg_and_is_paid_nothing
     assert_eq!(desk.collateral(INSURANCE_SEAT), 10_000);
     assert_eq!(desk.recorded(), 0);
     desk.assert_complete();
+}
+
+/// The rules of a settlement under bit 12: market `WOUND` in the first group and `OTHER`
+/// in the second, each group planned to gap `gap_bps`.
+fn marking(gap_bps: u16) -> LossRules {
+    LossRules {
+        debt_marks: Some(PlannedGaps {
+            gap_bps: [gap_bps; GROUPS],
+            markets: [1 << WOUND, 1 << OTHER, 0],
+        }),
+        ..LossRules::default()
+    }
+}
+
+impl Desk {
+    /// The markets as the settlement's rows hold them, market `OTHER` closed 30 seconds
+    /// after its last price.
+    fn other_closed(&self) -> Vec<MarketRisk> {
+        let mut risks = risks_of(&self.w);
+        risks[OTHER].session = SESSION_CLOSED;
+        risks[OTHER].session_changed_at = self.w.markets[OTHER].price.publish_time + 30;
+        risks
+    }
+
+    /// The closed markets the settlement of `seat` leaves a debt on, read from the seat as
+    /// it stands and the markets as `risks` holds them.
+    fn debt_marks(&self, seat: u32, risks: &[MarketRisk], rules: &LossRules) -> u64 {
+        let mut rows = self.rows.clone();
+        let mut pages = self.pages.clone();
+        let mut undo = self.undo.clone();
+        let store = store(&mut rows, &mut pages, &mut undo);
+        settlement_debt_waits(
+            &self.w.seats,
+            Some(&store),
+            risks,
+            WOUND,
+            seat,
+            self.w.now,
+            rules,
+        )
+        .unwrap()
+    }
+}
+
+/// A cross seat long on market `WOUND` and on market `OTHER`, which closed with its feed
+/// silent, settles a loss on `WOUND` that leaves it only the closed leg. Below zero once
+/// that leg is valued at its group's planned gap, it owes a debt no takeover can record
+/// before `OTHER` opens: the settlement marks `OTHER`, as a takeover would, and records no
+/// amount anywhere. Nothing is marked when the leg survives the gap, when its mark may
+/// act, with bit 12 clear, or for a seat the settlement left nothing on.
+#[test]
+fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
+    let mut desk = Desk::new(0);
+    let long = desk.funded(2_500);
+    let short = desk.funded(20_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    assert_eq!(desk.trade(OTHER, long, short, 1_000, 10), 10);
+    desk.w.now += i64::from(DEAD_AFTER);
+    desk.start(980).unwrap();
+
+    let settled = desk.settle(long).unwrap();
+    assert_eq!((settled.base, settled.uncovered), (10, 0));
+    assert_eq!(desk.collateral(long), 2_500 - 200);
+    assert_eq!(desk.wide(long).slot(OTHER).unwrap().base, 10);
+    let closed = desk.other_closed();
+    assert_eq!(
+        desk.debt_marks(long, &closed, &marking(2_500)),
+        1 << OTHER,
+        "valued at 750, the leg leaves 2,300 - 2,500 below zero"
+    );
+    assert_eq!(desk.recorded(), 0);
+    assert_eq!(
+        desk.debt_marks(long, &closed, &marking(200)),
+        0,
+        "valued at 980, the leg leaves 2,100"
+    );
+    assert_eq!(
+        desk.debt_marks(long, &closed, &LossRules::default()),
+        0,
+        "with bit 12 clear nothing is marked"
+    );
+
+    desk.set_mark(OTHER, 1_000);
+    let fresh = risks_of(&desk.w);
+    assert_eq!(
+        desk.debt_marks(long, &fresh, &marking(2_500)),
+        0,
+        "a leg whose mark may act is taken by the next takeover"
+    );
+
+    let flat = desk.funded(1_000);
+    assert_eq!(desk.debt_marks(flat, &closed, &marking(2_500)), 0);
 }
 
 #[derive(Clone, Debug)]

@@ -10,16 +10,18 @@ use crate::liquidation::{
     liquidate_accounts_ruled, liquidate_range_ruled, liquidate_ruled, AccountsOutcome,
     AccountsRequest, LiquidationOutcome, LiquidationRequest, RangeOutcome, RangeRequest, SeatWork,
 };
-use crate::margin::MarketRisk;
+use crate::margin::{withdrawal_equity, MarketRisk, Risk};
 use crate::math::{index, BPS_DENOMINATOR};
-use crate::overflow::{wide_of, OverflowStore, SIDECAR_ROW_LEN};
+use crate::overflow::{wide_of, OverflowStore, Wide, SIDECAR_ROW_LEN};
+use crate::risk_page::{has_market, market_bit};
 use crate::seats::{
     cover_shortfall, cover_shortfall_range, owned_seat, withdraw_unheld, Asset, Env,
 };
+use crate::session::SESSION_CLOSED;
 use crate::sizing::{group_of, SizingSettings, GROUPS};
 use crate::state::{
-    LedgerMut, MarketMut, MarketParams, Seat, Trader, INSURANCE_SEAT, ORACLE_DISLOCATED,
-    ORACLE_SETTLING,
+    LedgerMut, MarketMut, MarketParams, Seat, Trader, INSURANCE_SEAT, MARKET_IDS,
+    ORACLE_DISLOCATED, ORACLE_SETTLING,
 };
 
 /// What a liquidation may do beyond the current rules. The default is none of it.
@@ -38,6 +40,19 @@ pub struct LossRules {
     /// The paused markets, as a mask of market ids, whose legs may not be taken now. Read
     /// only with a room.
     pub paused: u64,
+    /// With the profit wait, each group's planned gap and markets: a takeover that leaves
+    /// its target a debt only legs on closed markets carry marks those markets (08, 4.5).
+    /// None marks nothing.
+    pub debt_marks: Option<PlannedGaps>,
+}
+
+/// Each group's planned gap in basis points (`SizingSettings::gap_bps`) and its perp
+/// markets as a mask of market ids, which value a leg on a closed market as a withdrawal
+/// does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlannedGaps {
+    pub gap_bps: [u16; GROUPS],
+    pub markets: [u64; GROUPS],
 }
 
 impl LossRules {
@@ -57,6 +72,9 @@ pub struct LossTally {
     pub house_lots: u64,
     /// The last price it took them at.
     pub house_price: u64,
+    /// The closed markets a takeover marked, as a mask of market ids, whose rows take
+    /// `debt_waits` (08, 4.5).
+    pub debt_waits: u64,
 }
 
 impl LossTally {
@@ -73,6 +91,7 @@ impl LossTally {
         if other.house_lots > 0 {
             self.house_price = other.house_price;
         }
+        self.debt_waits |= other.debt_waits;
         Ok(())
     }
 }
@@ -320,8 +339,12 @@ pub struct ProfitWait {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hold<'a> {
     /// The group of each market of `env.markets`, by market id, `NO_GROUP` for one with
-    /// none. Read only while `scoped`.
+    /// none. Read while `scoped`, and with `valuation_marks` for a frozen leg's gap.
     pub groups: &'a [u8],
+    /// Each group's planned gap in basis points, as the sizing settings hold it
+    /// (`SizingSettings::gap_bps`), 0 for a group whose gap was never set. Read only while
+    /// `valuation_marks`.
+    pub gap_bps: [u16; GROUPS],
     /// A dislocated market holds only the seats with a position or an order in its group.
     pub scoped: bool,
     /// The profit wait replaces every hold.
@@ -347,8 +370,8 @@ pub struct Hold<'a> {
 ///   `scoped` only for a seat with a position or an order on a market of its group.
 ///
 /// Then, with `valuation_marks`, the seat's own checks value each cross position as 05,
-/// 7.5 says (`MarketRisk::withdrawal_price`); without it every position needs a fresh
-/// mark, as now.
+/// 7.5 says (`MarketRisk::withdrawal_price`), a frozen leg at the edge of its group's
+/// planned gap; without it every position needs a fresh mark, as now.
 #[allow(clippy::too_many_arguments)]
 pub fn withdraw_held(
     ledger: &mut LedgerMut<'_>,
@@ -362,8 +385,24 @@ pub fn withdraw_held(
     if asset == Asset::Collateral && amount > 0 {
         check_hold(ledger, overflow.as_deref(), env, trader, amount, hold)?;
     }
-    let valuation = hold.valuation_marks.then_some(hold.settlement_prices);
+    let valuation = hold.valuation_marks.then_some(hold);
     withdraw_unheld(ledger, overflow, env, trader, asset, amount, valuation)
+}
+
+impl Hold<'_> {
+    /// The settlement price of `market`, 0 when it is not wound down.
+    pub(crate) fn settlement_of(&self, market: usize) -> u64 {
+        self.settlement_prices.get(market).copied().unwrap_or(0)
+    }
+
+    /// The planned gap of `market`'s group, 0 for a market of no group.
+    pub(crate) fn planned_gap(&self, market: usize) -> u16 {
+        self.groups
+            .get(market)
+            .and_then(|group| self.gap_bps.get(usize::from(*group)))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 fn check_hold(
@@ -430,6 +469,85 @@ fn group_bit(hold: &Hold<'_>, id: usize) -> u32 {
         }
         _ => u32::MAX,
     }
+}
+
+impl PlannedGaps {
+    /// The group of each market id, `NO_GROUP` for one in no group's mask.
+    fn groups(&self) -> [u8; MARKET_IDS] {
+        let mut groups = [NO_GROUP; MARKET_IDS];
+        for (id, group) in (0u8..).zip(groups.iter_mut()) {
+            let found = self.markets.iter().position(|mask| has_market(*mask, id));
+            if let Some(found) = found.and_then(|found| u8::try_from(found).ok()) {
+                *group = found;
+            }
+        }
+        groups
+    }
+}
+
+/// The closed markets a takeover of `market` marks (08, 4.5), as a mask of market ids:
+/// with `rules.debt_marks`, when the target's cross account, read from `seat` once the
+/// takeover is done, holds positions only on markets whose mark may not act, at least one
+/// of them closed, and its equity as a withdrawal values it is below zero or cannot be
+/// computed, each of those closed markets; else none. A bucket's debt is its own market's
+/// and is settled there.
+pub(crate) fn debt_waits_on(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    market: usize,
+    now: i64,
+    rules: &LossRules,
+) -> EngineResult<u64> {
+    let Some(gaps) = rules.debt_marks else {
+        return Ok(0);
+    };
+    if seat.holds_isolated(market) {
+        return Ok(0);
+    }
+    let mut account = *seat;
+    account.focus(market)?;
+    let mut closed = 0u64;
+    for (id, slot) in account.in_focus() {
+        if slot.base == 0 {
+            continue;
+        }
+        let priced = risk.priced(id)?;
+        if priced.liquidation_mark(now, rules.settling).is_some() {
+            return Ok(0);
+        }
+        if priced.session == SESSION_CLOSED {
+            closed |= u8::try_from(id).ok().and_then(market_bit).unwrap_or(0);
+        }
+    }
+    if closed == 0 {
+        return Ok(0);
+    }
+    let groups = gaps.groups();
+    let hold = Hold {
+        groups: &groups,
+        gap_bps: gaps.gap_bps,
+        valuation_marks: true,
+        ..Hold::default()
+    };
+    let below = withdrawal_equity(&account, risk, now, &hold).map_or(true, |equity| equity < 0);
+    Ok(if below { closed } else { 0 })
+}
+
+/// The closed markets a wind-down's settlement of `seat` on `market` marks (08, 4.5): the
+/// takeover's rule (`debt_waits_on`), read from the seat as the settlement left it in
+/// `seats` and `overflow`, with every market as `markets` holds it.
+pub fn settlement_debt_waits(
+    seats: &[Seat],
+    overflow: Option<&OverflowStore<'_>>,
+    markets: &[MarketRisk],
+    market: usize,
+    seat: u32,
+    now: i64,
+    rules: &LossRules,
+) -> EngineResult<u64> {
+    let stored = seats.get(index(seat)?).ok_or(EngineError::SeatOutOfRange)?;
+    let wide = wide_of(seat, stored, overflow)?;
+    debt_waits_on(&wide, &Risk::new(markets), market, now, rules)
 }
 
 /// Where a seat's principal lives in its sidecar row (08, 4.1): the low four bytes at

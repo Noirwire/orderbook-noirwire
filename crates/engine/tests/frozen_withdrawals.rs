@@ -1,9 +1,10 @@
 //! A withdrawal that values a position with no fresh mark
 //! (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5, "Withdrawals, as
-//! built"): a closed market's frozen mark and a wound-down market's settlement price count
-//! the position's loss in full and its profit as zero, with its initial margin at that
-//! price. A leg with neither is refused as stale, and with every held mark fresh nothing
-//! changes.
+//! built"): a closed market's leg at the edge of its group's planned gap from the frozen
+//! mark, and a wound-down market's leg at its settlement price, each counting the loss
+//! there in full and the profit as zero, with its initial margin at the frozen mark or the
+//! settlement price. A leg with neither is refused as stale, and with every held mark fresh
+//! nothing changes.
 
 mod common;
 
@@ -23,6 +24,11 @@ const SILENT: i64 = 600;
 const DEAD: i64 = 3_600;
 /// The tick of `free_perp`: every order price is a multiple of it.
 const TICK: u64 = 10;
+/// The group of stocks and indices, which every market of these tests is in.
+const STOCKS: u8 = 1;
+/// The planned gap of the vector's group.
+const GAP: u16 = 2_500;
+const IN_STOCKS: [u8; MARKET_IDS] = [STOCKS; MARKET_IDS];
 
 /// A perp market at `im` and `mm`, and a seat of `funds` holding `base` lots, long when
 /// positive, traded at `entry` with a counterparty; then the mark prints `frozen` at
@@ -119,12 +125,22 @@ fn withdraw_under(
     done
 }
 
-/// The rule of 7.5 on, with no wound-down market named.
-fn valued() -> Hold<'static> {
+/// The rule of 7.5 on, with no wound-down market named, the stocks group planned to gap
+/// `gap` basis points.
+fn valued_across(gap: u16) -> Hold<'static> {
+    let mut gap_bps = [0; GROUPS];
+    gap_bps[usize::from(STOCKS)] = gap;
     Hold {
+        groups: &IN_STOCKS,
+        gap_bps,
         valuation_marks: true,
         ..Hold::default()
     }
+}
+
+/// The rule of 7.5 on across the vector's planned gap.
+fn valued() -> Hold<'static> {
+    valued_across(GAP)
 }
 
 /// The profit wait with nothing above the seat's collateral held, so a test reaches the
@@ -136,24 +152,151 @@ fn waiting(now: i64, prices: &[u64]) -> Hold<'_> {
             wait: 0,
             last_unsettled: now,
         }),
-        valuation_marks: true,
         settlement_prices: prices,
-        ..Hold::default()
+        ..valued()
     }
 }
 
+/// The edge of the planned gap `gap` from `frozen` that hurts a position long when `long`.
+fn edge(frozen: u64, gap: u16, long: bool) -> u64 {
+    let scaled = u128::from(frozen);
+    let gap = u128::from(gap);
+    let edge = if long {
+        scaled * (10_000 - gap) / 10_000
+    } else {
+        (scaled * (10_000 + gap)).div_ceil(10_000)
+    };
+    u64::try_from(edge).unwrap()
+}
+
+/// All a seat of `funds` holding `base` lots bought at `entry` may take out at a frozen
+/// `frozen` across `gap`, by the rule of 7.5: the loss at the gap's edge in full, the profit
+/// as zero, the initial margin at the frozen mark; below 1 when it may take nothing.
+fn allowed(funds: u64, base: i64, entry: u64, frozen: u64, gap: u16, im: u16) -> i128 {
+    let at = edge(frozen, gap, base > 0);
+    let value = i128::from(base) * (i128::from(at) - i128::from(entry));
+    let counted = i128::from(funds) + value.min(0);
+    let required = i128::from(base.unsigned_abs()) * i128::from(frozen) * i128::from(im);
+    ((counted * 10_000 - required) / 10_000).min(i128::from(funds))
+}
+
+/// The seat of 50,000 long 100 lots at 1,000 whose market closed at 1,000: valued at the
+/// frozen mark it could take out the 30,000 above its initial margin and owe 10,000 at a
+/// reopening at 700. Valued at the lower edge of its group's planned gap of 2,500, 750, it
+/// loses 25,000 there, so it takes out at most 5,000 and still holds 15,000 at 700.
 #[test]
-fn a_frozen_leg_in_profit_lets_out_the_collateral_above_initial_margin_with_the_profit_counted_as_zero(
-) {
+fn a_withdrawal_at_a_frozen_mark_leaves_the_seat_solvent_at_its_groups_planned_gap() {
+    let mut d = desk(IM, MM, 50_000, 100, 1_000, 1_000);
+    d.w.now += SILENT;
+    let rows = d.closed();
+    assert_eq!(
+        d.withdraw(&rows, 30_000, &valued()),
+        Err(EngineError::InsufficientMargin)
+    );
+    assert_eq!(
+        d.withdraw(&rows, 5_001, &valued()),
+        Err(EngineError::InsufficientMargin)
+    );
+    assert_eq!(d.withdraw(&rows, 5_000, &valued()), Ok(()));
+    assert_eq!(d.w.collateral(d.seat), 45_000);
+
+    d.w.set_price(d.m, 750);
+    assert_eq!(
+        d.w.equity(d.seat),
+        20_000,
+        "the initial margin at the frozen mark"
+    );
+    assert!(d.w.equity(d.seat) >= d.w.maintenance_margin(d.seat));
+    d.w.set_price(d.m, 700);
+    assert_eq!(
+        d.w.equity(d.seat),
+        15_000,
+        "a gap past the planned one, still solvent"
+    );
+}
+
+#[test]
+fn a_frozen_leg_of_a_group_with_no_planned_gap_has_no_price() {
+    let mut d = long_at(1_000, 1_100);
+    d.w.now += SILENT;
+    let rows = d.closed();
+    assert_eq!(
+        d.withdraw(&rows, 1, &valued_across(0)),
+        Err(EngineError::StalePrice)
+    );
+    let elsewhere = Hold {
+        groups: &[NO_GROUP; MARKET_IDS],
+        ..valued()
+    };
+    assert_eq!(
+        d.withdraw(&rows, 1, &elsewhere),
+        Err(EngineError::StalePrice),
+        "a market of no group has no planned gap"
+    );
+    assert_eq!(d.withdraw(&rows, 1, &valued()), Ok(()));
+}
+
+/// A move between balances and a vault's cash move debit collateral through the engine's
+/// plain `withdraw`, which values no frozen mark: a closed leg whose feed is silent stops
+/// both until the mark is fresh, so neither is softer than a withdrawal.
+#[test]
+fn the_debit_a_move_or_a_vault_cash_move_makes_values_no_frozen_mark() {
+    let mut d = long_at(1_000, 1_100);
+    d.w.now += SILENT;
+    let rows = d.closed();
+    let key = d.w.key(d.seat);
+    let env = Env {
+        now: d.w.now,
+        exchange_paused: false,
+        quote_ok: true,
+        max_steps: d.w.max_steps,
+        markets: &rows,
+        hash: sha,
+    };
+    let before = d.w.bytes();
+    assert_eq!(
+        withdraw(
+            &mut ledger(&mut d.w.header, &mut d.w.seats),
+            None,
+            &env,
+            Trader {
+                seat: d.seat,
+                owner: &key,
+            },
+            Asset::Collateral,
+            1,
+        ),
+        Err(EngineError::StalePrice)
+    );
+    assert_eq!(d.w.bytes(), before);
+    assert_eq!(d.withdraw(&rows, 1, &valued()), Ok(()), "a withdrawal may");
+}
+
+/// Bought at 1,000 and frozen at 1,100: valued at the gap's lower edge, 825, the long loses
+/// 1,750 there and its profit counts as zero, so 6,050 leaves above the 2,200 of initial
+/// margin at the frozen mark.
+#[test]
+fn a_frozen_leg_in_profit_lets_out_what_survives_its_groups_planned_gap() {
     let mut frozen = long_at(1_000, 1_100);
     frozen.w.now += SILENT;
     let rows = frozen.closed();
+    assert_eq!(edge(1_100, GAP, true), 825);
     assert_eq!(
-        frozen.withdraw(&rows, 7_801, &valued()),
+        frozen.withdraw(&rows, 6_051, &valued()),
         Err(EngineError::InsufficientMargin)
     );
-    assert_eq!(frozen.withdraw(&rows, 7_800, &valued()), Ok(()));
-    assert_eq!(frozen.w.collateral(frozen.seat), 2_200);
+    assert_eq!(frozen.withdraw(&rows, 6_050, &valued()), Ok(()));
+    assert_eq!(frozen.w.collateral(frozen.seat), 3_950);
+    frozen.w.set_price(frozen.m, 673);
+    assert!(frozen.w.equity(frozen.seat) >= frozen.w.maintenance_margin(frozen.seat));
+    frozen.w.set_price(frozen.m, 672);
+    assert!(frozen.w.equity(frozen.seat) < frozen.w.maintenance_margin(frozen.seat));
+    frozen.w.set_price(frozen.m, 605);
+    assert_eq!(
+        frozen.w.equity(frozen.seat),
+        0,
+        "solvent down to 45% below the frozen mark"
+    );
 
     let mut live = long_at(1_000, 1_100);
     let rows = live.w.risks();
@@ -174,24 +317,39 @@ fn a_frozen_leg_in_loss_lets_out_less_by_exactly_the_loss() {
     losing.w.now += SILENT;
     let rows = losing.closed();
     assert_eq!(
-        losing.withdraw(&rows, 7_201, &valued()),
+        losing.withdraw(&rows, 4_951, &valued()),
         Err(EngineError::InsufficientMargin)
     );
-    assert_eq!(losing.withdraw(&rows, 7_200, &valued()), Ok(()));
+    assert_eq!(losing.withdraw(&rows, 4_950, &valued()), Ok(()));
 
     let mut even = long_at(900, 900);
     even.w.now += SILENT;
     let rows = even.closed();
     assert_eq!(
-        even.withdraw(&rows, 8_201, &valued()),
+        even.withdraw(&rows, 5_951, &valued()),
         Err(EngineError::InsufficientMargin)
     );
-    assert_eq!(even.withdraw(&rows, 8_200, &valued()), Ok(()));
+    assert_eq!(even.withdraw(&rows, 5_950, &valued()), Ok(()));
     assert_eq!(
-        8_200 - 7_200,
+        5_950 - 4_950,
         1_000,
         "the loss of 10 lots from 1,000 to 900"
     );
+}
+
+/// A short is valued at the gap's upper edge: sold at 1,000 and frozen at 1,100, it loses
+/// `10 * (1,375 - 1,000) = 3,750` there, so 4,050 leaves above the margin of 2,200.
+#[test]
+fn a_frozen_short_is_valued_at_the_upper_edge_of_its_groups_planned_gap() {
+    let mut short = desk(IM, MM, FUNDS, -LOTS, 1_000, 1_100);
+    short.w.now += SILENT;
+    let rows = short.closed();
+    assert_eq!(edge(1_100, GAP, false), 1_375);
+    assert_eq!(
+        short.withdraw(&rows, 4_051, &valued()),
+        Err(EngineError::InsufficientMargin)
+    );
+    assert_eq!(short.withdraw(&rows, 4_050, &valued()), Ok(()));
 }
 
 #[test]
@@ -393,10 +551,7 @@ proptest! {
         d.w.now = d.printed_at + silent;
         let rows = d.closed();
 
-        let profit = i128::from(base) * (i128::from(frozen) - i128::from(entry));
-        let counted = i128::from(funds) + profit.min(0);
-        let required = i128::from(size) * i128::from(frozen) * i128::from(im);
-        let allowed = ((counted * 10_000 - required) / 10_000).min(i128::from(funds));
+        let allowed = allowed(funds, base, entry, frozen, GAP, im);
         if allowed < 1 {
             prop_assert!(d.withdraw(&rows, 1, &valued()).is_err());
             return Ok(());
@@ -412,5 +567,56 @@ proptest! {
             d.w.equity(d.seat) >= d.w.maintenance_margin(d.seat),
             "below maintenance at {} after {} out", reopening, allowed
         );
+    }
+
+    /// The bound of 7.5 at the planned gap `g`: a seat that took all a frozen mark `M` lets
+    /// out still holds the initial margin at `M` wherever the market reopens within `g` of
+    /// `M`, long or short, in profit or in loss; a long is also at or above maintenance at
+    /// every reopening at or above its edge.
+    #[test]
+    fn a_withdrawal_at_a_frozen_mark_leaves_the_seat_solvent_anywhere_inside_its_groups_planned_gap(
+        mm in 500u16..=2_500,
+        spread in 500u16..=3_000,
+        gap in MIN_GAP_BPS..=10_000,
+        long in any::<bool>(),
+        lots in 1i64..=40,
+        entry_ticks in 50u64..=200,
+        moved_bps in 8_000u64..=12_000,
+        extra in 0u64..=20_000,
+        at in 0u64..=10_000,
+    ) {
+        let im = mm + spread;
+        let entry = entry_ticks * TICK;
+        let frozen = entry * moved_bps / 10_000;
+        let size = lots.unsigned_abs();
+        let funds = size * entry * u64::from(im) / 10_000 + 1 + extra;
+        let base = if long { lots } else { -lots };
+        let mut d = desk(im, mm, funds, base, entry, frozen);
+        d.w.now += SILENT;
+        let rows = d.closed();
+        let hold = valued_across(gap);
+
+        let allowed = allowed(funds, base, entry, frozen, gap, im);
+        if allowed < 1 {
+            prop_assert!(d.withdraw(&rows, 1, &hold).is_err());
+            return Ok(());
+        }
+        let allowed = u64::try_from(allowed).unwrap();
+        prop_assert!(d.withdraw(&rows, allowed + 1, &hold).is_err());
+        prop_assert_eq!(d.withdraw(&rows, allowed, &hold), Ok(()));
+
+        let reach = frozen * u64::from(gap) / 10_000;
+        let low = if long { edge(frozen, gap, true) } else { frozen - reach };
+        let high = if long { frozen + reach } else { edge(frozen, gap, false) };
+        let reopening = low + (high - low) * at / 10_000;
+        d.w.set_price(d.m, reopening.max(1));
+        let margin = i128::from(size) * i128::from(frozen) * i128::from(im);
+        prop_assert!(
+            d.w.equity(d.seat) * 10_000 >= margin,
+            "under the initial margin at {} after {} out", reopening, allowed
+        );
+        if long {
+            prop_assert!(d.w.equity(d.seat) >= d.w.maintenance_margin(d.seat));
+        }
     }
 }

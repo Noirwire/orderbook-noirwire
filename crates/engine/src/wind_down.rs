@@ -16,6 +16,7 @@ use crate::margin::{apply_trade, settle_slot, MarketRisk};
 use crate::math::{add, count, mul, sub};
 use crate::overflow::{wide_of, OverflowStore};
 use crate::price::breaches_crossing_band;
+use crate::session::SESSION_CLOSED;
 use crate::state::{
     LedgerMut, MarketKind, MarketMut, Price, Seat, Side, MAX_PRICE, ORACLE_HEALTHY,
     ORACLE_SETTLING, STATUS_PAUSED,
@@ -41,11 +42,18 @@ pub struct DeadFeed {
     /// wind-down start.
     pub dead_after: u32,
     /// The newest observation the source gave, whether the mark took it or not
-    /// (`SourceRecord::publish_time`).
+    /// (`SourceRecord::publish_time`); zero while the market has taken none since it was
+    /// bound.
     pub source_publish_time: i64,
     /// The observation the bound oracle account holds now, read in the same call; none
-    /// when it holds none that can be read.
+    /// only for a market bound to no source, which a test network's build alone creates.
     pub observed_publish_time: Option<i64>,
+    /// When the market's last incident opened (`Incident::since`): a change of source on
+    /// a market that holds a position or an order opens one.
+    pub incident_since: i64,
+    /// The market's stored session (`RiskRow::session`) and when it last changed.
+    pub session: u8,
+    pub session_changed_at: i64,
 }
 
 /// What one settlement did: all zero when the seat held nothing on the market.
@@ -66,14 +74,25 @@ pub struct WindDownSettlement {
 /// Entries one settlement can need: the seat, the insurance seat and the fee seat.
 const SETTLEMENT_JOURNAL_ENTRIES: usize = 3;
 
-/// Whether no publish time the feed shows is within `dead_after` of `now`: the mark's,
-/// the source's newest and the oracle account's. A time after `now` is never silent.
+/// Whether no time the feed shows is within `dead_after` of `now`: the mark's publish
+/// time, the source's newest, the oracle account's, the opening of the last incident and
+/// the last change of session. A time after `now` is never silent, and neither is a bound
+/// source the market has taken no observation from, nor a closed session.
 fn silent(mark: &Price, feed: &DeadFeed) -> EngineResult<bool> {
-    let observed = feed.observed_publish_time.unwrap_or(i64::MIN);
+    if feed.session == SESSION_CLOSED {
+        return Ok(false);
+    }
+    let observed = match feed.observed_publish_time {
+        Some(_) if feed.source_publish_time == 0 => return Ok(false),
+        Some(observed) => observed,
+        None => i64::MIN,
+    };
     let newest = mark
         .publish_time
         .max(feed.source_publish_time)
-        .max(observed);
+        .max(observed)
+        .max(feed.incident_since)
+        .max(feed.session_changed_at);
     let quiet = sub(i128::from(feed.now), i128::from(newest))?;
     Ok(feed.dead_after > 0 && quiet >= i128::from(feed.dead_after))
 }
@@ -103,8 +122,9 @@ fn health_while(long_lots: u64, short_lots: u64) -> u8 {
 
 /// Starts the wind-down of `market` at `price`. Refused, changing nothing, with
 /// `WindDownState` for a market that is not a perp or is wound down already,
-/// `WindDownEarly` while the feed has not been silent for `dead_after` seconds or
-/// `dead_after` is zero, and `WindDownPrice` for a price that is zero, above `MAX_PRICE`
+/// `WindDownEarly` while the feed has not been silent for `dead_after` seconds, its bound
+/// source has given the market no observation, its session is closed, or `dead_after` is
+/// zero, and `WindDownPrice` for a price that is zero, above `MAX_PRICE`
 /// or outside the market's `max_move_bps` of its mark, or a market with no mark.
 ///
 /// The market becomes PAUSED, and SETTLING while it holds a position, and `wind_down`
@@ -258,9 +278,14 @@ fn plan_settlement(
 /// No fee, penalty or reward is taken or paid, and nothing is divided, so each seat moves
 /// by exactly its position's value at the price. A seat that is not open, or holds neither
 /// a position nor an order on the market, is a success that changes nothing, so a seat is
-/// settled once however often it is named. Refused, changing nothing, with
-/// `WindDownState` on a market that is not a wound-down perp, and with the error of any
-/// step that does not fit, such as a profit beyond the balance cap.
+/// settled once however often it is named.
+///
+/// Two kinds of refusal. The outer error refuses the call: `WindDownState` on a market
+/// that is not a wound-down perp, a journal too short, or a write that did not land once
+/// the seat's settlement was planned, after which nothing of the call may stand. The
+/// inner error refuses the seat alone, such as a profit beyond the balance cap: it comes
+/// before anything is written, every seat and pool position is as it was, and another
+/// seat may still be settled in the same call.
 pub fn settle_wound_down(
     ledger: &mut LedgerMut<'_>,
     market: &mut MarketMut<'_>,
@@ -269,7 +294,7 @@ pub fn settle_wound_down(
     wind_down: &mut WindDown,
     seat: u32,
     room: Option<u64>,
-) -> EngineResult<WindDownSettlement> {
+) -> EngineResult<Result<WindDownSettlement, EngineError>> {
     if market.checked_kind()? != MarketKind::Perp || wind_down.price == 0 {
         return Err(EngineError::WindDownState);
     }
@@ -287,11 +312,11 @@ pub fn settle_wound_down(
         Ok(Some(plan)) => plan,
         Ok(None) => {
             journal.undo(ledger.seats, overflow);
-            return Ok(WindDownSettlement::default());
+            return Ok(Ok(WindDownSettlement::default()));
         }
         Err(error) => {
             journal.undo(ledger.seats, overflow);
-            return Err(error);
+            return Ok(Err(error));
         }
     };
     let plan = journal.conclude(ledger.seats, overflow, Ok(plan))?;
@@ -299,7 +324,7 @@ pub fn settle_wound_down(
     if plan.outcome.uncovered > 0 {
         ledger.header.debt_epoch = ledger.header.debt_epoch.wrapping_add(1);
     }
-    Ok(plan.outcome)
+    Ok(Ok(plan.outcome))
 }
 
 /// The money a wind-down of `market` keeps: over every open seat, its collateral, the cash

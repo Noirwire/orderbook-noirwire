@@ -3,8 +3,9 @@
 //! fill is capped at the size that brings that maker to flat, never through it, and a
 //! resting order whose maker the fill would grow is skipped: it stays on the book as it
 //! was, and matching goes on to the next order within the price limit and the step
-//! limit. While the exchange takes new risk the same order fills in price and time order
-//! as before.
+//! limit, unless the order's budget ends on it among the first ten it held back, which
+//! are then removed as a fired close removes them. While the exchange takes new risk the
+//! same order fills in price and time order as before.
 
 mod common;
 
@@ -275,31 +276,67 @@ const SKIPS_A_STEP: u32 = SKIPS_PER_STEP;
 /// What a fill costs of a metered call, in skips: its step and the walk of its maker's
 /// exits, a step and a half whether or not any ride on the order.
 const SKIPS_A_FILL: u32 = SKIPS_A_STEP + SKIPS_A_STEP / WALKS_PER_STEP;
-/// The skips three steps leave a fill.
-const WALLS_BEFORE_THE_FILL: usize = (3 * SKIPS_A_STEP - SKIPS_A_FILL) as usize;
+/// What a bid held back to be removed costs a metered call, in skips: a quarter of a step.
+const SKIPS_A_HOLD: u32 = SKIPS_A_STEP / HOLDS_PER_STEP;
+/// The steps a walk below shares with the fill behind it.
+const WALK_STEPS: u32 = 5;
+/// The bids `WALK_STEPS` steps pass and still leave a fill: the first
+/// `FIRED_ORDER_REMOVALS` held back at a quarter of a step each, the others at a twelfth.
+const WALLS_BEFORE_THE_FILL: usize = FIRED_ORDER_REMOVALS
+    + (WALK_STEPS * SKIPS_A_STEP - SKIPS_A_FILL - FIRED_ORDER_REMOVALS as u32 * SKIPS_A_HOLD)
+        as usize;
+
+/// The makers of `removed`, bids an order took off the book as a cancel would: each keeps
+/// the money it had in `before`, and its open bid lots are those of its bids still resting.
+fn removed_as_cancelled(w: &World, m: usize, before: &[Seat], removed: &[Order]) {
+    let mut makers: Vec<u32> = removed.iter().map(|bid| bid.seat).collect();
+    makers.sort_unstable();
+    makers.dedup();
+    for maker in makers {
+        let seat = &w.seats[maker as usize];
+        let kept = &before[maker as usize];
+        assert_eq!(
+            (seat.collateral, seat.spot),
+            (kept.collateral, kept.spot),
+            "maker {maker}: its money as it was"
+        );
+        let resting: u64 = bids_of(w, m, maker).iter().map(|bid| bid.remaining).sum();
+        assert_eq!(
+            seat.slot(m).unwrap().open_bid_lots,
+            resting,
+            "maker {maker}: the removed bids' lots are back"
+        );
+    }
+}
 
 #[test]
 fn a_walk_that_shares_the_step_limit_leaves_the_fill_behind_it_the_steps_it_has_left() {
+    assert_eq!(WALLS_BEFORE_THE_FILL, 22);
     let walls = WALLS_BEFORE_THE_FILL;
     let (mut w, m, long, short) = walled(walls);
-    w.max_steps = 3;
+    w.max_steps = WALK_STEPS;
 
     let sold = place_within(&mut w, m, long, sale(MARK - 10, 10), SKIPS_A_STEP).unwrap();
 
     assert_eq!(
         sold.status,
         PlaceStatus::Filled,
-        "a step and a half walked, a step and a half filled"
+        "ten bids held back at a quarter of a step, twelve walked at a twelfth, a step and a half filled"
     );
     assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
-    assert_eq!(w.markets[m].resting(Side::Bid).len(), walls);
+    assert_eq!(
+        w.markets[m].resting(Side::Bid).len(),
+        walls,
+        "an order that fills behind the bids it held back leaves them"
+    );
 }
 
 #[test]
-fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_nothing_changed() {
+fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_removes_the_first_bids_it_held_back(
+) {
     let walls = WALLS_BEFORE_THE_FILL + 1;
     let (mut w, m, long, short) = walled(walls);
-    w.max_steps = 3;
+    w.max_steps = WALK_STEPS;
     let bids = w.markets[m].resting(Side::Bid);
     let seats = w.seats.clone();
 
@@ -308,7 +345,13 @@ fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_nothing
     assert_eq!(stopped.status, PlaceStatus::RemainderCancelledStepLimit);
     assert!(stopped.truncated);
     assert_eq!(sizes(&stopped), (0, 0, 10));
-    assert_eq!(w.markets[m].resting(Side::Bid), bids);
+    assert!(w.fills.as_slice().is_empty());
+    assert_eq!(
+        w.markets[m].resting(Side::Bid),
+        bids[FIRED_ORDER_REMOVALS..],
+        "the first ten it held back go, best first, as a fired close's would, and the rest stay as they were"
+    );
+    removed_as_cancelled(&w, m, &seats, &bids[..FIRED_ORDER_REMOVALS]);
     for seat in [long, short] {
         assert_eq!(w.seats[seat as usize], seats[seat as usize], "seat {seat}");
     }
@@ -317,7 +360,7 @@ fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_nothing
     assert_eq!(
         free.status,
         PlaceStatus::Filled,
-        "skips free of the step limit walk the same wall and fill"
+        "skips free of the step limit walk the rest of the wall and fill"
     );
 }
 
@@ -367,7 +410,8 @@ fn under_a_stop_an_order_walks_past_the_whole_budget_and_fills_behind_it() {
 }
 
 #[test]
-fn under_a_stop_the_order_that_would_skip_once_more_than_the_budget_ends_with_its_own_status() {
+fn under_a_stop_the_order_that_would_skip_once_more_than_the_budget_ends_with_its_own_status_and_removes_the_first_it_held_back(
+) {
     let (mut w, m, long, short) = walled(MAX_SKIPS + 1);
     let bids = w.markets[m].resting(Side::Bid);
     let seats = w.seats.clone();
@@ -378,7 +422,13 @@ fn under_a_stop_the_order_that_would_skip_once_more_than_the_budget_ends_with_it
     assert_eq!(stopped.status.code(), 9);
     assert!(stopped.truncated);
     assert_eq!(sizes(&stopped), (0, 0, 10));
-    assert_eq!(w.markets[m].resting(Side::Bid), bids);
+    assert!(w.fills.as_slice().is_empty());
+    assert_eq!(
+        w.markets[m].resting(Side::Bid),
+        bids[FIRED_ORDER_REMOVALS..],
+        "the first ten it held back go, as a fired close's would, and the rest stay as they were"
+    );
+    removed_as_cancelled(&w, m, &seats, &bids[..FIRED_ORDER_REMOVALS]);
     for seat in [long, short] {
         assert_eq!(w.seats[seat as usize], seats[seat as usize], "seat {seat}");
     }

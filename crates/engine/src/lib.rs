@@ -102,6 +102,8 @@ pub use liquidation::{
     LiquidationOutcome, LiquidationRequest, LiquidationStatus, RangeOutcome, RangeRequest,
     SeatWork,
 };
+pub use loss::settlement_debt_waits;
+pub use loss::PlannedGaps;
 pub use loss::{
     cover_shortfall_range_with, cover_shortfall_with, group_room, liquidate_accounts_metered,
     liquidate_range_metered, liquidate_range_with, liquidate_with, principal_after_deposit,
@@ -121,6 +123,7 @@ pub use migration::{
     POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_CURSOR, STEP_METER, STEP_ROOT4, STEP_SIDECAR,
     STEP_STATS4,
 };
+pub use orders::place_journal_entries;
 pub use orders::WALKS_PER_STEP;
 pub use orders::{
     cancel_all, cancel_order, place_order, place_order_under, receipt, Fill, Fills,
@@ -147,6 +150,7 @@ pub use risk_page::{
     write_row as write_risk_row, RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES,
     RISK_PAGE_SIZE, RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
+pub use seats::close_seat_pooled;
 pub use seats::{
     close_seat, close_seat_listing, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
     move_fees_to_insurance, open_reserved_seat, push_new_seats, reconcile_shortfall,

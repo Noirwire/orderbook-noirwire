@@ -277,7 +277,7 @@ pub enum EngineError {
     ProfitWaiting = 311,
     /// Loss settings outside their bounds, or a loss feature set without what it needs.
     LossSettingsInvalid = 312,
-    /// The profit wait is on and the call does not name the seat's sidecar row writable.
+    /// The pool is on and the call does not name the sidecar writable for the principal.
     PrincipalUnnamed = 313,
     /// A wind-down started before its time: no dead feed limit is set, or a publish time
     /// the feed shows is within it.

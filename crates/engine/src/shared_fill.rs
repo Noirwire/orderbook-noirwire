@@ -15,7 +15,7 @@ use crate::orders::{
 };
 use crate::overflow::{OverflowStore, Wide};
 use crate::seats::Env;
-use crate::state::{LedgerMut, MarketKind, MarketMut, Order, Side, Trader, MAX_SKIPS};
+use crate::state::{LedgerMut, MarketKind, MarketMut, Order, Side, Trader};
 
 /// A seat's shared budget, as the admin set it: the largest notional of one shared order,
 /// in quote atoms.
@@ -68,8 +68,7 @@ pub fn place_shared_order(
         order,
         minimum,
         trading,
-        Blocked::WalkPast {
-            budget: MAX_SKIPS,
+        Blocked {
             per_step: SKIPS_PER_STEP,
         },
         Some(limits),
