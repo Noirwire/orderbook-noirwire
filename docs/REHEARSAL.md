@@ -6,15 +6,15 @@ It is a shape clone, not a copy. The live seat ledger, books and trigger books a
 
 ## What it proves
 
-On an exchange with the live seat capacity, the live perp market's settings and mark, and a few hundred seats in every state:
+On an exchange with the live seat capacity, every perp market of the facts at its settings and mark (three in the sample), a few hundred seats in every state on the first, and a long and a short on each of the others, each on a seat of its own:
 
-1. **The abort gives everything back.** The move is frozen, run for a number of calls the seed picks, then aborted. Every account the exchange had (exchange, ledger, statistics, market, book, tape, price feed, trigger book, each custody account and every trader's view) is byte for byte as before the freeze, except the exchange's lamports and the trigger book, where only the dropped take profits and stop losses are gone and every record left is unchanged. Every seat's collateral, balances and positions are equal to the atom. Every account the move created is closed and its rent is back on the exchange. After the unpause every seat can withdraw, every seat with the margin for it can place an order, and one withdrawal and one trade are sent.
-2. **The whole move keeps every atom.** The move runs again from a fresh freeze, through the move tool's own decisions (`nextMove`, `recordShows` and the census call size in `ops/next-layouting.ts`), with one heap growth call sent by a run that stopped before reading it back and the rest resumed from the program's record, and the meter step sent a second time. The record's booked sum equals the sum computed from the seats here, and the meter shows it. Custody holds at least that. After the switch:
+1. **The abort gives everything back.** The move is frozen, run by the move tool's own step loop for a number of calls the seed picks, the run then stopped, and the move aborted. Every account the exchange had (exchange, ledger, statistics, each market, book, tape, price feed and trigger book, each custody account and every trader's view) is byte for byte as before the freeze, except the exchange's lamports and the trigger books, where only the dropped take profits and stop losses are gone and every record left is unchanged. Every seat's collateral, balances and positions are equal to the atom. Every account the move created is closed and its rent is back on the exchange. After the unpause every seat can withdraw, every seat with the margin for it can place an order, and one withdrawal and one trade are sent.
+2. **The whole move keeps every atom.** The move runs again from a fresh freeze, through the move tool's own step loop (`stepsToSwitch` in `ops/next-layout-steps.ts`, the loop `make mainnet-next-layout` runs, with its decisions in `ops/next-layouting.ts`); only how each call reaches the network is the rehearsal's. A first run stops once its first heap growth call has landed, before reading it back, and a second run resumes from the program's record and stops at the decide step; the meter step is then sent a second time by hand, and a third run, with the switch asked for, sends the switch. The record's booked sum equals the sum computed from the seats here, and the meter shows it. Custody holds at least that. After the switch:
    - every account the exchange had is byte for byte as before, except the exchange's layout word and lamports and the dropped take profits and stop losses;
-   - every seat's collateral, balances, positions and resting order counts are equal, so no seat gained or lost an atom, the fee and insurance seats included;
+   - every seat's collateral, balances, positions on every perp market and resting order counts are equal, so no seat gained or lost an atom, the fee and insurance seats included;
    - the next layout's statistics carry the old counts;
    - every feature bit is off, and an order of the current layout is refused (`LayoutAlreadyActive`), as is an abort (`LayoutNotActive`).
-3. **The next layout works on the moved seats.** One withdrawal is paid right after the resume. Then, with the core and pool slot bits on, the keeper's account-wide pass liquidates every seat below maintenance and below zero, a position is closed with a reduce-only order into the old book, the makers cancel their resting orders, and every seat withdraws its free collateral (all of it when flat) and its second token. Custody pays out exactly what the seats were paid, and a seat with a position has nothing more free after it.
+3. **The next layout works on the moved seats.** One withdrawal is paid right after the resume. Then, with the core and pool slot bits on, the keeper's account-wide pass liquidates every seat below maintenance and below zero, a position is closed with a reduce-only order into the old book, the makers cancel their resting orders, and every seat, those holding a position on the other perp markets included, withdraws its free collateral (all of it when flat) and its second token. Every market's mark is kept fresh throughout. Custody pays out exactly what the seats were paid, and a seat with a position has nothing more free after it.
 
 It also times every step and counts its lamports (below).
 
@@ -25,7 +25,8 @@ It also times every step and counts its lamports (below).
 - **The live price source and tokens.** The clone's market is bound to no price source and the local oracle key publishes its mark. The tokens are local mints, and a second, sealed token is registered to carry the balance the meter does not book, whether or not the live exchange has one. The quote guard (the USDC price check) is not set up.
 - **The live statistics and tape.** They start at zero and hold only what the population did.
 - **Mainnet time and fees.** The seconds and fees are the local network's. The number of calls is the same as on mainnet for the same seat capacity and perp markets; the time is not.
-- **More than one perp market.** The clone builds the facts' first perp market alone.
+- **Every state on every perp market.** The population's states (resting orders, take profits and stop losses, the crash, liquidation) are drawn on the first perp market; each other one holds a long and a short alone.
+- **How the tool sends.** The rehearsal drives the tool's own step loop, but sends each call through the local network's test sender rather than the admin's mainnet connection.
 
 ## How to run it
 
@@ -43,7 +44,7 @@ It also times every step and counts its lamports (below).
    make rehearse-migration FACTS=target/rehearsal/facts.json
    ```
 
-   Without `FACTS` it uses `tests/fixtures/rehearsal-facts.json`, a sample shaped like the live exchange: one SOL perp market at its launch settings and 8,192 seats. `SEATS=<n>` sets the population (256 by default) and `SEED=<n>` the draw (1 by default). `REPORT=<file>` writes the report somewhere other than `target/rehearsal/report.json`.
+   Without `FACTS` it uses `tests/fixtures/rehearsal-facts.json`, a sample shaped like the exchange at the move: the SOL, BTC and ETH perp markets at their launch settings and 8,192 seats. `SEATS=<n>` sets the population (256 by default) and `SEED=<n>` the draw (1 by default). `REPORT=<file>` writes the report somewhere other than `target/rehearsal/report.json`.
 
 It prints its plan first (the facts, the clone, how many seats of each kind) and refuses any network but the local one before anything runs. Then it starts a fresh local network, as `make test` does, so it never runs beside another story. The same facts, seed and seats draw the same population; the seats may take other places in the table, since they are seated in parallel.
 
@@ -56,7 +57,7 @@ The run prints `MOVE` lines when it ends, and writes the same as JSON to the rep
 - `population`: the seats of each kind.
 - `abortedAfterCalls`: the calls the abort drill sent before the abort.
 - `rentNotReturnedAfterTheAbort`: the exchange's lamports before the drill less after the closes. Zero or less means all the rent came back.
-- `heapCallsAcrossTheStop`: the heap growth calls of the whole move, the one sent by the stopped run included. It equals the steps the heap takes, so no call was lost or repeated.
+- `heapCallsAcrossTheStop`: the heap growth calls of the whole move, the one sent by the stopped run included. It equals the steps every perp market's heap takes, so no call was lost or repeated.
 - `abortDrill` and `move`: for each step its `calls`, `seconds`, `rent` (lamports the exchange's float paid; negative when it was paid back) and `fees` (lamports the admin paid), then the `total`, and `longestOutageSeconds`: for the drill, from the pause to the unpause; for the move, from the pause to the first withdrawal paid on the next layout, the longest time no seat could withdraw.
 
 Read `move.total.calls` against the call count `docs/LAUNCH.md` gives for the window at that seat capacity, and `move.total.rent` against the rent it says to fund. A failed check names the account, the seat or the figure that differs: `seat 12 collateral: "100" became "99"`, `ledger: bytes changed from byte 4096`, or the step and the program's error. Any difference is a reason not to start the window.

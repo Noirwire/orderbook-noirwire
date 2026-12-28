@@ -88,6 +88,17 @@ Five limits, stated plainly:
      places nothing and goes to the retry region as a chore of the pass, writing no
      public byte, so neither its existence nor how many there are shows. Up to a
      pass's 12 chores, such exits take none of the fires an exit behind them needs.
+   - **A wall under a stop.** While a market takes no new risk, a reduce-only order
+     passes the resting orders whose makers a fill could only grow. Whatever placed
+     it, a trader or a fired exit, it holds back the first ten at a quarter of a step
+     each and removes them if its budget ends on them, with the same status and
+     nothing on the tape, and leaves them if it fills behind them, so a wall loses the
+     same orders to either, or none, and their makers cannot tell which it met
+     (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, 12.5a). The budgets
+     still differ: a fired exit's order fills at most 6 and any other call 8, so an
+     order that stops at exactly 6 fills on a deep book can hint at a fired exit, and
+     the smaller budget ends a fired exit on a wall of 83 to 96 that a trader's order
+     passes and fills behind.
 
    One more thing shows on the next layout:
    - **A fired exit.** Its close is a `fire_triggers_v4` transaction, which the keeper
