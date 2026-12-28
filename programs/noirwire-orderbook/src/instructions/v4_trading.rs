@@ -221,11 +221,7 @@ pub fn place_order_v4(
         ExitsBefore::Planned(exits) => Some(exits),
     };
     {
-        let max_steps = u32::from(accounts.exchange.place_steps(
-            extended,
-            attached.is_some(),
-            new_order.reduce_only,
-        ));
+        let max_steps = u32::from(accounts.exchange.place_steps(extended));
         let env = if new_order.reduce_only {
             exit_env(&accounts.exchange, now, &risk.markets)
         } else {

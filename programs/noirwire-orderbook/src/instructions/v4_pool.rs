@@ -13,7 +13,7 @@ use crate::errors::{engine, OrderbookError};
 use crate::layout::require_gate;
 #[cfg(feature = "test-oracle")]
 use crate::loader::unready_header;
-use crate::loader::{finalize_sized, load_mut, Scope};
+use crate::loader::{finalize_sized, load, load_mut, Scope};
 use crate::pool::{
     page_capacity, page_scope, pool_page_len, read_page, ready_page, require_page_number,
     write_page_number, PoolPageData, CREATE_SLOTS, GROW_SLOTS, MAX_PAGE_SLOTS, POOL_SEED,
@@ -190,10 +190,10 @@ pub struct PublishPoolSupplyV4<'info> {
     pub root4: UncheckedAccount<'info>,
 }
 
-/// Anyone, on the next layout, and while the exchange is paused: copies each pool page's
-/// capacity and its free slots above its reserve into the root record's `pool_supply`,
-/// which anyone reads, so the supply of a sealed page can be watched where only the
-/// program reads the page. The remaining accounts must be the eight pages, each once
+/// Anyone, on the next layout, and while the exchange is paused: writes each pool page's
+/// capacity and whether it runs low (`PageSupply::published`) into the root record's
+/// `pool_supply`, which anyone reads, so a sealed page can be watched where only the
+/// program reads it. The remaining accounts must be the eight pages, each once
 /// (`PoolPageMismatch` otherwise). Nothing else is written, and nothing about any seat.
 pub fn publish_pool_supply_v4(ctx: Context<PublishPoolSupplyV4>) -> Result<()> {
     let accounts = &ctx.accounts;
@@ -202,6 +202,7 @@ pub fn publish_pool_supply_v4(ctx: Context<PublishPoolSupplyV4>) -> Result<()> {
         ctx.remaining_accounts.len() == HOME_PAGES,
         OrderbookError::PoolPageMismatch
     );
+    let previous = load::<Root4Data>(&accounts.root4, Scope::Global)?.pool_supply;
     let mut supply = [PageSupply::zeroed(); HOME_PAGES];
     let mut named = 0u16;
     for account in ctx.remaining_accounts {
@@ -213,10 +214,9 @@ pub fn publish_pool_supply_v4(ctx: Context<PublishPoolSupplyV4>) -> Result<()> {
             .checked_sub(1)
             .and_then(|at| usize::try_from(at).ok())
             .ok_or(OrderbookError::PoolPageMismatch)?;
-        *supply.get_mut(at).ok_or(OrderbookError::PoolPageMismatch)? = PageSupply {
-            capacity: header.capacity,
-            open: header.open().map_err(engine)?,
-        };
+        let before = *previous.get(at).ok_or(OrderbookError::PoolPageMismatch)?;
+        *supply.get_mut(at).ok_or(OrderbookError::PoolPageMismatch)? =
+            PageSupply::published(before, header.capacity, header.open().map_err(engine)?);
     }
     load_mut::<Root4Data>(&accounts.root4, Scope::Global)?.pool_supply = supply;
     Ok(())

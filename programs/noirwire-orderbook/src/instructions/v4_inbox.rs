@@ -596,7 +596,7 @@ pub struct InboxCreditV4<'info> {
 /// the exchange's seat minimum and a seat is free. One whose depositor has no usable
 /// view, or that would pass the custody cap, or that finds no seat, waits there, and the
 /// call ends without error; a refundable record is passed. Behind gate bit 8 and refused
-/// while the exchange is paused. With `PROFIT_WAIT` set a credit is a deposit: the sidecar,
+/// while the exchange is paused. Once the pool is on a credit is a deposit: the sidecar,
 /// writable, comes before the views and each credited seat's principal rises
 /// (`PrincipalUnnamed` without it).
 pub fn inbox_credit_v4(ctx: Context<InboxCreditV4>) -> Result<()> {

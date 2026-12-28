@@ -5,7 +5,7 @@
 
 use anchor_lang::prelude::*;
 
-use crate::errors::engine;
+use crate::errors::{engine, OrderbookError};
 use crate::instructions::access::switch_next_access;
 use crate::instructions::setup::{MarketLimits, UpdateMarket};
 use crate::instructions::v4_markets::AdministerMarketV4;
@@ -26,7 +26,8 @@ use crate::v4::{mirror_market, Root4Data};
 /// the cap it ended under. While the sizing check is on, a perp market's new limits must
 /// pass the margin rule and the group rule (`docs/next-layout/08-loss-bounds.md`, 2.4),
 /// read from the ledger and the risk pages of every perp market named after the fixed
-/// accounts; with it off no account is named there.
+/// accounts; with it off no account is named there. Maintenance does not rise while the
+/// exchange is paused (`require_rise_admitted`).
 pub fn update_market_v4(
     ctx: Context<AdministerMarketV4>,
     market_id: u8,
@@ -51,6 +52,7 @@ pub fn update_market_v4(
             .params
             .change_leverage(limits.im_bps, limits.mm_bps)
             .map_err(engine)?;
+        require_rise_admitted(accounts.exchange.paused, before.mm_bps, limits.mm_bps)?;
         limits.apply_to(&mut market.params)?;
         let mark = load::<PriceData>(&accounts.price_feed, scope)?.price.price;
         check_limits_change(
@@ -73,6 +75,19 @@ pub fn update_market_v4(
     )
 }
 
+/// Refuses a rise of maintenance from `before_mm` to `after_mm` while the exchange is
+/// `paused` (`MarginRiseWhilePaused`). A paused exchange refuses every deposit and order
+/// while liquidations go on, so a seat a rise puts under maintenance could neither add
+/// margin nor reduce before it is taken over. A fall, or no change, never makes a seat
+/// liquidatable and passes paused.
+fn require_rise_admitted(paused: bool, before_mm: u16, after_mm: u16) -> Result<()> {
+    require!(
+        !paused || after_mm <= before_mm,
+        OrderbookError::MarginRiseWhilePaused
+    );
+    Ok(())
+}
+
 /// `set_market_access` on the next layout: the same switches of a perp market's maker list
 /// and taker list. With the maker list off, which is how a market is created on the next
 /// layout, any seat may rest orders there. No risk row holds either switch. A list is not
@@ -91,4 +106,36 @@ pub fn set_market_access_v4(
         makers_listed,
         takers_listed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_rise_admitted;
+    use crate::errors::OrderbookError;
+
+    fn code(result: anchor_lang::Result<()>) -> Option<u32> {
+        match result {
+            Ok(()) => None,
+            Err(anchor_lang::error::Error::AnchorError(error)) => Some(error.error_code_number),
+            Err(other) => panic!("not a program error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maintenance_never_rises_while_the_exchange_is_paused() {
+        let refused = Some(6000 + OrderbookError::MarginRiseWhilePaused as u32);
+        assert_eq!(code(require_rise_admitted(true, 500, 600)), refused);
+        assert_eq!(code(require_rise_admitted(true, 500, 501)), refused);
+        assert_eq!(code(require_rise_admitted(false, 500, 600)), None);
+        assert_eq!(
+            code(require_rise_admitted(true, 600, 500)),
+            None,
+            "a fall makes no seat liquidatable"
+        );
+        assert_eq!(
+            code(require_rise_admitted(true, 500, 500)),
+            None,
+            "no change of maintenance"
+        );
+    }
 }

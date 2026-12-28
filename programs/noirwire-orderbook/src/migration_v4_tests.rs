@@ -193,11 +193,22 @@ impl Frozen {
         }
     }
 
-    /// Frozen, with SOL's trigger book cleared: it has none, so one call clears it.
+    /// Frozen and ready for the census: SOL's trigger book cleared (it has none, so one
+    /// call clears it) and the markets listed.
     fn cleared() -> Frozen {
         let frozen = Frozen::uncleared();
         frozen.clear(frozen.admin, &Frozen::no_triggers()).unwrap();
+        frozen.list_markets();
         frozen
+    }
+
+    /// Records the root record step and its list of markets, SOL alone, which the census
+    /// waits for and reads.
+    fn list_markets(&self) {
+        let mut record = self.record();
+        record.markets = 1;
+        record.steps |= STEP_ROOT4;
+        self.set_record(record);
     }
 
     fn uncleared() -> Frozen {
@@ -720,6 +731,34 @@ fn a_seat_the_next_layout_reads_differently_stops_the_census_on_it() {
     );
 }
 
+/// The census waits for the root record step, and reads its list of markets: a slot
+/// tagged with an id at which the step found no market stops the census on its seat
+/// though it holds nothing, and is a spot order's tag once the list names a market there.
+#[test]
+fn the_census_waits_for_the_root_step_and_refuses_a_tag_naming_no_market_it_found() {
+    let unlisted = Frozen::uncleared();
+    unlisted
+        .clear(unlisted.admin, &Frozen::no_triggers())
+        .unwrap();
+    assert_eq!(
+        unlisted.count(unlisted.admin, 1),
+        refused(OrderbookError::MigrationStepOrder)
+    );
+    let frozen = Frozen::cleared();
+    load_ledger_mut(&frozen.ledger).unwrap().seats[4].slot_markets[0] = 2;
+    frozen.count(frozen.admin, 4).unwrap();
+    assert_eq!(
+        frozen.count(frozen.admin, 1),
+        refused(OrderbookError::MigrationSeatUnconvertible)
+    );
+    assert_eq!(frozen.record().counted, 4);
+    let mut record = frozen.record();
+    record.markets = 0b11;
+    frozen.set_record(record);
+    frozen.count(frozen.admin, 1).unwrap();
+    assert_eq!(frozen.census().cursor, 5);
+}
+
 #[test]
 fn the_count_names_each_perp_market_book_and_trigger_book_at_their_addresses() {
     let frozen = Frozen::cleared();
@@ -848,7 +887,7 @@ fn the_meter_waits_for_the_census_and_needs_custody_and_its_cap_to_cover_it() {
     );
     assert_eq!(
         frozen.record().steps & STEPS_ALL,
-        noirwire_orderbook_engine::STEP_METER | noirwire_orderbook_engine::STEP_CURSOR
+        STEP_ROOT4 | noirwire_orderbook_engine::STEP_METER | noirwire_orderbook_engine::STEP_CURSOR
     );
     frozen.meter_call(&meter, &cursor, booked, BOOKED).unwrap();
     assert_eq!(
@@ -1189,7 +1228,7 @@ fn the_root_step_writes_the_masks_the_statistics_and_the_rows_from_the_markets()
     use crate::instructions::v4_migration::{
         migrate_market_ext, migrate_root, MigrateMarketExtV4, MigrateRootV4,
     };
-    let frozen = Frozen::cleared();
+    let frozen = Frozen::uncleared();
     let market = market_stamped::<MarketData>(0, MarketData::LEN);
     load_mut::<MarketData>(&market, Scope::Market(0))
         .unwrap()
@@ -1413,6 +1452,7 @@ fn every_stop_loss_and_take_profit_is_dropped_before_the_census_and_a_repeat_cha
     assert_eq!(bytes_of(&triggers), after, "sent again");
     assert_eq!(frozen.record(), record);
     assert_eq!(bytes_of(&frozen.ledger), ledger, "no seat is written");
+    frozen.list_markets();
     for _ in 0..SEATS.div_ceil(u32::from(COUNT_SEATS_PER_CALL)) {
         frozen
             .count_with(frozen.admin, &triggers, COUNT_SEATS_PER_CALL)

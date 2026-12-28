@@ -691,11 +691,7 @@ pub fn vault_place_v4(
         env(&accounts.exchange, now, &risk.markets)
     };
     let env = Env {
-        max_steps: u32::from(
-            accounts
-                .exchange
-                .place_steps(extended, false, new_order.reduce_only),
-        ),
+        max_steps: u32::from(accounts.exchange.place_steps(extended)),
         ..env
     };
     let trading = session_trading(

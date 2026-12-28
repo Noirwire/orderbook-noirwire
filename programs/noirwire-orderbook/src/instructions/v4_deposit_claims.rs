@@ -2,13 +2,15 @@
 //! waits on its depositor or on a seat leaves the inbox queue for its depositor's claim,
 //! booked in the custody meter, so it never holds up the records behind it. The
 //! depositor then credits the claim to a seat, or takes it back to a token account it
-//! owns.
+//! owns, and the emptied claim is closed, its rent back to the exchange that paid it.
 
 use anchor_lang::prelude::*;
 use bytemuck::{Pod, Zeroable};
+use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID};
 use noirwire_orderbook_engine::Asset;
 
 use crate::custody::{checked_payee, custody_leg, transfer_out};
+use crate::ephemeral;
 use crate::errors::OrderbookError;
 use crate::instructions::trader::credit_view;
 use crate::instructions::v4_inbox::CURSOR_SEED;
@@ -39,11 +41,12 @@ impl RollupAccount for DepositClaimData {
 
 const _: () = assert!(DepositClaimData::LEN == 64);
 
-/// The accounts of `credit_claim_v4`: the depositor, its view and its claim.
+/// The accounts of `credit_claim_v4`: the depositor, its view and its claim, and the rent
+/// vault and magic program that close the claim.
 #[derive(Accounts)]
 pub struct CreditClaimV4<'info> {
     pub owner: Signer<'info>,
-    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    #[account(mut, seeds = [EXCHANGE_SEED], bump = exchange.bump)]
     pub exchange: Account<'info, Exchange>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(seeds = [ROOT4_SEED], bump)]
@@ -54,18 +57,26 @@ pub struct CreditClaimV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [VIEW_SEED, owner.key().as_ref()], bump)]
     pub view: UncheckedAccount<'info>,
-    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: emptied.
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: emptied and closed.
     #[account(mut, seeds = [DEPOSIT_CLAIM_SEED, owner.key().as_ref()], bump)]
     pub claim: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub rent_vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
 }
 
 /// The depositor credits its whole claim to its seat, taking one first when its view has
 /// none, as a credit from the inbox does (`SeatDepositTooSmall` below the seat minimum,
 /// `SeatTableFull` with no seat free). The meter booked the claim when the record left the
 /// queue, so it is not booked again. `DepositClaimEmpty` for a claim that holds nothing.
-/// Behind gate bit 8 and refused while the exchange is paused, as a credit is. With
-/// `PROFIT_WAIT` set the credit is a deposit: it names the sidecar writable as its first
-/// remaining account and raises the seat's principal (`PrincipalUnnamed` otherwise).
+/// Behind gate bit 8 and refused while the exchange is paused, as a credit is. Once the
+/// pool is on the credit is a deposit: it names the sidecar writable as its first
+/// remaining account and raises the seat's principal (`PrincipalUnnamed` otherwise). The
+/// emptied claim is closed, its rent back to the exchange; a later record that waits
+/// opens it again.
 pub fn credit_claim_v4(ctx: Context<CreditClaimV4>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "credit_claim_v4")?;
@@ -93,23 +104,24 @@ pub fn credit_claim_v4(ctx: Context<CreditClaimV4>) -> Result<()> {
         &accounts.exchange,
         &accounts.ledger,
         &accounts.view,
-        &owner,
         ctx.remaining_accounts,
         amount,
-    )
+    )?;
+    ephemeral::close(&accounts.exchange, &accounts.claim, &accounts.rent_vault)
 }
 
 /// The accounts of `refund_claim_v4`: the depositor, its claim, the collateral custody, a
-/// token account of the depositor to pay, and the meter and cursor a payout reads.
+/// token account of the depositor to pay, the meter and cursor a payout reads, and the
+/// rent vault and magic program that close the claim.
 #[derive(Accounts)]
 pub struct RefundClaimV4<'info> {
     pub owner: Signer<'info>,
-    #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
+    #[account(mut, seeds = [EXCHANGE_SEED], bump = exchange.bump)]
     pub exchange: Account<'info, Exchange>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(seeds = [ROOT4_SEED], bump)]
     pub root4: UncheckedAccount<'info>,
-    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: emptied.
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Written: emptied and closed.
     #[account(mut, seeds = [DEPOSIT_CLAIM_SEED, owner.key().as_ref()], bump)]
     pub claim: UncheckedAccount<'info>,
     /// CHECK: The collateral token's custody authority, checked against its registered seeds.
@@ -129,20 +141,26 @@ pub struct RefundClaimV4<'info> {
     /// the unswept credit that covers the meter beside custody.
     #[account(seeds = [CURSOR_SEED], bump)]
     pub cursor: UncheckedAccount<'info>,
+    /// CHECK: The rollup's rent vault, by its fixed address.
+    #[account(mut, address = EPHEMERAL_VAULT_ID)]
+    pub rent_vault: UncheckedAccount<'info>,
+    /// CHECK: The magic program, by its fixed address.
+    #[account(address = MAGIC_PROGRAM_ID)]
+    pub magic_program: UncheckedAccount<'info>,
 }
 
 /// The depositor takes its whole claim back out of collateral custody to `to`, a token
 /// account of the collateral mint it holds with no delegate, booked out of the meter as a
 /// withdrawal is (`CustodyShort` while custody and the unswept inbox credit hold less than
 /// the meter books). `DepositClaimEmpty` for a claim that holds nothing. Behind no gate
-/// bit and not refused while paused, so a claim can always go back to its depositor.
+/// bit and not refused while paused, so a claim can always go back to its depositor. The
+/// emptied claim is closed, its rent back to the exchange.
 pub fn refund_claim_v4(ctx: Context<RefundClaimV4>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "refund_claim_v4")?;
     load::<Root4Data>(&accounts.root4, Scope::Global)?;
     let owner = accounts.owner.key();
-    let mut claim = load_mut::<DepositClaimData>(&accounts.claim, Scope::Owner(&owner))?;
-    let amount = claim.amount;
+    let amount = load::<DepositClaimData>(&accounts.claim, Scope::Owner(&owner))?.amount;
     require!(amount > 0, OrderbookError::DepositClaimEmpty);
     let exchange = &accounts.exchange;
     let token = custody_leg(
@@ -167,6 +185,6 @@ pub fn refund_claim_v4(ctx: Context<RefundClaimV4>) -> Result<()> {
         amount,
     )?;
     book_outflow(&accounts.meter, amount, covered)?;
-    claim.amount = 0;
-    Ok(())
+    load_mut::<DepositClaimData>(&accounts.claim, Scope::Owner(&owner))?.amount = 0;
+    ephemeral::close(exchange, &accounts.claim, &accounts.rent_vault)
 }

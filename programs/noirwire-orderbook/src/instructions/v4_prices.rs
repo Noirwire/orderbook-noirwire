@@ -6,7 +6,9 @@ use anchor_lang::prelude::*;
 
 use crate::errors::OrderbookError;
 use crate::instructions::price_source::{rebind_to_feed, sync_observed};
-use crate::instructions::v4_funding::{named_ext, settle_ext, settle_named, ClockCall};
+use crate::instructions::v4_funding::{
+    named_ext_unless_wound_down, settle_ext, settle_named, ClockCall,
+};
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
@@ -48,14 +50,15 @@ pub struct SyncPriceV4<'info> {
 /// is set in the market's risk row in the same instruction. A refusal writes nothing. A
 /// market with an extension is named with it after these accounts, and with its book
 /// writable: its funding clock is settled with the mark before the sync, so each step is
-/// charged at the mark in force when it ended (`v4_funding`).
+/// charged at the mark in force when it ended (`v4_funding`). A wound-down market is
+/// `WindDownState`.
 pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "sync_price_v4")?;
-    let now = Clock::get()?.unix_timestamp;
-    {
+    let now = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        let ext = named_ext(&root, ctx.remaining_accounts.first(), market_id)?;
+        let ext = named_ext_unless_wound_down(&root, ctx.remaining_accounts.first(), market_id)?;
+        let now = Clock::get()?.unix_timestamp;
         let scope = Scope::Market(market_id);
         let mut market = load_mut::<MarketData>(&accounts.market, scope)?;
         let mut feed = load_mut::<PriceData>(&accounts.price_feed, scope)?;
@@ -75,7 +78,8 @@ pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
             )?;
         }
         sync_observed(&accounts.oracle_price, &mut feed, &mut market.params, now)?;
-    }
+        now
+    };
     mirror_market(
         &accounts.risk_page,
         &accounts.market,

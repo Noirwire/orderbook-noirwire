@@ -346,10 +346,12 @@ pub fn cover_shortfall_range_v4(
 }
 
 /// `row` holding `recorded` as its market's shortfall, the one field a reconcile changes
-/// of those a row mirrors.
-fn with_shortfall(row: RiskRow, recorded: u64) -> RiskRow {
+/// of those a row mirrors; the mark of a capped shortfall goes once nothing is recorded,
+/// as a cover that pays the record off clears it.
+pub(crate) fn with_shortfall(row: RiskRow, recorded: u64) -> RiskRow {
     RiskRow {
         uncovered_shortfall: recorded,
+        loss_capped: u8::from(row.loss_capped != 0 && recorded != 0),
         ..row
     }
 }
@@ -492,4 +494,26 @@ fn reconciled_markets<'c, 'info>(
             .collect()
     };
     Ok((pages, recorded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reconcile that brings a capped record to zero takes the mark with it, so the next
+    /// shortfall recorded without the cap is covered from the fund as file 02 says; one
+    /// that leaves a record keeps it.
+    #[test]
+    fn a_reconcile_to_zero_clears_the_mark_of_a_capped_shortfall() {
+        let capped = RiskRow {
+            uncovered_shortfall: 500,
+            loss_capped: 1,
+            ..RiskRow::default()
+        };
+        assert_eq!(with_shortfall(capped, 0).loss_capped, 0);
+        assert_eq!(with_shortfall(capped, 200).loss_capped, 1);
+        assert_eq!(with_shortfall(capped, 200).uncovered_shortfall, 200);
+        let plain = RiskRow::default();
+        assert_eq!(with_shortfall(plain, 300).loss_capped, 0);
+    }
 }

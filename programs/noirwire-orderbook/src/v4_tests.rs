@@ -19,7 +19,7 @@ use crate::state::{
     PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
 };
 use crate::trigger_tests::global;
-use crate::v4::{Root4Data, ATTACHED_EXITS, CORE4, NEW_CLAIMS, RISK_SEED};
+use crate::v4::{PageSupply, Root4Data, ATTACHED_EXITS, CORE4, NEW_CLAIMS, RISK_SEED};
 
 fn address(seeds: &[&[u8]]) -> Pubkey {
     Pubkey::find_program_address(seeds, &crate::ID).0
@@ -682,6 +682,76 @@ fn setting_an_exit_reads_its_gate_and_firing_reads_none() {
     assert!(!fire.contains("require_open") && !fire.contains("require_core"));
 }
 
+#[test]
+fn listing_and_replacing_exits_read_their_gate_and_taking_them_all_back_reads_none() {
+    let source = include_str!("instructions/v4_triggers.rs");
+    for gated in ["pub fn list_exits_v4(", "pub fn replace_trigger_v4("] {
+        assert!(
+            body_of(source, gated).contains("require_open(ATTACHED_EXITS)?;"),
+            "{gated}"
+        );
+    }
+    let all = body_of(source, "pub fn cancel_exits_v4(");
+    assert!(!all.contains("require_open") && !all.contains("require_core"));
+    for call in [
+        "pub fn list_exits_v4(",
+        "pub fn replace_trigger_v4(",
+        "pub fn cancel_exits_v4(",
+    ] {
+        let body = body_of(source, call);
+        assert!(
+            !body.contains("msg!") && !body.contains("emit!") && !body.contains("set_return_data"),
+            "{call} says nothing an observer reads"
+        );
+        assert!(
+            body.contains("Context<ExitCallV4>"),
+            "{call}: an exit call's accounts"
+        );
+    }
+}
+
+/// The accounts the struct `name` in `source` declares, in order, each with whether its
+/// declaration makes it writable.
+fn declared_accounts(source: &str, name: &str) -> Vec<(String, bool)> {
+    let body = body_of(source, name);
+    let mut writable = false;
+    let mut accounts = Vec::new();
+    for line in body.lines().map(str::trim) {
+        if line.starts_with("#[account(") {
+            writable = line.starts_with("#[account(mut");
+        } else if let Some(field) = line.strip_prefix("pub ") {
+            if let Some((account, _)) = field.split_once(':') {
+                accounts.push((account.to_string(), writable));
+            }
+            writable = false;
+        }
+    }
+    accounts
+}
+
+#[test]
+fn the_cancels_the_sync_and_the_exit_calls_name_the_accounts_of_an_order_with_its_flags() {
+    let order = declared_accounts(
+        include_str!("instructions/v4_trading.rs"),
+        "pub struct PlaceOrderV4<",
+    );
+    assert_eq!(order.len(), 11);
+    let cancel = declared_accounts(
+        include_str!("instructions/v4_exits.rs"),
+        "pub struct CancelV4<",
+    );
+    assert_eq!(
+        cancel, order,
+        "cancel_order_v4, cancel_all_v4 and sync_view_v4"
+    );
+    let mut exit = declared_accounts(
+        include_str!("instructions/v4_triggers.rs"),
+        "pub struct ExitCallV4<",
+    );
+    assert_eq!(exit.pop(), Some(("heap".to_string(), true)));
+    assert_eq!(exit, order, "every exit call");
+}
+
 mod sidecar {
     use super::*;
 
@@ -1205,7 +1275,7 @@ mod heap_room {
 }
 
 #[test]
-fn a_next_layout_call_fills_at_most_fifteen_makers_whatever_the_exchange_allows() {
+fn a_next_layout_call_takes_at_most_fifteen_steps_whatever_the_exchange_allows() {
     let admin = Pubkey::new_unique();
     for (exchange, most) in [
         (next_exchange(admin), NEXT_LAYOUT_MAX_STEPS),
@@ -1229,23 +1299,16 @@ fn a_next_layout_call_fills_at_most_fifteen_makers_whatever_the_exchange_allows(
 }
 
 #[test]
-fn a_next_layout_order_gives_up_steps_for_its_extension_its_exits_and_a_reduce_only_close() {
+fn a_next_layout_order_has_one_step_bound_whatever_its_class() {
     let exchange = Exchange {
         max_steps: MAX_STEPS_LIMIT,
         ..next_exchange(Pubkey::new_unique())
     };
-    for (extended, exits, reduce_only, steps) in [
-        (false, false, false, 15),
-        (true, false, false, 14),
-        (false, true, false, 13),
-        (true, true, false, 12),
-        (false, false, true, 13),
-        (true, false, true, 12),
-    ] {
+    for (extended, steps) in [(false, 13), (true, 12)] {
         assert_eq!(
-            exchange.place_steps(extended, exits, reduce_only),
+            exchange.place_steps(extended),
             steps,
-            "extension {extended}, exits {exits}, reduce-only {reduce_only}"
+            "extension {extended}: plain, with exits or reduce-only alike"
         );
     }
     let lower = Exchange {
@@ -1253,12 +1316,65 @@ fn a_next_layout_order_gives_up_steps_for_its_extension_its_exits_and_a_reduce_o
         ..exchange
     };
     assert_eq!(
-        lower.place_steps(true, true, false),
+        lower.place_steps(true),
         8,
         "an exchange set below the bound keeps its own"
     );
+    for (call, file) in [
+        ("v4_trading.rs", include_str!("instructions/v4_trading.rs")),
+        ("v4_vault.rs", include_str!("instructions/v4_vault.rs")),
+    ] {
+        assert!(
+            file.contains("place_steps(extended)"),
+            "{call}: the order's class does not set its steps"
+        );
+    }
     assert!(
         include_str!("instructions/v4_trading.rs").contains("skips_per_step: SKIPS_PER_STEP"),
         "a next-layout order's walk shares its step limit"
+    );
+}
+
+#[test]
+fn a_page_publishes_only_whether_it_runs_low_and_reads_low_until_it_grows() {
+    let never = <PageSupply as bytemuck::Zeroable>::zeroed();
+    let fresh = PageSupply::published(never, 100, 30);
+    assert_eq!(
+        (fresh.capacity, fresh.low, fresh.reserved),
+        (100, 0, [0; 3]),
+        "30 of 100 free is not low"
+    );
+    assert_eq!(
+        PageSupply::published(fresh, 100, 31),
+        fresh,
+        "a release moves no byte"
+    );
+    let low = PageSupply::published(fresh, 100, 29);
+    assert_eq!(low.low, 1, "29 of 100 free is low");
+    assert_eq!(
+        PageSupply::published(low, 100, 28),
+        low,
+        "a claim on a low page moves no byte"
+    );
+    assert_eq!(
+        PageSupply::published(low, 100, 100),
+        low,
+        "slots freed on a low page leave it low"
+    );
+    assert_eq!(
+        PageSupply::published(low, 180, 110).low,
+        0,
+        "a grown page is read afresh"
+    );
+    assert_eq!(PageSupply::published(low, 180, 53).low, 1);
+    assert_eq!(
+        PageSupply::published(never, 100, 29).low,
+        1,
+        "a first publish reads the page as it is"
+    );
+    assert_eq!(
+        PageSupply::published(never, u32::MAX, u32::MAX).low,
+        0,
+        "no overflow at the largest page"
     );
 }

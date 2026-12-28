@@ -15,9 +15,9 @@ use bytemuck::{Pod, Zeroable};
 use core::cell::RefMut;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
-    self as engine_api, has_market, EngineError, ExitPass, ExitSpec, Fills, FireRules, Journal,
-    JournalEntry, OverflowStore, Trader, TriggerHeap, EXITS_PER_POSITION, HEAP_BYTES_PER_CAP,
-    HEAP_HEADER_SIZE, MARKET_IDS, MAX_FIRES_PER_PASS,
+    self as engine_api, has_market, EngineError, ExitSpec, Fills, FireRules, Journal, JournalEntry,
+    OverflowStore, Trader, TriggerHeap, EXITS_PER_POSITION, HEAP_BYTES_PER_CAP, HEAP_HEADER_SIZE,
+    MARKET_IDS, MAX_FIRES_PER_PASS,
 };
 use solana_instructions_sysvar as instructions_sysvar;
 
@@ -38,7 +38,8 @@ use crate::risk::RiskTable;
 use crate::state::{
     BookData, Exchange, OrderResult, RollupAccount, Statistics, TapeData, BOOK_SEED, EXCHANGE_SEED,
     GROWTH_STEP, LEDGER_SEED, MARKET_SEED, MAX_SEATS, PERMISSION_SEED, PRICE_SEED,
-    RESULT_CANCEL_TRIGGER, RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED, TRIGGER_RETRY_SECONDS,
+    RESULT_CANCEL_EXITS, RESULT_CANCEL_TRIGGER, RESULT_LIST_EXITS, RESULT_REPLACE_TRIGGER,
+    RESULT_SET_TRIGGER, STATUS_REFUSED, TAPE_SEED, TRIGGER_RETRY_SECONDS,
 };
 use crate::v4::{
     create_sized_account, page_of, refresh_row, Root4Data, Stats4Data, ATTACHED_EXITS, CORE4,
@@ -396,9 +397,12 @@ impl ExitSpecInput {
     }
 }
 
-/// The accounts of `set_trigger_v4`: those of `place_order_v4`, then the market's heap.
-/// The remaining accounts are those of `place_order_v4`: the risk pages, then the sidecar
-/// and all eight pool pages, writable, by rising page number.
+/// The accounts of `set_trigger_v4`, `cancel_trigger_v4`, `replace_trigger_v4`,
+/// `list_exits_v4` and `cancel_exits_v4`: those of `place_order_v4`, the market's extension
+/// among them, then the market's heap. The remaining accounts are those of
+/// `place_order_v4`: the risk pages, then the sidecar and all eight pool pages, writable, by
+/// rising page number. So no public account's signature list tells an exit call from an
+/// order, or one exit call from another.
 #[derive(Accounts)]
 #[instruction(expires_at: i64, replacement: Pubkey, client_order_id: u64, market_id: u8)]
 pub struct ExitCallV4<'info> {
@@ -429,6 +433,10 @@ pub struct ExitCallV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [STATS4_SEED], bump)]
     pub stats4: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, named as `place_order_v4` names it, writable when the
+    /// root record lists one, so the public accounts the call names are an order's. Neither
+    /// read nor checked: a client that names another account sets only its own call apart.
+    pub market_ext: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, readiness and market id, and by
     /// the engine against its length.
     #[account(mut, seeds = [HEAP_SEED, &[market_id]], bump)]
@@ -658,6 +666,231 @@ pub fn cancel_trigger_v4(
     push_result(&mut view, outcome)
 }
 
+/// Replaces the caller's exit on perp market `market_id` named by `handle` with `spec`,
+/// through the engine's `replace_exit`, with the accounts of `set_trigger_v4`: as a cancel
+/// and a set in one call, all or nothing, the new exit keeping the old one's slot, place
+/// and heap room, so it is never refused for room. Gated as `set_trigger_v4`. A spec that
+/// contradicts itself fails with `ExitInvalid`; every refusal that depends on the seat is
+/// one result in the view: `ExitNotFound` for a handle that names no live exit of the seat
+/// on the market, `ExitInvalid` or `ExitLimit` for a spec `set_trigger_v4` would refuse on
+/// the position, and nothing is written for it. On success the result's `order_seq` is the
+/// new exit's handle; the old one names nothing any more.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_trigger_v4(
+    ctx: Context<ExitCallV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+    handle: u64,
+    spec: ExitSpecInput,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "replace_trigger_v4")?;
+    let spec = spec.to_engine();
+    spec.check_form().map_err(engine)?;
+    let root = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        root.require_open(ATTACHED_EXITS)?;
+        RootFacts::of(&root)
+    };
+    let (now, mut view, owner) = key_call_of(
+        &accounts.view,
+        accounts.order_key.key,
+        expires_at,
+        &replacement,
+    )?;
+    let mut ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let trader = Trader {
+        seat: seated_index(&view, &ledger_account.seats)?,
+        owner: &owner,
+    };
+    let mut loaded = MarketAccounts::load(
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
+    let mut pool = exit_call_accounts(
+        ctx.remaining_accounts,
+        root,
+        &loaded,
+        market_id,
+        ledger_account.seats.len(),
+    )?
+    .pool;
+    let mut store = pool.store()?;
+    let mut heap_data = ready_heap(&accounts.heap, market_id)?;
+    let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
+    require_heap_room(heap.capacity(), accounts.exchange.seat_capacity)?;
+    let mark = loaded.risk().usable_mark(now);
+    let market = loaded.as_engine();
+    let parents = engine_api::Parents::of(&market, now);
+    let replaced = match engine_api::handle_from_stored(handle) {
+        Some(handle) => engine_api::replace_exit(
+            &mut ledger_account.seats,
+            &mut store,
+            &mut heap,
+            &*market.params,
+            mark,
+            now,
+            trader,
+            handle,
+            &spec,
+            Some(&parents),
+        )
+        .map_err(engine)?,
+        None => Err(EngineError::ExitNotFound),
+    };
+    let outcome = match replaced {
+        Ok(new) => OrderResult {
+            order_seq: engine_api::stored_handle(new).map_err(engine)?,
+            ..result(client_order_id, RESULT_REPLACE_TRIGGER)
+        },
+        Err(refusal) => refused(
+            client_order_id,
+            RESULT_REPLACE_TRIGGER,
+            STATUS_REFUSED,
+            refusal.code() as u16,
+            0,
+        ),
+    };
+    push_result(&mut view, outcome)
+}
+
+/// Writes the caller's live exits on perp market `market_id` into its own view, with the
+/// accounts of `set_trigger_v4`: the snapshot's seat part as `sync_view_v4` writes it, and
+/// in its order region, in place of orders, one 64-byte line an exit (`ExitView`, at most
+/// eight), marked by `EXITS_LISTED` and their count in the two bytes after the snapshot's
+/// layout. Every exit that still protects the position or waits for its order's fills is
+/// listed, those set on their own and those an order carried, each with the handle that
+/// cancels or replaces it; the receipt secret, the heap entry, the list link and the key
+/// epoch never are. Reads the ledger, the sidecar, the pool pages and the book and writes
+/// none of them; the heap is checked as the market's and not read. Gated as
+/// `set_trigger_v4`. The view is the owner's alone to read.
+pub fn list_exits_v4(
+    ctx: Context<ExitCallV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "list_exits_v4")?;
+    let root = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        root.require_open(ATTACHED_EXITS)?;
+        RootFacts::of(&root)
+    };
+    let (now, mut view, owner) = key_call_of(
+        &accounts.view,
+        accounts.order_key.key,
+        expires_at,
+        &replacement,
+    )?;
+    let ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let trader = Trader {
+        seat: seated_index(&view, &ledger_account.seats)?,
+        owner: &owner,
+    };
+    let mut loaded = MarketAccounts::load(
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
+    let mut pool = exit_call_accounts(
+        ctx.remaining_accounts,
+        root,
+        &loaded,
+        market_id,
+        ledger_account.seats.len(),
+    )?
+    .pool;
+    let store = pool.store()?;
+    drop(ready_heap(&accounts.heap, market_id)?);
+    let market = loaded.as_engine();
+    let parents = engine_api::Parents::of(&market, now);
+    let views = engine_api::exit_views(
+        &ledger_account.seats,
+        &store,
+        market_id,
+        trader,
+        now,
+        Some(&parents),
+    )
+    .map_err(engine)?;
+    engine_api::snapshot_seat(
+        &ledger_account.seats,
+        &market,
+        Some(&store),
+        trader,
+        &mut view.snapshot,
+    )
+    .map_err(engine)?;
+    engine_api::lay_exit_views(&mut view.snapshot, &views);
+    push_result(&mut view, result(client_order_id, RESULT_LIST_EXITS))
+}
+
+/// Takes back every exit of the caller's position on market `market_id` at once, without
+/// handles, through the engine's `cancel_exits`, with the accounts of `set_trigger_v4`:
+/// those that protect it, those that wait for their order's fills and those that no
+/// longer protect anything. The position and the seat's orders are left as they are.
+/// Reads no feature bit and runs while the exchange is paused, as `cancel_trigger_v4`
+/// does. The result's `cancelled` is how many went, zero for a position with none.
+pub fn cancel_exits_v4(
+    ctx: Context<ExitCallV4>,
+    expires_at: i64,
+    replacement: Pubkey,
+    client_order_id: u64,
+    market_id: u8,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    require_gate!(accounts.exchange, "cancel_exits_v4")?;
+    let root = RootFacts::of(&*load::<Root4Data>(&accounts.root4, Scope::Global)?);
+    let (_, mut view, owner) = key_call_of(
+        &accounts.view,
+        accounts.order_key.key,
+        expires_at,
+        &replacement,
+    )?;
+    let mut ledger_account = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let trader = Trader {
+        seat: seated_index(&view, &ledger_account.seats)?,
+        owner: &owner,
+    };
+    let loaded = MarketAccounts::load(
+        &accounts.market,
+        &accounts.book,
+        &accounts.price_feed,
+        market_id,
+    )?;
+    let mut pool = exit_call_accounts(
+        ctx.remaining_accounts,
+        root,
+        &loaded,
+        market_id,
+        ledger_account.seats.len(),
+    )?
+    .pool;
+    let mut store = pool.store()?;
+    let mut heap_data = ready_heap(&accounts.heap, market_id)?;
+    let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
+    let cancelled = engine_api::cancel_exits(
+        &mut ledger_account.seats,
+        &mut store,
+        &mut heap,
+        market_id,
+        trader,
+    )
+    .map_err(engine)?;
+    let outcome = OrderResult {
+        cancelled: u64::from(cancelled),
+        ..result(client_order_id, RESULT_CANCEL_EXITS)
+    };
+    push_result(&mut view, outcome)
+}
+
 /// The most records one `reap_exits_v4` releases.
 pub const REAP_MAX: u8 = 32;
 
@@ -820,10 +1053,11 @@ struct ExitFiring<'a, 'b, 'l, 'h, 'o> {
 }
 
 /// One pass of the engine's `fire_exits`, with the fills of each order recorded on the
-/// tape and in the counters. A failure to record is returned, so the fills it belongs to
-/// are rolled back with it.
+/// tape and in the counters, which move for fills alone: a pass that fills nothing writes
+/// no public byte of them, whatever it fired, released or retried. A failure to record is
+/// returned, so the fills it belongs to are rolled back with it.
 #[inline(never)]
-fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> {
+fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<()> {
     let market_id = firing.market_id;
     let now = firing.env.now;
     let mut entries =
@@ -864,7 +1098,7 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
     if pass.filled_lots > 0 {
         publish_open_interest(stats, market_id, market.book.open_interest)?;
     }
-    Ok(pass)
+    Ok(())
 }
 
 /// Fires up to `max`, 1 to `MAX_FIRES_PER_PASS` (`InvalidSettings` otherwise), of perp
@@ -881,7 +1115,9 @@ fn fired_exits(firing: &mut ExitFiring<'_, '_, '_, '_, '_>) -> Result<ExitPass> 
 /// pool fails with `ChainIncomplete`, a heap entry that disagrees with its record with
 /// `HeapCorrupt`, and an order that fails for the call and not its record (a market's
 /// data missing, bytes that contradict each other) with that error, which changes nothing.
-/// The market's risk row is rewritten from its accounts in the same instruction.
+/// The market's risk row is rewritten from its accounts in the same instruction. The tape
+/// and the statistics move for fills alone, so no public byte tells a pass that fired,
+/// released or retried an exit from one that found nothing due.
 pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "fire_triggers_v4")?;
@@ -940,7 +1176,7 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
     .map_err(engine)?;
     let env = firing_env(&accounts.exchange, now, &risk.markets);
     let house = HouseCount::before(&accounts.root4, &ledger.seats, Some(&store), market_id)?;
-    let pass = fired_exits(&mut ExitFiring {
+    fired_exits(&mut ExitFiring {
         env: &env,
         market_id,
         max: usize::from(max),
@@ -962,32 +1198,9 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
         now,
         house_lots,
     )?;
-    drop(stats);
-    if pass.saturated {
-        count_saturated_pass(&accounts.stats4)?;
-    }
     refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
         loaded.mirror(row)
     })
-}
-
-/// Stats4's header bytes 12..16, a u32 little endian: the passes of `fire_triggers_v4`
-/// that may have left work (`ExitPass::saturated`), counted on every market, wrapping.
-/// A crank that reads it around its pass knows whether to send another.
-pub(crate) const SATURATED_PASSES_AT: usize = 12;
-
-/// Counts one pass that may have left work in Stats4's header (`SATURATED_PASSES_AT`).
-/// The caller has loaded the account, so its checks have passed.
-fn count_saturated_pass(stats4: &AccountInfo) -> Result<()> {
-    let mut data = stats4.try_borrow_mut_data()?;
-    let word = data
-        .get_mut(SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4)
-        .ok_or(OrderbookError::AccountMissing)?;
-    let mut bytes = [0u8; 4];
-    bytes.copy_from_slice(word);
-    let counted = u32::from_le_bytes(bytes).wrapping_add(1);
-    word.copy_from_slice(&counted.to_le_bytes());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1017,37 +1230,5 @@ mod tests {
         let mut bytes = Vec::new();
         spec.serialize(&mut bytes).unwrap();
         assert_eq!(bytes.len(), noirwire_orderbook_engine::EXIT_SPEC_LEN);
-    }
-
-    #[test]
-    fn a_saturated_pass_counts_in_the_stats_header_alone_and_wraps() {
-        let key = Pubkey::new_unique();
-        let mut lamports = 0u64;
-        let mut data = vec![0u8; Stats4Data::LEN];
-        data[SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        let before = data.clone();
-        {
-            let stats4 = AccountInfo::new(
-                &key,
-                false,
-                true,
-                &mut lamports,
-                &mut data,
-                &crate::ID,
-                false,
-            );
-            count_saturated_pass(&stats4).unwrap();
-            count_saturated_pass(&stats4).unwrap();
-        }
-        assert_eq!(
-            data[SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4],
-            1u32.to_le_bytes()
-        );
-        let untouched = |bytes: &[u8]| {
-            let mut kept = bytes.to_vec();
-            kept.drain(SATURATED_PASSES_AT..SATURATED_PASSES_AT + 4);
-            kept
-        };
-        assert_eq!(untouched(&data), untouched(&before));
     }
 }

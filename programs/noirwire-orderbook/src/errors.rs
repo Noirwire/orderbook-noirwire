@@ -500,8 +500,10 @@ pub enum OrderbookError {
     WindDownEarly = 314,
     #[msg("A wind-down step is out of order, or the market is not a perp")]
     WindDownState = 315,
-    #[msg("The settlement price is zero")]
+    #[msg("The settlement price is zero, too high, or outside the band of the market's mark")]
     WindDownPrice = 316,
+    #[msg("Maintenance margin does not rise while the exchange is paused, since no seat can then add margin or reduce before it is liquidated")]
+    MarginRiseWhilePaused = 326,
     #[msg("The deposit claim holds nothing")]
     DepositClaimEmpty = 331,
     // 332 was the refusal of an inbox that had released a record at the migration. The
@@ -826,6 +828,7 @@ mod tests {
             (OrderbookError::WindDownEarly, 314),
             (OrderbookError::WindDownState, 315),
             (OrderbookError::WindDownPrice, 316),
+            (OrderbookError::MarginRiseWhilePaused, 326),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

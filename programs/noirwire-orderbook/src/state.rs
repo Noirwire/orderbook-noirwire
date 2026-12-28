@@ -51,20 +51,23 @@ pub const TOKENS: usize = SPOT_TOKENS;
 /// The current layout's market ids, 0 to 7; the next layout's bound is `MARKET_IDS`.
 pub const MAX_MARKETS: usize = MARKETS;
 pub const MAX_STEPS_LIMIT: u8 = MAX_FILLS as u8;
-/// The most fills one call makes on the next layout, whatever `max_steps` allows: fifteen
-/// makers at twelve positions each fit one transaction's compute, and sixteen ran out of
-/// it once the loss bounds were built (docs/next-layout/README.md, 5.1).
+/// The most steps one call takes on the next layout, whatever `max_steps` allows. An order
+/// gives up `STEPS_FOR_ANY_ORDER` of them, and `STEPS_FOR_EXTENSION` more on a market with
+/// an extension, and a fill takes a step and a half (`WALKS_PER_STEP`), so an order fills
+/// at most eight makers. The bound is fifteen because sixteen fills against makers at
+/// twelve positions ran out of one transaction's compute once the loss bounds were built
+/// (docs/next-layout/README.md, 5.1).
 pub const NEXT_LAYOUT_MAX_STEPS: u8 = 15;
 /// Steps a `place_order_v4` gives up, below `NEXT_LAYOUT_MAX_STEPS`, for work its
 /// fill measurement did not carry, a step being about 78,000 compute units
 /// (docs/next-layout/07-orders-seats-and-trader-calls.md, 3.6): a market with an extension,
 /// whose clock settles and whose house seat is counted before and after the match.
 pub const STEPS_FOR_EXTENSION: u8 = 1;
-/// Attached exits, about 127,700 units for eight.
-pub const STEPS_FOR_EXITS: u8 = 2;
-/// A reduce-only order, which reads its taker again at every fill and restores what it
-/// walked past, about 64,000 units more than an order that opens.
-pub const STEPS_FOR_REDUCE_ONLY: u8 = 2;
+/// Every order, whatever its class, for the costliest class: attached exits, about 127,700
+/// units for eight, or a reduce-only order, which reads its taker again at every fill and
+/// restores what it walked past, about 64,000 units more than an order that opens. One
+/// bound for every order, so where a call stops says nothing about its class.
+pub const STEPS_FOR_ANY_ORDER: u8 = 2;
 /// The compute one `liquidate_range_v4` spends on its seats at the most, by the measured
 /// costs below; the range ends at the first seat past it, so a keeper asks for the whole
 /// table and goes on from `next_start` (docs/next-layout/README.md, 5.1). What is left of
@@ -356,6 +359,12 @@ pub const RESULT_CANCEL_TRIGGER: u8 = 11;
 pub const RESULT_LIQUIDATE_ACCOUNTS: u8 = 12;
 pub const ACCOUNTS_MARKET_SHIFT: u32 = 32;
 pub const ACCOUNTS_NAMED_BIT: u64 = 1 << 40;
+/// `list_exits_v4`: the view's snapshot holds the position's live exits.
+pub const RESULT_LIST_EXITS: u8 = 13;
+/// `replace_trigger_v4`: `order_seq` is the new exit's handle.
+pub const RESULT_REPLACE_TRIGGER: u8 = 14;
+/// `cancel_exits_v4`: `cancelled` is how many exits went.
+pub const RESULT_CANCEL_EXITS: u8 = 15;
 
 /// The numbers say what happened. Cancels and syncs end here.
 pub const STATUS_DONE: u8 = 0;
@@ -695,17 +704,12 @@ impl Exchange {
         }
     }
 
-    /// The steps one `place_order_v4` makes: `steps_per_call`, less what the order's market
-    /// extension, attached exits or reduce-only flag take of the compute (`STEPS_FOR_*`).
-    pub fn place_steps(&self, extended: bool, exits: bool, reduce_only: bool) -> u8 {
-        let given_up = [
-            (extended, STEPS_FOR_EXTENSION),
-            (exits, STEPS_FOR_EXITS),
-            (reduce_only, STEPS_FOR_REDUCE_ONLY),
-        ]
-        .iter()
-        .filter(|(applies, _)| *applies)
-        .fold(0u8, |sum, (_, steps)| sum.saturating_add(*steps));
+    /// The steps one `place_order_v4` or `vault_place_v4` makes: `steps_per_call`, less what
+    /// the order's market extension and the costliest class of order take of the compute
+    /// (`STEPS_FOR_EXTENSION`, `STEPS_FOR_ANY_ORDER`). The order's own class plays no part.
+    pub fn place_steps(&self, extended: bool) -> u8 {
+        let extension = if extended { STEPS_FOR_EXTENSION } else { 0 };
+        let given_up = extension.saturating_add(STEPS_FOR_ANY_ORDER);
         self.steps_per_call()
             .min(NEXT_LAYOUT_MAX_STEPS.saturating_sub(given_up))
     }

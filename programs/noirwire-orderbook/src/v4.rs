@@ -81,9 +81,9 @@ pub struct Root4Data {
     /// Byte 96: the key that may set a market's session besides the admin
     /// (`set_session_v4`); all zero for none. Set by `set_session_authority_v4`.
     pub session_authority: [u8; 32],
-    /// Byte 128: each pool page's supply as of the last `publish_pool_supply_v4`, page `p`
-    /// at index `p - 1`, all zero until the first. The one field anyone but the admin
-    /// writes.
+    /// Byte 128: each pool page's supply as of the last `publish_pool_supply_v4`
+    /// (`PageSupply::published`), page `p` at index `p - 1`, all zero until the first. The
+    /// one field anyone but the admin writes.
     pub pool_supply: [PageSupply; HOME_PAGES],
     /// Byte 192: market `m`'s trigger heap at index `m`, in growth steps, the low eight bits:
     /// zero while it has none, one for the step it is created with and one more a growth
@@ -95,14 +95,37 @@ pub struct Root4Data {
     pub heap_steps_high: u64,
 }
 
-/// One pool page's supply, public in the root record: its capacity and the free slots
-/// above its reserve, which every claim but a liquidation takeover's may take. It says
-/// nothing about any seat.
+/// A pool page runs low while fewer than this percent of its slots are free above its
+/// reserve, the slots every claim but a liquidation takeover's may take: 70 percent used,
+/// where the operator grows it.
+pub const POOL_LOW_PERCENT: u64 = 30;
+
+/// One pool page's supply, public in the root record: its capacity, then at byte 4 `low`,
+/// 1 when it runs low (`POOL_LOW_PERCENT`), and three reserved bytes. No count of free
+/// slots is public: one would move with every exit a seat sets or a reap releases.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct PageSupply {
     pub capacity: u32,
-    pub open: u32,
+    pub low: u8,
+    pub reserved: [u8; 3],
+}
+
+impl PageSupply {
+    /// What a publish writes for a page of `capacity` slots with `open` free above its
+    /// reserve, after `previous`: `low` once `open` is under `POOL_LOW_PERCENT` of
+    /// `capacity`, and still once it was at a publish of the same capacity, so a page that
+    /// ran low reads low until the admin grows it. A claim or a release of one slot moves
+    /// no byte, but for the one claim that first takes the page under the line.
+    pub fn published(previous: PageSupply, capacity: u32, open: u32) -> PageSupply {
+        let under = u64::from(open) * 100 < POOL_LOW_PERCENT * u64::from(capacity);
+        let stayed = previous.low == 1 && previous.capacity == capacity;
+        PageSupply {
+            capacity,
+            low: u8::from(under || stayed),
+            reserved: [0; 3],
+        }
+    }
 }
 
 impl RollupAccount for Root4Data {

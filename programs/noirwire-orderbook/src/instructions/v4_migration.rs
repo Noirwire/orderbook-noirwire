@@ -1280,15 +1280,16 @@ fn perp_accounts<'a, 'info>(
     Ok(named)
 }
 
-/// Admin only, while frozen, once every perp market's trigger book is cleared
-/// (`MigrationStepOrder`): the census reads the next `count` seats of the ledger, 1 to
-/// `COUNT_SEATS_PER_CALL` (`MigrationCountRange`), from where it stopped, summing into the
-/// sealed census. A seat the next layout would read differently is
-/// `MigrationSeatUnconvertible`, and a seat still holding a take profit or stop loss of the
-/// current layout `MigrationTriggersLive`; the record's `counted` is the first seat of the
-/// refused call, so a call of one seat from there names the seat. Each seat read starts
-/// with its collateral, or zero when it owes, as its principal in the sidecar, which the
-/// move completed before the census. The call that reads the
+/// Admin only, while frozen, once every perp market's trigger book is cleared and the root
+/// record step has listed every market (`MigrationStepOrder`): the census reads the next
+/// `count` seats of the ledger, 1 to `COUNT_SEATS_PER_CALL` (`MigrationCountRange`), from
+/// where it stopped, summing into the sealed census. A seat the next layout would read
+/// differently (among them one with a slot tagged with an id at which that step found no
+/// market) is `MigrationSeatUnconvertible`, and a seat still holding a take profit or stop
+/// loss of the current layout `MigrationTriggersLive`; the record's `counted` is the first
+/// seat of the refused call, so a call of one seat from there names the seat. Each seat
+/// read starts with its collateral, or zero when it owes, as its principal in the sidecar,
+/// which the move completed before the census. The call that reads the
 /// last seat ends the census: every perp market's long and short lots must equal its
 /// book's open interest and what custody owes the seats must be at least zero
 /// (`MigrationSumMismatch`); the record keeps that amount. A call after the end is
@@ -1302,6 +1303,7 @@ pub fn count_seats_v4(ctx: Context<CountSeatsV4>, count: u16) -> Result<()> {
     );
     let mut record = record_of(&accounts.migration)?;
     record.require_cleared().map_err(engine)?;
+    record.require_steps(STEP_ROOT4).map_err(engine)?;
     let mut census = *load::<Census>(&accounts.census, Scope::Global)?;
     require!(
         census.seats == record.seats && census.cursor == record.counted,
@@ -1338,7 +1340,9 @@ pub fn count_seats_v4(ctx: Context<CountSeatsV4>, count: u16) -> Result<()> {
         let mut sidecar = accounts.sidecar.try_borrow_mut_data()?;
         let rows = sidecar_rows_mut(&mut sidecar)?;
         for (seat, at) in window.iter().zip(from..) {
-            census.read(seat, &funding, token).map_err(engine)?;
+            census
+                .read(seat, record.markets, &funding, token)
+                .map_err(engine)?;
             let principal = u64::try_from(seat.collateral).unwrap_or(0);
             set_principal(rows, at, principal).map_err(engine)?;
         }

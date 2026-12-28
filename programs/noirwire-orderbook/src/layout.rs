@@ -152,6 +152,9 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_trigger_v4", Gate::NextOnly),
     ("fire_triggers_v4", Gate::NextOnly),
     ("cancel_trigger_v4", Gate::NextOnly),
+    ("replace_trigger_v4", Gate::NextOnly),
+    ("list_exits_v4", Gate::NextOnly),
+    ("cancel_exits_v4", Gate::NextOnly),
     ("reap_exits_v4", Gate::NextOnly),
     ("audit_heap_v4", Gate::NextOnly),
     ("attach_market_ext_v4", Gate::NextOnly),
@@ -198,6 +201,9 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("set_loss_settings_v4", Gate::NextOnly),
     ("clear_insurance_spent_v4", Gate::NextOnly),
     ("liquidate_accounts_v4", Gate::NextOnly),
+    ("start_wind_down_v4", Gate::NextOnly),
+    ("settle_wound_down_v4", Gate::NextOnly),
+    ("settle_wound_down_range_v4", Gate::NextOnly),
     ("freeze_v4", Gate::ActiveOnly),
     ("abort_migration_v4", Gate::Frozen),
     ("close_moved_account_v4", Gate::ActiveOnly),
@@ -349,6 +355,7 @@ mod tests {
         include_str!("instructions/v4_attached_exits.rs"),
         include_str!("instructions/v4_margin.rs"),
         include_str!("instructions/v4_deposit_claims.rs"),
+        include_str!("instructions/v4_wind_down.rs"),
     ];
 
     /// `text` after the first `{ ... }` block it opens, nested braces included and braces
@@ -856,7 +863,7 @@ mod tests {
 
     /// The instructions that run under the next layout and set the market's risk row in
     /// the same instruction, each by one of the calls that write a row.
-    const REWRITES_THE_ROW: [&str; 24] = [
+    const REWRITES_THE_ROW: [&str; 27] = [
         "liquidate_accounts_v4",
         "create_market_v4",
         "publish_price_v4",
@@ -881,13 +888,16 @@ mod tests {
         "reconcile_apply_v4",
         "vault_place_v4",
         "update_market_ext_v4",
+        "start_wind_down_v4",
+        "settle_wound_down_v4",
+        "settle_wound_down_range_v4",
     ];
 
     /// The instructions that run under the next layout and write no field a risk row
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status, the health, the open interest cap and the
     /// liquidation penalty), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 81] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 84] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -1078,6 +1088,21 @@ mod tests {
             "cancel_trigger_v4",
             "it releases an exit record, its place on the seat's sidecar row and its heap \
              entry; it reads the market's accounts to check the call and writes none of them",
+        ),
+        (
+            "replace_trigger_v4",
+            "it rewrites an exit record in its own slot and moves its heap entry; it reads \
+             the market's accounts for the mark and writes none of them",
+        ),
+        (
+            "list_exits_v4",
+            "it copies the seat and its live exits on one market into the view; no market \
+             account is written",
+        ),
+        (
+            "cancel_exits_v4",
+            "it releases a position's exit records, their places and their heap entries; it \
+             reads the market's accounts to check the call and writes none of them",
         ),
         (
             "reap_exits_v4",
@@ -1364,6 +1389,9 @@ mod tests {
                 "set_trigger_v4",
                 "fire_triggers_v4",
                 "cancel_trigger_v4",
+                "replace_trigger_v4",
+                "list_exits_v4",
+                "cancel_exits_v4",
                 "reap_exits_v4",
                 "audit_heap_v4",
                 "attach_market_ext_v4",
@@ -1404,6 +1432,9 @@ mod tests {
                 "set_loss_settings_v4",
                 "clear_insurance_spent_v4",
                 "liquidate_accounts_v4",
+                "start_wind_down_v4",
+                "settle_wound_down_v4",
+                "settle_wound_down_range_v4",
             ]
         );
         assert!(INSTRUCTION_GATES

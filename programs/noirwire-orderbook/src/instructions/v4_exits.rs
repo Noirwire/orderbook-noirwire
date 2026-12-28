@@ -1,31 +1,37 @@
-//! The next layout's exits: cancelling orders and withdrawing. None reads the feature
-//! gates or the pause flag, so a trader can always leave.
+//! The next layout's exits: cancelling orders and withdrawing. No feature gate and not
+//! the pause flag refuses one, so a trader can always leave; bit 9 `sessions` only lets a
+//! withdrawal value more positions.
 
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::MAX_OPEN_ORDERS;
+use noirwire_orderbook_engine::{Hold, MAX_OPEN_ORDERS};
 
 use crate::errors::OrderbookError;
 use crate::instructions::trader::{
     keyed_owner, withdraw_core, AssetKind, SeatPool, WithdrawAccounts,
 };
 use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
+use crate::instructions::v4_funding::MarketExtData;
 use crate::instructions::v4_inbox::CURSOR_SEED;
 use crate::instructions::v4_loss::withdraw_loss;
 use crate::instructions::v4_reconcile::{book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
-use crate::loader::{load, load_next_ledger_mut, Scope};
+use crate::loader::{load, load_market_ref, load_next_ledger_mut, Scope};
 use crate::market::MarketAccounts;
 use crate::pool::{
-    named_pool, read_sidecar, seats_of, sidecar_rows, split_remaining, PoolAccounts, SIDECAR_SEED,
+    carries_tag, named_pool, read_sidecar, seats_of, sidecar_rows, split_remaining, PoolAccounts,
+    SIDECAR_SEED,
 };
 use crate::risk::RiskTable;
 use crate::state::{
     Exchange, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
 };
-use crate::v4::{Root4Data, ROOT4_SEED};
+use crate::v4::{Root4Data, ROOT4_SEED, SESSIONS};
 
-/// The accounts of `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4`. The remaining
-/// accounts, if any, are the sidecar and the pool pages the seat's slots live on
+/// The accounts of `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4`: those of
+/// `place_order_v4`, with its flags, so no public account's signature list tells a cancel
+/// or a sync from an order. The tape, the statistics and the extension are named and never
+/// read or written. The remaining accounts are the risk pages an order on the market names,
+/// skipped unread, then, if any, the sidecar and the pool pages the seat's slots live on
 /// (`pool::named_pool`); a seat that holds a position in the pool must name them for a
 /// cancel, or the call is refused with `ChainIncomplete`.
 #[derive(Accounts)]
@@ -37,6 +43,10 @@ pub struct CancelV4<'info> {
     pub view: UncheckedAccount<'info>,
     #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
     pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness; read for
+    /// where the risk pages end.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
@@ -49,12 +59,35 @@ pub struct CancelV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size, readiness and market id.
     #[account(seeds = [PRICE_SEED, &[market_id]], bump)]
     pub price_feed: UncheckedAccount<'info>,
+    /// CHECK: The market's tape, named writable as `place_order_v4` names it. Neither read
+    /// nor written nor checked: a client that names another account sets only its own call
+    /// apart.
+    #[account(mut)]
+    pub tape: UncheckedAccount<'info>,
+    /// CHECK: The statistics, named writable as `place_order_v4` names them. Neither read nor
+    /// written nor checked.
+    #[account(mut)]
+    pub stats4: UncheckedAccount<'info>,
+    /// CHECK: The market's extension, named as `place_order_v4` names it, writable when the
+    /// root record lists one. Neither read nor checked.
+    pub market_ext: UncheckedAccount<'info>,
 }
 
 impl<'info> CancelV4<'info> {
     pub(crate) fn market(&self, market_id: u8) -> Result<MarketAccounts<'_>> {
         MarketAccounts::load(&self.market, &self.book, &self.price_feed, market_id)
     }
+}
+
+/// The pool accounts among a cancel's or a sync's `remaining` accounts, after the risk
+/// pages an order on the market names, which are skipped unread; the root record `root4`
+/// says whether the pool is on.
+pub(crate) fn cancel_pool_accounts<'a, 'info>(
+    root4: &AccountInfo,
+    remaining: &'a [AccountInfo<'info>],
+) -> Result<&'a [AccountInfo<'info>]> {
+    let home_pages = load::<Root4Data>(root4, Scope::Global)?.home_pages;
+    Ok(split_remaining(remaining, home_pages).1)
 }
 
 /// `cancel_order` on the next layout: the same cancel of one resting order by its
@@ -76,7 +109,8 @@ pub fn cancel_order_v4(
         &replacement,
     )?;
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let pool_accounts = cancel_pool_accounts(&accounts.root4, ctx.remaining_accounts)?;
+    let mut pool = named_pool(pool_accounts, ledger.seats.len(), false)?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     cancel_one_in(
         &mut ledger,
@@ -118,7 +152,8 @@ pub fn cancel_all_v4(
         &replacement,
     )?;
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let pool_accounts = cancel_pool_accounts(&accounts.root4, ctx.remaining_accounts)?;
+    let mut pool = named_pool(pool_accounts, ledger.seats.len(), false)?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     cancel_seat_orders_in(
         &mut ledger,
@@ -163,7 +198,9 @@ pub(crate) fn own_seat_accounts<'a, 'info>(
 /// remaining accounts are exactly the risk pages that hold the rows of the perp markets,
 /// by rising page number, then, once the pool is on, optionally the pool pages the
 /// seat's slots live on. A seat that holds a position in the pool must name them, or the
-/// call is refused with `ChainIncomplete`.
+/// call is refused with `ChainIncomplete`. While bit 9 `sessions` is set, the call may
+/// name last the extensions of markets it holds a position on, read only, so a
+/// wound-down one is valued at its settlement price (`withdrawal_valuation`).
 #[derive(Accounts)]
 pub struct WithdrawV4<'info> {
     pub owner: Signer<'info>,
@@ -202,10 +239,12 @@ pub struct WithdrawV4<'info> {
 }
 
 /// `withdraw` on the next layout: the same rules, with every perp market valued from its
-/// risk row, as `place_order_v4` values them. A withdrawal that would leave the seat
-/// under initial margin is refused. A collateral withdrawal is booked out of the custody
-/// meter, and refused with `CustodyShort` while custody and the cursor's unswept credit
-/// hold less than the meter books.
+/// risk row, as `place_order_v4` values them, except that while bit 9 `sessions` is set
+/// a position whose mark is not fresh is valued at a frozen mark or a settlement price,
+/// its profit counted as zero (`withdrawal_valuation`). A withdrawal that would leave the
+/// seat under initial margin is refused. A collateral withdrawal is booked out of the
+/// custody meter, and refused with `CustodyShort` while custody and the cursor's unswept
+/// credit hold less than the meter books.
 pub fn withdraw_v4<'info>(
     ctx: Context<'info, WithdrawV4<'info>>,
     asset: AssetKind,
@@ -247,7 +286,9 @@ pub fn withdraw_v4<'info>(
 /// pool on, the seat's exit lists are read from `sidecar`, so a withdrawal that empties
 /// a seat that lists no exit gives the seat back whether or not it names a pool page;
 /// pool pages named after the risk pages bring the seat's overflow positions, and
-/// without them a seat that holds any is refused with `ChainIncomplete`.
+/// without them a seat that holds any is refused with `ChainIncomplete`. While bit 9
+/// `sessions` is set, a position whose mark is not fresh is valued as
+/// `withdrawal_valuation` says.
 #[allow(clippy::too_many_arguments)]
 fn withdraw_next<'info>(
     accounts: &WithdrawAccounts<'_, 'info>,
@@ -261,6 +302,7 @@ fn withdraw_next<'info>(
 ) -> Result<()> {
     let root = *load::<Root4Data>(root4, Scope::Global)?;
     let home_pages = root.home_pages;
+    let (settlement_prices, remaining) = withdrawal_valuation(&root, remaining)?;
     let (pages, pool_pages) = split_remaining(remaining, home_pages);
     let loss = withdraw_loss(
         &root,
@@ -271,7 +313,7 @@ fn withdraw_next<'info>(
         accounts.view,
         owner,
     )?;
-    let hold = loss.hold();
+    let hold = valued_hold(loss.hold(), settlement_prices.as_deref());
     let risk_of = || perp_rows(root4, pages);
     let withdrawn = |seat_pool| {
         withdraw_core(
@@ -304,6 +346,49 @@ fn withdraw_next<'info>(
         loss.after_withdrawal(sidecar, accounts.ledger, accounts.exchange, amount)?;
     }
     Ok(())
+}
+
+/// How a withdrawal values a cross position whose mark is not fresh
+/// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5, "Withdrawals, as
+/// built"), and the remaining accounts left once it has read its own. While bit 9
+/// `sessions` is clear: None, and `remaining` as it is, so every position needs a fresh
+/// mark. While it is set: a closed market's frozen mark, and the settlement price, by
+/// market id, of each wound-down market whose extension the call names after every
+/// other remaining account. Each extension is checked by the loader as the market's
+/// own, and one not wound down gives 0, its market valued as any other.
+pub(crate) fn withdrawal_valuation<'a, 'info>(
+    root: &Root4Data,
+    remaining: &'a [AccountInfo<'info>],
+) -> Result<(Option<Vec<u64>>, &'a [AccountInfo<'info>])> {
+    if root.require_open(SESSIONS).is_err() {
+        return Ok((None, remaining));
+    }
+    let named = remaining
+        .iter()
+        .rev()
+        .take_while(|account| carries_tag::<MarketExtData>(account))
+        .count();
+    let (rest, exts) = remaining.split_at(remaining.len() - named);
+    let mut prices = Vec::new();
+    for ext in exts {
+        let (market_id, record) = load_market_ref::<MarketExtData>(ext)?;
+        let id = usize::from(market_id);
+        if prices.len() <= id {
+            prices.resize(id + 1, 0);
+        }
+        prices[id] = record.wind_down.price;
+    }
+    Ok((Some(prices), rest))
+}
+
+/// `hold` with what `withdrawal_valuation` read: the valuation marks on, with
+/// `settlement_prices`, when it read any; as it is otherwise.
+pub(crate) fn valued_hold<'a>(hold: Hold<'a>, settlement_prices: Option<&'a [u64]>) -> Hold<'a> {
+    Hold {
+        valuation_marks: settlement_prices.is_some(),
+        settlement_prices: settlement_prices.unwrap_or_default(),
+        ..hold
+    }
 }
 
 /// The accounts of `withdraw_by_key_v4`, as `withdraw_v4`'s but signed by an order key.

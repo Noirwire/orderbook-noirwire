@@ -17,7 +17,7 @@ use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     check_rate_settings, check_settings_change, has_market, house_lots, house_moved, market_bit,
     start_clock, BookHeader, FundingClock, FundingRateParams, HouseSeat, MarketParams,
-    OverflowStore, PauseRecord, Price, RiskRow, Seat, StepInputs, KIND_PERP,
+    OverflowStore, PauseRecord, Price, RiskRow, Seat, StepInputs, WindDown, KIND_PERP,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -42,7 +42,7 @@ pub const MARKET_EXT_SEED: &[u8] = b"market-ext";
 /// A perp market's extension, `["market-ext", id]`, 256 bytes with its header: the
 /// market's asset class, the settings of its funding rate but the cap, which is the
 /// market's own `funding_cap_bps`, the funding index as of the last call that moved it,
-/// and the funding clock with the session.
+/// the funding clock with the session, and the record of a wind-down.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct MarketExtData {
@@ -63,7 +63,10 @@ pub struct MarketExtData {
     /// written ended at byte 64, the rate it charged is at byte 72, the session at byte
     /// 109 and the exchange's pause changes it last saw at byte 112.
     pub clock: FundingClock,
-    pub reserved: [u8; 136],
+    /// Byte 120: the settlement price, zero while the market is not wound down, then at
+    /// byte 128 the short lots not yet settled (`v4_wind_down`).
+    pub wind_down: WindDown,
+    pub reserved: [u8; 120],
 }
 
 impl RollupAccount for MarketExtData {
@@ -73,8 +76,16 @@ impl RollupAccount for MarketExtData {
 
 const _: () = assert!(MarketExtData::LEN == 256);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, clock) == 48);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, wind_down) == 120);
 
 impl MarketExtData {
+    /// Refuses with `WindDownState` once the market is wound down, so no call moves its
+    /// mark, its source, its status, its session or a setting after the start.
+    pub(crate) fn require_not_wound_down(&self) -> Result<()> {
+        require!(self.wind_down.price == 0, OrderbookError::WindDownState);
+        Ok(())
+    }
+
     /// What a step of this market reads, from its settings, its mark and the exchange's
     /// pause as `call` read it.
     pub(crate) fn inputs(
@@ -147,6 +158,22 @@ pub(crate) fn named_ext<'a, 'info>(
         .filter(|account| account.is_writable)
         .ok_or(OrderbookError::MarketExtMissing)?;
     Ok(Some(account))
+}
+
+/// `named_ext` for a call that moves the market's mark, its source, its status or a
+/// setting: `WindDownState` once the market is wound down
+/// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.9). A market with no
+/// extension cannot be wound down.
+pub(crate) fn named_ext_unless_wound_down<'a, 'info>(
+    root: &Root4Data,
+    account: Option<&'a AccountInfo<'info>>,
+    market_id: u8,
+) -> Result<Option<&'a AccountInfo<'info>>> {
+    let ext = named_ext(root, account, market_id)?;
+    if let Some(ext) = ext {
+        load::<MarketExtData>(ext, Scope::Market(market_id))?.require_not_wound_down()?;
+    }
+    Ok(ext)
 }
 
 /// How a call moves a market's funding clock: at `now`, under the new rule or not, and on
@@ -322,8 +349,9 @@ fn clock_moved(
 /// `settle_market` for an admin call that loads the market's accounts itself: for a market
 /// with an extension they are loaded, settled and let go; a market without one is not
 /// loaded at all, so its call may name the book read-only. A market with an extension
-/// whose call does not name it writable is `MarketExtMissing` before anything is loaded.
-/// Returns the time.
+/// whose call does not name it writable is `MarketExtMissing` before anything is loaded,
+/// and a wound-down market is `WindDownState`: every caller changes the market's mark, its
+/// source, its status or a setting. Returns the time.
 pub(crate) fn settle_named(
     root4: &AccountInfo,
     market_ext: &AccountInfo,
@@ -333,11 +361,11 @@ pub(crate) fn settle_named(
     price_feed: &AccountInfo,
     market_id: u8,
 ) -> Result<i64> {
-    let now = Clock::get()?.unix_timestamp;
     let listed = {
         let root = load::<Root4Data>(root4, Scope::Global)?;
-        named_ext(&root, Some(market_ext), market_id)?.is_some()
+        named_ext_unless_wound_down(&root, Some(market_ext), market_id)?.is_some()
     };
+    let now = Clock::get()?.unix_timestamp;
     if listed {
         let mut loaded = MarketAccounts::load(market, book, price_feed, market_id)?;
         settle_market(
@@ -682,7 +710,7 @@ pub struct UpdateMarketExtV4<'info> {
 /// `SessionNotAllowed`, so the market is opened first. While the sizing check is on, a
 /// class of another group is `SizingCapUnplaced` for a market whose cap is above one lot.
 /// The market's risk row takes the asset class. A market with no extension is refused by
-/// the loader.
+/// the loader, and a wound-down market with `WindDownState`.
 pub fn update_market_ext_v4(
     ctx: Context<UpdateMarketExtV4>,
     market_id: u8,
@@ -709,6 +737,7 @@ pub(crate) fn update_market_ext(
         root.require_open(SESSIONS)?;
     }
     let scope = Scope::Market(market_id);
+    load::<MarketExtData>(&accounts.market_ext, scope)?.require_not_wound_down()?;
     let market = load::<MarketData>(&accounts.market, scope)?;
     let feed = load::<PriceData>(&accounts.price_feed, scope)?;
     let mut book = load_mut::<BookData>(&accounts.book, scope)?;

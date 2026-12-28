@@ -33,6 +33,7 @@ pub mod v4_trading;
 pub mod v4_treasury;
 pub mod v4_triggers;
 pub mod v4_vault;
+pub mod v4_wind_down;
 
 pub use access::*;
 pub use exchange::*;
@@ -69,3 +70,4 @@ pub use v4_trading::*;
 pub use v4_treasury::*;
 pub use v4_triggers::*;
 pub use v4_vault::*;
+pub use v4_wind_down::*;

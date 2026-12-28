@@ -22,7 +22,7 @@ use crate::instructions::trader::{
 use crate::instructions::trading::{
     key_call_of, move_between_balances, result, snapshot_view, TransferInput,
 };
-use crate::instructions::v4_exits::{own_seat_accounts, perp_rows, CancelV4};
+use crate::instructions::v4_exits::{cancel_pool_accounts, own_seat_accounts, perp_rows, CancelV4};
 use crate::instructions::v4_reconcile::{book_inflow, METER_SEED};
 use crate::instructions::v4_vault::VAULT_SEED;
 use crate::layout::require_gate;
@@ -225,7 +225,6 @@ pub fn deposit_v4(ctx: Context<DepositV4>, asset: AssetKind, amount: u64) -> Res
             &accounts.exchange,
             &accounts.ledger,
             &accounts.view,
-            accounts.depositor.key,
             ctx.remaining_accounts,
             amount,
         )?;
@@ -264,8 +263,9 @@ pub fn set_order_keys_signed_v4(
 
 /// `sync_view` on the next layout, with the accounts of the cancels: copies the seat and
 /// its orders on one market into the view, or repairs a view that holds no seat. The
-/// view's trigger status stays clear: the next layout keeps no trigger book. The remaining
-/// accounts, if any, are the sidecar and the pool pages the seat's slots live on: with
+/// view's trigger status stays clear: the next layout keeps no trigger book. After the
+/// risk pages an order names, skipped unread, the remaining accounts, if any, are the
+/// sidecar and the pool pages the seat's slots live on: with
 /// them, a position the seat keeps in the pool on that market is copied too, as
 /// `snapshot_seat` lays it out with the pool; without them the view shows the seat's count of
 /// such positions and no position on that market.
@@ -285,7 +285,8 @@ pub fn sync_view_v4(
         &replacement,
     )?;
     let ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let mut pool = named_pool(ctx.remaining_accounts, ledger.seats.len(), false)?;
+    let pool_accounts = cancel_pool_accounts(&accounts.root4, ctx.remaining_accounts)?;
+    let mut pool = named_pool(pool_accounts, ledger.seats.len(), false)?;
     let overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     snapshot_view(
         &mut view,
@@ -319,7 +320,8 @@ pub struct TransferV4<'info> {
 
 /// `transfer_between_balances` on the next layout: moves collateral between the seat's
 /// perpetuals collateral and its spot balance of the same mint, the debit valued against
-/// every perp market from its risk row as `withdraw_v4` values a withdrawal. It names no
+/// every perp market from its risk row as `withdraw_v4` values a withdrawal while bit 9
+/// `sessions` is clear: every position needs a fresh mark, whatever the bit. It names no
 /// market account.
 pub fn transfer_between_balances_v4(
     ctx: Context<TransferV4>,

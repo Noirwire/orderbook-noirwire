@@ -1332,12 +1332,11 @@ fn principal_in(sidecar: &AccountInfo, seat: u32) -> u64 {
 }
 
 #[test]
-fn with_profit_wait_a_credit_names_the_sidecar_writable_before_its_views_or_is_refused() {
-    let rollup = Rollup::new(
-        CORE4 | INBOX_CREDIT | with_prerequisites(PROFIT_WAIT),
-        u64::MAX >> 2,
-        false,
-    );
+fn once_the_pool_is_on_a_credit_names_the_sidecar_writable_before_its_views_or_is_refused() {
+    let rollup = Rollup::new(CORE4 | INBOX_CREDIT, u64::MAX >> 2, false);
+    load_mut::<Root4Data>(&rollup.root4, Scope::Global)
+        .unwrap()
+        .home_pages = crate::pool::HOME_PAGES_ON;
     let data = || crate::instruction::InboxCreditV4 {}.data();
     let owner = Pubkey::new_unique();
     let view = view_of(&owner, &owner, NO_SEAT);
@@ -1382,6 +1381,243 @@ fn a_credit_raises_each_credited_seats_principal_by_what_it_paid_in_once_a_seat(
         rollup.collateral_of(taken),
         i64::try_from(SEAT_MINIMUM + MIN_DEPOSIT).unwrap()
     );
+}
+
+/// One seat of a ledger whose pool is on, paid into and out of through the loss rules'
+/// helpers as a deposit and a withdrawal call them: a deposit credits the collateral and
+/// then raises the principal, a withdrawal reads its hold, debits the collateral and then
+/// lowers the principal.
+struct Paying {
+    rollup: Rollup,
+    owner: Pubkey,
+    view: AccountInfo<'static>,
+    seat: u32,
+    sidecar: &'static AccountInfo<'static>,
+}
+
+impl Paying {
+    fn new(gates: u32) -> Paying {
+        let rollup = Rollup::new(gates, u64::MAX >> 2, false);
+        load_mut::<Root4Data>(&rollup.root4, Scope::Global)
+            .unwrap()
+            .home_pages = crate::pool::HOME_PAGES_ON;
+        let owner = Pubkey::new_unique();
+        let (view, seat) = rollup.seated(&owner);
+        Paying {
+            rollup,
+            owner,
+            view,
+            seat,
+            sidecar: ready_sidecar(),
+        }
+    }
+
+    fn exchange(&self) -> Account<'static, Exchange> {
+        Account::try_from(leak(self.rollup.exchange.clone())).unwrap()
+    }
+
+    fn set_gates(&self, gates: u32) {
+        load_mut::<Root4Data>(&self.rollup.root4, Scope::Global)
+            .unwrap()
+            .gates = gates;
+    }
+
+    /// A trade's realized result or funding: collateral moves, nothing is paid in or out.
+    fn settle(&self, change: i64) {
+        load_ledger_mut(&self.rollup.ledger).unwrap().seats[self.seat as usize].collateral +=
+            change;
+    }
+
+    fn deposit(&self, amount: u64, remaining: &[AccountInfo<'static>]) -> Result<()> {
+        self.settle(i64::try_from(amount).unwrap());
+        crate::instructions::v4_loss::after_deposit(
+            &self.rollup.root4,
+            &self.exchange(),
+            &self.rollup.ledger,
+            &self.view,
+            remaining,
+            amount,
+        )
+    }
+
+    /// Withdraws `amount` naming `sidecar`, and returns the profit wait its hold applied.
+    fn withdraw(
+        &self,
+        amount: u64,
+        sidecar: &AccountInfo<'static>,
+    ) -> Result<Option<noirwire_orderbook_engine::ProfitWait>> {
+        let root = *load::<Root4Data>(&self.rollup.root4, Scope::Global).unwrap();
+        let exchange = self.exchange();
+        let loss = crate::instructions::v4_loss::withdraw_loss(
+            &root,
+            &[],
+            sidecar,
+            &exchange,
+            &self.rollup.ledger,
+            &self.view,
+            &self.owner,
+        )?;
+        let wait = loss.hold().profit_wait;
+        self.settle(-i64::try_from(amount).unwrap());
+        loss.after_withdrawal(sidecar, &self.rollup.ledger, &exchange, amount)?;
+        Ok(wait)
+    }
+
+    fn principal(&self) -> u64 {
+        principal_in(self.sidecar, self.seat)
+    }
+
+    /// The sidecar as a payment's remaining accounts name it.
+    fn named(&self) -> &'static [AccountInfo<'static>] {
+        core::slice::from_ref(self.sidecar)
+    }
+
+    fn seed_principal(&self, principal: u64) {
+        let mut data = self.sidecar.try_borrow_mut_data().unwrap();
+        noirwire_orderbook_engine::set_principal(
+            &mut data[SidecarData::LEN..],
+            self.seat,
+            principal,
+        )
+        .unwrap();
+    }
+}
+
+const CAPS: u32 = CORE4 | with_prerequisites(crate::v4::GROUP_CAPS);
+const WAITING: u32 = CORE4 | with_prerequisites(PROFIT_WAIT);
+
+fn read_only(sidecar: &AccountInfo<'static>) -> AccountInfo<'static> {
+    let mut named = sidecar.clone();
+    named.is_writable = false;
+    named
+}
+
+/// A seat seeded at the census with 1,000,000 takes 999,900 out while the profit wait is
+/// off, then gains 199,900 after the wait opens: only the 100 it still has paid in may
+/// leave before the wait ends, never the profit.
+#[test]
+fn a_withdrawal_while_the_profit_wait_is_off_still_lowers_the_principal_it_later_holds_to() {
+    let paying = Paying::new(CAPS);
+    paying.settle(1_000_000);
+    paying.seed_principal(1_000_000);
+    let off = paying.withdraw(999_900, paying.sidecar).unwrap();
+    assert_eq!(off, None, "no wait while the bit is off");
+    assert_eq!(paying.principal(), 100);
+    paying.set_gates(WAITING);
+    paying.settle(199_900);
+    let wait = paying.withdraw(0, paying.sidecar).unwrap().unwrap();
+    assert_eq!(wait.principal, 100);
+}
+
+/// A deposit made while the wait is off counts as paid in once the wait opens, whoever
+/// paid it: the principal's rule never reads the depositor.
+#[test]
+fn a_deposit_by_anyone_while_the_profit_wait_is_off_raises_the_principal() {
+    let paying = Paying::new(CAPS);
+    paying.deposit(50_000, paying.named()).unwrap();
+    assert_eq!(paying.principal(), 50_000);
+    paying.set_gates(WAITING);
+    let wait = paying.withdraw(50_000, paying.sidecar).unwrap().unwrap();
+    assert_eq!(wait.principal, 50_000);
+    assert_eq!(paying.principal(), 0);
+}
+
+#[test]
+fn once_the_pool_is_on_every_collateral_payment_names_the_sidecar_writable_whatever_the_bits() {
+    for gates in [CORE4, CAPS, WAITING] {
+        let paying = Paying::new(gates);
+        let unnamed = refused_with(OrderbookError::PrincipalUnnamed);
+        assert_eq!(
+            paying.deposit(500, &[]).map_err(ProgramError::from),
+            unnamed
+        );
+        assert_eq!(
+            paying
+                .deposit(500, &[read_only(paying.sidecar)])
+                .map_err(ProgramError::from),
+            unnamed
+        );
+        assert_eq!(
+            paying
+                .withdraw(100, &read_only(paying.sidecar))
+                .map(|_| ())
+                .map_err(ProgramError::from),
+            unnamed
+        );
+    }
+    let before_the_pool = Rollup::new(CAPS, u64::MAX >> 2, false);
+    let owner = Pubkey::new_unique();
+    let (view, _) = before_the_pool.seated(&owner);
+    crate::instructions::v4_loss::after_deposit(
+        &before_the_pool.root4,
+        &Account::try_from(leak(before_the_pool.exchange.clone())).unwrap(),
+        &before_the_pool.ledger,
+        &view,
+        &[],
+        500,
+    )
+    .unwrap();
+}
+
+/// Clearing `GROUP_CAPS` under a set profit wait suspends the wait with it, the bits
+/// needing it; setting it again resumes the wait from the principal every payment kept.
+#[test]
+fn clearing_a_bit_the_wait_needs_suspends_it_and_setting_it_again_resumes_from_true_figures() {
+    let paying = Paying::new(WAITING);
+    paying.deposit(10_000, paying.named()).unwrap();
+    paying.set_gates(WAITING & !crate::v4::GROUP_CAPS);
+    assert_eq!(paying.withdraw(4_000, paying.sidecar).unwrap(), None);
+    paying.deposit(1_000, paying.named()).unwrap();
+    paying.set_gates(WAITING);
+    let wait = paying.withdraw(0, paying.sidecar).unwrap().unwrap();
+    assert_eq!(wait.principal, 7_000);
+    assert_eq!(wait.wait, crate::instructions::v4_loss::MIN_PROFIT_WAIT);
+}
+
+/// For any run of deposits, withdrawals, trade results and funding, and the profit wait
+/// and the bit under it set and cleared between them, the principal the wait reads is
+/// what was paid in net of what was paid out, as the principal's rule counts every
+/// payment since the pool came on.
+#[test]
+fn the_principal_the_wait_reads_is_always_the_true_one_whatever_the_bits_did() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    for _run in 0..16 {
+        let paying = Paying::new(CAPS);
+        let mut expected = 0u64;
+        for _step in 0..200 {
+            let collateral =
+                load_ledger(&paying.rollup.ledger).unwrap().seats[paying.seat as usize].collateral;
+            match next(6) {
+                0 | 1 => {
+                    let amount = next(100_000);
+                    paying.deposit(amount, paying.named()).unwrap();
+                    expected = noirwire_orderbook_engine::principal_after_deposit(
+                        expected, collateral, amount,
+                    );
+                }
+                2 => {
+                    let amount = next(100_000).min(u64::try_from(collateral).unwrap_or(0));
+                    let wait = paying.withdraw(amount, paying.sidecar).unwrap();
+                    if let Some(wait) = wait {
+                        assert_eq!(wait.principal, expected);
+                    }
+                    expected = noirwire_orderbook_engine::principal_after_withdrawal(
+                        expected, collateral, amount,
+                    );
+                }
+                3 => paying.settle(i64::try_from(next(60_000)).unwrap() - 30_000),
+                4 => paying.set_gates(if next(2) == 0 { CAPS } else { WAITING }),
+                _ => paying.set_gates(WAITING & !crate::v4::GROUP_CAPS),
+            }
+            assert_eq!(paying.principal(), expected);
+        }
+    }
 }
 
 /// The text of the item `name` opens in `source`, up to its closing line.
@@ -2174,6 +2410,8 @@ fn credit_claim_accounts(
         rollup.ledger.clone(),
         view,
         claim,
+        at(EPHEMERAL_VAULT_ID),
+        at(MAGIC_PROGRAM_ID),
     ]
 }
 
@@ -2272,6 +2510,8 @@ fn only_the_depositor_takes_its_claim_back_to_an_account_it_holds_and_the_meter_
             at(TOKEN_PROGRAM_ID),
             rollup.meter.clone(),
             rollup.cursor.clone(),
+            at(EPHEMERAL_VAULT_ID),
+            at(MAGIC_PROGRAM_ID),
         ]
     };
     let data = || crate::instruction::RefundClaimV4 {}.data();

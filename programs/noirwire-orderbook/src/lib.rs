@@ -36,6 +36,10 @@ pub mod v4;
 #[cfg(test)]
 mod v4_tests;
 pub mod view;
+#[cfg(test)]
+mod wind_down_tests;
+#[cfg(test)]
+mod withdraw_tests;
 
 use instructions::*;
 use state::{CustodyVisibility, ExchangeSettings, ExchangeUpdate, ORDER_KEYS};
@@ -983,6 +987,47 @@ pub mod noirwire_orderbook {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_trigger_v4(
+        ctx: Context<ExitCallV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+        handle: u64,
+        spec: ExitSpecInput,
+    ) -> Result<()> {
+        instructions::replace_trigger_v4(
+            ctx,
+            expires_at,
+            replacement,
+            client_order_id,
+            market_id,
+            handle,
+            spec,
+        )
+    }
+
+    pub fn list_exits_v4(
+        ctx: Context<ExitCallV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+    ) -> Result<()> {
+        instructions::list_exits_v4(ctx, expires_at, replacement, client_order_id, market_id)
+    }
+
+    pub fn cancel_exits_v4(
+        ctx: Context<ExitCallV4>,
+        expires_at: i64,
+        replacement: Pubkey,
+        client_order_id: u64,
+        market_id: u8,
+    ) -> Result<()> {
+        instructions::cancel_exits_v4(ctx, expires_at, replacement, client_order_id, market_id)
+    }
+
     pub fn reap_exits_v4(
         ctx: Context<ReapExitsV4>,
         seat: u32,
@@ -1280,5 +1325,30 @@ pub mod noirwire_orderbook {
         market_id: u8,
     ) -> Result<()> {
         instructions::clear_insurance_spent_v4(ctx, market_id)
+    }
+
+    pub fn start_wind_down_v4(
+        ctx: Context<StartWindDownV4>,
+        market_id: u8,
+        price: u64,
+    ) -> Result<()> {
+        instructions::start_wind_down_v4(ctx, market_id, price)
+    }
+
+    pub fn settle_wound_down_v4(
+        ctx: Context<SettleWoundDownV4>,
+        market_id: u8,
+        seat: u32,
+    ) -> Result<()> {
+        instructions::settle_wound_down_v4(ctx, market_id, seat)
+    }
+
+    pub fn settle_wound_down_range_v4(
+        ctx: Context<SettleWoundDownV4>,
+        market_id: u8,
+        start: u32,
+        count: u16,
+    ) -> Result<()> {
+        instructions::settle_wound_down_range_v4(ctx, market_id, start, count)
     }
 }

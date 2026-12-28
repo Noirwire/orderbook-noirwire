@@ -256,15 +256,16 @@ pub fn split_remaining<'a, 'info>(
     }
     let count = remaining
         .iter()
-        .take_while(|account| carries_risk_page_tag(account))
+        .take_while(|account| carries_tag::<RiskPageData>(account))
         .count();
     remaining.split_at(count)
 }
 
-fn carries_risk_page_tag(account: &AccountInfo) -> bool {
+/// Whether `account`'s data opens with the tag of `T`; nothing else about it is checked.
+pub(crate) fn carries_tag<T: RollupAccount>(account: &AccountInfo) -> bool {
     account
         .try_borrow_data()
-        .is_ok_and(|data| data.get(..RiskPageData::TAG.len()) == Some(&RiskPageData::TAG[..]))
+        .is_ok_and(|data| data.get(..T::TAG.len()) == Some(&T::TAG[..]))
 }
 
 /// The pool accounts a call names: the sidecar, then pool pages, each once, in any order,

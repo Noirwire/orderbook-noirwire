@@ -74,11 +74,11 @@ pub struct SetSessionV4<'info> {
 /// market closes (`SessionNotAllowed`); opening is never gated, so no market is ever stuck
 /// closed. A change to the session the market has is `SessionTransitionInvalid`. The
 /// funding clock is settled up to now before the change, and the market's risk row takes
-/// the session and the time of the change. It runs while the exchange is paused.
+/// the session and the time of the change. It runs while the exchange is paused. A
+/// wound-down market is `WindDownState`.
 pub fn set_session_v4(ctx: Context<SetSessionV4>, market_id: u8, session: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "set_session_v4")?;
-    let now = Clock::get()?.unix_timestamp;
     let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
     let signer = accounts.authority.key();
     let delegated =
@@ -95,6 +95,8 @@ pub fn set_session_v4(ctx: Context<SetSessionV4>, market_id: u8, session: u8) ->
     let feed = load::<PriceData>(&accounts.price_feed, scope)?;
     let mut book = load_mut::<BookData>(&accounts.book, scope)?;
     let mut ext = load_mut::<MarketExtData>(&accounts.market_ext, scope)?;
+    ext.require_not_wound_down()?;
+    let now = Clock::get()?.unix_timestamp;
     let call = ClockCall::of(&root, &accounts.exchange, now);
     let inputs = ext.inputs(&market.params, &feed.price, call);
     let asset_class = ext.asset_class;
