@@ -10,7 +10,7 @@ import {
   programDataOf,
   type Deployed,
 } from "../sdk/dist/operator/index.js";
-import type { Target } from "./deployment";
+import { rollupIsRunBy, type Target } from "./deployment";
 
 /** The program at the deployment's id as Solana keeps it, whatever its bytes are. */
 export async function deployedProgram(on: Target): Promise<Deployed> {
@@ -49,4 +49,14 @@ export async function deployedAsBuilt(
   const differs = deployedDiffers(deployed.bytes, readFileSync(path));
   if (differs) throw new Error(`${differs}. Nothing was sent.`);
   return deployed;
+}
+
+/**
+ * What a long-running bot checks before its first round: on mainnet, that the
+ * program deployed is the build here, and everywhere, that the rollup is the
+ * deployment's.
+ */
+export async function botStarts(on: Target): Promise<void> {
+  if (on.profile === "mainnet") await deployedAsBuilt(on);
+  await rollupIsRunBy(on);
 }

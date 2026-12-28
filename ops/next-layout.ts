@@ -49,7 +49,6 @@ import {
   MigrationInstructionsV4,
   decodeInbox,
   decodeMigration,
-  migrationCalls,
   perpMarketIdsOf,
   type CustodyToken,
   type Exchange,
@@ -59,7 +58,6 @@ import {
 import type {
   Connection,
   Keypair,
-  PublicKey,
   TransactionInstruction,
 } from "@solana/web3.js";
 import { rollupIsRunBy, run, sendingAs } from "./deployment";
@@ -72,27 +70,23 @@ import {
   cursorStartText,
   freezeFacts,
   freezeRefusals,
-  idsOf,
   instructionLines,
-  moveInstruction,
   moveText,
   movedAccounts,
   nextLayoutRequest,
   nextMove,
-  recordShows,
-  refusalText,
-  type Move,
   type NextLayoutRequest,
 } from "./next-layouting";
+import {
+  built,
+  progressText,
+  stepsToSwitch,
+  type StepsContext,
+  type StepsIo,
+} from "./next-layout-steps";
 import { deployedAsBuilt } from "./program";
 import { send, until, withFullBudget } from "./sending";
-import { errorCode } from "./upkeep";
 import type { Target } from "./deployment";
-
-/** Calls past the move's own count before the run stops as stuck. */
-const SPARE_CALLS = 16;
-/** `MigrationInboxMoved`: the switch found a cursor other than the one the meter step writes. */
-const INBOX_MOVED = 6293;
 
 async function recordNow(
   on: Target,
@@ -101,9 +95,6 @@ async function recordNow(
   const account = await on.rollup.getAccountInfo(moves.migration);
   return account ? decodeMigration(account.data) : null;
 }
-
-const progressText = (state: MigrationState) =>
-  `freeze ${state.freezes}; triggers cleared on ${idsOf(state.cleared).length} of ${idsOf(state.perps).length} perp markets; census at seat ${state.counted} of ${state.seats}${state.finished ? ", ended" : ""}; booked ${state.booked}`;
 
 const collateralOf = (exchange: Exchange): CustodyToken => {
   const token = exchange.tokens[exchange.collateralToken];
@@ -120,8 +111,6 @@ async function createdMarkets(on: Target): Promise<number[]> {
   );
   return ids.filter((_, nth) => accounts[nth] !== null);
 }
-
-type Context = { created: number[]; token: CustodyToken };
 
 /**
  * The collateral custody balance as the rollup serves it now, for the decide
@@ -171,40 +160,6 @@ async function freezeWouldPass(on: Target, exchange: Exchange): Promise<void> {
   throw new Error(
     `The freeze would be refused: ${refusals.join("; ")}. Do not pause for the move until it would pass. Nothing was sent.`,
   );
-}
-
-/** Says what the meter step needs, and refuses it without CAP. */
-function capFor(request: NextLayoutRequest, state: MigrationState): bigint {
-  shown(
-    "cap",
-    `the census found ${state.booked} atoms booked. CAP is the most the meter books after the switch, and no Makefile target changes it then: leave room for the deposits to come.`,
-  );
-  if (request.cap === null) {
-    throw new Error(
-      `Set CAP, at least ${state.booked}, for the meter step. Nothing more was sent.`,
-    );
-  }
-  return request.cap;
-}
-
-/** The instruction for `move`; CAP is read, and refused when unset, by the meter step alone. */
-function built(
-  move: Move,
-  admin: PublicKey,
-  moves: MigrationInstructionsV4,
-  request: NextLayoutRequest,
-  state: MigrationState,
-  context: Context,
-  census: number,
-): TransactionInstruction {
-  return moveInstruction(move, moves, admin, {
-    ...context,
-    perps: idsOf(state.perps),
-    census,
-    get cap() {
-      return capFor(request, state);
-    },
-  });
 }
 
 /**
@@ -261,8 +216,25 @@ type Sending = {
   connection: Connection;
   moves: MigrationInstructionsV4;
   request: NextLayoutRequest;
-  context: Context;
+  context: StepsContext;
 };
+
+/** The step loop's way to the rollup: every call sent as the admin with the full compute budget. */
+const sendingIo = ({
+  on,
+  admin,
+  connection,
+  moves,
+  context,
+}: Sending): StepsIo => ({
+  send: (_, instruction) =>
+    send(connection, withFullBudget(instruction), admin),
+  record: () => recordNow(on, moves),
+  switched: async () =>
+    (await exchangeInRollup(on)).layout === EXCHANGE_LAYOUT_NEXT,
+  showInbox: () => showInbox(on),
+  custodyNow: () => custodyNow(on, context.token),
+});
 
 /**
  * The run on the current layout: CLOSE=yes, or the check of what the freeze
@@ -300,7 +272,7 @@ async function showFrozen(
   moves: MigrationInstructionsV4,
   exchange: Exchange,
   request: NextLayoutRequest,
-  context: Context,
+  context: StepsContext,
 ): Promise<void> {
   const state = await until(() => recordNow(on, moves), "the move's record");
   shown("layout", "frozen");
@@ -317,7 +289,12 @@ async function showFrozen(
   shown("next", moveText(move));
   const census = censusCallSize(state.counted, request.countPerCall, 0);
   wouldSend(
-    built(move, exchange.admin, moves, request, state, context, census),
+    built(
+      move,
+      { admin: exchange.admin, moves, request, context },
+      state,
+      census,
+    ),
   );
 }
 
@@ -379,7 +356,7 @@ run(async (on) => {
     );
   }
 
-  const context: Context = {
+  const context: StepsContext = {
     created: await createdMarkets(on),
     token: collateralOf(exchange),
   };
@@ -404,129 +381,14 @@ run(async (on) => {
     await aborted(sending);
     return;
   }
-  await stepsToSwitch(sending, state);
-});
-
-/**
- * Sends every step the record says is next, up to the switch: it stops at the
- * decide step without ACTIVATE=yes, and with it sends the switch. A census call
- * that is refused is narrowed to one seat to name it; a switch refused for a
- * moved cursor sends the meter step again and then the switch.
- */
-async function stepsToSwitch(
-  { on, admin, connection, moves, request, context }: Sending,
-  first: MigrationState,
-): Promise<void> {
-  let state = first;
-  const calls = migrationCalls(state.seats);
-  const perps = idsOf(state.perps).length;
-  const most =
-    11 +
-    perps * calls.clear +
-    8 * calls.poolPage +
-    calls.sidecar +
-    perps * (calls.heap + 1) +
-    Math.ceil(state.seats / request.countPerCall) +
-    request.countPerCall +
-    SPARE_CALLS;
-  let narrowedUntil = 0;
-  for (let call = 0; call < most; call += 1) {
-    const move = nextMove(state);
-    if (
-      move.step === "migrate_meter_v4" ||
-      move.step === "activate_layout_v4"
-    ) {
-      await showInbox(on);
-    }
-    if (move.step === "activate_layout_v4" && !request.activate) {
-      shown("custody", await custodyNow(on, context.token));
-      shown(
-        "decide",
-        `the meter books ${state.booked} atoms. Compare it with the custody balance above, read now; if anything is not as expected, abort (ABORT=yes).`,
-      );
-      shown(
-        "switch",
-        "every step is done. Switch with APPLY=yes ACTIVATE=yes: it is the point of no return.",
-      );
-      return;
-    }
-    const census = censusCallSize(
-      state.counted,
-      request.countPerCall,
-      narrowedUntil,
-    );
-    const instruction = built(
-      move,
-      admin.publicKey,
+  await stepsToSwitch(
+    {
+      admin: admin.publicKey,
       moves,
       request,
-      state,
       context,
-      census,
-    );
-    let signature: string;
-    try {
-      signature = await send(connection, withFullBudget(instruction), admin);
-    } catch (error) {
-      const code = errorCode(
-        error instanceof Error ? error.message : String(error),
-      );
-      if (move.step === "activate_layout_v4" && code === INBOX_MOVED) {
-        shown(
-          "inbox",
-          "the cursor is not the one the meter step writes: writing it again",
-        );
-        shown(
-          "migrate_meter_v4",
-          await send(
-            connection,
-            withFullBudget(
-              moves.migrateMeter(
-                admin.publicKey,
-                capFor(request, state),
-                context.token,
-              ),
-            ),
-            admin,
-          ),
-        );
-        continue;
-      }
-      if (move.step !== "count_seats_v4") throw error;
-      const refusal = refusalText(code);
-      if (census === 1) {
-        throw new Error(
-          `The census stops on seat ${state.counted}: ${refusal}. docs/LAUNCH.md says what to do for it. Nothing more was sent.`,
-        );
-      }
-      narrowedUntil = state.counted + census;
-      shown(
-        "census",
-        `the ${census} seats from seat ${state.counted} were refused with ${refusal}: reading them one at a time to name the seat`,
-      );
-      continue;
-    }
-    shown(moveText(move), signature);
-    if (move.step === "activate_layout_v4") {
-      await until(
-        async () =>
-          (await exchangeInRollup(on)).layout === EXCHANGE_LAYOUT_NEXT,
-        "the exchange to read back the next layout",
-      );
-      shown(
-        "layout",
-        "the next layout is active, paused, every feature bit off. There is no abort from here: start the bots next (docs/LAUNCH.md, step 14).",
-      );
-      return;
-    }
-    const before = state;
-    state = await until(async () => {
-      const now = await recordNow(on, moves);
-      return now !== null && recordShows(move, before, now) ? now : null;
-    }, "the record to read back the step");
-    shown("record", progressText(state));
-  }
-  throw new Error(
-    `The move did not reach the switch in ${most} calls; run again to resume from the record.`,
+      io: sendingIo(sending),
+    },
+    state,
   );
-}
+});

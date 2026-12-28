@@ -2,10 +2,11 @@
  * Which instructions the keeper sends, by the exchange's layout. On the
  * current layout they are the ones it has always sent, built the same way. On
  * the next layout the liquidation sweep, the unwind of a takeover, the sync of
- * its own view, the shortfall covers and the reconcile are their `_v4` forms,
- * valued against the risk pages that hold the row of every perp market; the
- * trigger sweep and the release sweep have no next-layout form, so the keeper
- * sends neither there. On neither layout does the keeper send a funding call:
+ * its own view, the shortfall covers, the reconcile and the release sweep
+ * (`release_empty_seats_v4`) are their `_v4` forms, valued against the risk
+ * pages that hold the row of every perp market; the trigger sweep has no
+ * next-layout form, so the keeper sends none there. On neither layout does
+ * the keeper send a funding call:
  * the crank does (`ops/crank.ts`).
  *
  * On the next layout every margin check reads a market's risk row, and a seat

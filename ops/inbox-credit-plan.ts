@@ -28,8 +28,14 @@ import type { Health, HealthReport } from "./bot-health";
 import { errorLine } from "./deployment";
 import { standing, type Standing } from "./upkeep";
 
-/** Seconds the oldest waiting record may wait before an alert: finality's 60 s, the rollup's read of Solana and a few rounds. */
+/** Seconds a record the bot has read marked may wait to be decided, and a refund may keep failing, before an alert: finality's 60 s, the rollup's read of Solana and a few rounds. */
 export const WAIT_ALERT_SECONDS = 300;
+
+/** Seconds the oldest record may wait for its mark before an alert: the mark is the multisig's, whose signers may take hours to gather. */
+export const MARK_ALERT_SECONDS = 21_600;
+
+/** The ring's occupancy at which the sweep policy sweeps, and the bot alerts (docs/next-layout/03-deposits.md, 12.4). */
+export const SWEEP_AT_OCCUPANCY = 64;
 
 /** How long a refund that failed waits before it is tried again, so one that keeps failing holds up no other. */
 export const REFUND_RETRY_MS = 60_000;
@@ -126,11 +132,11 @@ export function inboxPlan(read: InboxRead, queue: QueueMemory): InboxPlan {
   });
   if (at < queue.cursorSeen) return waits("stale");
   if (head.seq !== at) return waits("gap");
+  if (!marked(inbox, head)) return waits("mark");
   if (cursor.mode !== INBOX_MODE.readsInbox || !read.creditOpen) {
     return waits("closed");
   }
   if (read.paused) return waits("paused");
-  if (!marked(inbox, head)) return waits("mark");
   if (!final(head, now)) return waits("final");
   if (head.state === RECORD_STATE.credited) {
     if (read.booked + head.amount > read.cap) return waits("cap");
@@ -144,6 +150,33 @@ export function inboxPlan(read: InboxRead, queue: QueueMemory): InboxPlan {
     records: creditable(inbox, at, now, queue.size),
     principal: read.poolOn,
   });
+}
+
+/** What the bot watches of the ring beside the queue: the oldest record with no mark, and the records not yet released. */
+export type RingWatch = {
+  /** The oldest record the inbox admin has not marked, its age on the rollup clock; null when every record is marked. */
+  markWait: Waiting | null;
+  /** `next_seq - 1 - released`: the records whose slots the ring may not reuse yet. */
+  occupancy: number;
+  capacity: number;
+};
+
+export function ringWatch(read: Pick<InboxRead, "inbox" | "now">): RingWatch {
+  const { inbox, now } = read;
+  if (inbox === null) return { markWait: null, occupancy: 0, capacity: 0 };
+  const pending = inbox.records.find((record) => !marked(inbox, record));
+  return {
+    markWait:
+      pending === undefined
+        ? null
+        : {
+            seq: pending.seq,
+            ageSeconds: Number(now - pending.time),
+            on: "mark",
+          },
+    occupancy: Number(inbox.nextSeq - 1n - inbox.released),
+    capacity: inbox.capacity,
+  };
 }
 
 export const freshQueue = (): QueueMemory => ({
@@ -239,24 +272,61 @@ export type InboxCounts = {
   failures: number;
 };
 
+/** A refund that keeps failing: since its first failure, to whom, and the program's last error. */
+export type RefundFailing = {
+  since: number;
+  depositor: PublicKey;
+  error: string;
+};
+
+/** A marked record the cursor has not decided, and how long since the bot first read it marked. */
+export type Held = Waiting & { seconds: number };
+
+/** The refund of record `seq` that has failed for `seconds`. */
+export type RefundStuck = { seq: bigint; seconds: number } & Omit<
+  RefundFailing,
+  "since"
+>;
+
+/** Each alert the bot may hold, while it stands. */
+export type InboxAlerts = {
+  held?: Standing<Held>;
+  mark?: Standing<Waiting>;
+  refund?: Standing<RefundStuck>;
+  ring?: Standing<RingWatch>;
+};
+
 /** What the bot keeps between rounds. */
 export type InboxMemory = {
   queue: QueueMemory;
   /** When each record's refund last failed, by sequence number. */
   refundFailedAt: Map<bigint, number>;
+  /** Each record whose refund send has failed and not yet succeeded, by sequence number. */
+  refundFailing: Map<bigint, RefundFailing>;
   counts: InboxCounts;
-  /** The alert on the oldest waiting record, while it stands. */
-  alert: Standing<Waiting> | undefined;
-  /** What the last round read of the queue. */
-  last: Pick<InboxPlan, "waiting" | "oldest">;
+  /** The record heading the queue once it was read marked, and when the bot first read it so. */
+  heldSince: { seq: bigint; atMs: number } | null;
+  alerts: InboxAlerts;
+  /** What the last round read of the queue and the ring. */
+  last: Pick<InboxPlan, "waiting" | "oldest"> & RingWatch;
 };
+
+const nothingRead = (): InboxMemory["last"] => ({
+  waiting: 0,
+  oldest: null,
+  markWait: null,
+  occupancy: 0,
+  capacity: 0,
+});
 
 export const freshMemory = (): InboxMemory => ({
   queue: freshQueue(),
   refundFailedAt: new Map(),
+  refundFailing: new Map(),
   counts: { creditsSent: 0, claimsMade: 0, refundsSent: 0, failures: 0 },
-  alert: undefined,
-  last: { waiting: 0, oldest: null },
+  heldSince: null,
+  alerts: {},
+  last: nothingRead(),
 });
 
 /** How a round went: whether the next one backs off, whether it may ping as healthy, and whether a send landed. */
@@ -281,9 +351,6 @@ const WAITS_ON: Record<WaitOn, string> = {
   stale:
     "while the rollup serves a cursor older than one read before: nothing is sent until it catches up, and after a restore of the rollup the bot is restarted",
 };
-
-const alertLine = ({ seq, ageSeconds, on }: Waiting, again: boolean) =>
-  `ALERT inbox: record ${seq} has waited ${ageSeconds} s${again ? ", still," : ""} ${WAITS_ON[on]}`;
 
 const named = (records: InboxRecord[]) => {
   const first = records[0].seq;
@@ -315,7 +382,7 @@ async function refundRound(
   say: (line: string) => void,
   signal?: AbortSignal,
 ): Promise<{ failed: boolean; moved: boolean }> {
-  const failedAt = memory.refundFailedAt;
+  const { refundFailedAt: failedAt, refundFailing } = memory;
   const failing = (seqs: bigint[], what: string, error: unknown) => {
     for (const seq of seqs) failedAt.set(seq, nowMs);
     memory.counts.failures += 1;
@@ -339,12 +406,20 @@ async function refundRound(
   for (const seq of failedAt.keys()) {
     if (!refundable.has(seq)) failedAt.delete(seq);
   }
+  for (const seq of refundFailing.keys()) {
+    if (!refundable.has(seq)) refundFailing.delete(seq);
+  }
   const due = refundDue(base, failedAt, nowMs);
   if (due === null) return { failed: false, moved: false };
   signal?.throwIfAborted();
   try {
     await io.refund(due, base.mint);
   } catch (error) {
+    refundFailing.set(due.seq, {
+      since: refundFailing.get(due.seq)?.since ?? nowMs,
+      depositor: due.depositor,
+      error: errorLine(error),
+    });
     return failing(
       [due.seq],
       `record ${due.seq}: refund_deposit to ${due.depositor.toBase58()}`,
@@ -352,6 +427,7 @@ async function refundRound(
     );
   }
   failedAt.delete(due.seq);
+  refundFailing.delete(due.seq);
   memory.counts.refundsSent += 1;
   health.duty("refund", true, nowMs);
   say(
@@ -373,11 +449,12 @@ export async function inboxRound(
   options: {
     nowMs: number;
     alertAfterSeconds: number;
+    markAlertAfterSeconds: number;
     say: (line: string) => void;
     signal?: AbortSignal;
   },
 ): Promise<RoundOutcome> {
-  const { nowMs, alertAfterSeconds, say, signal } = options;
+  const { nowMs, say, signal } = options;
   let read: InboxRead | null;
   try {
     read = await io.read();
@@ -389,8 +466,10 @@ export async function inboxRound(
   }
   health.duty("read", true, nowMs);
   if (read === null) {
-    memory.last = { waiting: 0, oldest: null };
-    return { backOff: false, healthy: true, moved: false };
+    memory.last = nothingRead();
+    memory.heldSince = null;
+    const standingNow = inboxAlerts(memory, null, options);
+    return { backOff: false, healthy: !standingNow, moved: false };
   }
   const plan = inboxPlan(read, memory.queue);
   let landed = false;
@@ -416,24 +495,140 @@ export async function inboxRound(
     read.inbox === null
       ? { failed: false, moved: false }
       : await refundRound(io, memory, read.inbox, health, nowMs, say, signal);
-  const late =
-    plan.oldest !== null && plan.oldest.ageSeconds >= alertAfterSeconds
-      ? plan.oldest
-      : null;
-  const before = memory.alert;
-  const { state, notice } = standing(before, late, nowMs);
-  memory.alert = state;
-  if (notice === "ended" && before) {
-    say(
-      `RECOVERED inbox: no record has waited ${alertAfterSeconds} s or more, after about ${Math.round((nowMs - before.since) / 1_000)} s`,
-    );
-  } else if (notice && state) say(alertLine(state.detail, notice === "repeat"));
-  memory.last = { waiting: plan.waiting, oldest: plan.oldest };
+  memory.last = {
+    waiting: plan.waiting,
+    oldest: plan.oldest,
+    ...ringWatch(read),
+  };
+  const alerting = inboxAlerts(memory, plan.oldest, options);
   return {
     backOff: failed,
-    healthy: !failed && !refunds.failed && state === undefined,
+    healthy: !failed && !refunds.failed && !alerting,
     moved: landed || refunds.moved,
   };
+}
+
+/**
+ * The marked record heading the queue that the cursor has not decided, timed
+ * on this bot's clock from the round that first read it so: waiting for the
+ * mark is the multisig's and is timed apart.
+ */
+function heldRecord(
+  memory: InboxMemory,
+  oldest: Waiting | null,
+  nowMs: number,
+): Held | null {
+  if (oldest === null || oldest.on === "mark") {
+    memory.heldSince = null;
+    return null;
+  }
+  if (memory.heldSince?.seq !== oldest.seq) {
+    memory.heldSince = { seq: oldest.seq, atMs: nowMs };
+  }
+  return {
+    ...oldest,
+    seconds: Math.floor((nowMs - memory.heldSince.atMs) / 1_000),
+  };
+}
+
+/** The refund that has failed longest, and for how long. */
+function longestFailingRefund(
+  memory: InboxMemory,
+  nowMs: number,
+): RefundStuck | null {
+  let longest: RefundStuck | null = null;
+  for (const [seq, { since, depositor, error }] of memory.refundFailing) {
+    const seconds = Math.floor((nowMs - since) / 1_000);
+    if (longest === null || seconds > longest.seconds) {
+      longest = { seq, seconds, depositor, error };
+    }
+  }
+  return longest;
+}
+
+const afterAbout = (since: number, nowMs: number) =>
+  `after about ${Math.round((nowMs - since) / 1_000)} s`;
+
+const heldPhrase = (on: WaitOn) =>
+  on === "gap" || on === "stale"
+    ? "since this bot first read it"
+    : "since this bot read it marked";
+
+/**
+ * Says each alert that began, goes on or ended this round: a marked record
+ * not decided, a record waiting long for its mark, a refund that keeps
+ * failing, and the ring at the sweep threshold. True while any stands.
+ */
+function inboxAlerts(
+  memory: InboxMemory,
+  oldest: Waiting | null,
+  options: {
+    nowMs: number;
+    alertAfterSeconds: number;
+    markAlertAfterSeconds: number;
+    say: (line: string) => void;
+  },
+): boolean {
+  const { nowMs, alertAfterSeconds, markAlertAfterSeconds, say } = options;
+  const { alerts, last } = memory;
+  const held = heldRecord(memory, oldest, nowMs);
+  const stuck = longestFailingRefund(memory, nowMs);
+  alerts.held = alerted(
+    alerts.held,
+    held !== null && held.seconds >= alertAfterSeconds ? held : null,
+    nowMs,
+    say,
+    (detail, again) =>
+      `ALERT inbox: record ${detail.seq} has waited ${detail.seconds} s ${heldPhrase(detail.on)}${again ? ", still" : ""}, ${WAITS_ON[detail.on]}`,
+    `no marked record has waited ${alertAfterSeconds} s or more to be decided`,
+  );
+  alerts.mark = alerted(
+    alerts.mark,
+    last.markWait !== null && last.markWait.ageSeconds >= markAlertAfterSeconds
+      ? last.markWait
+      : null,
+    nowMs,
+    say,
+    (detail, again) =>
+      `ALERT inbox: record ${detail.seq} has waited ${detail.ageSeconds} s${again ? ", still," : ""} ${WAITS_ON.mark}`,
+    `no record has waited ${markAlertAfterSeconds} s or more for its mark`,
+  );
+  alerts.refund = alerted(
+    alerts.refund,
+    stuck !== null && stuck.seconds >= alertAfterSeconds ? stuck : null,
+    nowMs,
+    say,
+    (detail, again) =>
+      `ALERT inbox: the refund of record ${detail.seq} to ${detail.depositor.toBase58()}'s associated token account has failed for ${detail.seconds} s${again ? ", still" : ""}: ${detail.error}. ` +
+      `This bot pays only that account and creates none: pay it to another token account of the depositor's with ACTION=inbox-refund SEQ=${detail.seq} TO=<that account> (docs/LAUNCH.md, step 25)`,
+    `no refund has failed for ${alertAfterSeconds} s or more`,
+  );
+  alerts.ring = alerted(
+    alerts.ring,
+    last.occupancy >= SWEEP_AT_OCCUPANCY ? last : null,
+    nowMs,
+    say,
+    (detail, again) =>
+      `ALERT inbox: ${detail.occupancy} of the ring's ${detail.capacity} slots hold records not yet released${again ? ", still" : ""}, at or past the ${SWEEP_AT_OCCUPANCY} at which the inbox admin sweeps (ACTION=inbox-sweep) and the refunds are paid; at ${detail.capacity} every deposit is refused`,
+    `the ring holds fewer than ${SWEEP_AT_OCCUPANCY} records not yet released`,
+  );
+  return Object.values(alerts).some((alert) => alert !== undefined);
+}
+
+/** One alert's standing after this round, said as it began, goes on or ended. */
+function alerted<T>(
+  before: Standing<T> | undefined,
+  detail: T | null,
+  nowMs: number,
+  say: (line: string) => void,
+  line: (detail: T, again: boolean) => string,
+  over: string,
+): Standing<T> | undefined {
+  const { state, notice } = standing(before, detail, nowMs);
+  if (notice === "ended" && before) {
+    say(`RECOVERED inbox: ${over}, ${afterAbout(before.since, nowMs)}`);
+  } else if (notice && state) say(line(state.detail, notice === "repeat"));
+  return state;
 }
 
 /** What the health file says of the inbox. */
@@ -443,7 +638,18 @@ export type InboxHealth = InboxCounts & {
   /** How long the oldest of them has waited, on the rollup clock; null when none waits. */
   oldestWaitingSeconds: number | null;
   waitingOn: WaitOn | null;
-  /** The oldest waiting record has waited past the alert bound. */
+  /** How long the oldest record with no mark has waited for it, on the rollup clock; null when every record is marked. */
+  markWaitSeconds: number | null;
+  /** The ring's records not yet released, `next_seq - 1 - released`. */
+  occupancy: number;
+  /** The refund that has failed longest, while one does. */
+  refundFailing: {
+    seq: number;
+    depositor: string;
+    seconds: number;
+    error: string;
+  } | null;
+  /** An alert stands. */
   alerting: boolean;
 };
 
@@ -454,15 +660,29 @@ export function inboxHealthReport(
   memory: InboxMemory,
   nowMs: number,
 ): InboxHealthReport {
-  const { waiting, oldest } = memory.last;
+  const { waiting, oldest, markWait, occupancy } = memory.last;
+  const stuck = longestFailingRefund(memory, nowMs);
   return {
     ...health.report(nowMs),
     inbox: {
       waiting,
       oldestWaitingSeconds: oldest?.ageSeconds ?? null,
       waitingOn: oldest?.on ?? null,
+      markWaitSeconds: markWait?.ageSeconds ?? null,
+      occupancy,
+      refundFailing:
+        stuck === null
+          ? null
+          : {
+              seq: Number(stuck.seq),
+              depositor: stuck.depositor.toBase58(),
+              seconds: stuck.seconds,
+              error: stuck.error,
+            },
       ...memory.counts,
-      alerting: memory.alert !== undefined,
+      alerting: Object.values(memory.alerts).some(
+        (alert) => alert !== undefined,
+      ),
     },
   };
 }

@@ -102,11 +102,12 @@
  * fault. `ROLLUP_WS_URL` names the websocket.
  *
  * On an exchange of the next layout the keeper sends the `_v4` forms of the
- * liquidation sweep, the unwind, the sync of its view, the covers and the
- * reconcile, and no trigger or release sweep, which have no form there
- * (`ops/keeper-layout.ts`). There, before the reconcile and the liquidation
- * sweep, it also sends `sync_price_v4` for every perp market whose risk row
- * has passed half its max price age: one stale row would shield every seat
+ * liquidation sweep, the unwind, the sync of its view, the covers, the
+ * reconcile and the release sweep (`release_empty_seats_v4`), and no trigger
+ * sweep, which has no form there (`ops/keeper-layout.ts`). There, before the
+ * reconcile and the liquidation sweep, it also sends `sync_price_v4` for
+ * every perp market whose risk row has passed half its max price age: one
+ * stale row would shield every seat
  * that holds a position on that market from liquidation on all of them. With
  * the pool on, it first reaps its own seat's exits that protect nothing on
  * every market whose slot it holds flat with no order, once all four of its
@@ -133,7 +134,7 @@
  * several keepers split it: each sweeps its own equal run of the trader seats
  * (`shardSeats`), and the first, index 0, alone also sends the reconcile and
  * the covers. Each keeper runs with its own `KEYS_DIR`, so its own key and
- * seat, funded with the keeper-deposit target (`KEEPER=<its public key>`). On
+ * seat, funded with the keeper-deposit target (`KEEPER_KEYFILE=<its key file>`). On
  * the current layout every keeper sweeps every seat.
  *
  * On the next layout a market whose extension holds a settlement price is
@@ -142,7 +143,20 @@
  * the table there in ranges, one `settle_wound_down_range_v4` call a market a
  * pass, until the run is walked (`ops/keeper-wind-down.ts`). A call that fails
  * is sent again by a later pass and stands as an alert, never a failed pass.
- * The health file gives each such market's seats still to settle.
+ * A range passes over a seat whose own numbers the program refuses and
+ * returns those seats: the keeper reads them from each range's return data
+ * (a range whose return data cannot be read counts as passed over whole),
+ * goes on with the walk, sends each passed-over seat `settle_wound_down_v4`
+ * once a pass, which is refused with the refusal's name, logs that name, and
+ * says an ALERT naming the market and the seats while any stands, and a
+ * RECOVERED line once the last is settled. The health file gives each such
+ * market's seats still to settle and its passed-over seats.
+ *
+ * It skips preflight on the rollup and sends every pass on the rollup
+ * charging nothing for its calls, so each pass it reads its signer's balance
+ * there (`rollupFees`, `ops/upkeep.ts`): a fall at all is an ALERT for an
+ * hour, as is a spend past `ROLLUP_SPEND_ALERT_PER_HOUR` lamports in the last
+ * hour, and either holds back the ping; the health file carries `rollupFees`.
  *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
@@ -152,6 +166,7 @@
 import {
   Connection,
   type Keypair,
+  type PublicKey,
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
@@ -175,11 +190,13 @@ import {
   clockOf,
   decodeMarketExt,
   decodeMeter,
+  decodePassedOver,
   decodeRoot4,
   decodeView,
   marketExtAddress,
   marketsWithExt,
   positionOn,
+  settleWoundDown,
   settleWoundDownRange,
   viewOverflow,
   type MeterState,
@@ -211,7 +228,7 @@ import {
   errorLine,
   keeperKeysPath,
   keyPath,
-  rollupIsRunBy,
+  messageOf,
   run,
   sendingAs,
   type Target,
@@ -264,14 +281,22 @@ import {
 } from "./keeper-accounts";
 import {
   afterSettleCall,
+  afterSingleSettles,
+  passedOverHealth,
+  passedOverNotices,
+  rangeSeats,
+  refusalIn,
+  returnedBy,
   seatsLeft,
   settleRangeOf,
   settleWalks,
+  withPassedOver,
+  type PassedOver,
   type SettleWalk,
 } from "./keeper-wind-down";
 import { poolAlerts, publishedSupply } from "./pool-supply";
-import { deployedAsBuilt } from "./program";
-import { send, sleep, withFullBudget } from "./sending";
+import { botStarts } from "./program";
+import { retried, send, sleep, withFullBudget } from "./sending";
 import { sweepCursorOf } from "./triggercursor";
 import {
   SetupError,
@@ -295,6 +320,7 @@ import {
   rangeIsClear,
   restOfRange,
   retriedOnPageMismatch,
+  rollupFees,
   roundErrorKind,
   seatRanges,
   slotsFullAlert,
@@ -316,6 +342,7 @@ import {
   worstPriceFor,
   type Attempt,
   type SeatRange,
+  type Standing,
   type SweepWindow,
 } from "./upkeep";
 import { AccountWatch, RollupClock } from "./watching";
@@ -1389,14 +1416,43 @@ async function woundDownNow(on: Target): Promise<number[]> {
 
 /** The keeper's walks over its run of the table on the wound-down markets, kept between passes. */
 let settling: SettleWalk[] = [];
+/** The alerts on the seats those walks' ranges passed over, by market. */
+let passedOverAlerts = new Map<number, Standing<PassedOver[]>>();
+
+/**
+ * The seats a landed `settle_wound_down_range_v4` passed over, from the return
+ * data its transaction's log shows. Throws when the rollup does not show the
+ * log, or shows it truncated.
+ */
+async function passedOverBy(
+  connection: Connection,
+  signature: string,
+  programId: PublicKey,
+): Promise<number[]> {
+  const shown = await retried(() =>
+    connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    }),
+  );
+  const logs = shown?.meta?.logMessages;
+  if (!logs) throw new Error("the rollup does not show the transaction's log");
+  const data = returnedBy(logs, programId.toBase58());
+  if (data === null) throw new Error("the transaction's log is truncated");
+  return decodePassedOver(data);
+}
 
 /**
  * One `settle_wound_down_range_v4` call for each market of `windingDown` whose
  * walk over the keeper's run of the table is not done (`ops/keeper-wind-down.ts`),
- * naming every perp market's risk page, and the pool's once it is on. A call
- * that fails is said and sent again by a later pass; it stands as an alert and
- * never fails the pass, since a keeper that stopped for it would leave nobody
- * liquidating. Resolves to whether one failed.
+ * naming every perp market's risk page, and the pool's once it is on; the
+ * seats a call passed over, read from its return data, stay on the walk, and
+ * every seat of a call whose return data cannot be read does. Then one
+ * `settle_wound_down_v4` for each seat a walk holds passed over, which logs
+ * the refusal's name. A call that fails is said and sent again by a later
+ * pass; it stands as an alert, as a passed-over seat does, and never fails
+ * the pass, since a keeper that stopped for it would leave nobody liquidating.
+ * Resolves to whether a range call failed or a passed-over seat stands.
  */
 async function settledWoundDown(
   on: Target,
@@ -1421,36 +1477,73 @@ async function settledWoundDown(
     if (range === null) continue;
     signal.throwIfAborted();
     const seats = `seats ${range.start} to ${range.start + range.count - 1}`;
-    const failure = await send(
-      sender,
-      withFullBudget(
-        settleWoundDownRange(walk.marketId, range.start, range.count, accounts),
-      ),
-      owner,
-    ).then(
-      () => null,
-      (error: Error) => {
-        failed = true;
-        console.log(
-          `${at()} market ${walk.marketId} is wound down: the settlement of ${seats} failed, ${errorLine(error)}`,
-        );
-        return error.message;
-      },
-    );
-    settling[index] = afterSettleCall(
-      walk,
-      range,
-      failure,
-      Date.now(),
-      everyMs,
+    const say = (line: string) =>
+      console.log(`${at()} market ${walk.marketId} is wound down: ${line}`);
+    let failure: string | null = null;
+    let passedOver: number[] = [];
+    try {
+      const signature = await send(
+        sender,
+        withFullBudget(
+          settleWoundDownRange(
+            walk.marketId,
+            range.start,
+            range.count,
+            accounts,
+          ),
+        ),
+        owner,
+      );
+      passedOver = await passedOverBy(sender, signature, programId).catch(
+        (error: unknown) => {
+          say(
+            `the seats the settlement of ${seats} passed over cannot be read (${errorLine(error)}), so each of them is settled alone`,
+          );
+          return rangeSeats(range);
+        },
+      );
+    } catch (error) {
+      failed = true;
+      failure = messageOf(error);
+      say(`the settlement of ${seats} failed, ${errorLine(error)}`);
+    }
+    settling[index] = withPassedOver(
+      afterSettleCall(walk, range, failure, Date.now(), everyMs),
+      passedOver,
     );
     if (failure === null) {
-      console.log(
-        `${at()} market ${walk.marketId} is wound down: ${seats} settled, ${seatsLeft(settling[index], run.to)} left`,
+      say(
+        `${seats} settled${passedOver.length > 0 ? ` but for ${passedOver.length} passed over` : ""}, ${seatsLeft(settling[index], run.to)} left`,
       );
     }
   }
-  return failed;
+  for (const [index, walk] of settling.entries()) {
+    const outcomes = new Map<number, string | null>();
+    try {
+      for (const { seat } of walk.passedOver) {
+        signal.throwIfAborted();
+        outcomes.set(
+          seat,
+          await send(
+            sender,
+            withFullBudget(settleWoundDown(walk.marketId, seat, accounts)),
+            owner,
+          ).then(
+            () => null,
+            (error: Error) => refusalIn(error.message) ?? errorLine(error),
+          ),
+        );
+      }
+    } finally {
+      const settled = afterSingleSettles(walk, outcomes);
+      settling[index] = settled.walk;
+      for (const line of settled.lines) console.log(`${at()} ${line}`);
+    }
+  }
+  const notices = passedOverNotices(passedOverAlerts, settling, Date.now());
+  passedOverAlerts = notices.after;
+  for (const line of notices.lines) console.log(`${at()} ${line}`);
+  return failed || passedOverAlerts.size > 0;
 }
 
 /**
@@ -1834,8 +1927,7 @@ async function keeper(on: Target): Promise<void> {
     floatFloor,
     shard,
   } = settings();
-  if (on.profile === "mainnet") await deployedAsBuilt(on);
-  await rollupIsRunBy(on);
+  await botStarts(on);
   const owner = keyAt(keyPath(on, "keeper"));
   rollupWatch = new AccountWatch(
     new Connection(on.rollupUrl, {
@@ -1860,6 +1952,7 @@ async function keeper(on: Target): Promise<void> {
   const alive = heartbeatTo(healthcheck);
   const stamp = heartbeatFile(heartbeatPath);
   const health = new Health("keeper", on.network);
+  const fees = rollupFees(on, owner.publicKey, health);
   const writeHealth = healthFile(healthPath, "KEEPER_HEALTH_FILE");
   let rangeWindow = initialRangeWindow(rangeSeats);
   let cursor: PassCursor = null;
@@ -2020,6 +2113,7 @@ async function keeper(on: Target): Promise<void> {
       for (const walk of settling) {
         health.market(walk.marketId, {
           settleSeatsLeft: seatsLeft(walk, run.to),
+          settlePassedOver: passedOverHealth(walk),
         });
       }
       for (const id of sweep.stale.filter((each) => closed.has(each))) {
@@ -2054,6 +2148,7 @@ async function keeper(on: Target): Promise<void> {
           "check the cranks and the feed. The keeper stops.",
       );
     }
+    if (await fees.check(Date.now())) alert = true;
     const healthy = sweepHealthy(failed, stale.size, alert);
     lastSweep = afterSweep(
       lastSweep,
@@ -2066,13 +2161,11 @@ async function keeper(on: Target): Promise<void> {
     }
     health.duty("pass", !failed, Date.now());
     health.duty("no alert", healthy, Date.now());
-    try {
+    if (fees.lamports !== null) {
       health.keeper({
-        signerLamports: await on.rollup.getBalance(owner.publicKey),
+        signerLamports: fees.lamports,
         lastPassSeconds: (Date.now() - passBeganMs) / 1_000,
       });
-    } catch (error) {
-      console.log(`${at()} keeper balance read failed: ${errorLine(error)}`);
     }
     writeHealth(health.report(Date.now()));
     const pause = backoffMs(everySeconds * 1_000, erroredInARow);

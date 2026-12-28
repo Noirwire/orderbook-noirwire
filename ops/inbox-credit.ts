@@ -16,22 +16,38 @@
  *
  * It sends nothing to the rollup while the cursor's mode is 0, gate bit 8 is
  * clear or the exchange is paused, and nothing at all before the exchange is
- * on the next layout. It says an ALERT once the oldest record the cursor has
- * not decided has waited `INBOX_CREDIT_ALERT_AFTER` seconds (300 by default)
- * on the rollup clock, naming what it waits on, again every three minutes
- * while it lasts, and a line when it ends. A round whose read or rollup send
- * fails is said and the next waits longer, doubling up to 60 s; a refund that
- * fails is tried again a minute later and holds up nothing else. A round
- * takes at most `INBOX_CREDIT_DEADLINE` seconds (60 by default). After a
- * round in which nothing failed and no ALERT stands it pings
+ * on the next layout. It says an ALERT once a record it has read marked is
+ * not decided within `INBOX_CREDIT_ALERT_AFTER` seconds (300 by default) of
+ * that read, naming what it waits on; once the oldest record has waited
+ * `INBOX_MARK_ALERT_AFTER` seconds (21,600 by default) on the rollup clock
+ * for its mark, which is the multisig's to give; once the refund of the same
+ * record has failed for `INBOX_CREDIT_ALERT_AFTER` seconds, naming the record,
+ * its depositor and the error; and once the ring holds 64 records not yet
+ * released, where the sweep policy sweeps. Each is said again every three
+ * minutes while it lasts, and a line when it ends. A round whose read or
+ * rollup send fails is said and the next waits longer, doubling up to 60 s; a
+ * refund that fails is tried again a minute later and holds up nothing else.
+ * A round takes at most `INBOX_CREDIT_DEADLINE` seconds (60 by default).
+ * After a round in which nothing failed and no ALERT stands it pings
  * `HEALTHCHECK_URL` when set, and writes its health to
  * `INBOX_CREDIT_HEALTH_FILE` when set, with the records waiting, the oldest
- * one's age, what it waits on, the credits, claims and refunds sent and the
- * failures.
+ * one's age, what it waits on, the oldest wait for a mark, the ring's
+ * occupancy, the refund that keeps failing, the credits, claims and refunds
+ * sent and the failures.
  *
  * Its key is kept at the deployment's `inbox-credit` key path and made there
  * on the first start. It pays the fee of each refund on Solana, so it holds a
- * little SOL there.
+ * little SOL there. It refunds only to the depositor's associated token
+ * account and never creates a token account, whose rent would go to the
+ * depositor.
+ *
+ * It skips preflight on the rollup and sends on the rollup charging nothing
+ * for its calls, so each round it reads its key's balance there
+ * (`rollupFees`, `ops/upkeep.ts`): a fall at all across rounds that sent no
+ * refund is an ALERT for an hour, as is a spend past
+ * `ROLLUP_SPEND_ALERT_PER_HOUR` lamports in the last hour, which counts a fall
+ * across a refund (its fee on Solana may show in the rollup's copy of the
+ * key), and either holds back the ping; the health file carries `rollupFees`.
  */
 import type { Keypair } from "@solana/web3.js";
 import {
@@ -46,16 +62,11 @@ import {
   decodeRoot4,
 } from "../sdk/dist/index.js";
 import { Health, healthFile } from "./bot-health";
-import {
-  errorLine,
-  keyPath,
-  rollupIsRunBy,
-  run,
-  sendingAs,
-  type Target,
-} from "./deployment";
+import { errorLine, keyPath, run, sendingAs, type Target } from "./deployment";
 import { at, heartbeatTo, heartbeatUrl } from "./heartbeat";
 import {
+  MARK_ALERT_SECONDS,
+  SWEEP_AT_OCCUPANCY,
   WAIT_ALERT_SECONDS,
   freshMemory,
   inboxHealthReport,
@@ -65,11 +76,13 @@ import {
   type RoundOutcome,
 } from "./inbox-credit-plan";
 import { keyAt } from "./keys";
+import { botStarts } from "./program";
 import { send, sendOnSolana, sleep } from "./sending";
 import {
   MAX_DEADLINE_SECONDS,
   backoffMs,
   positiveInteger,
+  rollupFees,
   roundErrorKind,
   withDeadline,
 } from "./upkeep";
@@ -90,6 +103,11 @@ function settings() {
       "INBOX_CREDIT_ALERT_AFTER",
       process.env.INBOX_CREDIT_ALERT_AFTER,
       WAIT_ALERT_SECONDS,
+    ),
+    markAlertAfterSeconds: positiveInteger(
+      "INBOX_MARK_ALERT_AFTER",
+      process.env.INBOX_MARK_ALERT_AFTER,
+      MARK_ALERT_SECONDS,
     ),
     deadlineSeconds: positiveInteger(
       "INBOX_CREDIT_DEADLINE",
@@ -148,22 +166,33 @@ function inboxIo(on: Target, key: Keypair): InboxIo {
 }
 
 run(async (on) => {
-  const { everySeconds, alertAfterSeconds, deadlineSeconds, ...rest } =
-    settings();
-  await rollupIsRunBy(on);
+  const {
+    everySeconds,
+    alertAfterSeconds,
+    markAlertAfterSeconds,
+    deadlineSeconds,
+    ...rest
+  } = settings();
+  await botStarts(on);
   const key = keyAt(keyPath(on, "inbox-credit"));
   const say = (line: string) => console.log(`${at()} ${line}`);
   console.log(
     `crediting the deposit inbox on ${on.network} as ${key.publicKey.toBase58()} every ${everySeconds} s, and at once after a round whose send landed; ` +
-      `alerting when a record has waited ${alertAfterSeconds} s; a round that takes more than ${deadlineSeconds} s counts as failed` +
+      `alerting when a marked record is not decided or a refund keeps failing for ${alertAfterSeconds} s, when a record has waited ${markAlertAfterSeconds} s for its mark, and at ${SWEEP_AT_OCCUPANCY} records in the ring; a round that takes more than ${deadlineSeconds} s counts as failed` +
       `${rest.healthcheck ? "; pinging HEALTHCHECK_URL after good rounds" : ""}` +
       `${rest.healthPath ? "; writing its health to INBOX_CREDIT_HEALTH_FILE" : ""}`,
   );
   const alive = heartbeatTo(rest.healthcheck);
   const write = healthFile(rest.healthPath, "INBOX_CREDIT_HEALTH_FILE");
   const health = new Health("inbox-credit", on.network);
+  const fees = rollupFees(on, key.publicKey, health);
   const memory = freshMemory();
   const io = inboxIo(on, key);
+  const refundOnSolana = io.refund;
+  io.refund = async (record, mint) => {
+    fees.paidElsewhere();
+    await refundOnSolana(record, mint);
+  };
   let erroredInARow = 0;
   for (;;) {
     const nowMs = Date.now();
@@ -173,6 +202,7 @@ run(async (on) => {
         inboxRound(io, memory, health, {
           nowMs,
           alertAfterSeconds,
+          markAlertAfterSeconds,
           say,
           signal,
         }),
@@ -184,6 +214,7 @@ run(async (on) => {
       memory.counts.failures += 1;
     }
     erroredInARow = outcome.backOff ? erroredInARow + 1 : 0;
+    if (await fees.check(Date.now())) outcome = { ...outcome, healthy: false };
     write(inboxHealthReport(health, memory, Date.now()));
     if (outcome.healthy) void alive();
     if (outcome.moved && !outcome.backOff) continue;

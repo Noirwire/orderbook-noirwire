@@ -6,26 +6,39 @@ import {
   Addresses,
   MARKET_EXT_LEN,
   MARKET_EXT_TAG,
+  PASSED_OVER_REPORTED,
   POOL_PAGE_NUMBERS,
   PROGRAM_ID,
   WIND_DOWN,
   decodeMarketExt,
+  decodePassedOver,
   marketExtAddress,
   settleWoundDown,
   settleWoundDownRange,
   startWindDown,
   windDownBand,
 } from "../sdk/dist/index.js";
+import { readFileSync } from "node:fs";
+import { Health } from "../ops/bot-health";
 import { shardSeats } from "../ops/keeper-accounts";
 import {
+  PASSED_OVER_SHOWN,
   SETTLE_RANGE_SEATS,
   afterSettleCall,
+  afterSingleSettles,
+  passedOverHealth,
+  passedOverNotices,
+  rangeSeats,
+  refusalIn,
+  returnedBy,
   seatsLeft,
   settleRangeOf,
   settleWalks,
+  withPassedOver,
+  type PassedOver,
   type SettleWalk,
 } from "../ops/keeper-wind-down";
-import { backoffMs, type SeatRange } from "../ops/upkeep";
+import { backoffMs, type SeatRange, type Standing } from "../ops/upkeep";
 
 const key = (fill: number) => new PublicKey(new Uint8Array(32).fill(fill));
 const addresses = new Addresses(PROGRAM_ID);
@@ -82,7 +95,7 @@ describe("the wind-down builders and record", () => {
     );
   });
 
-  it("settle one seat with the market's page writable, every other page read only, then the sidecar and the pool pages writable", () => {
+  it("settle one seat with every risk page it names writable, since under the profit wait it may mark a closed market's row on any, then the sidecar and the pool pages writable", () => {
     const settle = settleWoundDown(9, 0x0102_0304, {
       riskPages: [0, 1, 2],
       poolPages: POOL_PAGE_NUMBERS,
@@ -95,9 +108,9 @@ describe("the wind-down builders and record", () => {
       written(addresses.book(9)),
       read(addresses.priceFeed(9)),
       written(marketExtAddress(PROGRAM_ID, 9)),
-      read(next.riskPage(0)),
+      written(next.riskPage(0)),
       written(next.riskPage(1)),
-      read(next.riskPage(2)),
+      written(next.riskPage(2)),
       written(next.sidecar),
       ...POOL_PAGE_NUMBERS.map((page) => written(next.poolPage(page))),
     ]);
@@ -121,6 +134,23 @@ describe("the wind-down builders and record", () => {
     expect(
       argumentsOf(settle, "settle_wound_down_range_v4").toString("hex"),
     ).to.equal("03" + "70110100" + "0102");
+  });
+
+  it("read the seats a range passed over from its return data, four bytes each, and none from none", () => {
+    expect(decodePassedOver(new Uint8Array(0))).to.deep.equal([]);
+    const data = new Uint8Array(8);
+    const view = new DataView(data.buffer);
+    view.setUint32(0, 7, true);
+    view.setUint32(4, 70_000, true);
+    expect(decodePassedOver(data)).to.deep.equal([7, 70_000]);
+    expect(PASSED_OVER_REPORTED).to.equal(256);
+    expect(() =>
+      decodePassedOver(new Uint8Array(4 * PASSED_OVER_REPORTED)),
+    ).to.not.throw();
+    expect(() => decodePassedOver(new Uint8Array(6))).to.throw(/6 bytes/);
+    expect(() =>
+      decodePassedOver(new Uint8Array(4 * PASSED_OVER_REPORTED + 4)),
+    ).to.throw(/1028 bytes/);
   });
 
   it("address another deployment's accounts when given its program", () => {
@@ -214,6 +244,7 @@ describe("the keeper's settlement of wound-down markets", () => {
       window: { slots: SETTLE_RANGE_SEATS, clean: 0 },
       failures: 0,
       retryAtMs: 0,
+      passedOver: [],
     });
     const moved = { ...seven, next: 900 };
     expect(settleWalks([moved], [7, 9], 0)).to.deep.equal([
@@ -323,5 +354,252 @@ describe("the keeper's settlement of wound-down markets", () => {
       }
     }
     expect(seen.every((times) => times === 1)).to.equal(true);
+  });
+});
+
+describe("the keeper's seats a wound-down market's range passed over", () => {
+  const PROGRAM = PROGRAM_ID.toBase58();
+
+  /** `seats` as a range's return data: each a u32 little endian. */
+  function returnData(seats: number[]) {
+    const data = new Uint8Array(4 * seats.length);
+    const view = new DataView(data.buffer);
+    seats.forEach((seat, at) => view.setUint32(4 * at, seat, true));
+    return data;
+  }
+  const returnLine = (programId: string, data: Uint8Array) =>
+    `Program return: ${programId} ${Buffer.from(data).toString("base64")}`;
+  const anchorRefusal = (name: string, number: number) =>
+    `{"InstructionError":[1,{"Custom":${number}}]}\n` +
+    `Program log: AnchorError occurred. Error Code: ${name}. Error Number: ${number}. Error Message: ${name}.`;
+  const walkOf = (marketId: number, seats: number[]) =>
+    withPassedOver(settleWalks([], [marketId], 0)[0], seats);
+
+  it("reads the return data the program left from a landed transaction's log, none when it left none, and nothing from a truncated log", () => {
+    const logs = [
+      `Program ${PROGRAM} invoke [1]`,
+      "Program log: seat 12 not settled: MathOverflow",
+      returnLine(key(3).toBase58(), returnData([99])),
+      returnLine(PROGRAM, returnData([12, 70_000])),
+      `Program ${PROGRAM} success`,
+    ];
+    expect([...returnedBy(logs, PROGRAM)!]).to.deep.equal([
+      ...returnData([12, 70_000]),
+    ]);
+    expect(returnedBy([`Program ${PROGRAM} success`], PROGRAM)).to.have.length(
+      0,
+    );
+    expect(
+      returnedBy([...logs.slice(0, 2), "Log truncated"], PROGRAM),
+    ).to.equal(null);
+  });
+
+  it("keeps the seats a range passed over by rising seat, once each, while the walk goes past the range and ends done but for them", () => {
+    const [walk] = settleWalks([], [7], 0);
+    const first = settleRangeOf(walk, 100, 0)!;
+    const landed = withPassedOver(
+      afterSettleCall(walk, first, null, 0, 1_000),
+      [40, 12],
+    );
+    expect(landed.next).to.equal(64);
+    expect(landed.passedOver).to.deep.equal([
+      { seat: 12, refusal: null },
+      { seat: 40, refusal: null },
+    ]);
+    const tried: SettleWalk = {
+      ...landed,
+      passedOver: [
+        { seat: 12, refusal: "MathOverflow (6040)" },
+        { seat: 40, refusal: null },
+      ],
+    };
+    expect(withPassedOver(tried, [70, 40]).passedOver).to.deep.equal([
+      { seat: 12, refusal: "MathOverflow (6040)" },
+      { seat: 40, refusal: null },
+      { seat: 70, refusal: null },
+    ]);
+    const done = withPassedOver(
+      afterSettleCall(landed, settleRangeOf(landed, 100, 0)!, null, 0, 1_000),
+      [],
+    );
+    expect(settleRangeOf(done, 100, 0)).to.equal(null);
+    expect(seatsLeft(done, 100)).to.equal(0);
+    expect(done.passedOver.map(({ seat }) => seat)).to.deep.equal([12, 40]);
+    expect(rangeSeats({ start: 62, count: 3 })).to.deep.equal([62, 63, 64]);
+  });
+
+  it("names a refusal by the program's error name and number, by its number alone, or not at all when the program gave none", () => {
+    expect(refusalIn(anchorRefusal("MathOverflow", 6040))).to.equal(
+      "MathOverflow (6040)",
+    );
+    expect(refusalIn('{"InstructionError":[1,{"Custom":6123}]}')).to.equal(
+      "error 6123",
+    );
+    expect(refusalIn("fetch failed")).to.equal(null);
+  });
+
+  it("drops a seat whose settlement alone landed, keeps one refused with what it was refused with, and says a refusal only when it is new for the seat", () => {
+    const walk = walkOf(7, [12, 40, 41]);
+    const first = afterSingleSettles(
+      walk,
+      new Map([
+        [12, "MathOverflow (6040)"],
+        [40, null],
+        [41, "error 6123"],
+      ]),
+    );
+    expect(first.walk.passedOver).to.deep.equal([
+      { seat: 12, refusal: "MathOverflow (6040)" },
+      { seat: 41, refusal: "error 6123" },
+    ]);
+    expect(first.lines).to.deep.equal([
+      "market 7: seat 12 stays passed over: its settlement alone is refused with MathOverflow (6040)",
+      "market 7: seat 41 stays passed over: its settlement alone is refused with error 6123",
+      "market 7: seat 40, which the range passed over, is settled alone",
+    ]);
+    const second = afterSingleSettles(
+      first.walk,
+      new Map([
+        [12, "MathOverflow (6040)"],
+        [41, "WindDownState (6250)"],
+      ]),
+    );
+    expect(second.lines).to.deep.equal([
+      "market 7: seat 41 stays passed over: its settlement alone is refused with WindDownState (6250)",
+    ]);
+    const third = afterSingleSettles(second.walk, new Map([[12, null]]));
+    expect(third.walk.passedOver).to.deep.equal([
+      { seat: 41, refusal: "WindDownState (6250)" },
+    ]);
+    expect(third.lines).to.deep.equal([
+      "market 7: seat 12, which the range passed over, is settled alone",
+    ]);
+    const seats = [12, 40, 41, 50, 51, 52, 53, 54, 55, 56, 57];
+    const all = afterSingleSettles(
+      walkOf(7, seats),
+      new Map(seats.map((seat) => [seat, null])),
+    );
+    expect(all.walk.passedOver).to.deep.equal([]);
+    expect(all.lines).to.deep.equal([
+      "market 7: seats 12, 40, 41, 50, 51, 52, 53, 54 and 3 more, which the range passed over, are settled alone",
+    ]);
+    expect(
+      afterSingleSettles(
+        walkOf(7, [12, 40]),
+        new Map([
+          [12, null],
+          [40, null],
+        ]),
+      ).lines,
+    ).to.deep.equal([
+      "market 7: seats 12 and 40, which the range passed over, are settled alone",
+    ]);
+  });
+
+  it("alerts while seats stand passed over, naming the market, the seats and what each was refused with, and saying the single-seat settlement shows the refusal's name; again every three minutes, and RECOVERED once the last is settled", () => {
+    const walk = afterSingleSettles(
+      walkOf(7, [12, 40]),
+      new Map([[12, "MathOverflow (6040)"]]),
+    ).walk;
+    const quiet = settleWalks([], [9], 0)[0];
+    const began = passedOverNotices(new Map(), [walk, quiet], 1_000);
+    expect(began.lines).to.have.length(1);
+    const [alert] = began.lines;
+    expect(alert).to.match(
+      /^ALERT market 7 is wound down, but its range settlement passed over 2 seats of the keeper's run /,
+    );
+    expect(alert).to.include(
+      "(seat 12 refused alone with MathOverflow (6040); seat 40 not yet tried alone)",
+    );
+    expect(alert).to.include(
+      "The single-seat settlement (settle_wound_down_v4) shows the refusal's name",
+    );
+    expect([...began.after.keys()]).to.deep.equal([7]);
+    expect(
+      passedOverNotices(began.after, [walk, quiet], 61_000).lines,
+    ).to.deep.equal([]);
+    expect(
+      passedOverNotices(began.after, [walk, quiet], 181_000).lines[0],
+    ).to.match(/^ALERT market 7 /);
+    const ended = passedOverNotices(
+      began.after,
+      [{ ...walk, passedOver: [] }, quiet],
+      31_000,
+    );
+    expect(ended.lines).to.deep.equal([
+      "RECOVERED market 7: every seat its range settlement passed over is settled, after about 30 s",
+    ]);
+    expect(ended.after.size).to.equal(0);
+    const one = passedOverNotices(new Map(), [walkOf(4, [5])], 0).lines[0];
+    expect(one).to.include("passed over 1 seat of the keeper's run (seat 5 ");
+    const before: ReadonlyMap<number, Standing<PassedOver[]>> = new Map();
+    expect(passedOverNotices(before, [quiet], 0)).to.deep.equal({
+      after: new Map(),
+      lines: [],
+    });
+  });
+
+  it("names the first eight seats in the alert and the health file, and how many in all", () => {
+    const seats = Array.from({ length: 11 }, (_, at) => 100 + at);
+    const walk = walkOf(7, seats);
+    expect(PASSED_OVER_SHOWN).to.equal(8);
+    expect(passedOverHealth(walk)).to.deep.equal({
+      count: 11,
+      first: seats.slice(0, 8),
+    });
+    expect(passedOverHealth(settleWalks([], [7], 0)[0])).to.deep.equal({
+      count: 0,
+      first: [],
+    });
+    const [line] = passedOverNotices(new Map(), [walk], 0).lines;
+    expect(line).to.include("passed over 11 seats");
+    expect(line).to.include("seat 107 not yet tried alone; and 3 more)");
+    expect(line).to.not.include("seat 108");
+    const health = new Health("keeper", "devnet");
+    health.market(7, {
+      settleSeatsLeft: 0,
+      settlePassedOver: passedOverHealth(walk),
+    });
+    expect(health.report(0).markets[7]).to.deep.equal({
+      settleSeatsLeft: 0,
+      settlePassedOver: { count: 11, first: seats.slice(0, 8) },
+    });
+  });
+
+  it("has the keeper read each range's return data, count a range it cannot read as passed over whole, send each passed-over seat's settlement alone every pass, alert on them and give them to its health file", () => {
+    const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
+    for (const piece of [
+      "decodePassedOver(",
+      "returnedBy(",
+      "rangeSeats(range)",
+      "settleWoundDown(walk.marketId, seat, accounts)",
+      "afterSingleSettles(",
+      "passedOverNotices(",
+      "settlePassedOver: passedOverHealth(walk)",
+    ]) {
+      expect(keeper, piece).to.include(piece);
+    }
+  });
+
+  it("has the keeper's settlements name the risk page of every perp market, each writable, and the pool's pages once the pool is on, so a debt mark on any closed market's row can land", () => {
+    const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
+    for (const piece of [
+      "const { ids, poolOn } = await heldPerpMarketIds(addresses, rollupWatch); const accounts = { riskPages: riskPagesOf(ids), poolPages: poolOn ? POOL_PAGE_NUMBERS : undefined, programId, };",
+    ]) {
+      expect(keeper, piece).to.include(piece);
+    }
+    const pages = [0, 1, 2, 3, 4, 5, 6];
+    for (const settle of [
+      settleWoundDown(40, 3, { riskPages: pages }),
+      settleWoundDownRange(40, 0, 64, { riskPages: pages }),
+    ]) {
+      expect(
+        pages.map(
+          (page) =>
+            settle.keys.find((meta) => meta.pubkey.equals(next.riskPage(page)))
+              ?.isWritable,
+        ),
+      ).to.deep.equal(pages.map(() => true));
+    }
   });
 });

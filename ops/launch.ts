@@ -4,6 +4,7 @@
  * again, when the smoke may run, and the whole tokens a variable names. The launch steps, the market check and the mark check are
  * the client's operator functions, re-exported here for the scripts.
  */
+import { existsSync } from "fs";
 import { type PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT_NEXT,
@@ -20,6 +21,7 @@ import {
 import type { DeploymentDescription } from "./deployment";
 import { tokenAtoms } from "./exiting";
 import { CUSTODY_CAP_REACHED, NO_SEAT, wholeTokens } from "./funding";
+import { heldKey } from "./keys";
 import { errorCode } from "./upkeep";
 
 export {
@@ -369,6 +371,8 @@ export type KeeperTopUp = {
   tokens: bigint;
   /** The keeper's public key, when it was given; otherwise the one of the key kept for it. */
   keeper: PublicKey | null;
+  /** The file of a further keeper's key, `KEEPER_KEYFILE`, when it was given. */
+  keeperKeyFile: string | null;
 };
 
 /** A top-up of the keeper's seat, refused unless the wallet's key file and the amount are plainly given. */
@@ -385,6 +389,7 @@ export function keeperTopUpRequest(
     keyFile,
     tokens: wholeTokens(settings.AMOUNT),
     keeper: keeper ? ownerKey("KEEPER", keeper) : null,
+    keeperKeyFile: settings.KEEPER_KEYFILE || null,
   };
 }
 
@@ -455,6 +460,30 @@ export function keeperSeatOwner(
     );
   }
   return owner;
+}
+
+/**
+ * The keeper whose seat a top-up funds, and the file its key is read from:
+ * the one `KEEPER_KEYFILE` names, a further keeper's, else the first keeper's
+ * kept at `keptAt`. The keys folder never chooses it, since the make targets
+ * set their own.
+ */
+export function toppedUpKeeper(
+  request: KeeperTopUp,
+  keptAt: string,
+): { owner: PublicKey; keyFile: string } {
+  const keyFile = request.keeperKeyFile ?? keptAt;
+  if (request.keeperKeyFile !== null && !existsSync(keyFile)) {
+    throw new Error(
+      `KEEPER_KEYFILE names ${keyFile}, which is not there: name the further keeper's key file. Nothing was sent.`,
+    );
+  }
+  const owner = keeperSeatOwner(
+    request.keeper,
+    existsSync(keyFile) ? heldKey(keyFile).publicKey : null,
+    keyFile,
+  );
+  return { owner, keyFile };
 }
 
 /** What a keeper's top-up deposits: from `wallet`'s token account `from`, `atoms` to `keeper`'s seat, raising its principal once the pool is on. */

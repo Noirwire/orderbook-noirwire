@@ -124,8 +124,12 @@ class NextLayoutCalls extends Instructions {
   private readonly v4 = new InstructionsV4();
   exits: ExitSpec[] = [];
 
-  private valued(call: OrderKeyCall) {
-    return { ...call, riskPages: [0], withExt: false };
+  /** The call as the client valued it from the root record. */
+  private valued({
+    riskPages = [],
+    ...call
+  }: OrderKeyCall & { riskPages?: number[] }) {
+    return { ...call, riskPages };
   }
 
   override placeOrder(call: OrderKeyCall, order: OrderInput) {
@@ -1266,7 +1270,7 @@ describe("the client, against a fake rollup", () => {
         replacement: Keypair.generate().publicKey,
         clientOrderId: 7n,
         marketId,
-        riskPages: [0],
+        riskPages: [0, 1],
         withExt,
         poolPages: POOL_PAGE_NUMBERS,
       };
@@ -1431,6 +1435,64 @@ describe("the client, against a fake rollup", () => {
         EXIT_RESULT_KIND.cancelExits,
       ]),
     );
+    sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("names the same public accounts in an order, a cancel, a cancel of all, a sync and an exit call it sends on a market of the next layout, with perps on two risk pages", async () => {
+    const keys = OrderKeyManager.fresh(seed());
+    const rollup = new FakeRollup(keys);
+    rollup.root = { perps: [0, 9], extended: [], poolOn: true };
+    const client = new TraderClient(
+      rollup.connection,
+      rollup.connection,
+      rollup.owner,
+      keys,
+      PROGRAM_ID,
+      { instructions: new NextLayoutCalls(), push: false },
+    );
+    const next = new InstructionsV4();
+    const marketId = 0;
+    const sealedAccounts = new Set(
+      [
+        next.addresses.ledger,
+        next.addresses.book(marketId),
+        next.next.heap(marketId),
+        next.next.sidecar,
+        ...POOL_PAGE_NUMBERS.map((page) => next.next.poolPage(page)),
+      ].map(String),
+    );
+    const publicAccounts = async (call: () => Promise<unknown>) => {
+      await call();
+      const message = Transaction.from(
+        rollup.sent[rollup.sent.length - 1],
+      ).compileMessage();
+      return message.accountKeys
+        .map((key, index) =>
+          message.isAccountSigner(index)
+            ? "order key"
+            : `${String(key)} ${message.isAccountWritable(index) ? "w" : "-"}`,
+        )
+        .filter((named) => !sealedAccounts.has(named.split(" ")[0]))
+        .sort();
+    };
+    const named = {
+      exitList: await publicAccounts(() => client.listExits(marketId)),
+      order: await publicAccounts(() => client.placeOrder(marketId, bid)),
+      cancel: await publicAccounts(() => client.cancelOrder(marketId, 1n)),
+      cancelAll: await publicAccounts(() => client.cancelAll(marketId)),
+      sync: await publicAccounts(() => client.syncView(marketId)),
+    };
+    for (const page of [0, 1]) {
+      const address = String(next.next.riskPage(page));
+      expect(
+        named.exitList.some((entry) => entry.startsWith(address)),
+        `risk page ${page}`,
+      ).to.equal(true);
+    }
+    for (const [name, accounts] of Object.entries(named)) {
+      expect(accounts, name).to.deep.equal(named.exitList);
+    }
     sameKeys(keys, rollup);
     client.close();
   });

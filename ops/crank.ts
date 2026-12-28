@@ -145,6 +145,13 @@
  * (`ops/bot-health.ts`): each source's last sync and standing, each market's
  * mark age, funding age and hours, and the funding updates that failed.
  *
+ * It skips preflight on the rollup and sends every round on the rollup
+ * charging nothing for its calls, so every 5 s, as it writes its health, it
+ * reads its key's balance there (`rollupFees`, `ops/upkeep.ts`): a fall at all
+ * is an ALERT for an hour, as is a spend past `ROLLUP_SPEND_ALERT_PER_HOUR`
+ * lamports in the last hour, and either holds back the ping; the health file
+ * carries `rollupFees`.
+ *
  * The Makefile is the way in (`make rehearsal-crank`).
  */
 import {
@@ -168,14 +175,7 @@ import {
   decodeStats,
 } from "../sdk/dist/index.js";
 import { BOUND_EXPO, observationIn } from "../sdk/dist/operator/index.js";
-import {
-  errorLine,
-  keyPath,
-  rollupIsRunBy,
-  run,
-  sendingAs,
-  type Target,
-} from "./deployment";
+import { errorLine, keyPath, run, sendingAs, type Target } from "./deployment";
 import { HEARTBEAT_LABEL, at, heartbeatTo, heartbeatUrl } from "./heartbeat";
 import {
   extendedMarkets,
@@ -209,7 +209,7 @@ import {
   type MarketSessionState,
 } from "./session-plan";
 import { keyAt } from "./keys";
-import { deployedAsBuilt } from "./program";
+import { botStarts } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
 import {
   CRANK_DELAY_SPAN_MS,
@@ -240,6 +240,7 @@ import {
   positiveInteger,
   refusalOutcome,
   resendDue,
+  rollupFees,
   roundErrorKind,
   roundLineDue,
   roundWasGood,
@@ -995,8 +996,7 @@ async function crank(on: Target): Promise<void> {
     reopenGraceSeconds,
     healthPath,
   } = settings();
-  if (on.profile === "mainnet") await deployedAsBuilt(on);
-  await rollupIsRunBy(on);
+  await botStarts(on);
   const everyMs = crankEveryMs(configured);
   console.log(
     `cranking ${on.network} on every change to the rollup's accounts over its websocket, and at least every ${everyMs} ms; giving up after ${giveUpSeconds} s in a row of its own faults (a failed rollup read, a socket fault, a round that takes more than ${deadlineSeconds} s), never over one source, which is alerted and backs off alone` +
@@ -1028,6 +1028,7 @@ async function crank(on: Target): Promise<void> {
     reopenGraceSeconds,
     health: new Health("crank", on.network),
   };
+  const fees = rollupFees(on, crankKey.publicKey, rig.health);
   const delayMs = crankPhaseMs(
     crankKey.publicKey.toBytes(),
     phaseSeed,
@@ -1081,6 +1082,7 @@ async function crank(on: Target): Promise<void> {
     }
     const now = Date.now();
     if (
+      !fees.alerting &&
       mayPing(roundWasGood(streaks, errored), fires.failing) &&
       now - pingedAtMs >= PING_EVERY_MS
     ) {
@@ -1090,6 +1092,7 @@ async function crank(on: Target): Promise<void> {
     rig.health.duty("round", !errored, now);
     if (errored || now - healthAtMs >= HEALTH_EVERY_MS) {
       healthAtMs = now;
+      void fees.check(now);
       writeHealth(rig.health.report(now));
     }
     erroredInARow = errored ? erroredInARow + 1 : 0;

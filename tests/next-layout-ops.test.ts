@@ -1,5 +1,7 @@
 import { expect } from "chai";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import {
   ACCOUNT_LEN,
@@ -16,11 +18,14 @@ import {
   Instructions,
   InstructionsV4,
   LAYOUT_FROZEN,
+  MARKET_EXT_LEN,
+  MARKET_EXT_TAG,
   MARKET_STATUS,
   MAX_SEATS,
   MOVED_KIND,
   MIGRATION_STEP,
   MIGRATION_STEPS_ALL,
+  ORDER_KEYS,
   MigrationInstructionsV4,
   NEW_CLAIMS,
   ORACLE_HEALTH,
@@ -31,6 +36,7 @@ import {
   ROOT4_TAG,
   SESSIONS,
   decodeExchange,
+  decodeMarketExt,
   decodeRoot4,
   ledgerLen,
   packedMarks,
@@ -63,6 +69,7 @@ import {
   INBOX_SKIP_WARNING,
   NEXT_ADMIN_ACTIONS,
   NEXT_ADMIN_HELP,
+  bookedAhead,
   gateNames,
   gatesAfter,
   houseRefusal,
@@ -74,14 +81,20 @@ import {
   marksOf,
   nextAdminRequest,
   readinessRefusal,
+  refundToRefusal,
   resumeCheckRefusal,
+  resumeReference,
+  riseLine,
   sweepSeenRefusal,
   sweepUpTo,
   sweptAmount,
+  updateReadsBack,
   viewReadOf,
   windDownNotice,
   windDownRefusal,
+  type CreditRead,
   type PendingRecord,
+  type ResumeFacts,
 } from "../ops/next-admin-request";
 import {
   NEXT_ADMIN_STEPS,
@@ -89,8 +102,14 @@ import {
   nextAdminHelp,
 } from "../ops/next-admin-steps";
 import { growRequest, growthSteps } from "../ops/pool-supply";
-import { keeperDepositInstruction, keeperViewRefusal } from "../ops/launch";
+import {
+  keeperDepositInstruction,
+  keeperTopUpRequest,
+  keeperViewRefusal,
+  toppedUpKeeper,
+} from "../ops/launch";
 import { currentLayoutOnly, resumeNamed } from "../ops/administering";
+import { atomsPerLot } from "../sdk/dist/operator/index.js";
 
 const RISK_PAGES = 0b111_1111;
 const POOL_PAGES = 0x01fe;
@@ -941,57 +960,116 @@ describe("the admin command's steps after the switch", () => {
     }
   });
 
-  it("resumes a market only against an outside price it is given, read as the market's quote atoms per lot", () => {
+  it("resumes a market against the outside price its public sources give, taking a typed one only as an explicit override", () => {
+    const active = { ACTION: "market-status", MARKET: "4", STATUS: "active" };
+    expect(nextAdminRequest(active)).to.deep.equal({
+      action: "market-status",
+      apply: false,
+      marketId: 4,
+      status: "active",
+      referenceOverride: null,
+    });
     expect(
       nextAdminRequest({
-        ACTION: "market-status",
-        MARKET: "4",
-        STATUS: "active",
+        ...active,
         REFERENCE: "180.25",
+        REFERENCE_OVERRIDE: "yes",
       }),
     ).to.deep.equal({
       action: "market-status",
       apply: false,
       marketId: 4,
       status: "active",
-      reference: { price: 18_025n, expo: -2 },
+      referenceOverride: { price: 18_025n, expo: -2 },
     });
-    expect(() =>
-      nextAdminRequest({
-        ACTION: "market-status",
-        MARKET: "4",
-        STATUS: "active",
-      }),
-    ).to.throw(/REFERENCE=<the price in USD of one whole base token/);
+    const refused: [Record<string, string>, RegExp][] = [
+      [
+        { ...active, REFERENCE: "180.25" },
+        /REFERENCE=180\.25 overrides the outside price.*REFERENCE_OVERRIDE=yes/,
+      ],
+      [
+        { ...active, REFERENCE: "180.25", REFERENCE_OVERRIDE: "true" },
+        /REFERENCE_OVERRIDE=yes/,
+      ],
+      [{ ...active, REFERENCE_OVERRIDE: "yes" }, /needs REFERENCE=/],
+      [
+        { ...active, REFERENCE: "1,80", REFERENCE_OVERRIDE: "yes" },
+        /REFERENCE is 1,80/,
+      ],
+    ];
+    for (const [settings, refusal] of refused) {
+      const said = JSON.stringify(settings);
+      expect(() => nextAdminRequest(settings), said).to.throw(refusal);
+      expect(() => nextAdminRequest(settings), said).to.throw(
+        /Nothing was sent\.$/,
+      );
+    }
+
+    const typed = { price: 18_025n, expo: -2 };
+    expect(resumeReference(null)).to.deep.equal({ from: "sources" });
+    expect(resumeReference(typed)).to.deep.equal({
+      from: "override",
+      price: typed,
+    });
 
     const lot = { baseLot: 10_000_000n, baseDecimals: 9, quoteDecimals: 6 };
-    const facts = {
+    const reference = atomsPerLot(typed, lot);
+    expect(reference).to.equal(1_802_500n);
+    const facts: ResumeFacts = {
       mark: 1_802_500n,
       ageSeconds: 5n,
       maxPriceAge: 60n,
       oracleHealth: ORACLE_HEALTH.healthy,
+      guardPasses: true,
+      shortfall: 0n,
+      covered: 100n,
+      openInterestCap: 100n,
+      adminUpgrades: false,
+      keeperWhy: null,
     };
-    const reference = { price: 18_025n, expo: -2 };
-    expect(resumeCheckRefusal(facts, reference, lot)).to.equal(null);
-    expect(
-      resumeCheckRefusal({ ...facts, mark: 1_830_000n }, reference, lot),
-    ).to.match(
-      /^The mark 1830000 is 153 bp from the outside price, 1802500 quote atoms a lot: more than 100 bp/,
+    expect(resumeCheckRefusal(facts, reference)).to.equal(null);
+    const refusals: [Partial<ResumeFacts>, RegExp][] = [
+      [{ mark: 1_830_000n }, /the mark is 153 bps from the reference price/],
+      [{ mark: 18_025_000n }, / 90000 bps /],
+      [{ ageSeconds: 61n }, /61 s old.*max price age of 60 s/],
+      [
+        { oracleHealth: ORACLE_HEALTH.dislocated },
+        /price health is not healthy/,
+      ],
+      [{ guardPasses: false }, /USDC guard is not passing/],
+      [{ shortfall: 7n }, /shortfall of 7 quote atoms/],
+      [{ covered: 99n }, /insurance covers 99 lots.*cap of 100/],
+      [{ adminUpgrades: true }, /upgrade authority/],
+      [{ keeperWhy: "its seat is empty" }, /keeper.*its seat is empty/],
+    ];
+    for (const [change, why] of refusals) {
+      expect(
+        resumeCheckRefusal({ ...facts, ...change }, reference),
+        String(why),
+      ).to.match(why);
+    }
+
+    const steps = readFileSync("ops/next-admin-steps.ts", "utf8").replace(
+      /\s+/g,
+      " ",
     );
-    expect(
-      resumeCheckRefusal({ ...facts, mark: 18_025_000n }, reference, lot),
-      "a decimal slip",
-    ).to.match(/ 90000 bp /);
-    expect(
-      resumeCheckRefusal({ ...facts, ageSeconds: 61n }, reference, lot),
-    ).to.match(/61 s old, past its max price age of 60 s/);
-    expect(
-      resumeCheckRefusal(
-        { ...facts, oracleHealth: ORACLE_HEALTH.dislocated },
-        reference,
-        lot,
-      ),
-    ).to.match(/price incident is open/);
+    const resume = steps.slice(
+      steps.indexOf("async function perpRows("),
+      steps.indexOf("const marketStatus: AdminStep"),
+    );
+    for (const part of [
+      "resumeReference(",
+      "gatherQuotes(referenceSources(",
+      "referenceOf(",
+      "keeperChecked(",
+      "insuranceNow(",
+      "quotePasses(",
+      "largestCap(",
+      "resumeCheckRefusal(",
+    ]) {
+      expect(resume, part).to.include(part);
+    }
+    expect(resume).to.match(/shown\( ?"OVERRIDE",/);
   });
 
   it("resumes a market only once it has its heap and its extension", () => {
@@ -1017,7 +1095,14 @@ describe("the admin command's steps after the switch", () => {
       imBps: 2_000,
       mmBps: 1_000,
     };
-    const restricted = { active: false, exchangePaused: false };
+    const restricted = {
+      status: MARKET_STATUS.reduceOnly as number,
+      exchangePaused: false,
+      withExt: true,
+    };
+    const marketPaused = { ...restricted, status: MARKET_STATUS.paused };
+    const exchangePaused = { ...restricted, exchangePaused: true };
+    const noExt = { ...restricted, withExt: false };
     const refusal = (
       change: Partial<typeof kept>,
       at = restricted,
@@ -1040,16 +1125,24 @@ describe("the admin command's steps after the switch", () => {
     expect(refusal({ imBps: 10_001 })).to.match(/at most 10000/);
     expect(refusal({ mmBps: 1_101 })).to.match(/100 bp a restriction/);
     expect(
-      refusal({ mmBps: 1_100 }, { active: true, exchangePaused: false }),
+      refusal(
+        { mmBps: 1_100 },
+        { ...restricted, status: MARKET_STATUS.active },
+      ),
     ).to.match(/ACTION=market-status MARKET=<id> STATUS=reduce-only/);
-    expect(
-      refusal({ mmBps: 1_100 }, { active: false, exchangePaused: true }),
-    ).to.match(
+    expect(refusal({ mmBps: 1_100 }, exchangePaused)).to.match(
       /while the exchange is paused.*no seat can add margin or reduce/,
     );
-    expect(
-      refusal({ mmBps: 900 }, { active: false, exchangePaused: true }),
-    ).to.equal(null);
+    expect(refusal({ mmBps: 1_100 }, marketPaused)).to.match(
+      /while the market is paused.*no seat can add margin or reduce.*ACTION=market-status MARKET=<id> STATUS=reduce-only/,
+    );
+    expect(refusal({ mmBps: 1_100 }, noExt)).to.match(
+      /no extension.*records the rise.*ACTION=market-ext MARKET=<id>/,
+    );
+    for (const at of [exchangePaused, marketPaused, noExt]) {
+      expect(refusal({ mmBps: 900 }, at), JSON.stringify(at)).to.equal(null);
+      expect(refusal({ imBps: 1_900 }, at), JSON.stringify(at)).to.equal(null);
+    }
     expect(refusal({ openInterestCap: 20_001n })).to.match(
       /more than doubles.*OVERRIDE=yes/,
     );
@@ -1057,6 +1150,95 @@ describe("the admin command's steps after the switch", () => {
       null,
     );
     expect(refusal({ openInterestCap: 20_000n })).to.equal(null);
+  });
+
+  it("says whether an update raising maintenance announces the rise or applies the one announced, and reads either back", () => {
+    const none = { bps: 0, at: 0n };
+    const at = 1_800_000_000n;
+    const stamped = new Date(Number(at) * 1_000).toISOString();
+    expect(riseLine(1_000, 1_000, none)).to.equal(null);
+    expect(riseLine(1_000, 900, { bps: 1_100, at })).to.equal(null);
+    expect(riseLine(1_000, 1_100, none)).to.match(
+      /^announces maintenance 1100 bp: nothing else of this call lands now\. Send the same line again a full day later.*neither the exchange nor the market is paused.*MarginRiseNotDue/,
+    );
+    expect(riseLine(1_000, 1_100, { bps: 1_050, at })).to.match(
+      new RegExp(
+        `^announces maintenance 1100 bp in place of the 1050 bp announced at ${stamped}: nothing else`,
+      ),
+    );
+    expect(riseLine(1_000, 1_100, { bps: 1_100, at })).to.match(
+      new RegExp(
+        `^applies maintenance 1100 bp, announced at ${stamped}, with every other limit of this call.*MarginRiseNotDue`,
+      ),
+    );
+
+    const kept = {
+      openInterestCap: 10_000n,
+      positionCap: 2_000n,
+      maxPriceAge: 60n,
+      imBps: 2_000,
+      mmBps: 1_000,
+    };
+    const sent = { ...kept, positionCap: 1_500n, mmBps: 1_100 };
+    const now = at + 5n;
+    const announced = { bps: 1_100, at };
+    expect(updateReadsBack(sent, kept, announced, now)).to.equal("announced");
+    expect(updateReadsBack(sent, sent, none, now)).to.equal("written");
+    expect(
+      updateReadsBack(sent, kept, { bps: 1_100, at: now - 86_400n }, now),
+      "the announcement an application finds, before it lands",
+    ).to.equal(null);
+    expect(updateReadsBack(sent, kept, none, now)).to.equal(null);
+    expect(updateReadsBack(sent, kept, { bps: 1_050, at }, now)).to.equal(null);
+    expect(
+      updateReadsBack(sent, { ...sent, positionCap: 2_000n }, none, now),
+    ).to.equal(null);
+    expect(updateReadsBack(sent, sent, announced, now)).to.equal(null);
+    const fall = { ...kept, mmBps: 900 };
+    expect(updateReadsBack(fall, fall, announced, now)).to.equal("written");
+
+    const steps = readFileSync("ops/next-admin-steps.ts", "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    const update = steps.slice(
+      steps.indexOf("const updateMarket: AdminStep"),
+      steps.indexOf("async function perpRows("),
+    );
+    for (const part of [
+      "withExt: ctx.withExt(request.marketId)",
+      "riseLine(",
+      "updateReadsBack(",
+      "clockOf(ctx.on.rollup)",
+    ]) {
+      expect(update, part).to.include(part);
+    }
+  });
+
+  it("reads a market's announced rise of maintenance at bytes 136 and 152 of its extension and its last pause change at byte 144", () => {
+    const data = new Uint8Array(MARKET_EXT_LEN);
+    data.set(new TextEncoder().encode(MARKET_EXT_TAG), 0);
+    const read = () => {
+      const { marginRiseAt, pauseChangedAt, marginRiseBps } =
+        decodeMarketExt(data);
+      return { marginRiseAt, pauseChangedAt, marginRiseBps };
+    };
+    expect(read()).to.deep.equal({
+      marginRiseAt: 0n,
+      pauseChangedAt: 0n,
+      marginRiseBps: 0,
+    });
+    const view = new DataView(data.buffer);
+    view.setBigInt64(136, 1_800_000_000n, true);
+    view.setBigInt64(144, 1_799_990_000n, true);
+    view.setUint16(152, 1_100, true);
+    data.fill(0xff, 120, 136);
+    data.fill(0xff, 154);
+    expect(read()).to.deep.equal({
+      marginRiseAt: 1_800_000_000n,
+      pauseChangedAt: 1_799_990_000n,
+      marginRiseBps: 1_100,
+    });
   });
 
   it("finishes a created market restricted to paused in the same transaction that finalises it", () => {
@@ -1186,6 +1368,84 @@ describe("the admin command's steps after the switch", () => {
     expect(keeperViewRefusal(EXCHANGE_LAYOUT, false, "gate.json")).to.match(
       /current layout/,
     );
+  });
+
+  it("tops up a further keeper's seat from the key file KEEPER_KEYFILE names, never the first keeper's, and the runbook's step checks which", () => {
+    const dir = mkdtempSync(join(tmpdir(), "keeper-top-up-"));
+    const keptAt = join(dir, "mainnet-keeper.json");
+    const furtherAt = join(dir, "mainnet-keeper-1.json");
+    const [first, further] = [Keypair.generate(), Keypair.generate()];
+    for (const [path, key] of [
+      [keptAt, first],
+      [furtherAt, further],
+    ] as const) {
+      writeFileSync(path, JSON.stringify(Array.from(key.secretKey)), {
+        mode: 0o600,
+      });
+    }
+    const asked = (settings: Record<string, string>) =>
+      keeperTopUpRequest({ KEYFILE: "w.json", AMOUNT: "500", ...settings });
+    const funded = (settings: Record<string, string>) => {
+      const { owner, keyFile } = toppedUpKeeper(asked(settings), keptAt);
+      return { owner: owner.toBase58(), keyFile };
+    };
+    expect(asked({ KEEPER_KEYFILE: "" }).keeperKeyFile).to.equal(null);
+    expect(funded({ KEEPER_KEYFILE: furtherAt })).to.deep.equal({
+      owner: further.publicKey.toBase58(),
+      keyFile: furtherAt,
+    });
+    expect(
+      funded({
+        KEEPER_KEYFILE: furtherAt,
+        KEEPER: further.publicKey.toBase58(),
+      }),
+    ).to.deep.equal({
+      owner: further.publicKey.toBase58(),
+      keyFile: furtherAt,
+    });
+    expect(funded({}), "without it, the first keeper's").to.deep.equal({
+      owner: first.publicKey.toBase58(),
+      keyFile: keptAt,
+    });
+    expect(() =>
+      funded({ KEEPER_KEYFILE: furtherAt, KEEPER: first.publicKey.toBase58() }),
+    ).to.throw(/one of them is not the keeper's.*Nothing was sent\./);
+    expect(() =>
+      funded({ KEEPER_KEYFILE: join(dir, "mainnet-keeper-2.json") }),
+    ).to.throw(
+      /KEEPER_KEYFILE names .*mainnet-keeper-2\.json, which is not there.*Nothing was sent\./,
+    );
+    const tool = readFileSync("ops/keeper-deposit.ts", "utf8");
+    expect(tool, "the co-signer is the funded keeper's key").to.not.include(
+      'existingKey(on, "keeper")',
+    );
+
+    const makefile = readFileSync("Makefile", "utf8");
+    for (const rule of ["REHEARSAL :=", "ON_MAINNET :="]) {
+      const block = makefile.slice(makefile.indexOf(rule)).split("\n\n")[0];
+      const settings = block.slice(0, block.search(/\n[A-Z_]+ :=/));
+      expect(settings, `${rule} sets the keys folder itself`).to.include(
+        "KEYS_DIR=.keys",
+      );
+      expect(settings, `${rule} leaves KEEPER_KEYFILE as given`).to.not.include(
+        "KEEPER_KEYFILE",
+      );
+    }
+    const launch = readFileSync("docs/LAUNCH.md", "utf8");
+    const step = launch.slice(
+      launch.indexOf("15. **A keeper for each 1,200 seats in use.**"),
+      launch.indexOf("16. **Grow the pool pages.**"),
+    );
+    const [run, check] = [
+      step.slice(step.indexOf("Run:"), step.indexOf("Check:")),
+      step.slice(step.indexOf("Check:"), step.indexOf("Undo:")),
+    ];
+    expect(run).to.include("KEEPER_KEYFILE=.keys/mainnet-keeper-<index>.json`");
+    expect(run).to.not.match(/make mainnet-keeper-deposit[^`]*KEYS_DIR=/);
+    expect(check).to.include(
+      "solana-keygen pubkey .keys/mainnet-keeper-<index>.json",
+    );
+    expect(check).to.include("never the first keeper's");
   });
 });
 
@@ -1355,9 +1615,16 @@ describe("the admin command's deposit inbox steps", () => {
       amount: 1_000_000n * BigInt(at + 1),
       time: depositedAt,
       view: found
-        ? { usable: true, found: "a ready view of the depositor" }
-        : { usable: false, found: "no view" },
+        ? { usable: true, found: "a ready view of the depositor", seat: null }
+        : { usable: false, found: "no view", seat: null },
     }));
+  const anyCredit: CreditRead = {
+    booked: 0n,
+    cap: 10n ** 15n,
+    minSeatDeposit: 0n,
+    seats: null,
+    free: null,
+  };
   const stepSource = (name: string, next: string) => {
     const steps = readFileSync("ops/next-admin-steps.ts", "utf8").replace(
       /\s+/g,
@@ -1411,17 +1678,17 @@ describe("the admin command's deposit inbox steps", () => {
 
   it("marks a record bound for credit only for a depositor found with a usable view, every other refundable, packed as ack_inbox takes them", () => {
     const records = pending([true, false, true, true, false]);
-    expect(marksOf(records)).to.deep.equal([
+    expect(marksOf(records, anyCredit)).to.deep.equal([
       RECORD_STATE.credited,
       RECORD_STATE.refundable,
       RECORD_STATE.credited,
       RECORD_STATE.credited,
       RECORD_STATE.refundable,
     ]);
-    expect([...packedMarks(marksOf(records))]).to.deep.equal([
+    expect([...packedMarks(marksOf(records, anyCredit))]).to.deep.equal([
       0b01_01_10_01, 0b10,
     ]);
-    const lines = markLines(records);
+    const lines = markLines(records, anyCredit);
     expect(lines).to.have.length(5);
     const at = new Date(Number(depositedAt) * 1_000).toISOString();
     expect(lines[0]).to.deep.equal([
@@ -1432,6 +1699,124 @@ describe("the admin command's deposit inbox steps", () => {
       "record 12",
       `${depositors[1].toBase58()}, 2000000 atoms, deposited ${at}: 2, refundable: at finalized commitment the rollup shows no view`,
     ]);
+  });
+
+  it("marks refundable a record whose credit would wait on the custody cap, the seat minimum or a free seat, as the credit checks, each after the records before it", () => {
+    const [seated, small, taker, late, sealed] = depositors;
+    const usable = (seat: number | null) => ({
+      usable: true,
+      found: "a ready view of the depositor",
+      seat,
+    });
+    const record = (
+      seq: number,
+      depositor: PublicKey,
+      amount: bigint,
+      seat: number | null,
+    ): PendingRecord => ({
+      seq: BigInt(seq),
+      depositor,
+      amount,
+      time: depositedAt,
+      view: usable(seat),
+    });
+    const NO_SEAT = 0xffff_ffff;
+    const closed = { owner: PublicKey.default, status: 0 };
+    const credit: CreditRead = {
+      booked: 5_000_000n,
+      cap: 12_000_000n,
+      minSeatDeposit: 2_000_000n,
+      seats: [
+        closed,
+        { owner: small, status: 1 },
+        { owner: seated, status: 1 },
+        closed,
+      ],
+      free: 1,
+    };
+    const records = [
+      record(1, seated, 1_000_000n, 2),
+      record(2, small, 1_500_000n, NO_SEAT),
+      record(3, taker, 2_000_000n, NO_SEAT),
+      record(4, late, 3_000_000n, NO_SEAT),
+      record(5, taker, 1_000_000n, NO_SEAT),
+      record(6, seated, 4_000_000n, 2),
+      record(7, small, 1_000_000n, 1),
+    ];
+    expect(marksOf(records, credit)).to.deep.equal([
+      RECORD_STATE.credited,
+      RECORD_STATE.refundable,
+      RECORD_STATE.credited,
+      RECORD_STATE.refundable,
+      RECORD_STATE.credited,
+      RECORD_STATE.refundable,
+      RECORD_STATE.refundable,
+    ]);
+    const lines = markLines(records, credit).map(([, line]) => line);
+    expect(lines[0]).to.match(/: 1, bound for credit: /);
+    expect(lines[1]).to.include(
+      "2, refundable: at finalized commitment the rollup shows a ready view of the depositor, but a credit would wait on the seat minimum: the depositor holds no seat, and 1500000 atoms is below the 2000000 that takes one",
+    );
+    expect(lines[3]).to.include(
+      "but a credit would wait on a free seat: the depositor holds no seat, and the seat table has none left for it",
+    );
+    expect(lines[5]).to.include(
+      "but a credit would wait on the custody cap: 9000000 atoms booked or bound for credit before it and 4000000 more pass the cap of 12000000",
+    );
+    expect(lines[6], "seat 1 is reserved, never a trader's").to.include(
+      "the seat minimum",
+    );
+
+    const sealedLedger = { ...credit, seats: null, free: null };
+    expect(
+      marksOf(
+        [
+          record(1, seated, 2_000_000n, null),
+          record(2, sealed, 1_999_999n, null),
+          record(3, seated, 1n, null),
+        ],
+        sealedLedger,
+      ),
+      "a record after one that credits its depositor finds the seat held",
+    ).to.deep.equal([
+      RECORD_STATE.credited,
+      RECORD_STATE.refundable,
+      RECORD_STATE.credited,
+    ]);
+    expect(
+      markLines([record(2, sealed, 1_999_999n, null)], sealedLedger)[0][1],
+    ).to.include(
+      "but a credit would wait on the seat minimum: the depositor's seat is sealed from this reader, and 1999999 atoms is below the 2000000 that takes one",
+    );
+    expect(
+      marksOf([record(1, seated, 1n, 2)], { ...credit, cap: 1n << 63n }),
+    ).to.deep.equal([RECORD_STATE.credited]);
+    expect(
+      marksOf([record(1, seated, (1n << 62n) - 4_999_999n, 2)], {
+        ...credit,
+        cap: 1n << 63n,
+      }),
+      "BALANCE_CAP bounds the meter as the cap does",
+    ).to.deep.equal([RECORD_STATE.refundable]);
+
+    const ring = [
+      { seq: 3n, state: RECORD_STATE.credited, amount: 100n },
+      { seq: 4n, state: RECORD_STATE.refundable, amount: 200n },
+      { seq: 5n, state: RECORD_STATE.credited, amount: 400n },
+      { seq: 6n, state: RECORD_STATE.pending, amount: 800n },
+    ];
+    expect(bookedAhead(1_000n, ring, 4n)).to.equal(1_400n);
+    expect(bookedAhead(1_000n, ring, 6n)).to.equal(1_000n);
+    const mark = stepSource("inboxMark", "inboxSweep");
+    for (const read of [
+      "cursorFinalized(ctx)",
+      "bookedAhead(",
+      "minSeatDeposit",
+      "freeSeats(",
+    ]) {
+      expect(mark, read).to.include(read);
+    }
+    expect(mark).to.include("marksOf(records, credit)");
   });
 
   it("marks from the record after the last mark to TO_SEQ, or to the newest, and refuses a range the program would", () => {
@@ -1463,29 +1848,41 @@ describe("the admin command's deposit inbox steps", () => {
       account: Parameters<typeof viewReadOf>[0],
       permitted = false,
     ) => viewReadOf(account, permitted, depositor, PROGRAM_ID);
-    expect(read(viewOf(depositor))).to.deep.equal({
+    const seated = viewOf(depositor);
+    const seatAt = 16 + 32 + ORDER_KEYS * 32;
+    new DataView(seated.data.buffer).setUint32(seatAt, 7, true);
+    expect(read(seated)).to.deep.equal({
       usable: true,
       found: "a ready view of the depositor",
+      seat: 7,
     });
     expect(read(null, true)).to.deep.equal({
       usable: true,
       found: "a view sealed from this reader, its permission open",
+      seat: null,
     });
-    expect(read(null)).to.deep.equal({ usable: false, found: "no view" });
+    expect(read(null)).to.deep.equal({
+      usable: false,
+      found: "no view",
+      seat: null,
+    });
     expect(read(viewOf(depositor, false))).to.deep.equal({
       usable: false,
       found: "a view that is not ready",
+      seat: null,
     });
     expect(read(viewOf(other))).to.deep.equal({
       usable: false,
       found: "a view of another owner",
+      seat: null,
     });
     expect(read({ owner: other, data: viewOf(depositor).data })).to.deep.equal({
       usable: false,
       found: "an account the program does not own",
+      seat: null,
     });
     expect(read({ owner: PROGRAM_ID, data: new Uint8Array(12) })).to.deep.equal(
-      { usable: false, found: "an account that is not a view" },
+      { usable: false, found: "an account that is not a view", seat: null },
     );
   });
 
@@ -1614,6 +2011,92 @@ describe("the admin command's deposit inbox steps", () => {
     expect(inboxSkipRefusal(null)).to.match(/no inbox cursor/);
   });
 
+  it("refunds a refundable record to another token account of the inbox's mint its depositor owns with no delegate, refusing every other first, and sends it on Solana as anyone may", () => {
+    const [depositor, other] = depositors;
+    const to = Keypair.generate().publicKey.toBase58();
+    const mint = Keypair.generate().publicKey;
+    expect(
+      nextAdminRequest({ ACTION: "inbox-refund", SEQ: "7", TO: to }),
+    ).to.deep.equal({ action: "inbox-refund", apply: false, seq: 7n, to });
+    const refusals: [Record<string, string>, RegExp][] = [
+      [{ ACTION: "inbox-refund", TO: to }, /SEQ/],
+      [{ ACTION: "inbox-refund", SEQ: "0", TO: to }, /SEQ is 0/],
+      [{ ACTION: "inbox-refund", SEQ: "7" }, /TO/],
+      [{ ACTION: "inbox-refund", SEQ: "7", TO: "nobody" }, /TO/],
+    ];
+    for (const [settings, refusal] of refusals) {
+      const said = JSON.stringify(settings);
+      expect(() => nextAdminRequest(settings), said).to.throw(refusal);
+      expect(() => nextAdminRequest(settings), said).to.throw(
+        /Nothing was sent\.$/,
+      );
+    }
+    const record = { seq: 7n, depositor, state: RECORD_STATE.refundable };
+    const account = {
+      mint,
+      owner: depositor,
+      delegate: null,
+      isInitialized: true,
+      isFrozen: false,
+    };
+    const refusal = (
+      found: Parameters<typeof refundToRefusal>[1],
+      held: Parameters<typeof refundToRefusal>[4],
+    ) => refundToRefusal(7n, found, mint, to, held);
+    expect(refusal(record, account)).to.equal(null);
+    const refused: [
+      Parameters<typeof refundToRefusal>[1],
+      Parameters<typeof refundToRefusal>[4],
+      RegExp,
+    ][] = [
+      [undefined, account, /The inbox ring does not hold record 7/],
+      [
+        { ...record, state: RECORD_STATE.refunded },
+        account,
+        /Record 7 is refunded already/,
+      ],
+      [
+        { ...record, state: RECORD_STATE.credited },
+        account,
+        /Record 7 is not marked refundable/,
+      ],
+      [
+        { ...record, state: RECORD_STATE.pending },
+        account,
+        /Record 7 is not marked refundable/,
+      ],
+      [record, null, /is not a token account on Solana/],
+      [
+        record,
+        { ...account, mint: other },
+        /holds another mint than the inbox's/,
+      ],
+      [
+        record,
+        { ...account, owner: other },
+        /is owned by .*, not the record's depositor/,
+      ],
+      [record, { ...account, isFrozen: true }, /is frozen/],
+      [record, { ...account, isInitialized: false }, /is not initialised/],
+      [record, { ...account, delegate: other }, /has a delegate/],
+    ];
+    for (const [found, held, why] of refused) {
+      expect(refusal(found, held), String(why)).to.match(why);
+    }
+    const step = NEXT_ADMIN_STEPS["inbox-refund"];
+    expect(step.signedOnSolanaBy).to.equal(undefined);
+    expect(step.send).to.be.a("function");
+    const source = stepSource("inboxRefund", "windDown");
+    expect(source.indexOf("refundToRefusal(")).to.be.within(
+      0,
+      source.indexOf(".refundDeposit("),
+    );
+    expect(source).to.include("ctx.on.solana");
+    expect(source).to.include('"finalized"');
+    const bot = readFileSync("ops/inbox-credit.ts", "utf8");
+    expect(bot).to.not.match(/createAssociatedTokenAccount|createAccount/);
+  });
+
   it("prints what the inbox admin signs on Solana and sends none of it, reading the rollup at finalized commitment", () => {
     for (const action of ["inbox-mark", "inbox-sweep", "inbox"] as const) {
       expect(NEXT_ADMIN_STEPS[action].signedOnSolanaBy, action).to.equal(
@@ -1681,6 +2164,7 @@ describe("the admin command's reference", () => {
       "inbox-sweep-seen",
       "inbox-mode",
       "inbox-skip",
+      "inbox-refund",
     ]) {
       expect(NEXT_ADMIN_ACTIONS, action).to.include(action);
     }

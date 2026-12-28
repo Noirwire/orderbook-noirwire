@@ -5,7 +5,7 @@
  * and last failed, and what the bot reads of each market (the mark's age, the
  * funding clock's age, the session against the calendar), each group's
  * recorded shortfall and custody against its cap, as far as the bot reads
- * them. The file carries no secret and is readable by every user; it is
+ * them, and what its fee payer spent on the rollup. The file carries no secret and is readable by every user; it is
  * written beside itself and renamed in, so a reader never sees half of it. A
  * write that fails is said once until one works again, and never stops a bot.
  */
@@ -30,6 +30,20 @@ export type MarketHealth = {
   hours?: "open" | "closed" | "reopening";
   /** On a wound-down market, the seats of the keeper's run it has still to settle. */
   settleSeatsLeft?: number;
+  /** On a wound-down market, the seats of the keeper's run its range settlement passed over and none has settled since: how many, and the first few. */
+  settlePassedOver?: { count: number; first: number[] };
+};
+
+/** What a bot's fee payer spent on the rollup, from its balance there read each round. */
+export type RollupFeeHealth = {
+  /** The balance as last read. */
+  lamports: number;
+  /** What it has fallen by since the bot started. */
+  spentLamports: number;
+  /** What it fell by in the last hour. */
+  spentLastHourLamports: number;
+  /** Whether the ALERT on it stands. */
+  alerting: boolean;
 };
 
 /** What the crank last made of one price source: its outcome, its failed rounds in a row, and when a source backing off is tried again (null when it is not). */
@@ -56,6 +70,8 @@ export type HealthReport = {
   groups?: Record<string, string>;
   /** What custody books against its cap, in collateral atoms, as decimal strings, and the share used in percent. */
   custody?: { booked: string; cap: string; usedPercent: number } | null;
+  /** What the bot's fee payer spent on the rollup. */
+  rollupFees?: RollupFeeHealth;
 };
 
 /** A bot's health as it goes: duties, markets, groups and custody, read out as one report. */
@@ -67,6 +83,7 @@ export class Health {
     { signerLamports: number; lastPassSeconds: number } | undefined;
   private groups: Record<string, string> | undefined;
   private custody: HealthReport["custody"];
+  private rollupFees: RollupFeeHealth | undefined;
 
   constructor(
     readonly bot: string,
@@ -124,6 +141,11 @@ export class Health {
           };
   }
 
+  /** What the bot's fee payer spent on the rollup, as last read. */
+  fees(spent: RollupFeeHealth): void {
+    this.rollupFees = spent;
+  }
+
   report(nowMs: number): HealthReport {
     const report: HealthReport = {
       v: HEALTH_VERSION,
@@ -139,6 +161,7 @@ export class Health {
     if (this.vitals !== undefined) Object.assign(report, this.vitals);
     if (this.groups !== undefined) report.groups = this.groups;
     if (this.custody !== undefined) report.custody = this.custody;
+    if (this.rollupFees !== undefined) report.rollupFees = this.rollupFees;
     return report;
   }
 }

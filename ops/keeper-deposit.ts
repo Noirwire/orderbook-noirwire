@@ -2,14 +2,16 @@
  * Tops up the liquidation keeper's seat:
  *
  *   KEYFILE=<the funded wallet's key file> AMOUNT=<whole USDC> [KEEPER=<the keeper's public key>]
- *     [GATE_KEYFILE=<the gate's key file>]
+ *     [KEEPER_KEYFILE=<a further keeper's key file>] [GATE_KEYFILE=<the gate's key file>]
  *
  * On the next layout it deposits with `deposit_v4`, raising the seat's
  * principal once the pool is on, and reads the meter back for the
- * deposit. A further keeper, run with its own `KEYS_DIR`, has no view at
- * first: with GATE_KEYFILE the command opens it through the gate before the
- * deposit (`open_trader_v4`, signed by the gate and by that keeper's key in
- * `KEYS_DIR`), and without it the command stops and says so.
+ * deposit. A further keeper's seat is named by its own key file,
+ * KEEPER_KEYFILE: the make targets set the keys folder themselves, so it
+ * never chooses the keeper. Such a keeper has no view at first: with
+ * GATE_KEYFILE the command opens it through the gate before the deposit
+ * (`open_trader_v4`, signed by the gate and by that keeper's key), and
+ * without it the command stops and says so.
  *
  * The wallet that owns KEYFILE moves that much USDC from its token account on
  * Solana into the rollup and deposits it as collateral to the keeper's seat.
@@ -17,8 +19,9 @@
  * admin, whose key may be on a hardware wallet by now, and not the keeper,
  * which holds nothing of its own to move. Anyone can deposit to a seat, and
  * nothing here can take anything out of it. The keeper's address is the one of
- * the key kept for it (`<network>-keeper.json`), or KEEPER, which must then be
- * the same when both are there. A seat that does not exist is refused by the
+ * the key in KEEPER_KEYFILE, or else of the key kept for it
+ * (`<network>-keeper.json`), or KEEPER, which must then be the same when both
+ * are there. It prints the address and the file it was read from. A seat that does not exist is refused by the
  * program, with the USDC left in the wallet's balance in the rollup.
  *
  * A takeover the keeper's margin cannot carry makes the keeper print an ALERT
@@ -31,7 +34,7 @@
  * The Makefile is the way in (`make rehearsal-keeper-deposit`,
  * `make mainnet-keeper-deposit`).
  */
-import { existsSync, writeFileSync } from "fs";
+import { writeFileSync } from "fs";
 import { getMint } from "@solana/spl-token";
 import type { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import {
@@ -45,7 +48,6 @@ import {
 } from "../sdk/dist/index.js";
 import {
   depositingAs,
-  existingKey,
   keyPath,
   readDeployment,
   rollupIsRunBy,
@@ -54,13 +56,13 @@ import {
   type Target,
 } from "./deployment";
 import { fundingAtoms } from "./funding";
-import { keyAt } from "./keys";
+import { heldKey, keyAt } from "./keys";
 import {
   keeperDepositFailure,
   keeperDepositInstruction,
-  keeperSeatOwner,
   keeperTopUpRequest,
   keeperViewRefusal,
+  toppedUpKeeper,
   withKeeperTopUp,
 } from "./launch";
 import { ownerAt, shown } from "./leaving";
@@ -80,7 +82,7 @@ async function depositedOnNextLayout(
   on: Target,
   deposits: Connection,
   wallet: Keypair,
-  keeper: PublicKey,
+  { owner: keeper, keyFile }: { owner: PublicKey; keyFile: string },
   token: TokenInfo,
   atoms: bigint,
 ): Promise<string> {
@@ -97,7 +99,7 @@ async function depositedOnNextLayout(
   if (refusal) throw new Error(refusal);
   if (!viewExists && gateKeyFile) {
     const gate = keyAt(gateKeyFile);
-    const keeperKey = existingKey(on, "keeper");
+    const keeperKey = heldKey(keyFile);
     const keys = OrderKeyManager.fresh(keeperKey.secretKey.subarray(0, 32));
     shown(
       "keeper's view",
@@ -162,12 +164,8 @@ run(async (on) => {
   }
   const request = keeperTopUpRequest(process.env);
   const wallet = ownerAt(request.keyFile);
-  const keeperKeyFile = keyPath(on, "keeper");
-  const keeper = keeperSeatOwner(
-    request.keeper,
-    existsSync(keeperKeyFile) ? existingKey(on, "keeper").publicKey : null,
-    keeperKeyFile,
-  );
+  const funded = toppedUpKeeper(request, keyPath(on, "keeper"));
+  const keeper = funded.owner;
   await deployedAsBuilt(on);
   await rollupIsRunBy(on);
   const exchange = await exchangeInRollup(on);
@@ -178,12 +176,12 @@ run(async (on) => {
   const { decimals } = await getMint(on.solana, token.mint);
   const atoms = fundingAtoms(request.tokens, decimals);
   shown("network", `${on.network}, program ${on.instructions.programId}`);
-  shown("keeper", keeper.toBase58());
+  shown("keeper", `${keeper.toBase58()}, the key in ${funded.keyFile}`);
   shown("from", wallet.publicKey.toBase58());
   const deposits = await depositingAs(on, wallet);
   const signature =
     exchange.layout === EXCHANGE_LAYOUT_NEXT
-      ? await depositedOnNextLayout(on, deposits, wallet, keeper, token, atoms)
+      ? await depositedOnNextLayout(on, deposits, wallet, funded, token, atoms)
       : await depositedAsCollateral(
           on,
           deposits,

@@ -5,7 +5,8 @@
  *   ACTION=update-market MARKET=<id> [OPEN_INTEREST_CAP=<lots>] [POSITION_CAP=<lots>]
  *     [MAX_PRICE_AGE=<seconds>] [IM_BPS=<bp>] [MM_BPS=<bp>] [OVERRIDE=yes]
  *   ACTION=market-status MARKET=<id> STATUS=paused|reduce-only
- *   ACTION=market-status MARKET=<id> STATUS=active REFERENCE=<USD of one whole base token>
+ *   ACTION=market-status MARKET=<id> STATUS=active
+ *     [REFERENCE=<USD of one whole base token> REFERENCE_OVERRIDE=yes]
  *   ACTION=create-market MARKET=<launch market id> OPEN_INTEREST_CAP=<lots>
  *   ACTION=heap MARKET=<id>
  *   ACTION=market-ext MARKET=<launch market id>
@@ -25,6 +26,7 @@
  *   ACTION=inbox-sweep
  *   ACTION=inbox-sweep-seen
  *   ACTION=inbox-mode MODE=1|0
+ *   ACTION=inbox-refund SEQ=<seq> TO=<token account>
  *   ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>
  *   [APPLY=yes]
  *
@@ -36,12 +38,22 @@
  * `update-market` writes a market's limits back with the figures given
  * (`update_market_v4`), refusing first a figure that makes no sense, a margin
  * change the program refuses (on an active market, maintenance up more than 100
- * bp, or up at all while the exchange is paused) and a cap more than doubled
- * unless OVERRIDE=yes. `market-status` restricts or resumes a market
- * (`restrict_market_v4`, `resume_market_v4`), each naming the market's
- * extension when it has one; a resume needs REFERENCE, the price of one whole
- * base token on a public exchange read just before, and is refused unless the
- * mark is within 100 bp of it, fresh and free of a price incident.
+ * bp, or up at all while the exchange or the market is paused or on a market
+ * with no extension) and a cap more than doubled unless OVERRIDE=yes. The
+ * program takes a rise of maintenance in two sends of the same line: the first
+ * announces it in the market's extension and lands nothing else, and the same
+ * line sent again a full day later, a day in which neither the exchange nor
+ * the market was paused, applies the whole call. The dry run says which a send
+ * does, and the read-back takes either. `market-status` restricts or resumes a
+ * market (`restrict_market_v4`, `resume_market_v4`), each naming the market's
+ * extension when it has one; a resume runs the mark check's checks and is
+ * refused unless all pass: the mark within 100 bp of the outside price, the
+ * median of the market's public sources fetched now, fresh and free of a price
+ * incident, the USDC guard passing, no recorded shortfall, insurance covering
+ * the open interest cap, the admin not the upgrade authority, and the keeper
+ * funded and seen running. When fewer than two of those sources answer with a
+ * fresh price the resume refuses, and the outside price is then typed,
+ * REFERENCE with REFERENCE_OVERRIDE=yes, printed first on an OVERRIDE line.
  * `create-market` creates a launch market with the launch's settings and the
  * cap given (`create_market_v4`), grows its book and tape, and finalises it and
  * restricts it to paused in one transaction, so it opens only by a resume with
@@ -70,15 +82,22 @@
  * `inbox` set up and configure the deposit inbox on Solana (`init_inbox`,
  * `configure_inbox`); `inbox-mark` marks its pending deposits (`ack_inbox`),
  * each bound for credit only when the rollup, read at finalized commitment,
- * shows its depositor a usable view, and refundable otherwise, printing a
- * line a record for the signer to check; `inbox-sweep` pays the deposits bound
+ * shows its depositor a usable view and a credit it would make now, within
+ * the custody cap with the records ahead of it, and with a seat held or one
+ * free for an amount at the seat minimum, and refundable otherwise, printing a
+ * line a record with its mark and what a credit would wait on; `inbox-sweep` pays the deposits bound
  * for credit to the sweep owner (`sweep_inbox`), no further than the cursor has
  * decided at finalized commitment. The upgrade authority signs `inbox-setup` and
  * the inbox admin the other three, so the command prints them for it to sign in
  * its own wallet and sends nothing. `inbox-sweep-seen` records in the rollup
  * the sweeps the inbox shows (`acknowledge_sweep_v4`), and `inbox-mode` opens
  * or closes the deposit route (`set_inbox_mode_v4`), refusing mode 1 while the
- * cursor or the custody meter is not ready. `wind-down` closes a
+ * cursor or the custody meter is not ready. `inbox-refund` pays a record marked
+ * refundable to `TO`, another token account of the inbox's mint its depositor
+ * owns with no delegate, when its associated token account is closed or frozen
+ * (`refund_deposit`); anyone may send that, so it goes on Solana with the admin
+ * paying the fee, after the record and the account are read at finalized
+ * commitment and refused unless the program would take them. `wind-down` closes a
  * perp market whose feed has been silent for the dead-feed age at the
  * settlement price PRICE (`start_wind_down_v4`), refusing first a market with
  * no extension or no mark, one wound down already, and a price outside the

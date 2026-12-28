@@ -36,7 +36,7 @@ import { deployedAsBuilt } from "./program";
 import { nameIn } from "./upkeep";
 
 /** Why the keeper cannot be confirmed here, and what it holds as its view last showed. */
-async function keeperChecked(
+export async function keeperChecked(
   on: Target,
   deposited: boolean,
 ): Promise<{ why: string | null; collateral: bigint | null }> {
@@ -61,13 +61,17 @@ function keeperDepositLine(
     : "no deposit record";
 }
 
+/** The keeper's deposit as this program's deployment description records it, in atoms, or undefined where it records none. */
+export function recordedKeeperDeposit(on: Target): string | undefined {
+  const description = readDeployment(on.deploymentPath);
+  return description?.programId === on.instructions.programId.toBase58()
+    ? description.keeperDeposited
+    : undefined;
+}
+
 /** The checks a resume rests on, as they stand now, printed as they are read. */
 export async function resumeChecked(on: Target): Promise<ResumeCheck> {
-  const description = readDeployment(on.deploymentPath);
-  const recorded =
-    description?.programId === on.instructions.programId.toBase58()
-      ? description.keeperDeposited
-      : undefined;
+  const recorded = recordedKeeperDeposit(on);
   const { params } = await launchedMarket(on);
   const status = nameIn(MARKET_STATUS, params.status);
   const keeper = await keeperChecked(on, recorded !== undefined);

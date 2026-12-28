@@ -26,6 +26,12 @@
  * until they are taken out of the file. So a closure needs no new image, and a
  * manual close is not undone at the next scheduled open.
  *
+ * It skips preflight on the rollup and sends on the rollup charging nothing
+ * for its calls, so each round it reads its key's balance there
+ * (`rollupFees`, `ops/upkeep.ts`): a fall at all is an ALERT for an hour, as
+ * is a spend past `ROLLUP_SPEND_ALERT_PER_HOUR` lamports in the last hour, and
+ * either holds back the ping; the health file carries `rollupFees`.
+ *
  * Its key is kept at the deployment's `session` key path and made there on
  * the first start; the admin names it with `set_session_authority_v4`.
  *
@@ -43,16 +49,10 @@ import {
 } from "../sdk/dist/index.js";
 import { Health, healthFile } from "./bot-health";
 import { readerOf, riskRows, sessionStatesOf } from "./bot-reads";
-import {
-  errorLine,
-  keyPath,
-  rollupIsRunBy,
-  run,
-  sendingAs,
-  type Target,
-} from "./deployment";
+import { errorLine, keyPath, run, sendingAs, type Target } from "./deployment";
 import { at, heartbeatTo, heartbeatUrl } from "./heartbeat";
 import { keyAt } from "./keys";
+import { botStarts } from "./program";
 import {
   CALENDAR,
   coverageAlert,
@@ -80,6 +80,7 @@ import {
   backoffMs,
   errorCode,
   positiveInteger,
+  rollupFees,
   roundErrorKind,
   withDeadline,
 } from "./upkeep";
@@ -254,7 +255,7 @@ async function sessionRound(
 run(async (on) => {
   const { everySeconds, alertAfterSeconds, deadlineSeconds, ...rest } =
     settings();
-  await rollupIsRunBy(on);
+  await botStarts(on);
   const key = keyAt(keyPath(on, "session"));
   console.log(
     `setting sessions on ${on.network} as ${key.publicKey.toBase58()} every ${everySeconds} s by the calendar in ops/session-calendar-data.json; ` +
@@ -265,6 +266,7 @@ run(async (on) => {
   const alive = heartbeatTo(rest.healthcheck);
   const write = healthFile(rest.healthPath, "SESSIONS_HEALTH_FILE");
   const health = new Health("sessions", on.network);
+  const fees = rollupFees(on, key.publicKey, health);
   const memory: Memory = {
     standing: new Map(),
     refusalSaidAt: -Infinity,
@@ -289,6 +291,7 @@ run(async (on) => {
       health.duty("read", false, nowMs);
       erroredInARow += 1;
     }
+    if (await fees.check(Date.now())) good = false;
     write(health.report(Date.now()));
     if (good) void alive();
     await sleep(backoffMs(everySeconds * 1_000, erroredInARow));

@@ -3,6 +3,7 @@
  * it can be checked without one.
  */
 import { createHash } from "crypto";
+import type { PublicKey } from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT_NEXT,
   HEAP_GROW_ENTRIES,
@@ -15,6 +16,9 @@ import {
   type MarketParams,
   type Root4,
 } from "../sdk/dist/index.js";
+import type { Health } from "./bot-health";
+import { errorLine, type Target } from "./deployment";
+import { at } from "./heartbeat";
 
 /** The largest number the program keeps in 32 bits. */
 export const U32_MAX = 0xffff_ffff;
@@ -1447,5 +1451,158 @@ export function floatAlert(lamports: bigint, floor: bigint): string | null {
   return (
     `ALERT the exchange's float on the rollup is ${lamports} lamports, under the floor of ${floor}: ` +
     "a view the gate opens or a ledger growth it cannot pay is refused. Top it up from a funded wallet with the float-topup target"
+  );
+}
+
+/** How long a read of a fee payer's balance on the rollup may take. */
+const FEE_READ_SECONDS = 10;
+const HOUR_MS = 3_600_000;
+
+/** A fall of a fee payer's balance between two reads: when it was read, by how much, and whether only calls meant to be free were sent across it. */
+type Fall = { atMs: number; lamports: number; free: boolean };
+
+const lamportsIn = (falls: Fall[]) =>
+  falls.reduce((sum, { lamports }) => sum + lamports, 0);
+
+/**
+ * What a bot's fee payer spends on the rollup. The bots skip preflight there
+ * and send again every round, which is sound only while the rollup charges
+ * nothing for their calls, so each bot reads the payer's balance each round
+ * and this checks it. Every fall of the balance counts as spent. It alerts
+ * for an hour after the balance falls at all between two reads with only
+ * calls meant to be free sent between them, whatever `alertPerHour`, and
+ * while the last hour's spend is over `alertPerHour` lamports. A send the bot
+ * paid for elsewhere (a refund on Solana, whose fee may show in the rollup's
+ * copy of the key) is marked with `paidElsewhere`, and a fall across one
+ * counts toward the hour's spend only. The alert is said when it begins,
+ * every `NOTICE_REPEAT_MS` while it lasts and once when it ends, and each
+ * read goes to the bot's health.
+ */
+export class RollupFees {
+  private last: number | null = null;
+  private paid = false;
+  private spent = 0;
+  private falls: Fall[] = [];
+  private alert: Standing<string> | undefined;
+  private reading: Promise<boolean> | null = null;
+  private readFailing = false;
+
+  constructor(
+    private readonly payer: string,
+    private readonly read: () => Promise<number>,
+    private readonly alertPerHour: number,
+    private readonly health: Health,
+    private readonly say: (line: string) => void,
+  ) {}
+
+  /** The balance as last read; null before a read has worked. */
+  get lamports(): number | null {
+    return this.last;
+  }
+
+  get alerting(): boolean {
+    return this.alert !== undefined;
+  }
+
+  /** Marks a send the bot paid for outside the rollup since the last read. */
+  paidElsewhere(): void {
+    this.paid = true;
+  }
+
+  /**
+   * Reads the balance at `nowMs`, or waits for the read already out, and
+   * resolves to whether the alert stands. A read that fails is said once
+   * until one works, and changes nothing.
+   */
+  check(nowMs: number): Promise<boolean> {
+    this.reading ??= this.read()
+      .then(
+        (lamports) => {
+          if (this.readFailing) {
+            this.say(`${this.health.bot}: its rollup balance read works again`);
+          }
+          this.readFailing = false;
+          this.took(lamports, nowMs);
+        },
+        (error: unknown) => {
+          if (!this.readFailing) {
+            this.say(
+              `${this.health.bot}: its rollup balance read failed: ${errorLine(error)}. It reads again next round`,
+            );
+          }
+          this.readFailing = true;
+        },
+      )
+      .then(() => this.alerting)
+      .finally(() => {
+        this.reading = null;
+      });
+    return this.reading;
+  }
+
+  private took(lamports: number, nowMs: number): void {
+    if (this.last !== null && lamports < this.last) {
+      const fell = this.last - lamports;
+      this.spent += fell;
+      this.falls.push({ atMs: nowMs, lamports: fell, free: !this.paid });
+    }
+    this.last = lamports;
+    this.paid = false;
+    this.falls = this.falls.filter(({ atMs }) => nowMs - atMs < HOUR_MS);
+    const lastHour = lamportsIn(this.falls);
+    const free = lamportsIn(this.falls.filter((fall) => fall.free));
+    const bot = this.health.bot;
+    const left = `${this.spent} since it started, ${lamports} left`;
+    const detail =
+      free > 0
+        ? `ALERT ${bot}: its fee payer ${this.payer} lost ${free} lamports on the rollup in the last hour across rounds that sent only calls meant to be free (${lastHour} in the last hour in all, ${left}). ` +
+          "The bots skip preflight on the rollup and send again every round because it charges nothing for their calls: find out what it charges, and fund the key before it runs dry"
+        : lastHour > this.alertPerHour
+          ? `ALERT ${bot}: its fee payer ${this.payer} spent ${lastHour} lamports in the last hour on the rollup, over ROLLUP_SPEND_ALERT_PER_HOUR (${this.alertPerHour}); ${left}. ` +
+            "Find out what it pays for, and fund the key before it runs dry"
+          : null;
+    const before = this.alert;
+    const { state, notice } = standing(before, detail, nowMs);
+    this.alert = state;
+    if (notice === "ended" && before) {
+      this.say(
+        `RECOVERED ${bot}: no fall of its fee payer's balance on the rollup alerts any more (${lastHour} lamports in the last hour), after about ${Math.round((nowMs - before.since) / 1_000)} s`,
+      );
+    } else if (notice && state) {
+      this.say(state.detail);
+    }
+    this.health.fees({
+      lamports,
+      spentLamports: this.spent,
+      spentLastHourLamports: lastHour,
+      alerting: this.alerting,
+    });
+  }
+}
+
+/**
+ * The rollup fees of the bot `health` is for, whose fee payer is `payer`: its
+ * balance read on the rollup as the keeper reads its signer's, for at most
+ * `FEE_READ_SECONDS`, alerting past `ROLLUP_SPEND_ALERT_PER_HOUR` lamports an
+ * hour (unset, any spend), its lines said with the time.
+ */
+export function rollupFees(
+  on: Pick<Target, "rollup">,
+  payer: PublicKey,
+  health: Health,
+): RollupFees {
+  return new RollupFees(
+    payer.toBase58(),
+    () =>
+      withDeadline("The rollup balance read", FEE_READ_SECONDS, () =>
+        on.rollup.getBalance(payer),
+      ),
+    positiveInteger(
+      "ROLLUP_SPEND_ALERT_PER_HOUR",
+      process.env.ROLLUP_SPEND_ALERT_PER_HOUR,
+      0,
+    ),
+    health,
+    (line) => console.log(`${at()} ${line}`),
   );
 }

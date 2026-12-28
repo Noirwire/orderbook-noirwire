@@ -180,15 +180,15 @@ export function programIdSetting(
 /** `GENESIS` for a local validator, whose genesis is new with every reset: any chain but a public cluster. */
 export const LOCAL_GENESIS = "local";
 const PUBLIC_GENESES = [MAINNET_GENESIS, DEVNET_GENESIS, TESTNET_GENESIS];
-/** The networks the mainnet profile runs on: mainnet itself, and its rehearsal. */
-const MAINNET_PROFILE_NETWORKS = ["mainnet", "rehearsal"];
+/** The networks the mainnet profile runs on: mainnet itself, and its rehearsals on devnet (the launch's and the soak's). */
+const MAINNET_PROFILE_NETWORKS = ["mainnet", "rehearsal", "soak"];
 
 /**
  * Why nothing may be sent to the network with `genesis`, or null. Every run
  * names the genesis it expects (`GENESIS`, or `local` for a local
  * validator), so a run pointed at the wrong chain stops before it reads
  * anything else. Only `NETWORK=mainnet` runs on mainnet, and it runs nowhere
- * else; the mainnet profile runs on mainnet and its rehearsal only. Mainnet
+ * else; the mainnet profile runs on mainnet and its rehearsals only. Mainnet
  * takes the mainnet profile only, and only when the operator named the
  * program it sends to (`MAINNET_PROGRAM_ID`), which a yes left exported in a
  * shell cannot do for another program.
@@ -219,7 +219,7 @@ export function networkRefusal(on: {
     on.profile === "mainnet" &&
     !MAINNET_PROFILE_NETWORKS.includes(on.network)
   ) {
-    return `The mainnet profile runs on mainnet and its rehearsal only (NETWORK=${MAINNET_PROFILE_NETWORKS.join(" or ")}), not ${on.network}. Nothing was sent.`;
+    return `The mainnet profile runs on mainnet and its rehearsals only (NETWORK=${MAINNET_PROFILE_NETWORKS.join(" or ")}), not ${on.network}. Nothing was sent.`;
   }
   if (!onMainnet) return null;
   if (on.profile !== "mainnet") {

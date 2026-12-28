@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import { createHash } from "crypto";
 import {
   chmodSync,
@@ -27,6 +28,7 @@ import {
 import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
+  ASSET_CLASS,
   AddressesV4,
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
@@ -34,6 +36,7 @@ import {
   INSURANCE_SEAT,
   Instructions,
   InstructionsV4,
+  LAUNCH_MARKETS,
   LIQUIDATION_STATUS,
   MARKET_ACCESS,
   MARKET_KIND,
@@ -174,9 +177,11 @@ import {
   mainnetLimits,
   networkRefusal,
   errorLine,
+  keyPath,
   openInterestCapFor,
   programIdSetting,
   withoutUrls,
+  type Target,
 } from "../ops/deployment";
 import {
   FLOAT_TOP_UP_MAX_SOL,
@@ -205,6 +210,7 @@ import {
   type SentRecord,
 } from "../ops/launch";
 import {
+  MAX_QUOTE_AGE_S,
   SOURCE_TIMEOUT_MS,
   atomsPerLot,
   bitstampPrice,
@@ -212,11 +218,17 @@ import {
   coinbasePrice,
   decimalPrice,
   firstSyncFailure,
+  gatePrice,
   gatherQuotes,
+  goldApiPrice,
   krakenPrice,
   observationIn,
   referenceOf,
   referenceSources,
+  robinhoodPrice,
+  stockAnalysisPrice,
+  swissquotePrice,
+  webullPrice,
 } from "../sdk/dist/operator/index.js";
 import { CustodyUnreadable, custodyHeld, keeperWatched } from "../ops/keeping";
 import {
@@ -660,10 +672,20 @@ describe("what the ops scripts decide and report, without a network", () => {
     ).to.match(/only NETWORK=mainnet runs on mainnet/);
     expect(
       refused("devnet", DEVNET_GENESIS, DEVNET_GENESIS, "mainnet"),
-    ).to.match(/mainnet profile runs on mainnet and its rehearsal only/);
+    ).to.match(/mainnet profile runs on mainnet and its rehearsals only/);
     expect(refused("localnet", "a-local-genesis", "local", "mainnet")).to.match(
-      /mainnet profile runs on mainnet and its rehearsal only/,
+      /mainnet profile runs on mainnet and its rehearsals only/,
     );
+    for (const rehearsal of ["rehearsal", "soak"]) {
+      expect(
+        refused(rehearsal, DEVNET_GENESIS, DEVNET_GENESIS, "mainnet"),
+        `the mainnet profile on devnet as ${rehearsal}`,
+      ).to.equal(null);
+      expect(
+        refused(rehearsal, MAINNET_GENESIS, MAINNET_GENESIS, "mainnet"),
+        `${rehearsal} on mainnet`,
+      ).to.match(/only NETWORK=mainnet runs on mainnet/);
+    }
     expect(refused("localnet", "a-local-genesis", "local", "test")).to.equal(
       null,
     );
@@ -1254,7 +1276,12 @@ describe("what the ops scripts decide and report, without a network", () => {
     ).to.throw(/not a public key/);
     expect(
       keeperTopUpRequest({ KEYFILE: "w.json", AMOUNT: "50" }),
-    ).to.deep.equal({ keyFile: "w.json", tokens: 50n, keeper: null });
+    ).to.deep.equal({
+      keyFile: "w.json",
+      tokens: 50n,
+      keeper: null,
+      keeperKeyFile: null,
+    });
     expect(
       keeperTopUpRequest({
         KEYFILE: "w.json",
@@ -2021,17 +2048,20 @@ describe("what the ops scripts decide and report, without a network", () => {
       bid: "106.49",
       trade_id: 358401017,
       price: "106.5",
+      time: "2026-10-21T08:25:53.514658141Z",
     };
     const kraken = {
       error: [],
       result: { SOLUSD: { c: ["106.50000", "2.22301417"], o: "106.43000" } },
     };
     const bitstamp = { timestamp: "1792571155", last: "106.492", side: "1" };
+    const at = () => 1_792_571_160;
 
     it("reads each exchange's last trade as a decimal, and refuses anything else", () => {
       expect(coinbasePrice(coinbase)).to.deep.equal({
         price: 1065n,
         expo: -1,
+        time: 1_792_571_153,
       });
       expect(krakenPrice(kraken)).to.deep.equal({
         price: 10_650_000n,
@@ -2040,6 +2070,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(bitstampPrice(bitstamp)).to.deep.equal({
         price: 106_492n,
         expo: -3,
+        time: 1_792_571_155,
       });
       expect(
         atomsPerLot(coinbasePrice(coinbase), lot),
@@ -2065,6 +2096,13 @@ describe("what the ops scripts decide and report, without a network", () => {
       }
       expect(() => bitstampPrice({ price: "106.5" })).to.throw(/decimal/);
       expect(() => decimalPrice("1".repeat(19))).to.throw(/decimal/);
+      expect(() => coinbasePrice({ price: "106.5" })).to.throw(/not a date/);
+      expect(() => coinbasePrice({ ...coinbase, time: "soon" })).to.throw(
+        /not a date/,
+      );
+      expect(() =>
+        bitstampPrice({ ...bitstamp, timestamp: 1_792_571_155 }),
+      ).to.throw(/not a count of seconds/);
 
       expect(() =>
         krakenPrice({ error: ["EQuery:Unknown asset pair"], result: {} }),
@@ -2148,7 +2186,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(SOURCE_TIMEOUT_MS).to.equal(10_000);
       const asked: { url: string; signal?: AbortSignal | null }[] = [];
       const absent = await gatherQuotes(
-        referenceSources(lot, serving(all, asked)),
+        referenceSources(lot, serving(all, asked), "SOL", at),
       );
       expect(
         absent.quotes.map(({ name, atoms }) => [name, atoms]),
@@ -2170,7 +2208,12 @@ describe("what the ops scripts decide and report, without a network", () => {
 
     it("skips a source that is down, malformed or slow, and still stands on two", async () => {
       const one = await gatherQuotes(
-        referenceSources(lot, serving({ ...all, "api.kraken.com": 503 })),
+        referenceSources(
+          lot,
+          serving({ ...all, "api.kraken.com": 503 }),
+          "SOL",
+          at,
+        ),
       );
       expect(one.quotes.map(({ name }) => name)).to.deep.equal([
         "Coinbase",
@@ -2188,6 +2231,8 @@ describe("what the ops scripts decide and report, without a network", () => {
             "api.exchange.coinbase.com": coinbase,
             "api.kraken.com": kraken,
           }),
+          "SOL",
+          at,
         ),
       );
       expect(refused.skipped).to.deep.equal([
@@ -2202,6 +2247,8 @@ describe("what the ops scripts decide and report, without a network", () => {
             "api.kraken.com": { error: ["EGeneral:Too many requests"] },
             "www.bitstamp.net": bitstamp,
           }),
+          "SOL",
+          at,
         ),
       );
       expect(malformed.quotes.map(({ name }) => name)).to.deep.equal([
@@ -2221,7 +2268,9 @@ describe("what the ops scripts decide and report, without a network", () => {
         }
         return serving(all)(url, init);
       };
-      const slow = await gatherQuotes(referenceSources(lot, timedOut));
+      const slow = await gatherQuotes(
+        referenceSources(lot, timedOut, "SOL", at),
+      );
       expect(slow.skipped).to.deep.equal([
         { name: "Kraken", why: "The operation timed out" },
       ]);
@@ -2238,9 +2287,462 @@ describe("what the ops scripts decide and report, without a network", () => {
               result: { SOLUSD: { c: ["10.65", "1"] } },
             },
           }),
+          "SOL",
+          at,
         ),
       );
       expect(referenceOf(wrongKraken.quotes)).to.equal(106_492n);
+    });
+
+    const nvda = {
+      symbol: "NVDA",
+      last_trade_price: "141.830000",
+      venue_last_trade_time: "2026-12-24T17:59:59.959194049Z",
+      last_extended_hours_trade_price: "138.050000",
+      updated_at: "2026-12-28T09:14:04Z",
+    };
+    const nvdaWebull = {
+      tickerId: 913257561,
+      symbol: "NVDA",
+      mkTradeTime: "2026-12-24T18:00:00.562+0000",
+      tradeTime: "2026-12-28T09:15:25.995+0000",
+      status: "F",
+      close: "141.83",
+      pPrice: "137.84",
+    };
+    const nvdaStockAnalysis = {
+      status: 200,
+      data: {
+        p: 141.83,
+        u: "Dec 24, 2026, 1:00 PM EST",
+        ts: 1798135200000,
+        ep: 138,
+        ets: 1798449054618.169,
+        ms: "closed",
+        symbol: "NVDA",
+      },
+    };
+    const goldApi = {
+      currency: "USD",
+      name: "Gold",
+      price: 3600.719971,
+      symbol: "XAU",
+      updatedAt: "2026-12-28T09:15:47Z",
+    };
+    const swissquote = [
+      {
+        topo: { platform: "SwissquoteLtd", server: "Live5" },
+        spreadProfilePrices: [
+          { spreadProfile: "premium", bid: 3600.339, ask: 3601.001 },
+          { spreadProfile: "elite", bid: 3600.418, ask: 3600.922 },
+        ],
+        ts: 1798449350937,
+      },
+    ];
+    const goldWebull = {
+      tickerId: 913420437,
+      symbol: "XAUUSD",
+      mkTradeTime: "2026-12-28T09:15:52.493+0000",
+      tradeTime: "2026-12-28T09:15:52.493+0000",
+      status: "T",
+      close: "3601.66",
+    };
+    const spyxKraken = {
+      error: [],
+      result: { SPYxUSD: { c: ["736.60", "0.020370"], o: "738.21" } },
+    };
+    const spyxGate = [
+      {
+        currency_pair: "SPYX_USDT",
+        last: "736.94",
+        lowest_ask: "737.27",
+        highest_bid: "737.02",
+      },
+    ];
+    const equities = {
+      "api.robinhood.com": nvda,
+      "quotes-gw.webullfintech.com": nvdaWebull,
+      "stockanalysis.com": nvdaStockAnalysis,
+      "api.kraken.com": spyxKraken,
+      "api.gateio.ws": spyxGate,
+    };
+    const metals = {
+      "api.gold-api.com": goldApi,
+      "forex-data-feed.swissquote.com": swissquote,
+      "quotes-gw.webullfintech.com": goldWebull,
+    };
+    /** 2026-12-28 09:16 UTC, a Monday before New York's open: US equities closed since the 24th, metals trading. */
+    const monday = () => 1_798_449_360;
+    /** 30 s after the close of 2026-12-24 that NVDA's answers above are stamped with. */
+    const atTheClose = () => 1_798_135_230;
+    const lotOf = (symbol: string) => {
+      const market = LAUNCH_MARKETS.find(
+        (launched) => launched.symbol === symbol,
+      );
+      if (market === undefined) throw new Error(`no launch market ${symbol}`);
+      return {
+        baseLot: market.baseLot,
+        baseDecimals: market.baseDecimals,
+        quoteDecimals: lot.quoteDecimals,
+      };
+    };
+
+    it("prices every launch market from at least three public sources, each asked by its own symbol", async () => {
+      const asked: Record<string, string[]> = {};
+      for (const { symbol } of LAUNCH_MARKETS) {
+        const calls: { url: string }[] = [];
+        const gathered = await gatherQuotes(
+          referenceSources(lot, serving({}, calls), symbol, monday),
+        );
+        asked[symbol] = gathered.skipped.map(
+          ({ name }, nth) => `${name} ${calls[nth].url}`,
+        );
+      }
+      expect(asked).to.deep.equal({
+        SOL: [
+          "Coinbase https://api.exchange.coinbase.com/products/SOL-USD/ticker",
+          "Kraken https://api.kraken.com/0/public/Ticker?pair=SOLUSD",
+          "Bitstamp https://www.bitstamp.net/api/v2/ticker/solusd/",
+        ],
+        BTC: [
+          "Coinbase https://api.exchange.coinbase.com/products/BTC-USD/ticker",
+          "Kraken https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+          "Bitstamp https://www.bitstamp.net/api/v2/ticker/btcusd/",
+        ],
+        ETH: [
+          "Coinbase https://api.exchange.coinbase.com/products/ETH-USD/ticker",
+          "Kraken https://api.kraken.com/0/public/Ticker?pair=ETHUSD",
+          "Bitstamp https://www.bitstamp.net/api/v2/ticker/ethusd/",
+        ],
+        HYPE: [
+          "Coinbase https://api.exchange.coinbase.com/products/HYPE-USD/ticker",
+          "Kraken https://api.kraken.com/0/public/Ticker?pair=HYPEUSD",
+          "Bitstamp https://www.bitstamp.net/api/v2/ticker/hypeusd/",
+        ],
+        NVDA: [
+          "Robinhood https://api.robinhood.com/quotes/NVDA/",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=913257561",
+          "Stock Analysis https://stockanalysis.com/api/quotes/s/nvda",
+        ],
+        TSLA: [
+          "Robinhood https://api.robinhood.com/quotes/TSLA/",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=913255598",
+          "Stock Analysis https://stockanalysis.com/api/quotes/s/tsla",
+        ],
+        AAPL: [
+          "Robinhood https://api.robinhood.com/quotes/AAPL/",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=913256135",
+          "Stock Analysis https://stockanalysis.com/api/quotes/s/aapl",
+        ],
+        GME: [
+          "Robinhood https://api.robinhood.com/quotes/GME/",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=913255341",
+          "Stock Analysis https://stockanalysis.com/api/quotes/s/gme",
+        ],
+        SPYx: [
+          "Kraken https://api.kraken.com/0/public/Ticker?pair=SPYxUSD&asset_class=tokenized_asset",
+          "Gate https://api.gateio.ws/api/v4/spot/tickers?currency_pair=SPYX_USDT",
+          "Robinhood https://api.robinhood.com/quotes/SPY/",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=913243251",
+          "Stock Analysis https://stockanalysis.com/api/quotes/s/spy",
+        ],
+        XAU: [
+          "Gold API https://api.gold-api.com/price/XAU",
+          "Swissquote https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=913420437",
+        ],
+        XAG: [
+          "Gold API https://api.gold-api.com/price/XAG",
+          "Swissquote https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAG/USD",
+          "Webull https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=925281086",
+        ],
+      });
+      expect(
+        referenceSources(lot, serving({}), "DOGE", monday),
+        "a market the table does not list has no source",
+      ).to.deep.equal([]);
+    });
+
+    it("drops a price stamped too long ago, so a closed market's last trade is never taken as fresh", async () => {
+      expect(MAX_QUOTE_AGE_S).to.equal(120);
+      const closed = await gatherQuotes(
+        referenceSources(lotOf("NVDA"), serving(equities), "NVDA", monday),
+      );
+      expect(closed.quotes).to.deep.equal([]);
+      expect(closed.skipped).to.deep.equal([
+        {
+          name: "Robinhood",
+          why: "Robinhood's price is stamped 2026-12-24T17:59:59.000Z, 314161 s old, past the 120 s a reference takes: its market may be closed",
+        },
+        {
+          name: "Webull",
+          why: "Webull's price is stamped 2026-12-24T18:00:00.000Z, 314160 s old, past the 120 s a reference takes: its market may be closed",
+        },
+        {
+          name: "Stock Analysis",
+          why: "Stock Analysis's price is stamped 2026-12-24T18:00:00.000Z, 314160 s old, past the 120 s a reference takes: its market may be closed",
+        },
+      ]);
+
+      const open = await gatherQuotes(
+        referenceSources(lotOf("NVDA"), serving(equities), "NVDA", atTheClose),
+      );
+      expect(open.quotes.map(({ name }) => name)).to.deep.equal([
+        "Robinhood",
+        "Webull",
+        "Stock Analysis",
+      ]);
+
+      const justPast = () => 1_798_135_200 + MAX_QUOTE_AGE_S + 1;
+      const late = await gatherQuotes(
+        referenceSources(lotOf("NVDA"), serving(equities), "NVDA", justPast),
+      );
+      expect(late.quotes.map(({ name }) => name)).to.deep.equal([]);
+      const onTheLimit = () => 1_798_135_200 + MAX_QUOTE_AGE_S;
+      const limit = await gatherQuotes(
+        referenceSources(lotOf("NVDA"), serving(equities), "NVDA", onTheLimit),
+      );
+      expect(limit.quotes.map(({ name }) => name)).to.deep.equal([
+        "Webull",
+        "Stock Analysis",
+      ]);
+
+      const ahead = await gatherQuotes(
+        referenceSources(
+          lotOf("XAU"),
+          serving({
+            ...metals,
+            "api.gold-api.com": {
+              ...goldApi,
+              updatedAt: "2026-12-28T09:20:00Z",
+            },
+          }),
+          "XAU",
+          monday,
+        ),
+      );
+      expect(ahead.skipped).to.deep.equal([
+        {
+          name: "Gold API",
+          why: "Gold API's price is stamped 2026-12-28T09:20:00.000Z, 240 s ahead of this machine's clock",
+        },
+      ]);
+
+      const spyx = await gatherQuotes(
+        referenceSources(lotOf("SPYx"), serving(equities), "SPYx", monday),
+      );
+      expect(
+        spyx.quotes.map(({ name, note }) => [name, note]),
+        "the token trades all day; the fund behind it does not",
+      ).to.deep.equal([
+        ["Kraken", undefined],
+        ["Gate", "priced in USDT"],
+      ]);
+      expect(spyx.skipped.map(({ name }) => name)).to.deep.equal([
+        "Robinhood",
+        "Webull",
+        "Stock Analysis",
+      ]);
+
+      const aWeekLater = () => monday() + 7 * 86_400;
+      for (const { symbol, assetClass } of LAUNCH_MARKETS) {
+        const answers =
+          assetClass === ASSET_CLASS.stock
+            ? equities
+            : assetClass === ASSET_CLASS.metal
+              ? metals
+              : null;
+        if (answers === null) continue;
+        const stale = await gatherQuotes(
+          referenceSources(lotOf(symbol), serving(answers), symbol, aWeekLater),
+        );
+        expect(
+          stale.quotes,
+          `every source of ${symbol} states its time`,
+        ).to.deep.equal([]);
+        for (const { why } of stale.skipped) {
+          expect(why, symbol).to.match(
+            /s old, past the 120 s a reference takes/,
+          );
+        }
+      }
+    });
+
+    it("drops a malformed answer without throwing, and says why", async () => {
+      const garbled = await gatherQuotes(
+        referenceSources(
+          lotOf("SPYx"),
+          serving({
+            "api.kraken.com": "<html>blocked</html>",
+            "api.gateio.ws": { label: "INVALID_CURRENCY_PAIR" },
+            "api.robinhood.com": { ...nvda, last_trade_price: 141.83 },
+            "quotes-gw.webullfintech.com": { ...nvdaWebull, mkTradeTime: "" },
+            "stockanalysis.com": { status: 404 },
+          }),
+          "SPYx",
+          atTheClose,
+        ),
+      );
+      expect(garbled.quotes).to.deep.equal([]);
+      expect(garbled.skipped.map(({ name }) => name)).to.deep.equal([
+        "Kraken",
+        "Gate",
+        "Robinhood",
+        "Webull",
+        "Stock Analysis",
+      ]);
+      expect(garbled.skipped[1].why).to.equal("Gate gave no ticker list");
+      expect(garbled.skipped[2].why).to.match(/not a decimal string/);
+      expect(garbled.skipped[3].why).to.match(/not a date/);
+      expect(garbled.skipped[4].why).to.match(/not a number/);
+
+      const metalsGarbled = await gatherQuotes(
+        referenceSources(
+          lotOf("XAU"),
+          serving({
+            "api.gold-api.com": { ...goldApi, price: "3600.72" },
+            "forex-data-feed.swissquote.com": [],
+            "quotes-gw.webullfintech.com": 502,
+          }),
+          "XAU",
+          monday,
+        ),
+      );
+      expect(metalsGarbled.quotes).to.deep.equal([]);
+      expect(metalsGarbled.skipped).to.deep.equal([
+        { name: "Gold API", why: 'the price is not a number: "3600.72"' },
+        { name: "Swissquote", why: "the price is not a number: undefined" },
+        { name: "Webull", why: "Webull answered 502" },
+      ]);
+
+      expect(gatePrice(spyxGate)).to.deep.equal({ price: 73_694n, expo: -2 });
+      expect(() => gatePrice([...spyxGate, ...spyxGate])).to.throw(
+        /2 tickers, not one/,
+      );
+      expect(() => gatePrice([])).to.throw(/0 tickers, not one/);
+      expect(robinhoodPrice(nvda)).to.deep.equal({
+        price: 141_830_000n,
+        expo: -6,
+        time: 1_798_135_199,
+      });
+      expect(webullPrice(nvdaWebull)).to.deep.equal({
+        price: 14_183n,
+        expo: -2,
+        time: 1_798_135_200,
+      });
+      expect(stockAnalysisPrice(nvdaStockAnalysis)).to.deep.equal({
+        price: 14_183n,
+        expo: -2,
+        time: 1_798_135_200,
+      });
+      expect(goldApiPrice(goldApi)).to.deep.equal({
+        price: 3_600_719_971n,
+        expo: -6,
+        time: 1_798_449_347,
+      });
+      expect(
+        swissquotePrice(swissquote),
+        "the mid of the first quote's bid and ask",
+      ).to.deep.equal({ price: 36_006_700n, expo: -4, time: 1_798_449_350 });
+      for (const bad of [
+        1e21,
+        -3600.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        0,
+      ]) {
+        expect(
+          () => goldApiPrice({ ...goldApi, price: bad }),
+          String(bad),
+        ).to.throw();
+      }
+      expect(() =>
+        stockAnalysisPrice({
+          data: { ...nvdaStockAnalysis.data, ts: "1798135200000" },
+        }),
+      ).to.throw(/not a count of milliseconds/);
+    });
+
+    it("takes the median of the sources that survive", async () => {
+      const three = await gatherQuotes(
+        referenceSources(
+          lotOf("NVDA"),
+          serving({
+            "api.robinhood.com": nvda,
+            "quotes-gw.webullfintech.com": { ...nvdaWebull, close: "141.70" },
+            "stockanalysis.com": {
+              data: { ...nvdaStockAnalysis.data, p: 142.1 },
+            },
+          }),
+          "NVDA",
+          atTheClose,
+        ),
+      );
+      expect(three.quotes.map(({ atoms }) => atoms)).to.deep.equal([
+        709_150n,
+        708_500n,
+        710_500n,
+      ]);
+      expect(referenceOf(three.quotes), "the middle one").to.equal(709_150n);
+
+      const two = await gatherQuotes(
+        referenceSources(
+          lotOf("XAU"),
+          serving({
+            ...metals,
+            "quotes-gw.webullfintech.com": {
+              ...goldWebull,
+              mkTradeTime: "2026-12-26T21:59:58.000+0000",
+            },
+          }),
+          "XAU",
+          monday,
+        ),
+      );
+      expect(two.quotes.map(({ name, atoms }) => [name, atoms])).to.deep.equal([
+        ["Gold API", 720_143n],
+        ["Swissquote", 720_134n],
+      ]);
+      expect(two.skipped.map(({ name }) => name)).to.deep.equal(["Webull"]);
+      expect(
+        referenceOf(two.quotes),
+        "two survivors: their mean, rounded down",
+      ).to.equal(720_138n);
+
+      const spyx = await gatherQuotes(
+        referenceSources(lotOf("SPYx"), serving(equities), "SPYx", monday),
+      );
+      expect(referenceOf(spyx.quotes)).to.equal(736_770n);
+    });
+
+    it("lands a metal priced per troy ounce and a stock priced in dollars in the market's own units", () => {
+      const gold = lotOf("XAU");
+      expect(
+        atomsPerLot(goldApiPrice(goldApi), gold),
+        "$3,600.719971 an ounce, 0.0002 ounce a lot",
+      ).to.equal(720_143n);
+      expect(
+        atomsPerLot({ price: 3_600_719n, expo: -3 }, gold),
+        "the program's mark from gold's feed, 3 decimals, at the same price",
+      ).to.equal(720_143n);
+      expect(
+        atomsPerLot({ price: 3_596_050n, expo: -3 }, gold),
+        "the planning mark of docs/next-layout/05 3.3",
+      ).to.equal(LAUNCH_MARKETS[9].planningMark);
+
+      const nvidia = lotOf("NVDA");
+      expect(
+        atomsPerLot(robinhoodPrice(nvda), nvidia),
+        "$141.83 a share, 0.005 share a lot",
+      ).to.equal(709_150n);
+      expect(
+        atomsPerLot({ price: 14_183_000n, expo: -5 }, nvidia),
+        "the program's mark from NVDA's feed, 5 decimals, at the same price",
+      ).to.equal(709_150n);
+      expect(
+        atomsPerLot({ price: 14_330_000n, expo: -5 }, nvidia),
+        "the planning mark of docs/next-layout/05 3.3",
+      ).to.equal(LAUNCH_MARKETS[4].planningMark);
     });
   });
 
@@ -6139,6 +6641,329 @@ describe("the Makefile's launch operator targets", () => {
       );
     }
     expect(makefile).to.include('[ "$(MAINNET_PROGRAM_ID)" = "$$id" ]');
+  });
+});
+
+describe("the Makefile's soak targets", () => {
+  const makefile = readFileSync("Makefile", "utf8");
+  const blocks = makefile.split("\n\n");
+  const start = makefile.indexOf("# The soak (docs/SOAK.md)");
+  const end = makefile.indexOf("\nclean:", start);
+  const section = makefile.slice(start, end < 0 ? undefined : end);
+  const logical = (text: string) => text.replace(/\\\n/g, " ").split("\n");
+  const headOf = (line: string) =>
+    /^([A-Za-z0-9%._ \t-]+):(?!=)/.exec(line)?.[1].trim().split(/\s+/) ?? [];
+  const ruleOf = (target: string) =>
+    blocks.find((block) =>
+      logical(block).some((line) => headOf(line).includes(target)),
+    ) ?? "";
+  const recipesOf = (target: string) =>
+    logical(ruleOf(target)).filter((line) => line.startsWith("\t"));
+  const valueOf = (name: string) => {
+    const at = makefile.search(new RegExp(`^${name} [:?]?= `, "m"));
+    if (at < 0) return "";
+    const lines: string[] = [];
+    for (const line of makefile.slice(at).split("\n")) {
+      lines.push(line);
+      if (!line.endsWith("\\")) break;
+    }
+    return lines.join("\n").replace(/^[^=]*= /, "");
+  };
+  const words = (name: string) => valueOf(name).split(/\s+/).filter(Boolean);
+  const toolRule = blocks.find((block) =>
+    block.includes(": soak-%: sdk-build"),
+  );
+  const tools = headOf(
+    logical(toolRule ?? "").find((line) => line.includes(": soak-%:")) ?? "",
+  );
+  const everyTarget = [
+    ...tools,
+    "soak-deploy",
+    "soak-bots",
+    "soak-down",
+    "soak-sim",
+  ];
+
+  it("is the rehearsal's profile under a network name of its own, so its keys, description and records are never the rehearsal's or devnet's", () => {
+    expect(section, "the soak's section").to.not.equal("");
+    expect(valueOf("SOAK")).to.match(/^\$\(REHEARSAL\) /);
+    expect(words("SOAK")).to.include.members([
+      "NETWORK=soak",
+      "SOLANA_URL=$(SOAK_SOLANA_URL)",
+      "DEPLOYMENT=$(SOAK_DEPLOYMENT)",
+    ]);
+    expect(words("REHEARSAL")).to.include.members([
+      "PROFILE=mainnet",
+      "KEYS_DIR=.keys",
+      `GENESIS=${DEVNET_GENESIS}`,
+    ]);
+    expect(
+      execFileSync(
+        "bash",
+        ["-c", "NETWORK=rehearsal NETWORK=soak printenv NETWORK"],
+        { encoding: "utf8" },
+      ).trim(),
+      "of two settings of one name on a command line, the later is the one a process gets",
+    ).to.equal("soak");
+    expect(valueOf("SOAK_SOLANA_URL")).to.equal(
+      "https://api.devnet.solana.com",
+    );
+    expect(valueOf("SOAK_DEPLOYMENT")).to.equal(".keys/soak-deployment.json");
+    expect(valueOf("SOAK_KEY")).to.equal(".keys/soak-$(1).json");
+    const onSoak = { keysDir: ".keys", network: "soak" } as Target;
+    for (const role of ["admin", "gate", "crank", "keeper", "session"]) {
+      expect(keyPath(onSoak, role), role).to.equal(`.keys/soak-${role}.json`);
+    }
+    for (const role of ["program", "admin", "deployer", "buffer"]) {
+      expect(valueOf(`SOAK_${role.toUpperCase()}_KEY`), role).to.equal(
+        `$(call SOAK_KEY,${role})`,
+      );
+    }
+    expect(section).to.not.match(/\.keys\/(rehearsal|devnet)-/);
+  });
+
+  it("makes no key, and refuses a missing one with the line that makes it before it reads the network", () => {
+    const hasKeys = valueOf("SOAK_HAS_KEYS");
+    expect(hasKeys).to.include(
+      "$(foreach role,program $(1),$(call SOAK_KEY,$(role)))",
+    );
+    expect(hasKeys).to.include(
+      'echo "$$path is missing: make it with solana-keygen new -o $$path',
+    );
+    for (const line of section
+      .split("\n")
+      .filter((each) => each.includes("solana-keygen new"))) {
+      expect(line, "only ever named in a message").to.match(
+        /echo "[^"]*solana-keygen new -o/,
+      );
+    }
+    const ready = valueOf("SOAK_READY");
+    expect(ready.indexOf("SOAK_HAS_KEYS")).to.be.within(
+      0,
+      ready.indexOf("SOAK_ON_DEVNET"),
+    );
+    const made = (text: string) =>
+      [...text.matchAll(/keyAt\(keyPath\(on, "([^"]+)"\)\)/g)].map(
+        (match) => match[1],
+      );
+    for (const bot of ["crank", "keeper", "sessions", "inbox-credit"]) {
+      const roles = made(readFileSync(`ops/${bot}.ts`, "utf8"));
+      expect(roles, bot).to.not.be.empty;
+      expect(words(`SOAK_KEYS_${bot}`), bot).to.include.members(roles);
+    }
+    const network = readFileSync("ops/network.ts", "utf8");
+    const mainnetSetup = network.slice(
+      network.indexOf("async function mainnetSetupHeld"),
+    );
+    const setupRoles = made(
+      mainnetSetup.slice(0, mainnetSetup.indexOf("\n}\n")),
+    );
+    expect(setupRoles).to.include.members(["gate", "oracle", "keeper"]);
+    expect(network).to.include("keyAt(keyPath(on, `mint-${symbol}`))");
+    expect(words("SOAK_KEYS_setup")).to.have.members([
+      "admin",
+      ...setupRoles,
+      "mint-USDC",
+    ]);
+    expect(readFileSync("ops/smoke.ts", "utf8")).to.include(
+      "keyAt(keyPath(on, `smoke-${name}`))",
+    );
+    expect(words("SOAK_KEYS_smoke")).to.have.members(["smoke-a", "smoke-b"]);
+    const faucet = readFileSync("ops/faucet.ts", "utf8");
+    expect(faucet).to.include('const faucetKeyPath = keyPath(on, "faucet");');
+    expect(faucet).to.include("keyAt(faucetKeyPath)");
+    expect(words("SOAK_KEYS_faucet")).to.have.members(["faucet"]);
+    expect(words("SOAK_KEYS_deploy")).to.have.members([
+      "admin",
+      "deployer",
+      "buffer",
+    ]);
+  });
+
+  it("reads the network before anything is sent, and refuses one that is not devnet without printing its address", () => {
+    const onDevnet = valueOf("SOAK_ON_DEVNET");
+    expect(onDevnet).to.include(
+      'solana genesis-hash --url "$(SOAK_SOLANA_URL)"',
+    );
+    expect(onDevnet).to.include('[ "$$genesis" = "$(DEVNET_GENESIS)" ]');
+    expect(valueOf("DEVNET_GENESIS")).to.equal(DEVNET_GENESIS);
+    for (const line of onDevnet.split("\n")) {
+      if (line.includes("echo")) {
+        expect(line).to.not.include("$(SOAK_SOLANA_URL)");
+      }
+    }
+    for (const target of ["soak-deploy", "soak-setup", "soak-bots"]) {
+      const rule = ruleOf(target);
+      const ready = rule.indexOf("$(call SOAK_READY,");
+      expect(ready, target).to.be.above(-1);
+      for (const sends of [
+        "program deploy",
+        "$(TOOL_",
+        "$(MAKE) check-mainnet",
+        "$(call SOAK_START,",
+      ]) {
+        const at = rule.indexOf(sends);
+        if (at >= 0) expect(at, `${target}: ${sends}`).to.be.above(ready);
+      }
+    }
+  });
+
+  it("deploys the build mainnet gets at the soak's program id as docs/LAUNCH.md step 6 does, after printing the rent and the balance, and refuses below the rent plus 1 SOL", () => {
+    const recipes = recipesOf("soak-deploy");
+    const build = recipes.find((line) =>
+      line.includes("$(MAKE) check-mainnet"),
+    );
+    expect(build).to.include(
+      "DECLARED_ID=$$(solana-keygen pubkey $(SOAK_PROGRAM_KEY))",
+    );
+    expect(build, "make -n runs a line that names $(MAKE)").to.not.include(
+      "program deploy",
+    );
+    const deploy =
+      recipes.find((line) => line.includes("program deploy")) ?? "";
+    expect(deploy).to.include("rent $$(( bytes + 45 )) --lamports");
+    expect(deploy).to.include("balance");
+    expect(deploy).to.include("need=$$(( rent + 1000000000 ))");
+    expect(deploy).to.include("(( held >= need ))");
+    expect(deploy.indexOf("rent it locks")).to.be.within(
+      0,
+      deploy.indexOf("program deploy"),
+    );
+    expect(deploy.indexOf("program show $$id")).to.be.above(
+      deploy.indexOf("program deploy"),
+    );
+    const launch = readFileSync("docs/LAUNCH.md", "utf8");
+    const step = launch.slice(
+      launch.indexOf("## 6. Deploy"),
+      launch.indexOf("## 7."),
+    );
+    const command = /```sh\n([\s\S]*?)```/.exec(step)?.[1] ?? "";
+    const flags = [...command.matchAll(/(--[a-z-]+) ([^\s\\]+)/g)];
+    expect(flags.map(([, flag]) => flag)).to.include.members([
+      "--keypair",
+      "--program-id",
+      "--upgrade-authority",
+      "--buffer",
+    ]);
+    for (const [, flag, value] of flags) {
+      const role = /^\.keys\/mainnet-(\w+)\.json$/.exec(value)?.[1];
+      const expected = role ? `$(SOAK_${role.toUpperCase()}_KEY)` : value;
+      expect(deploy, flag).to.include(`${flag} ${expected}`);
+    }
+  });
+
+  it("runs the rehearsal's own tools on the soak's deployment, and declares every soak target phony", () => {
+    expect(tools).to.include.members([
+      "soak-setup",
+      "soak-status",
+      "soak-float-topup",
+      "soak-next-layout",
+      "soak-next-admin",
+    ]);
+    const rehearsal =
+      blocks.find((block) => block.includes(": rehearsal-%: sdk-build")) ?? "";
+    for (const target of tools) {
+      const tool = target.replace(/^soak-/, "");
+      expect(rehearsal, target).to.match(
+        new RegExp(`(^|\\s)rehearsal-${tool}(\\s|:)`),
+      );
+      expect(makefile, target).to.match(new RegExp(`^TOOL_${tool} := `, "m"));
+    }
+    expect(toolRule).to.include("$(call SOAK_READY,$(SOAK_KEYS_$*))");
+    expect(toolRule).to.include("$(SOAK) $(DEPLOYED_AS) $(TOOL_$*)");
+    const phony =
+      logical(section).find((line) => line.startsWith(".PHONY:")) ?? "";
+    for (const target of everyTarget) {
+      expect(phony, target).to.match(new RegExp(`\\s${target}(\\s|$)`));
+    }
+  });
+
+  it("starts each bot in the background with its own key, pid, log and health file, the session and inbox bots only when asked, and stops only a pid that still runs it", () => {
+    expect(words("SOAK_BOTS")).to.have.members([
+      "crank",
+      "keeper",
+      "sessions",
+      "inbox-credit",
+    ]);
+    expect(valueOf("SOAK_START_BOTS")).to.equal("$(or $(BOTS),crank keeper)");
+    expect(valueOf("SOAK_STOP_BOTS")).to.equal("$(or $(BOTS),$(SOAK_BOTS))");
+    for (const bot of words("SOAK_BOTS")) {
+      const source = readFileSync(`ops/${bot}.ts`, "utf8");
+      const health = /process\.env\.([A-Z_]+_HEALTH_FILE)/.exec(source)?.[1];
+      expect(health, bot).to.be.a("string");
+      expect(valueOf(`SOAK_HEALTH_${bot}`), bot).to.equal(health);
+      expect(makefile, bot).to.include(`TOOL_${bot} := $(RUN) ops/${bot}.ts`);
+    }
+    const startOne = valueOf("SOAK_START");
+    expect(startOne).to.include(
+      "$(SOAK_HEALTH_$(1))=$(CURDIR)/$(SOAK_RUN)/$(1)-health.json",
+    );
+    expect(startOne).to.include(
+      "nohup $(TOOL_$(1)) >> $(SOAK_RUN)/$(1).log 2>&1 & echo $$! > $(call SOAK_PID,$(1))",
+    );
+    expect(startOne).to.include("$(call SOAK_RUNNING,$(1))");
+    expect(valueOf("SOAK_RUN")).to.equal("target/soak");
+    expect(valueOf("SOAK_RUNNING")).to.include("ps -p");
+    expect(valueOf("SOAK_RUNNING")).to.include('== *"ops/$(1).ts"*');
+    const stopOne = valueOf("SOAK_STOP");
+    expect(stopOne.indexOf("$(call SOAK_RUNNING,$(1))")).to.be.within(
+      0,
+      stopOne.indexOf("kill"),
+    );
+    expect(ruleOf("soak-bots")).to.include(
+      "$(call SOAK_ONLY_BOTS,$(SOAK_START_BOTS))",
+    );
+    expect(ruleOf("soak-down")).to.include(
+      "$(call SOAK_ONLY_BOTS,$(SOAK_STOP_BOTS))",
+    );
+    expect(ruleOf("soak-down")).to.not.match(/SOAK_READY|SOAK_ON_DEVNET/);
+  });
+
+  it("prints the command that points the sim's maker and takers at the soak, and sends nothing", () => {
+    const rule = ruleOf("soak-sim");
+    for (const setting of [
+      "cd $(abspath $(SIM_REPO))",
+      "DEPLOYMENT_PATH=$(CURDIR)/$(SOAK_DEPLOYMENT)",
+      "GATE_SECRET_KEY_FILE=$(CURDIR)/$(call SOAK_KEY,gate)",
+      "FAUCET_SECRET_KEY_FILE=$(CURDIR)/$(call SOAK_KEY,faucet)",
+      "NOISE_TAKERS_ENABLED=1",
+      "DATA_DIR=./data/soak",
+      "make devnet-start",
+    ]) {
+      expect(rule, setting).to.include(setting);
+    }
+    expect(rule).to.not.match(/SOAK_READY|SOAK_ON_DEVNET|\$\(TOOL_|\$\(MAKE\)/);
+  });
+
+  it("lists every soak target in make help, and its guide names them in order with only targets the Makefile has", () => {
+    const help = makefile.slice(0, makefile.indexOf("# The Anchor version"));
+    expect(help).to.include("docs/SOAK.md");
+    for (const target of everyTarget) {
+      expect(help, target).to.match(new RegExp(`[\\s,]${target}[\\s,]`));
+    }
+    const guide = readFileSync("docs/SOAK.md", "utf8");
+    const code = [
+      ...guide.matchAll(/```[^\n]*\n([\s\S]*?)```/g),
+      ...guide.replace(/```[\s\S]*?```/g, "").matchAll(/`([^`\n]+)`/g),
+    ].map((match) => match[1]);
+    const named = code.flatMap((text) =>
+      [...text.matchAll(/\bmake ([a-z0-9][a-z0-9-]*)/g)].map(
+        (match) => match[1],
+      ),
+    );
+    const targets = new Set(logical(makefile).flatMap(headOf));
+    const theSims = ["devnet-start", "devnet-stop"];
+    for (const target of named) {
+      if (!theSims.includes(target)) {
+        expect(targets.has(target), target).to.equal(true);
+      }
+    }
+    for (const target of everyTarget) {
+      expect(named, target).to.include(target);
+    }
+    for (const bot of words("SOAK_BOTS")) {
+      expect(guide, bot).to.include(`target/soak/${bot}-health.json`);
+    }
   });
 });
 

@@ -3,17 +3,28 @@ import { mkdtempSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { expect } from "chai";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import {
+  Keypair,
+  PublicKey,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import {
   EXCHANGE_LAYOUT,
   Instructions,
+  MIGRATION_STEP,
   MigrationInstructionsV4,
   PROGRAM_ID,
   decodeExchange,
+  type MigrationState,
   type Seat,
 } from "../sdk/dist/index.js";
 import { launchMarket } from "../sdk/dist/operator/index.js";
-import { moveInstruction } from "../ops/next-layouting";
+import { moveInstruction, nextMove, type Move } from "../ops/next-layouting";
+import {
+  stepsToSwitch,
+  type StepsIo,
+  type StepsRun,
+} from "../ops/next-layout-steps";
 import {
   COUNTERPARTY_TICKS,
   DEFAULT_SEATS,
@@ -26,12 +37,14 @@ import {
   costReport,
   crashBps,
   heldDifferences,
+  leastLotsAt,
   localRefusal,
   moneyDifferences,
   moneyOf,
   parseFacts,
   population,
   rehearsalSettings,
+  sidePlans,
   type Held,
   type SeatMoney,
 } from "../ops/rehearse-clone";
@@ -252,6 +265,68 @@ describe("the rehearsal's clone", () => {
     }
   });
 
+  it("clones every perp market of the facts, three in the sample, and plans a long and a short on each beside the first's population", () => {
+    const clone = sample();
+    expect(clone.marketId).to.equal(0);
+    expect(
+      clone.sides.map(({ marketId, mark }) => [marketId, mark]),
+    ).to.deep.equal([
+      [1, 449_900n],
+      [2, 739_100n],
+    ]);
+    const plans = sidePlans(7, clone.sides);
+    expect(sidePlans(7, clone.sides)).to.deep.equal(plans);
+    expect(sidePlans(8, clone.sides)).to.not.deep.equal(plans);
+    expect(plans.map(({ marketId, side }) => [marketId, side])).to.deep.equal([
+      [1, "long"],
+      [1, "short"],
+      [2, "long"],
+      [2, "short"],
+    ]);
+    for (const plan of plans) {
+      const found = clone.sides.find(
+        ({ marketId }) => marketId === plan.marketId,
+      );
+      if (found === undefined) throw new Error(`market ${plan.marketId}`);
+      const { market, mark } = found;
+      expect(plan.lots >= leastLotsAt(market, mark)).to.equal(true);
+      const initial =
+        (plan.lots * mark * BigInt(market.limits.imBps)) / 10_000n;
+      expect(
+        plan.collateral > 2n * initial,
+        `market ${plan.marketId}, ${plan.side}: past twice its initial margin`,
+      ).to.equal(true);
+    }
+    expect(
+      population(7, 300, clone.market, clone.mark).some(
+        ({ role, spot }) => role === "spot" && spot > 0n,
+      ),
+      "a seat holds a spot balance",
+    ).to.equal(true);
+  });
+
+  it("refuses facts whose every perp market is not named with its mark", () => {
+    const facts = JSON.parse(readFileSync(SAMPLE_FACTS, "utf8"));
+    const without = (id: number) => ({
+      ...facts,
+      markets: facts.markets.filter(
+        (market: { id: number }) => market.id !== id,
+      ),
+    });
+    expect(() => parseFacts(JSON.stringify(without(2)))).to.throw(
+      "no settings for perp market 2",
+    );
+    const unpriced = {
+      ...facts,
+      markets: facts.markets.map((market: { id: number }) =>
+        market.id === 1 ? { ...market, price: null } : market,
+      ),
+    };
+    expect(() => parseFacts(JSON.stringify(unpriced))).to.throw(
+      "no mark for perp market 1",
+    );
+  });
+
   it("refuses facts of another layout, or with no mark", () => {
     const facts = JSON.parse(readFileSync(SAMPLE_FACTS, "utf8"));
     expect(() =>
@@ -430,6 +505,17 @@ describe("the rehearsal's accounting", () => {
     ).to.deep.equal(moves.migrateMeter(admin, 9n, token).data);
   });
 
+  it("drives the move with the move tool's own step loop, not a sequence of its own", () => {
+    const rehearsal = readFileSync("tests/v4/rehearsal.ts", "utf8");
+    expect(rehearsal).to.include('from "../../ops/next-layout-steps"');
+    expect(rehearsal).to.include("await stepsToSwitch(");
+    expect(rehearsal).to.not.include("function driven(");
+    expect(rehearsal).to.not.include("moveInstruction(");
+    const tool = readFileSync("ops/next-layout.ts", "utf8");
+    expect(tool).to.include('from "./next-layout-steps"');
+    expect(tool).to.not.include("async function stepsToSwitch(");
+  });
+
   it("sums the cost of each step and in total, with the longest outage", () => {
     const report = costReport(
       [
@@ -451,5 +537,222 @@ describe("the rehearsal's accounting", () => {
     });
     expect(report.longestOutageSeconds).to.equal(40);
     expect(costReport([], []).longestOutageSeconds).to.equal(0);
+  });
+});
+
+/** A move's record that every step changes as the program would, and the exchange's layout after the switch. */
+class FakeMove {
+  readonly moves = new MigrationInstructionsV4(PROGRAM_ID);
+  readonly admin = Keypair.generate().publicKey;
+  readonly sent: string[] = [];
+  readonly lines: string[] = [];
+  switched = false;
+  /** Refuses the census call that would read this seat, with a program error. */
+  refusedSeat: number | null = null;
+  /** Refuses the next switch once, as when the cursor moved after the meter step. */
+  cursorMoved = false;
+  /** Stops the run before the call after this many calls, as a run that is stopped. */
+  stopAfter = Number.MAX_SAFE_INTEGER;
+  state: MigrationState;
+
+  constructor(
+    readonly perps: number[],
+    seats: number,
+  ) {
+    this.state = {
+      header: { tag: "nwmigrat", ready: true, marketId: 0, bump: 255 },
+      freezes: 1,
+      seats,
+      perps: perps.reduce((mask, id) => mask | (1 << id), 0),
+      steps: 0,
+      riskPages: 0,
+      heaps: 0,
+      exts: 0,
+      markets: 0,
+      poolPages: 0,
+      sidecarRows: 0,
+      counted: 0,
+      booked: 0n,
+      heapCapacity: Array(8).fill(0),
+      pageCapacity: Array(8).fill(0),
+      pageReserve: Array(8).fill(0),
+      clearedTo: Array(8).fill(0),
+      cleared: 0,
+      finished: false,
+    };
+  }
+
+  io(): StepsIo {
+    return {
+      send: async (move, instruction) => this.sendOf(move, instruction),
+      record: async () => ({ ...this.state }),
+      switched: async () => this.switched,
+      showInbox: async () => {
+        this.lines.push("inbox");
+      },
+      custodyNow: async () => "4210000000 atoms, read now",
+    };
+  }
+
+  run(request: StepsRun["request"]): StepsRun {
+    return {
+      admin: this.admin,
+      moves: this.moves,
+      request,
+      context: { created: this.perps, token: TOKEN },
+      io: this.io(),
+    };
+  }
+
+  private sendOf(move: Move, instruction: TransactionInstruction): string {
+    if (this.sent.length >= this.stopAfter) throw new Error("the run stopped");
+    const bit = (id: number) => 1 << id;
+    const state = { ...this.state };
+    switch (move.step) {
+      case "clear_triggers_v4":
+        state.cleared |= bit(move.marketId);
+        break;
+      case "migrate_root_v4":
+        state.steps |= MIGRATION_STEP.root4;
+        break;
+      case "migrate_risk_page_v4":
+        state.riskPages |= bit(move.page);
+        break;
+      case "migrate_pool_page_v4":
+        state.poolPages |= bit(move.page);
+        break;
+      case "migrate_sidecar_v4":
+        state.steps |= MIGRATION_STEP.sidecar;
+        break;
+      case "migrate_heap_v4":
+        state.heaps |= bit(move.marketId);
+        break;
+      case "migrate_market_ext_v4":
+        state.exts |= bit(move.marketId);
+        break;
+      case "count_seats_v4": {
+        const one = this.moves.countSeats(this.admin, 1, this.perps).data;
+        const reads = instruction.data.equals(one) ? 1 : CENSUS;
+        const last = state.counted + reads;
+        if (
+          this.refusedSeat !== null &&
+          state.counted <= this.refusedSeat &&
+          this.refusedSeat < last
+        ) {
+          throw new Error('custom program error: {"Custom":6290}');
+        }
+        state.counted = Math.min(last, state.seats);
+        state.finished = state.counted === state.seats;
+        state.booked += 100n;
+        break;
+      }
+      case "migrate_meter_v4":
+        state.steps |= MIGRATION_STEP.meter;
+        break;
+      case "activate_layout_v4":
+        if (this.cursorMoved) {
+          this.cursorMoved = false;
+          throw new Error('custom program error: {"Custom":6293}');
+        }
+        this.switched = true;
+        break;
+    }
+    this.state = state;
+    this.sent.push(move.step);
+    return `signature ${this.sent.length}`;
+  }
+}
+
+const CENSUS = 1_024;
+const TOKEN = { mint: Keypair.generate().publicKey, custodyNonce: 3n };
+const request = (activate: boolean) => ({
+  activate,
+  cap: 9n,
+  countPerCall: CENSUS,
+});
+
+describe("the move's step loop", () => {
+  let printed: string[];
+  let shownBefore: typeof console.log;
+  beforeEach(() => {
+    printed = [];
+    shownBefore = console.log;
+    console.log = (...parts: unknown[]) => printed.push(parts.join(" "));
+  });
+  afterEach(() => {
+    console.log = shownBefore;
+  });
+
+  it("sends every step the record says is next, each read back, and stops at the decide step without the switch", async () => {
+    const move = new FakeMove([0, 1, 2], 2_048);
+    await stepsToSwitch(move.run(request(false)), move.state);
+    const count = (step: string) =>
+      move.sent.filter((sent) => sent === step).length;
+    expect(move.sent[0]).to.equal("clear_triggers_v4");
+    expect(move.sent.at(-1)).to.equal("migrate_meter_v4");
+    expect(count("clear_triggers_v4")).to.equal(3);
+    expect(count("migrate_heap_v4")).to.equal(3);
+    expect(count("migrate_market_ext_v4")).to.equal(3);
+    expect(count("count_seats_v4")).to.equal(2);
+    expect(count("activate_layout_v4")).to.equal(0);
+    expect(move.switched).to.equal(false);
+    expect(nextMove(move.state).step).to.equal("activate_layout_v4");
+    const output = printed.join("\n");
+    expect(output).to.match(/decide.*the meter books 200 atoms/);
+    expect(output).to.include("4210000000 atoms, read now");
+    expect(output).to.match(/switch.*APPLY=yes ACTIVATE=yes/);
+  });
+
+  it("resumes from the record after a stopped run, sending no step the record shows done", async () => {
+    const whole = new FakeMove([0, 1, 2], 2_048);
+    await stepsToSwitch(whole.run(request(false)), whole.state);
+
+    const move = new FakeMove([0, 1, 2], 2_048);
+    move.stopAfter = 9;
+    let stopped: unknown;
+    await stepsToSwitch(move.run(request(false)), move.state).catch(
+      (error) => (stopped = error),
+    );
+    expect(String(stopped)).to.include("the run stopped");
+    expect(move.sent).to.have.length(9);
+    move.stopAfter = Number.MAX_SAFE_INTEGER;
+    await stepsToSwitch(move.run(request(false)), move.state);
+    expect(move.sent).to.deep.equal(whole.sent);
+  });
+
+  it("sends the switch with ACTIVATE=yes and waits for the exchange to read back the next layout", async () => {
+    const move = new FakeMove([0, 1, 2], 2_048);
+    await stepsToSwitch(move.run(request(false)), move.state);
+    const built = move.sent.length;
+    await stepsToSwitch(move.run(request(true)), move.state);
+    expect(move.sent.slice(built)).to.deep.equal(["activate_layout_v4"]);
+    expect(move.switched).to.equal(true);
+    expect(printed.join("\n")).to.include("the next layout is active");
+  });
+
+  it("sends the meter step again and then the switch when the switch finds the cursor moved", async () => {
+    const move = new FakeMove([0], 1_024);
+    await stepsToSwitch(move.run(request(false)), move.state);
+    const built = move.sent.length;
+    move.cursorMoved = true;
+    await stepsToSwitch(move.run(request(true)), move.state);
+    expect(move.sent.slice(built)).to.deep.equal([
+      "migrate_meter_v4",
+      "activate_layout_v4",
+    ]);
+  });
+
+  it("narrows a refused census call to one seat a call and names the seat it stops on", async () => {
+    const move = new FakeMove([0], 2_048);
+    move.refusedSeat = 1_030;
+    let refused: unknown;
+    await stepsToSwitch(move.run(request(false)), move.state).catch(
+      (error) => (refused = error),
+    );
+    expect(String(refused)).to.match(/The census stops on seat 1030: .*6290/);
+    expect(move.state.counted).to.equal(1_030);
+    expect(printed.join("\n")).to.match(
+      /the 1024 seats from seat 1024 were refused/,
+    );
   });
 });

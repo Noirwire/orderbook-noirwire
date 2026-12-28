@@ -40,6 +40,8 @@ type World = {
   poolOn: boolean;
   booked: bigint;
   cap: bigint;
+  /** Every record at or below this is resolved on Solana, so its slot may be reused. */
+  released: bigint;
   /** Depositors with a usable view and seat: a credit of theirs lands. */
   seated: Set<string>;
   /** Depositors whose record fails a whole credit call that names it. */
@@ -78,6 +80,7 @@ const worldOf = (records: InboxRecord[], fields: Partial<World> = {}) => {
     poolOn: false,
     booked: 0n,
     cap: 1_000n * AMOUNT,
+    released: 0n,
     seated: new Set(records.map((record) => record.depositor.toBase58())),
     breaking: new Set(),
     unpayable: new Set(),
@@ -95,7 +98,7 @@ function inboxOf(world: World): InboxState {
     nextSeq,
     sweptSeq: 0n,
     creditAck: world.creditAck,
-    released: 0n,
+    released: world.released,
     depositedTotal: 0n,
     creditedTotal: 0n,
     refundedTotal: 0n,
@@ -216,11 +219,13 @@ async function round(
   health = new Health("inbox-credit", "test"),
   nowMs = 0,
   alertAfterSeconds = 300,
+  markAlertAfterSeconds = 21_600,
 ) {
   const said: string[] = [];
   const outcome = await inboxRound(io, memory, health, {
     nowMs,
     alertAfterSeconds,
+    markAlertAfterSeconds,
     say: (line) => said.push(line),
   });
   return { outcome, said };
@@ -577,6 +582,9 @@ describe("the deposit inbox's crediting bot", () => {
       waiting: 2,
       oldestWaitingSeconds: FINAL_SECONDS + 10,
       waitingOn: "mark",
+      markWaitSeconds: FINAL_SECONDS + 10,
+      occupancy: 4,
+      refundFailing: null,
       creditsSent: 2,
       claimsMade: 1,
       refundsSent: 0,
@@ -586,46 +594,166 @@ describe("the deposit inbox's crediting bot", () => {
     expect(JSON.parse(JSON.stringify(report)).inbox.waiting).to.equal(2);
   });
 
-  it("alerts once the oldest waiting record has waited the bound, again every three minutes, and says when it ends", async () => {
+  it("alerts once a record it read marked is not decided within the bound, timed from that read and not from the deposit, again every three minutes, and says when it ends", async () => {
     const records = deposits(1);
-    const world = worldOf(records, { creditAck: 0n });
-    records[0].time = NOW - 299n;
+    const world = worldOf(records, { paused: true });
+    records[0].time = NOW - 14_400n;
     const { io } = ioOf(world);
     const memory = freshMemory();
     const health = new Health("inbox-credit", "test");
     const quiet = await round(io, memory, health, 0);
-    expect(quiet.said).to.deep.equal([]);
+    expect(
+      quiet.said,
+      "a deposit four hours old just read marked",
+    ).to.deep.equal([]);
     expect(quiet.outcome.healthy).to.equal(true);
-    world.now += 1n;
-    const began = await round(io, memory, health, 1_000);
-    expect(began.said).to.deep.equal([
-      "ALERT inbox: record 1 has waited 300 s for its mark on Solana: the inbox admin marks records with ack_inbox, and this bot holds no key that may",
-    ]);
-    expect(began.outcome.healthy).to.equal(false);
-    expect(inboxHealthReport(health, memory, 1_000).inbox.alerting).to.equal(
+    expect((await round(io, memory, health, 299_000)).outcome.healthy).to.equal(
       true,
     );
-    world.now += 100n;
-    expect((await round(io, memory, health, 101_000)).said).to.deep.equal([]);
-    world.now += 80n;
-    const repeat = await round(io, memory, health, 181_000);
-    expect(repeat.said[0]).to.match(
-      /^ALERT inbox: record 1 has waited 480 s, still, for its mark/,
+    const began = await round(io, memory, health, 300_000);
+    expect(began.said).to.deep.equal([
+      "ALERT inbox: record 1 has waited 300 s since this bot read it marked, while the exchange is paused: a credit or a claim is refused until the unpause",
+    ]);
+    expect(began.outcome.healthy).to.equal(false);
+    expect(inboxHealthReport(health, memory, 300_000).inbox.alerting).to.equal(
+      true,
     );
-    world.creditAck = 1n;
-    const credited = await round(io, memory, health, 190_000);
+    expect((await round(io, memory, health, 400_000)).said).to.deep.equal([]);
+    const repeat = await round(io, memory, health, 480_000);
+    expect(repeat.said[0]).to.match(
+      /^ALERT inbox: record 1 has waited 480 s since this bot read it marked, still, while the exchange is paused/,
+    );
+    world.paused = false;
+    const credited = await round(io, memory, health, 490_000);
     expect(credited.said).to.deep.equal([
       "inbox_credit_v4 landed, naming record 1",
     ]);
-    const ended = await round(io, memory, health, 191_000);
+    const ended = await round(io, memory, health, 491_000);
     expect(ended.said).to.deep.equal([
-      "RECOVERED inbox: no record has waited 300 s or more, after about 190 s",
+      "RECOVERED inbox: no marked record has waited 300 s or more to be decided, after about 191 s",
     ]);
     expect(ended.outcome.healthy).to.equal(true);
-    expect(inboxHealthReport(health, memory, 191_000).inbox).to.deep.include({
+    expect(inboxHealthReport(health, memory, 491_000).inbox).to.deep.include({
       waiting: 0,
       oldestWaitingSeconds: null,
       alerting: false,
     });
+  });
+
+  it("keeps the ping and says no ALERT while a record waits only for its mark, shows how long in the health file, alerts past INBOX_MARK_ALERT_AFTER, and credits it once marked with no ALERT", async () => {
+    const records = deposits(2);
+    const world = worldOf(records, { creditAck: 0n });
+    records[0].time = NOW - 600n;
+    const { io } = ioOf(world);
+    const memory = freshMemory();
+    const health = new Health("inbox-credit", "test");
+    const waiting = await round(io, memory, health, 0);
+    expect(waiting.said).to.deep.equal([]);
+    expect(waiting.outcome.healthy).to.equal(true);
+    expect(inboxHealthReport(health, memory, 0).inbox).to.deep.include({
+      waitingOn: "mark",
+      markWaitSeconds: 600,
+      alerting: false,
+    });
+    world.now += 21_000n;
+    const late = await round(io, memory, health, 21_000_000);
+    expect(late.said).to.deep.equal([
+      "ALERT inbox: record 1 has waited 21600 s for its mark on Solana: the inbox admin marks records with ack_inbox, and this bot holds no key that may",
+    ]);
+    expect(late.outcome.healthy).to.equal(false);
+    world.creditAck = 2n;
+    const marked = await round(io, memory, health, 21_001_000);
+    expect(marked.said).to.deep.equal([
+      "inbox_credit_v4 landed, naming records 1 to 2",
+      "RECOVERED inbox: no record has waited 21600 s or more for its mark, after about 1 s",
+    ]);
+    expect(marked.outcome.healthy).to.equal(true);
+    expect(
+      inboxHealthReport(health, memory, 21_001_000).inbox.markWaitSeconds,
+    ).to.equal(null);
+  });
+
+  it("raises an ALERT once the refund of the same record has failed for five minutes, naming the record, the depositor and the error, holds the ping while it stands, and says when it is paid", async () => {
+    const records = deposits(2);
+    records[0].state = RECORD_STATE.refundable;
+    const world = worldOf(records);
+    const depositor = records[0].depositor.toBase58();
+    world.unpayable.add(depositor);
+    const { io, calls } = ioOf(world);
+    const memory = freshMemory();
+    const health = new Health("inbox-credit", "test");
+    for (const nowMs of [0, 60_000, 120_000, 180_000, 240_000]) {
+      const { said } = await round(io, memory, health, nowMs);
+      expect(
+        said.filter((line) => line.startsWith("ALERT")),
+        `${nowMs}`,
+      ).to.be.empty;
+    }
+    const failing = await round(io, memory, health, 300_000);
+    expect(failing.said).to.include(
+      `ALERT inbox: the refund of record 1 to ${depositor}'s associated token account has failed for 300 s: {"Custom":271} InboxWrongAccount. ` +
+        "This bot pays only that account and creates none: pay it to another token account of the depositor's with ACTION=inbox-refund SEQ=1 TO=<that account> (docs/LAUNCH.md, step 25)",
+    );
+    const between = await round(io, memory, health, 301_000);
+    expect(between.said, "no refund is due between retries").to.deep.equal([]);
+    expect(between.outcome.healthy, "the ping is held").to.equal(false);
+    expect(inboxHealthReport(health, memory, 301_000).inbox).to.deep.include({
+      refundFailing: {
+        seq: 1,
+        depositor,
+        seconds: 301,
+        error: '{"Custom":271} InboxWrongAccount',
+      },
+      alerting: true,
+    });
+    world.unpayable.clear();
+    const paid = await round(io, memory, health, 360_000);
+    expect(paid.said).to.deep.equal([
+      `record 1: refund_deposit paid ${AMOUNT} atoms back to ${depositor}`,
+      "RECOVERED inbox: no refund has failed for 300 s or more, after about 60 s",
+    ]);
+    expect(paid.outcome.healthy).to.equal(true);
+    expect(calls.refunds).to.have.length(7);
+    expect(
+      inboxHealthReport(health, memory, 360_000).inbox.refundFailing,
+    ).to.equal(null);
+  });
+
+  it("shows the ring's occupancy in the health file, alerts once it reaches 64, where the sweep policy sweeps, and says when a release brings it under", async () => {
+    const world = worldOf(deposits(63));
+    const { io } = ioOf(world);
+    const memory = freshMemory();
+    const health = new Health("inbox-credit", "test");
+    await untilQuiet(io, memory);
+    const under = await round(io, memory, health);
+    expect(under.said).to.deep.equal([]);
+    expect(under.outcome.healthy).to.equal(true);
+    expect(inboxHealthReport(health, memory, 0).inbox).to.deep.include({
+      occupancy: 63,
+      alerting: false,
+    });
+    const sixtyFourth = deposit(64);
+    world.seated.add(keyOf(sixtyFourth));
+    world.records.push(sixtyFourth);
+    world.creditAck = 64n;
+    const full = await round(io, memory, health, 1_000);
+    expect(full.said).to.deep.equal([
+      "inbox_credit_v4 landed, naming record 64",
+      "ALERT inbox: 64 of the ring's 128 slots hold records not yet released, at or past the 64 at which the inbox admin sweeps (ACTION=inbox-sweep) and the refunds are paid; at 128 every deposit is refused",
+    ]);
+    expect(full.outcome.healthy).to.equal(false);
+    expect(inboxHealthReport(health, memory, 1_000).inbox).to.deep.include({
+      occupancy: 64,
+      alerting: true,
+    });
+    expect((await round(io, memory, health, 2_000)).outcome.healthy).to.equal(
+      false,
+    );
+    world.released = 40n;
+    const swept = await round(io, memory, health, 3_000);
+    expect(swept.said).to.deep.equal([
+      "RECOVERED inbox: the ring holds fewer than 64 records not yet released, after about 2 s",
+    ]);
+    expect(swept.outcome.healthy).to.equal(true);
   });
 });

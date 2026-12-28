@@ -2,9 +2,10 @@
  * The clone the move's rehearsal builds on the local network from the facts
  * `make rehearse-facts` records (`ops/rehearse-facts.ts`), and the accounting it
  * checks the move with. The live seat ledger and order books are sealed, so the
- * clone copies the exchange's shape, not its bytes: its seat capacity, its perp
+ * clone copies the exchange's shape, not its bytes: its seat capacity, every perp
  * market's settings and mark and its collateral's custody, filled with a
- * population of seats a seed draws, in every state the current layout allows.
+ * population of seats a seed draws on the first perp market, in every state the
+ * current layout allows, and a long and a short on each other perp market.
  * `tests/v4/rehearsal.ts` builds it and runs the drill; `docs/REHEARSAL.md` says
  * what that proves and what it cannot.
  *
@@ -77,28 +78,35 @@ export function parseFacts(text: string): Facts {
   if (facts.seatCapacity === null) {
     throw new Error("The facts carry no seat capacity.");
   }
-  if (perpOf(facts).price === null) {
-    throw new Error("The facts carry no mark for the perp market.");
+  if (facts.exchange.perpMarkets.length === 0) {
+    throw new Error("The facts carry no perp market's settings.");
+  }
+  for (const id of facts.exchange.perpMarkets) {
+    if (perpOf(facts, id).price === null) {
+      throw new Error(`The facts carry no mark for perp market ${id}.`);
+    }
   }
   return facts;
 }
 
-const perpOf = (facts: Facts): MarketFact => {
-  const id = facts.exchange.perpMarkets[0];
+const perpOf = (facts: Facts, id: number): MarketFact => {
   const market = facts.markets.find((each) => each.id === id);
   if (market === undefined) {
-    throw new Error("The facts carry no perp market's settings.");
+    throw new Error(`The facts carry no settings for perp market ${id}.`);
   }
   return market;
 };
 
-/** What the clone copies of the facts. */
-export type Clone = {
+/** A perp market the clone copies: its settings, bound to no price source (the local oracle key publishes its mark), and the facts' mark on its tick. */
+export type ClonedMarket = {
   marketId: number;
-  /** The perp market's settings, bound to no price source: the local oracle key publishes its mark. */
   market: MarketSettings;
-  /** The facts' mark, on the market's tick. */
   mark: bigint;
+};
+
+/** What the clone copies of the facts: the first perp market, which the population fills, beside every other perp market (`sides`). */
+export type Clone = ClonedMarket & {
+  sides: ClonedMarket[];
   seatCapacity: number;
   maxSeatsPerDay: number;
   maxSteps: number;
@@ -111,14 +119,32 @@ export type Clone = {
 const LAUNCH_INSURANCE = 3_000_000_000n;
 
 export function cloneOf(facts: Facts): Clone {
-  const fact = perpOf(facts);
+  const [first, ...others] = facts.exchange.perpMarkets.map((id) =>
+    clonedMarket(perpOf(facts, id)),
+  );
+  const big = BigInt;
+  const collateral = facts.tokens.find(
+    ({ index }) => index === facts.exchange.collateralToken,
+  );
+  return {
+    ...first,
+    sides: others,
+    seatCapacity: facts.seatCapacity ?? 0,
+    maxSeatsPerDay: facts.exchange.maxSeatsPerDay,
+    maxSteps: facts.exchange.maxSteps,
+    minSeatDeposit: big(facts.exchange.minSeatDeposit),
+    custodyVisibility:
+      collateral?.custodyVisibility === "public" ? "public" : "sealed",
+    insurance:
+      facts.insurance === null ? LAUNCH_INSURANCE : big(facts.insurance),
+  };
+}
+
+function clonedMarket(fact: MarketFact): ClonedMarket {
   const { params } = fact;
   const big = BigInt;
   const tick = big(params.tick);
   const mark = big(fact.price?.mark ?? "0");
-  const collateral = facts.tokens.find(
-    ({ index }) => index === facts.exchange.collateralToken,
-  );
   return {
     marketId: fact.id,
     market: {
@@ -153,14 +179,6 @@ export function cloneOf(facts: Facts): Clone {
       },
     },
     mark: mark - (mark % tick),
-    seatCapacity: facts.seatCapacity ?? 0,
-    maxSeatsPerDay: facts.exchange.maxSeatsPerDay,
-    maxSteps: facts.exchange.maxSteps,
-    minSeatDeposit: big(facts.exchange.minSeatDeposit),
-    custodyVisibility:
-      collateral?.custodyVisibility === "public" ? "public" : "sealed",
-    insurance:
-      facts.insurance === null ? LAUNCH_INSURANCE : big(facts.insurance),
   };
 }
 
@@ -381,6 +399,33 @@ export function population(
   return planned;
 }
 
+/** A position on a perp market other than the first, held by a seat of its own. */
+export type SidePlan = {
+  marketId: number;
+  side: "long" | "short";
+  lots: bigint;
+  /** Collateral atoms the seat takes: more than twice the position's initial margin, so no move of the mark in the story reaches it. */
+  collateral: bigint;
+};
+
+/** A long and a short on each of `sides`, their sizes and collateral drawn from `seed`. */
+export function sidePlans(seed: number, sides: ClonedMarket[]): SidePlan[] {
+  const draw = drawing(seed ^ 0x2545f491);
+  return sides.flatMap(({ marketId, market, mark }) =>
+    (["long", "short"] as const).map((side) => {
+      const lots =
+        leastLotsAt(market, mark) * BigInt(1 + Math.floor(draw() * 4));
+      const initial = (lots * mark * BigInt(market.limits.imBps)) / BPS;
+      return {
+        marketId,
+        side,
+        lots,
+        collateral: 2n * initial + BigInt(1 + Math.floor(draw() * 1_000_000)),
+      };
+    }),
+  );
+}
+
 /** How many of the move's calls the abort drill sends before it aborts: from 1 to `most`, drawn from `seed`. */
 export const abortAfter = (seed: number, most: number): number =>
   1 + Math.floor(drawing(seed ^ 0x5bd1e995)() * most);
@@ -580,6 +625,12 @@ function plan(): void {
     "population",
     `${seats.length} seats from seed ${settings.seed}: ${ROLES.map((role) => `${seats.filter((seat) => seat.role === role).length} ${role}`).join(", ")}`,
   );
+  for (const side of sidePlans(settings.seed, clone.sides)) {
+    shown(
+      "side",
+      `perp market ${side.marketId}: a ${side.side} of ${side.lots} lots on a seat of its own`,
+    );
+  }
   shown("report", settings.report);
 }
 

@@ -111,8 +111,8 @@
 #                          to that depositor's claim (inbox_claim_v4) and refunds a record
 #                          marked refundable on Solana (refund_deposit); never marks,
 #                          sweeps or changes the route; INBOX_CREDIT_EVERY,
-#                          INBOX_CREDIT_ALERT_AFTER, INBOX_CREDIT_DEADLINE,
-#                          INBOX_CREDIT_HEALTH_FILE
+#                          INBOX_CREDIT_ALERT_AFTER, INBOX_MARK_ALERT_AFTER,
+#                          INBOX_CREDIT_DEADLINE, INBOX_CREDIT_HEALTH_FILE
 #   make rehearsal-drills  price incidents on purpose, each proved against RULES and
 #                          undone: guard-trip, stale-price and rebind, as the smoke's
 #                          traders; DRILLS=a,b picks some; never on mainnet
@@ -203,9 +203,10 @@
 #                          docs/LAUNCH.md "Checking the mark before a resume" says> can
 #                          only lower the insurance the cover is sized from
 #   make rehearsal-keeper-deposit   KEYFILE=<a funded wallet's key file> AMOUNT=<whole USDC>
-#                          [KEEPER=<the keeper's public key>]: deposits into the keeper's
-#                          seat from that wallet, which is not the admin's, so it works once
-#                          the admin key is gone
+#                          [KEEPER=<the keeper's public key>] [KEEPER_KEYFILE=<a second
+#                          keeper's key file>]: deposits into the keeper's seat from that
+#                          wallet, which is not the admin's, so it works once the admin
+#                          key is gone
 #   make rehearsal-float-topup   KEYFILE=<a funded wallet's key file> AMOUNT=<SOL, 5 at the
 #                          most>: tops up the exchange's float on the rollup, which pays
 #                          the rent of new views and of the ledger's growth, with
@@ -272,8 +273,9 @@
 #   make rehearse-migration [FACTS=<file>] [SEED=<n>] [SEATS=<n>]   the move rehearsed on
 #                          the local network alone: a clone of the exchange FACTS describes
 #                          (tests/fixtures/rehearsal-facts.json), SEATS seats (256) in every
-#                          state SEED (1) draws, an abort part way through the move, then
-#                          the whole move, every account and every seat's money checked to
+#                          state SEED (1) draws, a long and a short on each other perp
+#                          market, an abort part way through the move, then the whole move
+#                          by the move tool's own step loop, every account and every seat's money checked to
 #                          the atom; each step's calls, time and lamports in REPORT
 #                          (target/rehearsal/report.json). Refuses any other network.
 #                          Guide: docs/REHEARSAL.md
@@ -283,7 +285,7 @@
 #                          sizing, loss-settings, insurance-spent, session-authority,
 #                          market-access, seat-access, fund-insurance, shared-budget,
 #                          inbox-setup, inbox, inbox-mark, inbox-sweep, inbox-sweep-seen,
-#                          inbox-mode, wind-down. ACTION=help prints one line on each,
+#                          inbox-mode, inbox-refund, wind-down. ACTION=help prints one line on each,
 #                          its settings and who signs it, and reads nothing. A step signed
 #                          on Solana by the inbox admin or the upgrade authority is printed
 #                          for that key to sign. Shows the instruction, loads no key and
@@ -298,6 +300,29 @@
 #   make mainnet-next-layout, mainnet-next-admin,
 #   make mainnet-owner-actions   the same twenty-six on mainnet; refused
 #                          unless MAINNET_PROGRAM_ID names the program they send to
+#
+#   make soak-deploy       the soak (guide: docs/SOAK.md): the build mainnet gets, made by
+#                          check-mainnet for the program id of .keys/soak-program.json and
+#                          deployed there on devnet, paid by .keys/soak-deployer.json through
+#                          the kept buffer .keys/soak-buffer.json, .keys/soak-admin.json its
+#                          upgrade authority; prints the rent it locks and the deployer's
+#                          balance first, refuses below the rent plus 1 SOL, prints the
+#                          program after
+#   make soak-setup, soak-status, soak-smoke, soak-faucet, soak-fund, soak-access,
+#   make soak-markcheck, soak-float-topup, soak-drills, soak-owner-actions, soak-pause,
+#   make soak-market-status, soak-next-layout, soak-next-admin, soak-pool-pages
+#                          the rehearsal's targets of those names on the soak's deployment
+#                          (.keys/soak-deployment.json, keys .keys/soak-<name>.json)
+#   make soak-bots         BOTS=<some of crank keeper sessions inbox-credit, the crank and
+#                          the keeper by default> in the background on the soak, each with
+#                          its own key, and its pid, log and health file under target/soak;
+#                          a bot still running is left alone
+#   make soak-down         stops what soak-bots started, by the pids it recorded; BOTS=<some>
+#   make soak-sim          prints the command that points the sim's house maker and takers
+#                          at the soak, to run in the sim's repository (SIM_REPO)
+#                          No soak target makes a key: each refuses a missing one with the
+#                          solana-keygen line that makes it, and each that sends or starts a
+#                          bot refuses unless SOAK_SOLANA_URL answers with devnet's genesis
 #
 # The local network is a Solana validator, a private rollup and its query
 # filter:  client -> query filter (6699) -> rollup (7799) -> Solana (8899).
@@ -707,6 +732,7 @@ lean:
 # Bounded model checking of the slot pool: every sequence of a few operations
 # over a small pool, and a claim over arbitrary bytes. Needs cargo-kani and its
 # toolchain (`cargo kani setup`, once).
+# Also the exit record round trip and the trigger heap order (tests/exits_kani.rs).
 kani:
 	cargo kani -p noirwire-orderbook-engine --tests
 
@@ -742,6 +768,15 @@ fuzz-inbox:
 	cd crates/engine && cargo +nightly fuzz run inbox -- -max_total_time=$(FUZZ_SECONDS)
 fuzz-vault:
 	cd crates/engine && cargo +nightly fuzz run vault -- -max_total_time=$(FUZZ_SECONDS)
+
+# Fuzzing of orders of every class against random books under the uniform fill bound,
+# and of exits set, replaced, cancelled, listed, fired and given back with their seats,
+# on nightly: `make fuzz-orders FUZZ_SECONDS=300`. Needs cargo-fuzz.
+.PHONY: fuzz-orders fuzz-exits
+fuzz-orders:
+	cd crates/engine && cargo +nightly fuzz run orders -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-exits:
+	cd crates/engine && cargo +nightly fuzz run exits -- -max_total_time=$(FUZZ_SECONDS)
 
 # Mutation testing of the newer engine modules, each against the tests that cover
 # it. Results land in target/mutants.out.
@@ -796,7 +831,7 @@ image-digest:
 # anything. GENESIS is required: a network's genesis hash, or local for the
 # local validator, whose genesis is new with each reset and which must not be
 # a public cluster. Only NETWORK=mainnet runs on mainnet's genesis, and the
-# mainnet profile runs on mainnet and the rehearsal only. On the local network the keys are the
+# mainnet profile runs on mainnet, the rehearsal and the soak only. On the local network the keys are the
 # throwaway ones under .localnet; on devnet they live under .keys, which git
 # ignores, and <network>-admin.json is put there by hand.
 #
@@ -990,6 +1025,12 @@ local-oracle: sdk-build
 # KEEPER_HEALTH_FILE and SESSIONS_HEALTH_FILE (optional, a path) for each bot's
 # health as JSON (ops/bot-health.ts); the arithmetic behind each default is in
 # docs/next-layout/README.md, 5.1;
+# ROLLUP_SPEND_ALERT_PER_HOUR (optional, lamports) for the crank, the keeper, the
+# session bot and the inbox crediting bot: each reads its fee payer's balance on
+# the rollup each round (the crank every 5 s) and alerts when it falls at all
+# across rounds that sent only calls meant to be free, and when it falls by more
+# than this in the last hour (unset, by anything), since they skip preflight there
+# and send every round on the rollup charging nothing;
 # DRILLS for the drills, which have no mainnet target and refuse a mainnet
 # genesis in ops/drills.ts as well. Stop the crank before the guard-trip and
 # stale-price drills: a guard or mark it syncs makes their checks skips, and a
@@ -1088,6 +1129,152 @@ mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-
 	@$(call PROGRAM_KEY_ID,$(MAINNET_PROGRAM_KEY)); \
 	[ "$(MAINNET_PROGRAM_ID)" = "$$id" ] || { echo "This sends to mainnet, to the program $$id: run it with MAINNET_PROGRAM_ID=$$id. Nothing was sent." >&2; exit 1; }; \
 	$(ON_MAINNET) $(MAINNET_SOLANA_URL_ARG) MAINNET_PROGRAM_ID=$$id $(DEPLOYED_AS) $(TOOL_$*)
+
+# The soak (docs/SOAK.md): the build mainnet gets, run on devnet for days at a program
+# id of its own with every bot. It is the rehearsal's profile under the network name
+# soak, so the scripts keep its keys, description and records as .keys/soak-<name>,
+# apart from every other deployment's. SOAK names only what differs from the
+# rehearsal's settings: of two settings of one name on a command line, the later is
+# the one a process gets. SOAK_SOLANA_URL is its Solana RPC, devnet's public one by
+# default.
+#
+# No soak target makes a key. Each needs the program key and the keys its script would
+# otherwise make (SOAK_KEYS_<target>), and refuses, naming the solana-keygen line for
+# each, while one is missing. Each that sends, or starts a bot, then refuses unless
+# SOAK_SOLANA_URL answers with devnet's genesis. The bots keep their pid, log and health
+# file under SOAK_RUN.
+SOAK_SOLANA_URL ?= https://api.devnet.solana.com
+DEVNET_GENESIS := EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG
+SOAK_KEY = .keys/soak-$(1).json
+SOAK_PROGRAM_KEY := $(call SOAK_KEY,program)
+SOAK_ADMIN_KEY := $(call SOAK_KEY,admin)
+SOAK_DEPLOYER_KEY := $(call SOAK_KEY,deployer)
+SOAK_BUFFER_KEY := $(call SOAK_KEY,buffer)
+SOAK_DEPLOYMENT := .keys/soak-deployment.json
+SOAK_RUN := target/soak
+SIM_REPO ?= ../sim-noirwire
+SOAK := $(REHEARSAL) NETWORK=soak SOLANA_URL=$(SOAK_SOLANA_URL) DEPLOYMENT=$(SOAK_DEPLOYMENT)
+SOAK_KEYS_deploy := admin deployer buffer
+SOAK_KEYS_setup := admin gate oracle keeper mint-USDC
+SOAK_KEYS_smoke := smoke-a smoke-b
+SOAK_KEYS_faucet := faucet
+SOAK_KEYS_crank := crank
+SOAK_KEYS_keeper := keeper
+SOAK_KEYS_sessions := session
+SOAK_KEYS_inbox-credit := inbox-credit
+SOAK_HAS_KEYS = missing=; \
+	for path in $(foreach role,program $(1),$(call SOAK_KEY,$(role))); do [ -f $$path ] || missing="$$missing $$path"; done; \
+	for path in $$missing; do \
+		echo "$$path is missing: make it with solana-keygen new -o $$path (no soak target makes a key)." >&2; \
+	done; \
+	[ -z "$$missing" ] || { echo "Nothing was sent." >&2; exit 1; }
+SOAK_ON_DEVNET = genesis=$$(solana genesis-hash --url "$(SOAK_SOLANA_URL)" 2>/dev/null || true); \
+	[ "$$genesis" = "$(DEVNET_GENESIS)" ] || { \
+		echo "The soak runs on devnet only: SOAK_SOLANA_URL answers with genesis '$$genesis', not devnet's $(DEVNET_GENESIS). Nothing was sent." >&2; \
+		exit 1; }
+SOAK_READY = $(call SOAK_HAS_KEYS,$(1)); $(SOAK_ON_DEVNET)
+
+# The rehearsal's tools, each on the soak's deployment.
+soak-setup soak-status soak-smoke soak-faucet soak-fund soak-access soak-markcheck soak-float-topup \
+	soak-drills soak-owner-actions soak-pause soak-market-status soak-next-layout soak-next-admin \
+	soak-pool-pages: soak-%: sdk-build
+	@$(call SOAK_READY,$(SOAK_KEYS_$*)); \
+	$(call PROGRAM_KEY_ID,$(SOAK_PROGRAM_KEY)); \
+	$(SOAK) $(DEPLOYED_AS) $(TOOL_$*)
+
+# docs/LAUNCH.md step 6 at the soak's program id. The build comes first, on a line of
+# its own, so a dry run (make -n) never goes past it. Then the rent of the program's
+# data (the file and a 45-byte header) and the deployer's balance are printed, with
+# what an earlier upload left in the kept buffer, which a rerun resumes from; below
+# the rent plus 1 SOL nothing is sent. The buffer's SOL returns to the deployer as the
+# deploy ends. Last, the program as devnet shows it: its id, authority and data length.
+soak-deploy:
+	@$(call SOAK_READY,$(SOAK_KEYS_deploy))
+	$(MAKE) check-mainnet DECLARED_ID=$$(solana-keygen pubkey $(SOAK_PROGRAM_KEY))
+	@$(call PROGRAM_KEY_ID,$(SOAK_PROGRAM_KEY)); \
+	on_devnet() { solana "$$@" --url "$(SOAK_SOLANA_URL)"; }; \
+	sol() { awk -v lamports="$$1" 'BEGIN { printf "%.9f SOL", lamports / 1e9 }'; }; \
+	so=target/mainnet/$$id/noirwire_orderbook.so; bytes=$$(( $$(wc -c < $$so) )); \
+	rent=$$(on_devnet rent $$(( bytes + 45 )) --lamports 2>/dev/null | awk '/Rent-exempt minimum/ { print $$3 }' || true); \
+	deployer=$$(on_devnet balance $$(solana-keygen pubkey $(SOAK_DEPLOYER_KEY)) --lamports 2>/dev/null | awk '{ print $$1 }' || true); \
+	buffer=$$(on_devnet balance $$(solana-keygen pubkey $(SOAK_BUFFER_KEY)) --lamports 2>/dev/null | awk '{ print $$1 }' || true); \
+	for read in "$$rent" "$$deployer" "$$buffer"; do [[ "$$read" =~ ^[0-9]+$$ ]] || { \
+		echo "SOAK_SOLANA_URL did not answer with the rent and the balances. Nothing was sent." >&2; exit 1; }; done; \
+	need=$$(( rent + 1000000000 )); held=$$(( deployer + buffer )); \
+	echo "program $$id: $$so, $$bytes bytes"; \
+	echo "rent it locks: $$(sol $$rent); the deployer holds $$(sol $$deployer) and its buffer $$(sol $$buffer)"; \
+	(( held >= need )) || { \
+		echo "The deploy needs the rent plus 1 SOL, $$(sol $$need), and the deployer and its buffer hold $$(sol $$held): send $$(sol $$(( need - held ))) to $$(solana-keygen pubkey $(SOAK_DEPLOYER_KEY)). Nothing was sent." >&2; \
+		exit 1; }; \
+	on_devnet program deploy $$so \
+		--keypair $(SOAK_DEPLOYER_KEY) \
+		--program-id $(SOAK_PROGRAM_KEY) \
+		--upgrade-authority $(SOAK_ADMIN_KEY) \
+		--buffer $(SOAK_BUFFER_KEY) \
+		--max-sign-attempts 100 \
+		--with-compute-unit-price 10000; \
+	on_devnet program show $$id
+
+# The crank, the keeper, the session bot and the inbox crediting bot on the soak's
+# deployment, in the background. BOTS names which: the crank and the keeper unless
+# given, since the other two serve the next layout's features only. Each has its own
+# key, and a pid, a log and a health file under SOAK_RUN; a bot whose recorded pid
+# still runs it is left alone, and soak-down stops each by that pid.
+SOAK_BOTS := crank keeper sessions inbox-credit
+SOAK_START_BOTS = $(or $(BOTS),crank keeper)
+SOAK_STOP_BOTS = $(or $(BOTS),$(SOAK_BOTS))
+SOAK_HEALTH_crank := CRANK_HEALTH_FILE
+SOAK_HEALTH_keeper := KEEPER_HEALTH_FILE
+SOAK_HEALTH_sessions := SESSIONS_HEALTH_FILE
+SOAK_HEALTH_inbox-credit := INBOX_CREDIT_HEALTH_FILE
+SOAK_ONLY_BOTS = $(if $(filter-out $(SOAK_BOTS),$(1)),echo "BOTS takes only $(SOAK_BOTS): not $(filter-out $(SOAK_BOTS),$(1)). Nothing was done." >&2; exit 1,true)
+SOAK_PID = $(SOAK_RUN)/$(1).pid
+SOAK_RUNNING = [ -f $(call SOAK_PID,$(1)) ] && \
+	[[ "$$(ps -p "$$(cat $(call SOAK_PID,$(1)))" -o command= 2>/dev/null)" == *"ops/$(1).ts"* ]]
+SOAK_START = if $(call SOAK_RUNNING,$(1)); then \
+		echo "$(1) is running already, pid $$(cat $(call SOAK_PID,$(1)))."; \
+	else \
+		$(SOAK) $(DEPLOYED_AS) $(SOAK_HEALTH_$(1))=$(CURDIR)/$(SOAK_RUN)/$(1)-health.json \
+			nohup $(TOOL_$(1)) >> $(SOAK_RUN)/$(1).log 2>&1 & echo $$! > $(call SOAK_PID,$(1)); \
+		echo "$(1) started, pid $$(cat $(call SOAK_PID,$(1))): log $(SOAK_RUN)/$(1).log, health $(SOAK_RUN)/$(1)-health.json"; \
+	fi;
+SOAK_STOP = if $(call SOAK_RUNNING,$(1)); then \
+		pid=$$(cat $(call SOAK_PID,$(1))); kill $$pid; \
+		for _ in $$(seq 1 30); do kill -0 $$pid 2>/dev/null || break; sleep 1; done; \
+		if kill -0 $$pid 2>/dev/null; then \
+			echo "$(1), pid $$pid, still runs 30 s after it was told to stop." >&2; stuck="$$stuck $(1)"; \
+		else rm -f $(call SOAK_PID,$(1)); echo "$(1) stopped, pid $$pid."; fi; \
+	else rm -f $(call SOAK_PID,$(1)); echo "$(1) is not running from soak-bots."; fi;
+
+soak-bots: sdk-build
+	@$(call SOAK_ONLY_BOTS,$(SOAK_START_BOTS))
+	@$(call SOAK_READY,$(foreach bot,$(SOAK_START_BOTS),$(SOAK_KEYS_$(bot))))
+	@mkdir -p $(SOAK_RUN); $(call PROGRAM_KEY_ID,$(SOAK_PROGRAM_KEY)); \
+	$(foreach bot,$(SOAK_START_BOTS),$(call SOAK_START,$(bot)))
+
+# Stops only a recorded pid that still runs its bot's script, and reads no network.
+soak-down:
+	@$(call SOAK_ONLY_BOTS,$(SOAK_STOP_BOTS))
+	@stuck=; $(foreach bot,$(SOAK_STOP_BOTS),$(call SOAK_STOP,$(bot))) \
+	[ -z "$$stuck" ] || { echo "Still running:$$stuck." >&2; exit 1; }
+
+# The sim's house maker and takers on the soak's deployment, funded by the faucet
+# soak-faucet names. This prints the command to run in the sim's repository rather
+# than running it: the sim takes its bots' seeds from its own .env.devnet.local, one
+# for each market's maker and then one for each taker, and keeps its pid and log where
+# it keeps them for every devnet run. The settings the command names win over that
+# file, which node's --env-file never lets override a setting already given.
+soak-sim:
+	@$(call SOAK_HAS_KEYS,gate faucet)
+	@grep -qs '"faucet"' $(SOAK_DEPLOYMENT) || { \
+		echo "$(SOAK_DEPLOYMENT) is missing or names no faucet, which funds the sim's takers: run make soak-setup, then make soak-faucet AMOUNT=<whole tokens>. Nothing was printed." >&2; \
+		exit 1; }
+	@echo "In the sim's repository, with one seed in its .env.devnet.local for each market's house maker, then one for each taker:"
+	@echo "cd $(abspath $(SIM_REPO)) && DEPLOYMENT_PATH=$(CURDIR)/$(SOAK_DEPLOYMENT) GATE_SECRET_KEY_FILE=$(CURDIR)/$(call SOAK_KEY,gate) FAUCET_SECRET_KEY_FILE=$(CURDIR)/$(call SOAK_KEY,faucet) NOISE_TAKERS_ENABLED=1 NOISE_TAKER_COUNT=10 LIQUIDATOR_ENABLED=0 DATA_DIR=./data/soak make devnet-start"
+
+.PHONY: soak-deploy soak-setup soak-status soak-smoke soak-faucet soak-fund soak-access soak-markcheck \
+	soak-float-topup soak-drills soak-owner-actions soak-pause soak-market-status soak-next-layout \
+	soak-next-admin soak-pool-pages soak-bots soak-down soak-sim
 
 clean:
 	rm -rf $(LOCALNET) target/debug target/release target/sbpf-solana-solana target/sbpfv3-solana-solana target/declared sdk/dist sdk/*.tgz mcp/dist

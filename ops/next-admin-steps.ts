@@ -7,9 +7,11 @@
  */
 import { permissionPdaFromAccount } from "@magicblock-labs/ephemeral-rollups-sdk";
 import {
+  TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
   getAssociatedTokenAddressSync,
   getMint,
+  unpackAccount,
 } from "@solana/spl-token";
 import {
   PublicKey,
@@ -30,7 +32,9 @@ import {
   MARKET_ACCESS,
   MARKET_STATUS,
   MeterInstructionsV4,
+  ORACLE_HEALTH,
   POOL_PAGE_NUMBERS,
+  RECORD_STATE,
   RISK_ROWS_PER_PAGE,
   SIZING,
   SIZING_GROUPS,
@@ -47,9 +51,11 @@ import {
   decodeRiskPage,
   decodeRoot4,
   exposureLoss,
+  freeSeats,
   groupAllowance,
   groupOf,
   growToFullSize,
+  largestCap,
   launchExtSettings,
   launchLimits,
   launchMarketSettings,
@@ -64,22 +70,38 @@ import {
   startWindDown,
   type CursorState,
   type Exchange,
+  type InboxState,
+  type MarketLimits,
   type MarketParams,
   type MeterState,
+  type RiskRow,
   type Root4,
   type Seat,
   type SizingSettings,
 } from "../sdk/dist/index.js";
+import {
+  MIN_SOURCES,
+  atomsPerLot,
+  gapBps,
+  gatherQuotes,
+  referenceOf,
+  referenceSources,
+  type Lot,
+} from "../sdk/dist/operator/index.js";
 import { statusCode } from "./administering";
 import { depositingAs, sendingAs, type Target } from "./deployment";
 import { riskPagesOf } from "./keeper-layout";
 import { shown } from "./leaving";
 import { limitsOf } from "./limits";
-import { collateralTokenOf } from "./market";
+import { insuranceNow } from "./keeping";
+import { keeperDepositFor, keeperFloorRefusal } from "./launch";
+import { keeperChecked, recordedKeeperDeposit } from "./markchecking";
+import { collateralTokenOf, lotsCovered, quotePasses } from "./market";
 import {
   INBOX_SKIP_WARNING,
   NEXT_ADMIN_ACTIONS,
   NEXT_ADMIN_HELP,
+  bookedAhead,
   gateNames,
   gatesAfter,
   inboxModeRefusal,
@@ -90,16 +112,26 @@ import {
   marksOf,
   overrideRequested,
   readinessRefusal,
+  refundToRefusal,
   resumeCheckRefusal,
+  resumeReference,
+  riseLine,
+  rollupTime,
   sweepSeenRefusal,
   sweepUpTo,
   sweptAmount,
+  updateReadsBack,
   viewReadOf,
   windDownNotice,
   windDownRefusal,
+  type AnnouncedRise,
+  type CheckedLimits,
+  type CreditRead,
   type NextAdminAction,
   type NextAdminRequest,
   type PendingRecord,
+  type RefundAccount,
+  type ResumeFacts,
   type ViewRead,
 } from "./next-admin-request";
 import { deployedProgram } from "./program";
@@ -147,8 +179,13 @@ export type AdminStep<R> = {
 
 const namesOf = (gates: number) => gateNames(gates).join(", ") || "none";
 
-async function accountData(on: Target, address: PublicKey, what: string) {
-  const account = await on.rollup.getAccountInfo(address);
+async function accountData(
+  on: Target,
+  address: PublicKey,
+  what: string,
+  commitment?: Commitment,
+) {
+  const account = await on.rollup.getAccountInfo(address, commitment);
   if (account === null) {
     throw new Error(`${what} is not readable here. Nothing was sent.`);
   }
@@ -169,6 +206,15 @@ const paramsOf = async (
       `Market ${marketId}`,
     ),
   ).params;
+
+const extOf = async (ctx: AdminContext, marketId: number) =>
+  decodeMarketExt(
+    await accountData(
+      ctx.on,
+      marketExtAddress(ctx.on.instructions.programId, marketId),
+      `The extension of market ${marketId}`,
+    ),
+  );
 
 const meterNow = async (ctx: AdminContext) =>
   decodeMeter(
@@ -385,22 +431,35 @@ const features: AdminStep<RequestOf<"features">> = {
   },
 };
 
+/** The limits of a market `update-market` checks, a cap the market does not set read as 0. */
+const checkedLimits = (from: MarketLimits): CheckedLimits => ({
+  openInterestCap: from.openInterestCap ?? 0n,
+  positionCap: from.positionCap ?? 0n,
+  maxPriceAge: from.maxPriceAge,
+  imBps: from.imBps,
+  mmBps: from.mmBps,
+});
+
+/** The rise of maintenance market `marketId`'s extension records; none where the market has no extension. */
+async function announcedRise(
+  ctx: AdminContext,
+  marketId: number,
+): Promise<AnnouncedRise> {
+  if (!ctx.withExt(marketId)) return { bps: 0, at: 0n };
+  const { marginRiseBps, marginRiseAt } = await extOf(ctx, marketId);
+  return { bps: marginRiseBps, at: marginRiseAt };
+}
+
 const updateMarket: AdminStep<RequestOf<"update-market">> = {
   async build(ctx, request) {
     const { found, kept, limits } = await limitsAfter(ctx, request);
-    const checked = (from: typeof kept) => ({
-      openInterestCap: from.openInterestCap ?? 0n,
-      positionCap: from.positionCap ?? 0n,
-      maxPriceAge: from.maxPriceAge,
-      imBps: from.imBps,
-      mmBps: from.mmBps,
-    });
     const refusal = limitsRefusal(
-      checked(kept),
-      checked(limits),
+      checkedLimits(kept),
+      checkedLimits(limits),
       {
-        active: found.status === MARKET_STATUS.active,
+        status: found.status,
         exchangePaused: ctx.exchange.paused,
+        withExt: ctx.withExt(request.marketId),
       },
       overrideRequested(process.env),
     );
@@ -409,6 +468,12 @@ const updateMarket: AdminStep<RequestOf<"update-market">> = {
       "limits",
       `market ${request.marketId}: open interest cap ${kept.openInterestCap} to ${limits.openInterestCap}, position cap ${kept.positionCap} to ${limits.positionCap}, max price age ${kept.maxPriceAge} to ${limits.maxPriceAge}, initial margin ${kept.imBps} to ${limits.imBps} bp, maintenance margin ${kept.mmBps} to ${limits.mmBps} bp`,
     );
+    const rise = riseLine(
+      kept.mmBps,
+      limits.mmBps,
+      await announcedRise(ctx, request.marketId),
+    );
+    if (rise) shown("this send", rise);
     return [
       ctx.next.updateMarket(
         ctx.signer,
@@ -420,30 +485,137 @@ const updateMarket: AdminStep<RequestOf<"update-market">> = {
     ];
   },
   async readBack(ctx, request) {
-    const { limits } = await limitsAfter(ctx, request);
-    const read = limitsOf(await paramsOf(ctx, request.marketId));
-    const same =
-      read.openInterestCap === limits.openInterestCap &&
-      read.positionCap === limits.positionCap &&
-      read.maxPriceAge === limits.maxPriceAge &&
-      read.imBps === limits.imBps &&
-      read.mmBps === limits.mmBps;
-    return same
+    const { kept: read, limits } = await limitsAfter(ctx, request);
+    const announced = await announcedRise(ctx, request.marketId);
+    const outcome = updateReadsBack(
+      checkedLimits(limits),
+      checkedLimits(read),
+      announced,
+      BigInt(await clockOf(ctx.on.rollup)),
+    );
+    if (outcome === "announced") {
+      return `market ${request.marketId}: maintenance ${announced.bps} bp announced at ${rollupTime(announced.at)}, its limits unchanged (maintenance ${read.mmBps} bp); send the same line again a full day later, a day in which neither the exchange nor the market is paused, to apply it`;
+    }
+    return outcome === "written"
       ? `market ${request.marketId}: open interest cap ${read.openInterestCap}, position cap ${read.positionCap}, max price age ${read.maxPriceAge} s, margins ${read.imBps} and ${read.mmBps} bp`
       : null;
   },
 };
 
+/** Every perp market's risk row the risk pages hold, by market id. */
+async function perpRows(ctx: AdminContext): Promise<Map<number, RiskRow>> {
+  const rows = new Map<number, RiskRow>();
+  for (const id of ctx.perps) {
+    const page = decodeRiskPage(
+      await accountData(
+        ctx.on,
+        ctx.addresses.riskPageOf(id),
+        `The risk page of ${id}`,
+      ),
+    );
+    const row = page.rows[id % RISK_ROWS_PER_PAGE];
+    if (row !== null && row !== undefined) rows.set(id, row);
+  }
+  return rows;
+}
+
 /**
- * The resume's outside price check: the mark, its age and its health against
- * `REFERENCE`, the price the operator read from a public exchange just before.
+ * The lots insurance covers on market `marketId` at `mark`: once the sizing
+ * bit is set, the largest cap its group's share of insurance leaves after
+ * every other market of the group (`largestCap`), as the program sizes them;
+ * before it, the launch's cover from the same insurance (`lotsCovered`).
+ */
+function coveredLots(
+  ctx: AdminContext,
+  rows: Map<number, RiskRow>,
+  marketId: number,
+  found: MarketParams,
+  mark: bigint,
+  insurance: bigint,
+): bigint {
+  if ((ctx.root.gates & SIZING) === 0) {
+    return lotsCovered({ insurance }, mark, found);
+  }
+  const own = rows.get(marketId);
+  if (own === undefined) {
+    throw new Error(
+      `The risk row of market ${marketId} is not readable here, so its cover could not be sized. Nothing was sent.`,
+    );
+  }
+  const settings = sizingOf(ctx.rootData);
+  const group = groupOf(own.assetClass);
+  let others = 0n;
+  for (const [id, row] of rows) {
+    if (id === marketId || groupOf(row.assetClass) !== group) continue;
+    others += exposureLoss({ ...row, group }, settings.gapBps[group]);
+  }
+  return largestCap(
+    settings,
+    group,
+    insurance,
+    others,
+    mark,
+    found.liqPenaltyBps,
+  );
+}
+
+/**
+ * The resume's outside price in quote atoms per `lot`: the median of the
+ * market's public sources, fetched now, or the operator's override, which is
+ * printed first on its own line. Too few fresh sources is refused, naming the
+ * market and the override.
+ */
+async function outsidePrice(
+  request: RequestOf<"market-status">,
+  lot: Lot,
+): Promise<bigint> {
+  const reference = resumeReference(request.referenceOverride ?? null);
+  if (reference.from === "override") {
+    const atoms = atomsPerLot(reference.price, lot);
+    shown(
+      "OVERRIDE",
+      `the outside price is REFERENCE=${process.env.REFERENCE} USD, ${atoms} quote atoms a lot, typed by the operator and not fetched: check it on two public exchanges before APPLY=yes`,
+    );
+    return atoms;
+  }
+  const symbol =
+    LAUNCH_MARKETS.find(({ id }) => id === request.marketId)?.symbol ?? "";
+  const answered = await gatherQuotes(referenceSources(lot, fetch, symbol));
+  const { quotes, skipped } = answered;
+  for (const { name, atoms, note } of quotes) {
+    console.error(
+      `reference source ${name}: ${atoms} quote atoms per lot${note ? ` (${note})` : ""}`,
+    );
+  }
+  for (const { name, why } of skipped) {
+    console.error(`reference source ${name} skipped: ${why}`);
+  }
+  if (quotes.length < MIN_SOURCES) {
+    throw new Error(
+      `Market ${request.marketId} (${symbol}) has ${quotes.length} public price source${quotes.length === 1 ? "" : "s"} with a fresh price, ${MIN_SOURCES} needed (each one skipped is listed above). Read the price in USD of one whole base token on two public exchanges now, and give it as REFERENCE=<it> REFERENCE_OVERRIDE=yes. Nothing was sent.`,
+    );
+  }
+  const median = referenceOf(quotes);
+  shown(
+    "outside price",
+    `${median} quote atoms a lot, the median of ${quotes.map(({ name }) => name).join(", ")}`,
+  );
+  return median;
+}
+
+/**
+ * The resume's checks, the mark check's own: the outside price, the mark's
+ * age and health, the USDC guard, any recorded shortfall, the cover insurance
+ * gives the open interest cap, the upgrade authority and the keeper, printed
+ * as they are read; refused unless the verdict says a resume is safe.
  */
 async function resumeChecked(
   ctx: AdminContext,
   request: RequestOf<"market-status">,
   found: MarketParams,
 ) {
-  if (request.reference === undefined) return;
+  if (request.status !== "active") return;
+  const { on } = ctx;
   const unready = readinessRefusal(
     request.marketId,
     ctx.withExt(request.marketId),
@@ -452,35 +624,71 @@ async function resumeChecked(
   if (unready) throw new Error(`${unready} Nothing was sent.`);
   const feed = decodePriceFeed(
     await accountData(
-      ctx.on,
-      ctx.on.instructions.addresses.priceFeed(request.marketId),
+      on,
+      on.instructions.addresses.priceFeed(request.marketId),
       `The price of market ${request.marketId}`,
     ),
   );
-  const clock = await clockOf(ctx.on.rollup);
-  const refusal = resumeCheckRefusal(
-    {
-      mark: feed.price,
-      ageSeconds: BigInt(clock) - feed.publishTime,
-      maxPriceAge: found.maxPriceAge,
-      oracleHealth: found.oracleHealth,
-    },
-    request.reference,
-    {
-      baseLot: found.baseLot,
-      baseDecimals: feed.binding.baseDecimals,
-      quoteDecimals: feed.binding.quoteDecimals,
-    },
+  const mark = feed.price;
+  const reference = await outsidePrice(request, {
+    baseLot: found.baseLot,
+    baseDecimals: feed.binding.baseDecimals,
+    quoteDecimals: feed.binding.quoteDecimals,
+  });
+  const recorded = recordedKeeperDeposit(on);
+  const keeper = await keeperChecked(on, recorded !== undefined);
+  const insurance = await insuranceNow(
+    on,
+    keeperDepositFor(recorded, keeper.collateral),
   );
+  const rows = await perpRows(ctx);
+  const shortfall = [...rows.values()].reduce(
+    (most, row) =>
+      row.uncoveredShortfall > most ? row.uncoveredShortfall : most,
+    0n,
+  );
+  const clock = await clockOf(on.rollup);
+  const { upgradeAuthority } = await deployedProgram(on);
+  const facts: ResumeFacts = {
+    mark,
+    ageSeconds: BigInt(clock) - feed.publishTime,
+    maxPriceAge: found.maxPriceAge,
+    oracleHealth: found.oracleHealth,
+    guardPasses: quotePasses(ctx.exchange, clock),
+    shortfall,
+    covered: coveredLots(ctx, rows, request.marketId, found, mark, insurance),
+    openInterestCap: found.openInterestCap,
+    adminUpgrades:
+      on.mainnet && (upgradeAuthority?.equals(ctx.exchange.admin) ?? false),
+    keeperWhy:
+      keeper.why ??
+      keeperFloorRefusal({
+        collateral: keeper.collateral,
+        positionCap: found.positionCap,
+        mark,
+        imBps: found.imBps,
+      }),
+  };
+  shown(
+    "mark",
+    `market ${request.marketId}: ${mark} quote atoms a lot, ${mark > 0n ? `${gapBps(mark, reference)} bp from the outside price` : "no mark"}, ${facts.ageSeconds} s old of ${facts.maxPriceAge} s, health ${facts.oracleHealth === ORACLE_HEALTH.healthy ? "healthy" : "NOT healthy"}`,
+  );
+  shown("USDC guard", facts.guardPasses ? "passing" : "NOT passing");
+  shown("shortfall", `${shortfall} atoms at most on any perp market`);
+  shown(
+    "cover",
+    `${facts.covered} lots at this mark from ${insurance} atoms of insurance, against an open interest cap of ${facts.openInterestCap}`,
+  );
+  shown(
+    "keeper",
+    `${keeper.collateral === null ? "no seat read" : `${keeper.collateral} atoms collateral`}; ${facts.keeperWhy === null ? "funded and running" : "NOT ready"}`,
+  );
+  const refusal = resumeCheckRefusal(facts, reference);
   if (refusal) {
     throw new Error(
-      `Market ${request.marketId} is not resumed: ${refusal} Nothing was sent.`,
+      `Market ${request.marketId} is not resumed: ${refusal}. Nothing was sent.`,
     );
   }
-  shown(
-    "outside price",
-    `market ${request.marketId}: the mark ${feed.price} is within 100 bp of ${process.env.REFERENCE} USD`,
-  );
 }
 
 const marketStatus: AdminStep<RequestOf<"market-status">> = {
@@ -986,13 +1194,18 @@ const inboxMark: AdminStep<RequestOf<"inbox-mark">> = {
         `The inbox ring holds ${records.length} of records ${found.creditAck + 1n} to ${upTo}, and each mark goes to its record by place. Nothing was sent.`,
       );
     }
-    for (const [label, line] of markLines(records)) shown(label, line);
+    const credit = await creditRead(ctx, found);
+    for (const [label, line] of markLines(records, credit)) shown(label, line);
     shown(
       "inbox",
       `records ${found.creditAck + 1n} to ${upTo} marked as listed, by its admin ${found.admin.toBase58()}: check every line before signing, since a mark is never changed`,
     );
     return [
-      inboxesOf(ctx).ackInbox(found.admin, upTo, packedMarks(marksOf(records))),
+      inboxesOf(ctx).ackInbox(
+        found.admin,
+        upTo,
+        packedMarks(marksOf(records, credit)),
+      ),
     ];
   },
   async readBack(ctx, request) {
@@ -1003,6 +1216,40 @@ const inboxMark: AdminStep<RequestOf<"inbox-mark">> = {
       : null;
   },
 };
+
+/**
+ * What a credit checks beside the view, read in the rollup at finalized
+ * commitment as the views are: the meter's `booked` with the records bound for
+ * credit the cursor has not decided, its cap, the seat minimum, and the seats
+ * where the ledger is not sealed from this reader.
+ */
+async function creditRead(
+  ctx: AdminContext,
+  found: InboxState,
+): Promise<CreditRead> {
+  const meter = decodeMeter(
+    await accountData(
+      ctx.on,
+      new MeterInstructionsV4(ctx.on.instructions.programId).meter,
+      "The meter",
+      "finalized",
+    ),
+  );
+  const cursor = await cursorFinalized(ctx);
+  const ledger = await ctx.on.rollup.getAccountInfo(
+    ctx.on.instructions.addresses.ledger,
+    "finalized",
+  );
+  const decoded =
+    ledger === null ? null : decodeLedger(ledger.data, ctx.exchange.layout);
+  return {
+    booked: bookedAhead(meter.booked, found.records, cursor.nextSeq),
+    cap: meter.cap,
+    minSeatDeposit: ctx.exchange.minSeatDeposit,
+    seats: decoded?.seats ?? null,
+    free: decoded === null ? null : freeSeats(decoded).length,
+  };
+}
 
 const inboxSweep: AdminStep<RequestOf<"inbox-sweep">> = {
   signedOnSolanaBy: "the inbox admin",
@@ -1087,14 +1334,61 @@ const inboxMode: AdminStep<RequestOf<"inbox-mode">> = {
   },
 };
 
-const extOf = async (ctx: AdminContext, marketId: number) =>
-  decodeMarketExt(
-    await accountData(
-      ctx.on,
-      marketExtAddress(ctx.on.instructions.programId, marketId),
-      `The extension of market ${marketId}`,
-    ),
-  );
+/** The token account `to` as it reads on Solana at finalized commitment, or null where it is no token account. */
+async function refundAccount(
+  ctx: AdminContext,
+  to: PublicKey,
+): Promise<RefundAccount> {
+  const info = await ctx.on.solana.getAccountInfo(to, "finalized");
+  if (info === null || !info.owner.equals(TOKEN_PROGRAM_ID)) return null;
+  try {
+    return unpackAccount(to, info, TOKEN_PROGRAM_ID);
+  } catch {
+    return null;
+  }
+}
+
+const recordOf = (found: InboxState, seq: bigint) =>
+  found.records.find((record) => record.seq === seq);
+
+const inboxRefund: AdminStep<RequestOf<"inbox-refund">> = {
+  async build(ctx, request) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const record = recordOf(found, request.seq);
+    const to = new PublicKey(request.to);
+    const refusal = refundToRefusal(
+      request.seq,
+      record,
+      found.mint,
+      request.to,
+      await refundAccount(ctx, to),
+    );
+    if (refusal || record === undefined) {
+      throw new Error(`${refusal} Nothing was sent.`);
+    }
+    shown(
+      "refund",
+      `record ${record.seq}, ${record.amount} atoms, to ${request.to} of its depositor ${record.depositor.toBase58()}, in place of the depositor's associated token account; anyone may send it, so the admin pays the fee on Solana alone`,
+    );
+    return [
+      inboxesOf(ctx).refundDeposit(
+        found.mint,
+        record.depositor,
+        record.seq,
+        to,
+      ),
+    ];
+  },
+  async send(ctx, request, admin, instructions) {
+    await simulatedAndSent(ctx.on.solana, instructions, admin, request.action);
+  },
+  async readBack(ctx, request) {
+    const record = recordOf(await inboxSetUp(ctx), request.seq);
+    return record?.state === RECORD_STATE.refunded
+      ? `record ${record.seq} refunded, ${record.amount} atoms`
+      : null;
+  },
+};
 
 const windDown: AdminStep<RequestOf<"wind-down">> = {
   async build(ctx, request) {
@@ -1176,6 +1470,7 @@ export const NEXT_ADMIN_STEPS: {
   "inbox-sweep": inboxSweep,
   "inbox-sweep-seen": inboxSweepSeen,
   "inbox-mode": inboxMode,
+  "inbox-refund": inboxRefund,
   "wind-down": windDown,
 };
 

@@ -17,10 +17,13 @@ import {
   InstructionsV4,
   LIQUIDATION_STATUS,
   SESSION,
+  UPGRADEABLE_LOADER_ID,
   type MeterState,
   type RiskRow,
 } from "../sdk/dist/index.js";
 import { Health, healthFile, usedPercent } from "../ops/bot-health";
+import type { Target } from "../ops/deployment";
+import { botStarts } from "../ops/program";
 import { groupShortfalls, markAges, sessionStatesOf } from "../ops/bot-reads";
 import {
   fundingSendable,
@@ -87,10 +90,12 @@ import {
   withOverride,
 } from "../ops/session-override";
 import {
+  RollupFees,
   afterOutcome,
   failingSince,
   floatAlert,
   givenUp,
+  rollupFees,
   roundWasGood,
   type SyncOutcome,
 } from "../ops/upkeep";
@@ -906,6 +911,15 @@ describe("the keeper's pass bounds", () => {
     const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
     expect(keeper).to.include("calls.release(owner.publicKey, start, count)");
     expect(keeper).to.not.include("if (!(await callsNow(on)).upkeep) return;");
+    for (const file of ["ops/keeper.ts", "ops/keeper-layout.ts"]) {
+      const header = readFileSync(file, "utf8")
+        .split("*/")[0]
+        .replace(/\s+/g, " ");
+      expect(header, file).to.not.match(
+        /release sweep,? which ha(s|ve) no form|release sweep ha(s|ve) no next-layout form/,
+      );
+      expect(header, file).to.include("release_empty_seats_v4");
+    }
   });
 
   it("builds the meter's scan and apply on the next layout and none on the current one", () => {
@@ -1170,6 +1184,49 @@ describe("the keeper's account-wide pass", () => {
   });
 });
 
+describe("the bots' start", () => {
+  it("each long-running bot refuses, on mainnet, a deployed program that is not the build here, before its first round", async () => {
+    const built = Uint8Array.from({ length: 64 }, (_, nth) => nth + 1);
+    const folder = mkdtempSync(join(tmpdir(), "bot-start-"));
+    const builtAt = join(folder, "orderbook.so");
+    writeFileSync(builtAt, built);
+    const deployedBytes = Uint8Array.from(built, (byte, nth) =>
+      nth === 10 ? byte ^ 1 : byte,
+    );
+    const programData = new Uint8Array(45 + deployedBytes.length);
+    new DataView(programData.buffer).setUint32(0, 3, true);
+    programData.set(deployedBytes, 45);
+    const programId = Keypair.generate().publicKey;
+    const on = {
+      profile: "mainnet",
+      builtProgramPath: builtAt,
+      instructions: new Instructions(programId),
+      rollupUrl: "unreachable:",
+      solana: {
+        getAccountInfo: async () => ({
+          owner: UPGRADEABLE_LOADER_ID,
+          data: Buffer.from(programData),
+        }),
+      },
+    } as unknown as Target;
+    let refused: unknown = null;
+    await botStarts(on).catch((error: unknown) => {
+      refused = error;
+    });
+    expect(String(refused)).to.match(/is not the build.*Nothing was sent\./);
+    for (const bot of [
+      "ops/crank.ts",
+      "ops/keeper.ts",
+      "ops/sessions.ts",
+      "ops/inbox-credit.ts",
+    ]) {
+      const source = readFileSync(bot, "utf8");
+      expect(source, bot).to.include("await botStarts(on);");
+      expect(source, bot).to.not.include("await rollupIsRunBy(on);");
+    }
+  });
+});
+
 describe("the bots' health", () => {
   const row = (assetClass: number, uncoveredShortfall: bigint): RiskRow => ({
     mark: 1_000n,
@@ -1243,9 +1300,8 @@ describe("the bots' health", () => {
     });
     const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
     expect(keeper).to.include("health.keeper({");
-    expect(keeper).to.include(
-      "signerLamports: await on.rollup.getBalance(owner.publicKey)",
-    );
+    expect(keeper).to.include("rollupFees(on, owner.publicKey, health)");
+    expect(keeper).to.include("signerLamports: fees.lamports");
   });
 
   it("writes the report readable by all, whole, and says a failing write once", () => {
@@ -1264,6 +1320,212 @@ describe("the bots' health", () => {
     expect(said).to.have.length(1);
     expect(said[0]).to.match(/health to X failed/);
     healthFile(undefined, "X")(new Health("crank", "devnet").report(8));
+  });
+});
+
+describe("the bots' rollup fees", () => {
+  const PAYER = "Payer1111111111111111111111111111111111111";
+  const MINUTE_MS = 60_000;
+
+  /** Fees whose reads give `balances` in turn (an error is a read that fails), with their health and the lines they said. */
+  function feesOf(balances: (number | Error)[], alertPerHour = 0) {
+    const health = new Health("crank", "devnet");
+    const said: string[] = [];
+    let read = 0;
+    const fees = new RollupFees(
+      PAYER,
+      async () => {
+        const next = balances[read];
+        read += 1;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      alertPerHour,
+      health,
+      (line) => said.push(line),
+    );
+    return { fees, health, said };
+  }
+
+  it("records the balance as read, with nothing spent and no alert while it holds or grows", async () => {
+    const { fees, health, said } = feesOf([1_000_000, 1_000_000, 2_000_000]);
+    expect(health.report(0)).to.not.have.property("rollupFees");
+    expect(fees.lamports).to.equal(null);
+    expect(await fees.check(0)).to.equal(false);
+    expect(await fees.check(1_000)).to.equal(false);
+    expect(await fees.check(2_000)).to.equal(false);
+    expect(fees.lamports).to.equal(2_000_000);
+    expect(fees.alerting).to.equal(false);
+    expect(health.report(3_000).rollupFees).to.deep.equal({
+      lamports: 2_000_000,
+      spentLamports: 0,
+      spentLastHourLamports: 0,
+      alerting: false,
+    });
+    expect(said).to.deep.equal([]);
+  });
+
+  it("alerts when the balance falls at all between two reads with only calls meant to be free sent, whatever the setting, for an hour, again every three minutes, then says RECOVERED", async () => {
+    const { fees, health, said } = feesOf(
+      [1_000_000, 999_995, 999_995, 999_995, 999_995],
+      1_000_000,
+    );
+    await fees.check(0);
+    expect(await fees.check(MINUTE_MS)).to.equal(true);
+    expect(said).to.have.length(1);
+    expect(said[0]).to.match(/^ALERT crank: /);
+    expect(said[0]).to.include(PAYER);
+    expect(said[0]).to.include("5 lamports");
+    expect(said[0]).to.include("only calls meant to be free");
+    expect(said[0]).to.include("skip preflight");
+    expect(health.report(0).rollupFees).to.deep.equal({
+      lamports: 999_995,
+      spentLamports: 5,
+      spentLastHourLamports: 5,
+      alerting: true,
+    });
+    expect(await fees.check(2 * MINUTE_MS)).to.equal(true);
+    expect(said).to.have.length(1);
+    expect(await fees.check(4 * MINUTE_MS)).to.equal(true);
+    expect(said).to.have.length(2);
+    expect(said[1]).to.match(/^ALERT crank: /);
+    expect(await fees.check(61 * MINUTE_MS)).to.equal(false);
+    expect(said).to.have.length(3);
+    expect(said[2]).to.match(/^RECOVERED crank: .*after about 3600 s$/);
+    expect(health.report(0).rollupFees).to.deep.equal({
+      lamports: 999_995,
+      spentLamports: 5,
+      spentLastHourLamports: 0,
+      alerting: false,
+    });
+  });
+
+  it("counts a fall across a paid send as spent and alerts on it only past ROLLUP_SPEND_ALERT_PER_HOUR, which unset is any spend", async () => {
+    const allowed = feesOf([1_000_000, 995_000, 990_000, 989_000], 10_000);
+    await allowed.fees.check(0);
+    allowed.fees.paidElsewhere();
+    expect(await allowed.fees.check(MINUTE_MS)).to.equal(false);
+    allowed.fees.paidElsewhere();
+    expect(await allowed.fees.check(2 * MINUTE_MS)).to.equal(false);
+    expect(allowed.health.report(0).rollupFees?.spentLastHourLamports).to.equal(
+      10_000,
+    );
+    allowed.fees.paidElsewhere();
+    expect(await allowed.fees.check(3 * MINUTE_MS)).to.equal(true);
+    expect(allowed.said).to.have.length(1);
+    expect(allowed.said[0]).to.include("11000 lamports in the last hour");
+    expect(allowed.said[0]).to.include("ROLLUP_SPEND_ALERT_PER_HOUR (10000)");
+    const unset = feesOf([1_000_000, 999_999]);
+    await unset.fees.check(0);
+    unset.fees.paidElsewhere();
+    expect(await unset.fees.check(MINUTE_MS)).to.equal(true);
+    expect(unset.said[0]).to.include("ROLLUP_SPEND_ALERT_PER_HOUR (0)");
+    const next = feesOf([1_000_000, 995_000, 990_000], 1_000_000);
+    await next.fees.check(0);
+    next.fees.paidElsewhere();
+    expect(await next.fees.check(MINUTE_MS)).to.equal(false);
+    expect(await next.fees.check(2 * MINUTE_MS)).to.equal(true);
+    expect(next.said[0]).to.include("only calls meant to be free");
+  });
+
+  it("says a read that fails once until one works, changes nothing on it, and makes one read at a time", async () => {
+    const { fees, health, said } = feesOf([
+      1_000,
+      new Error("socket hang up"),
+      new Error("socket hang up"),
+      900,
+    ]);
+    await fees.check(0);
+    expect(await fees.check(1)).to.equal(false);
+    expect(await fees.check(2)).to.equal(false);
+    expect(said).to.have.length(1);
+    expect(said[0]).to.match(/rollup balance read failed: socket hang up/);
+    expect(fees.lamports).to.equal(1_000);
+    expect(await fees.check(3)).to.equal(true);
+    expect(said[1]).to.match(/rollup balance read works again/);
+    expect(said[2]).to.include("100 lamports");
+    expect(health.report(0).rollupFees?.lamports).to.equal(900);
+    let reads = 0;
+    let answer = (_: number) => {};
+    const slow = new RollupFees(
+      PAYER,
+      () => {
+        reads += 1;
+        return new Promise<number>((resolve) => {
+          answer = resolve;
+        });
+      },
+      0,
+      new Health("keeper", "devnet"),
+      () => {},
+    );
+    const first = slow.check(0);
+    const second = slow.check(1);
+    expect(reads).to.equal(1);
+    answer(5);
+    await Promise.all([first, second]);
+    expect(slow.lamports).to.equal(5);
+  });
+
+  it("reads each bot's own fee payer on the rollup, as the keeper read its signer, takes the setting from ROLLUP_SPEND_ALERT_PER_HOUR, and has each bot hold back its ping while the alert stands", async () => {
+    const payer = Keypair.generate().publicKey;
+    const asked: string[] = [];
+    const on = {
+      rollup: {
+        getBalance: async (key: PublicKey) => {
+          asked.push(key.toBase58());
+          return asked.length === 1 ? 1_000 : 990;
+        },
+      },
+    } as unknown as Target;
+    const before = process.env.ROLLUP_SPEND_ALERT_PER_HOUR;
+    try {
+      process.env.ROLLUP_SPEND_ALERT_PER_HOUR = "lots";
+      expect(() =>
+        rollupFees(on, payer, new Health("sessions", "devnet")),
+      ).to.throw(/ROLLUP_SPEND_ALERT_PER_HOUR is lots/);
+      process.env.ROLLUP_SPEND_ALERT_PER_HOUR = "10";
+      const health = new Health("sessions", "devnet");
+      const fees = rollupFees(on, payer, health);
+      await fees.check(0);
+      fees.paidElsewhere();
+      expect(await fees.check(1)).to.equal(false);
+      expect(asked).to.deep.equal([payer.toBase58(), payer.toBase58()]);
+      expect(health.report(0).rollupFees?.spentLamports).to.equal(10);
+    } finally {
+      if (before === undefined) delete process.env.ROLLUP_SPEND_ALERT_PER_HOUR;
+      else process.env.ROLLUP_SPEND_ALERT_PER_HOUR = before;
+    }
+    const sources = Object.fromEntries(
+      [
+        ["ops/crank.ts", "crankKey.publicKey, rig.health"],
+        ["ops/keeper.ts", "owner.publicKey, health"],
+        ["ops/sessions.ts", "key.publicKey, health"],
+        ["ops/inbox-credit.ts", "key.publicKey, health"],
+      ].map(([bot, payerAndHealth]) => {
+        const source = readFileSync(bot, "utf8").replace(/\s+/g, " ");
+        expect(source, bot).to.include(`rollupFees(on, ${payerAndHealth})`);
+        expect(source, bot).to.include("fees.check(");
+        return [bot, source];
+      }),
+    );
+    expect(sources["ops/keeper.ts"]).to.not.include("getBalance(owner");
+    expect(sources["ops/crank.ts"]).to.include(
+      "!fees.alerting && mayPing(roundWasGood(streaks, errored), fires.failing) &&",
+    );
+    expect(sources["ops/crank.ts"]).to.include("void fees.check(now);");
+    expect(sources["ops/keeper.ts"]).to.include(
+      "if (await fees.check(Date.now())) alert = true; const healthy = sweepHealthy(",
+    );
+    expect(sources["ops/sessions.ts"]).to.include(
+      "if (await fees.check(Date.now())) good = false; write(health.report(Date.now())); if (good) void alive();",
+    );
+    expect(sources["ops/inbox-credit.ts"]).to.include(
+      "if (await fees.check(Date.now())) outcome = { ...outcome, healthy: false };",
+    );
+    expect(sources["ops/inbox-credit.ts"]).to.match(
+      /io\.refund = async \(record, mint\) => \{ fees\.paidElsewhere\(\); await refundOnSolana\(record, mint\); \};/,
+    );
   });
 });
 

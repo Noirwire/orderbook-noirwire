@@ -13,8 +13,10 @@ import {
   HOUSE_FIRST,
   INBOX_CREDIT,
   INBOX_MODE,
+  INSURANCE_SEAT,
   ISOLATED_MARGIN,
   LAUNCH_MARKETS,
+  MARKET_STATUS,
   MAX_PROFIT_WAIT,
   MIN_DEAD_AFTER,
   NEW_CLAIMS,
@@ -37,15 +39,13 @@ import {
   type LossSettings,
   type MeterState,
   type Root4,
+  type Seat,
   type SizingSettings,
 } from "../sdk/dist/index.js";
 import {
-  RESUME_GAP_BPS,
-  atomsPerLot,
   decimalPrice,
-  gapBps,
+  resumeVerdict,
   type DecimalPrice,
-  type Lot,
 } from "../sdk/dist/operator/index.js";
 import {
   applyRequested,
@@ -78,6 +78,7 @@ export const NEXT_ADMIN_ACTIONS = [
   "inbox-sweep",
   "inbox-sweep-seen",
   "inbox-mode",
+  "inbox-refund",
   "wind-down",
 ] as const;
 export type NextAdminAction = (typeof NEXT_ADMIN_ACTIONS)[number];
@@ -109,8 +110,12 @@ export type NextAdminRequest = { apply: boolean } & (
       action: "market-status";
       marketId: number;
       status: StatusName;
-      /** The outside price a resume is checked against; present for `active` alone. */
-      reference?: DecimalPrice;
+      /**
+       * For `active` alone: the outside price the operator typed in place of
+       * the one the resume fetches (`REFERENCE` with `REFERENCE_OVERRIDE=yes`),
+       * or null to fetch it.
+       */
+      referenceOverride?: DecimalPrice | null;
     }
   | { action: "create-market"; marketId: number; openInterestCap: bigint }
   | { action: "heap"; marketId: number }
@@ -143,6 +148,8 @@ export type NextAdminRequest = { apply: boolean } & (
   | { action: "inbox-sweep-seen" }
   /** `mode`: `INBOX_MODE`, 1 the rollup reading the inbox or 0 closed. */
   | { action: "inbox-mode"; mode: number }
+  /** `to`: the depositor's token account the refund pays, in place of its associated one. */
+  | { action: "inbox-refund"; seq: bigint; to: string }
   | { action: "wind-down"; marketId: number; price: bigint }
 );
 
@@ -151,9 +158,9 @@ export const NEXT_ADMIN_HELP: { [K in NextAdminAction]: string } = {
   features:
     "ACTION=features OPEN=<a feature> | CLOSE=<feature,feature>: opens one feature or closes some, by the contract's names (set_features_v4)",
   "update-market":
-    "ACTION=update-market MARKET=<id> [OPEN_INTEREST_CAP=<lots>] [POSITION_CAP=<lots>] [MAX_PRICE_AGE=<seconds>] [IM_BPS=<bp>] [MM_BPS=<bp>] [OVERRIDE=yes]: writes a market's limits (update_market_v4)",
+    "ACTION=update-market MARKET=<id> [OPEN_INTEREST_CAP=<lots>] [POSITION_CAP=<lots>] [MAX_PRICE_AGE=<seconds>] [IM_BPS=<bp>] [MM_BPS=<bp>] [OVERRIDE=yes]: writes a market's limits, a rise of MM_BPS announced by one send and applied by the same line sent again a full day later in which nothing was paused (update_market_v4)",
   "market-status":
-    "ACTION=market-status MARKET=<id> STATUS=paused|reduce-only|active [REFERENCE=<USD of one whole base token>]: restricts a market, or resumes it within 100 bp of REFERENCE (restrict_market_v4, resume_market_v4)",
+    "ACTION=market-status MARKET=<id> STATUS=paused|reduce-only|active [REFERENCE=<USD of one whole base token> REFERENCE_OVERRIDE=yes]: restricts a market, or resumes it once the mark check's checks pass, within 100 bp of the outside price it fetches or, as an override, of REFERENCE (restrict_market_v4, resume_market_v4)",
   "create-market":
     "ACTION=create-market MARKET=<launch market id> OPEN_INTEREST_CAP=<lots>: creates a launch market, grows its book and tape, and finalises it paused (create_market_v4)",
   heap: "ACTION=heap MARKET=<id>: creates a market's trigger heap, or grows it by a step (add_heap_v4, grow_heap_v4)",
@@ -184,13 +191,15 @@ export const NEXT_ADMIN_HELP: { [K in NextAdminAction]: string } = {
   inbox:
     "ACTION=inbox OPEN=yes|no MIN_DEPOSIT=<atoms>: opens or closes the deposit inbox to new deposits (configure_inbox)",
   "inbox-mark":
-    "ACTION=inbox-mark [TO_SEQ=<seq>]: marks the pending deposits, 1 for a depositor the rollup shows with a usable view and 2 for every other (ack_inbox)",
+    "ACTION=inbox-mark [TO_SEQ=<seq>]: marks the pending deposits, 1 for a depositor the rollup shows with a usable view whose credit it would make now, within the custody cap and the seat minimum, and 2 for every other (ack_inbox)",
   "inbox-sweep":
     "ACTION=inbox-sweep: pays the deposits bound for credit, no further than the cursor has decided, to the sweep owner (sweep_inbox)",
   "inbox-sweep-seen":
     "ACTION=inbox-sweep-seen: records in the rollup the sweeps the inbox shows (acknowledge_sweep_v4)",
   "inbox-mode":
     "ACTION=inbox-mode MODE=1|0: opens the deposit route, the rollup reading the inbox, or closes it (set_inbox_mode_v4)",
+  "inbox-refund":
+    "ACTION=inbox-refund SEQ=<seq> TO=<token account>: pays a deposit marked refundable to another token account of the inbox's mint its depositor owns, with no delegate, the admin paying only the fee (refund_deposit)",
   "wind-down":
     "ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>: ends a perp market whose feed has been silent for the dead-feed age (start_wind_down_v4)",
 };
@@ -202,8 +211,12 @@ export const INBOX_SKIP_WARNING = [
   "Otherwise it moves the cursor's next record, bound for credit and final, that waits on its depositor alone (no usable view, or no seat and less than the seat minimum) to the depositor's claim, booked in the meter, where the depositor credits it to a seat or takes it back, so nothing is forfeit. Anything else is refused (InboxNotStuck).",
 ];
 
-/** How a depositor's view read in the rollup at finalized commitment: whether a credit can use it, and what was found. */
-export type ViewRead = { usable: boolean; found: string };
+/**
+ * How a depositor's view read in the rollup at finalized commitment: whether a
+ * credit can use it, what was found, and the seat index a readable view
+ * records, null where the view is sealed from this reader or unusable.
+ */
+export type ViewRead = { usable: boolean; found: string; seat: number | null };
 
 /**
  * How the account at a depositor's view address reads, `account` being null where
@@ -219,29 +232,33 @@ export function viewReadOf(
   depositor: PublicKey,
   programId: PublicKey,
 ): ViewRead {
+  const unusable = (found: string): ViewRead => ({
+    usable: false,
+    found,
+    seat: null,
+  });
   if (account === null) {
     return permitted
       ? {
           usable: true,
           found: "a view sealed from this reader, its permission open",
+          seat: null,
         }
-      : { usable: false, found: "no view" };
+      : unusable("no view");
   }
   if (!account.owner.equals(programId)) {
-    return { usable: false, found: "an account the program does not own" };
+    return unusable("an account the program does not own");
   }
   let view;
   try {
     view = decodeView(account.data);
   } catch {
-    return { usable: false, found: "an account that is not a view" };
+    return unusable("an account that is not a view");
   }
-  if (!view.header.ready) {
-    return { usable: false, found: "a view that is not ready" };
-  }
+  if (!view.header.ready) return unusable("a view that is not ready");
   return view.owner.equals(depositor)
-    ? { usable: true, found: "a ready view of the depositor" }
-    : { usable: false, found: "a view of another owner" };
+    ? { usable: true, found: "a ready view of the depositor", seat: view.seat }
+    : unusable("a view of another owner");
 }
 
 /** A pending record of the inbox, with how its depositor's view read. */
@@ -250,22 +267,118 @@ export type PendingRecord = Pick<
   "seq" | "depositor" | "amount" | "time"
 > & { view: ViewRead };
 
+/** The engine's `BALANCE_CAP`, which bounds the meter's `booked` as the custody cap does. */
+const BALANCE_CAP = 1n << 62n;
+
+/** The first seat a trader holds: the seats below it are reserved, and a view naming one holds no seat (`is_seated`). */
+const FIRST_TRADER_SEAT = INSURANCE_SEAT + 1;
+
+/** A seat's `status` while it is held. */
+const SEAT_OPEN = 1;
+
 /**
- * The mark `ack_inbox` gives each record, in order: bound for credit only for a
- * depositor found with a usable view, refundable for every other
+ * What a credit checks beside the view, as the rollup shows it at finalized
+ * commitment (docs/next-layout/03-deposits.md, 5.4 rules 2 and 3).
+ */
+export type CreditRead = {
+  /** The meter's `booked`, with every record bound for credit the cursor has not decided yet. */
+  booked: bigint;
+  cap: bigint;
+  minSeatDeposit: bigint;
+  /** The ledger's seats, or null where the ledger is sealed from this reader. */
+  seats: Pick<Seat, "owner" | "status">[] | null;
+  /** The seats on the free list, or null where the ledger is sealed. */
+  free: number | null;
+};
+
+/** The meter's `booked` with the amounts of the records bound for credit from the cursor's next record on, which a credit books before any record marked now. */
+export const bookedAhead = (
+  booked: bigint,
+  records: Pick<InboxRecord, "seq" | "state" | "amount">[],
+  cursorNextSeq: bigint,
+): bigint =>
+  records
+    .filter(
+      ({ seq, state }) =>
+        seq >= cursorNextSeq && state === RECORD_STATE.credited,
+    )
+    .reduce((sum, { amount }) => sum + amount, booked);
+
+type Mark = { mark: number; waitsOn: string | null };
+
+/** Whether the view names an open seat of the depositor's (`is_seated`); null where the view or the ledger is sealed. */
+function seatHeld(record: PendingRecord, seats: CreditRead["seats"]) {
+  const { seat } = record.view;
+  if (seat === null || seats === null) return null;
+  const held = seat >= FIRST_TRADER_SEAT ? seats[seat] : undefined;
+  return (
+    held !== undefined &&
+    held.status === SEAT_OPEN &&
+    held.owner.equals(record.depositor)
+  );
+}
+
+/**
+ * The mark `ack_inbox` gives each record, in order, and for a refundable one
+ * with a usable view, what its credit would wait on: bound for credit only for
+ * a depositor found with a usable view whose credit 5.4 would make now, after
+ * the records before it in the same mark, and refundable for every other
  * (docs/next-layout/03-deposits.md, 4.4).
  */
-export const marksOf = (records: PendingRecord[]): number[] =>
-  records.map(({ view }) =>
-    view.usable ? RECORD_STATE.credited : RECORD_STATE.refundable,
-  );
+function marked(records: PendingRecord[], credit: CreditRead): Mark[] {
+  let booked = credit.booked;
+  let taken = 0;
+  const credited = new Set<string>();
+  const refundable = (waitsOn: string | null): Mark => ({
+    mark: RECORD_STATE.refundable,
+    waitsOn,
+  });
+  return records.map((record) => {
+    if (!record.view.usable) return refundable(null);
+    const capped = credit.cap < BALANCE_CAP ? credit.cap : BALANCE_CAP;
+    if (booked + record.amount > capped) {
+      return refundable(
+        `the custody cap: ${booked} atoms booked or bound for credit before it and ${record.amount} more pass the cap of ${credit.cap}`,
+      );
+    }
+    const key = record.depositor.toBase58();
+    const held = credited.has(key) || seatHeld(record, credit.seats);
+    if (held !== true && record.amount < credit.minSeatDeposit) {
+      return refundable(
+        `the seat minimum: ${held === null ? "the depositor's seat is sealed from this reader" : "the depositor holds no seat"}, and ${record.amount} atoms is below the ${credit.minSeatDeposit} that takes one`,
+      );
+    }
+    if (held === false && credit.free !== null && credit.free <= taken) {
+      return refundable(
+        "a free seat: the depositor holds no seat, and the seat table has none left for it",
+      );
+    }
+    booked += record.amount;
+    if (held === false) taken += 1;
+    credited.add(key);
+    return { mark: RECORD_STATE.credited, waitsOn: null };
+  });
+}
+
+/** The mark `ack_inbox` gives each record, in order (`marked`). */
+export const marksOf = (
+  records: PendingRecord[],
+  credit: CreditRead,
+): number[] => marked(records, credit).map(({ mark }) => mark);
 
 /** The table the inbox admin checks before signing: one line a record, with its mark and why. */
-export function markLines(records: PendingRecord[]): [string, string][] {
-  return records.map((record) => [
-    `record ${record.seq}`,
-    `${record.depositor.toBase58()}, ${record.amount} atoms, deposited ${new Date(Number(record.time) * 1_000).toISOString()}: ${record.view.usable ? "1, bound for credit" : "2, refundable"}: at finalized commitment the rollup shows ${record.view.found}`,
-  ]);
+export function markLines(
+  records: PendingRecord[],
+  credit: CreditRead,
+): [string, string][] {
+  const marks = marked(records, credit);
+  return records.map((record, at) => {
+    const { mark, waitsOn } = marks[at];
+    return [
+      `record ${record.seq}`,
+      `${record.depositor.toBase58()}, ${record.amount} atoms, deposited ${new Date(Number(record.time) * 1_000).toISOString()}: ${mark === RECORD_STATE.credited ? "1, bound for credit" : "2, refundable"}: at finalized commitment the rollup shows ${record.view.found}${waitsOn ? `, but a credit would wait on ${waitsOn}` : ""}`,
+    ];
+  });
 }
 
 /**
@@ -374,6 +487,53 @@ export function inboxSkipRefusal(
     : `The deposit route is open (mode ${cursor.mode}), and a skip runs only with it closed: ACTION=inbox-mode MODE=0 first.`;
 }
 
+/** What a refund's token account reads on Solana; null where no token account is. */
+export type RefundAccount = {
+  mint: PublicKey;
+  owner: PublicKey;
+  delegate: PublicKey | null;
+  isInitialized: boolean;
+  isFrozen: boolean;
+} | null;
+
+/**
+ * Why `refund_deposit` of record `seq` to the token account `to` is not sent,
+ * or null: the ring does not hold the record, it is not marked refundable, or
+ * the account is not an initialised, unfrozen token account of the inbox's
+ * `mint` owned by the record's depositor with no delegate, as the program
+ * requires (docs/next-layout/03-deposits.md, 4.6).
+ */
+export function refundToRefusal(
+  seq: bigint,
+  record: Pick<InboxRecord, "seq" | "depositor" | "state"> | undefined,
+  mint: PublicKey,
+  to: string,
+  account: RefundAccount,
+): string | null {
+  if (record === undefined || record.seq !== seq) {
+    return `The inbox ring does not hold record ${seq}.`;
+  }
+  if (record.state === RECORD_STATE.refunded) {
+    return `Record ${seq} is refunded already.`;
+  }
+  if (record.state !== RECORD_STATE.refundable) {
+    return `Record ${seq} is not marked refundable (its state is ${record.state}): only a record marked 2 is refunded.`;
+  }
+  if (account === null) return `${to} is not a token account on Solana.`;
+  if (!account.mint.equals(mint)) {
+    return `${to} holds another mint than the inbox's ${mint.toBase58()}.`;
+  }
+  if (!account.owner.equals(record.depositor)) {
+    return `${to} is owned by ${account.owner.toBase58()}, not the record's depositor ${record.depositor.toBase58()}: a refund pays the depositor alone.`;
+  }
+  if (!account.isInitialized) return `${to} is not initialised.`;
+  if (account.isFrozen) return `${to} is frozen, so no transfer reaches it.`;
+  if (account.delegate !== null) {
+    return `${to} has a delegate, ${account.delegate.toBase58()}, who could move the refund: name an account without one.`;
+  }
+  return null;
+}
+
 /** `MIN_DEPOSIT`, the inbox's smallest deposit in atoms, at least 1 as the program asks. */
 function minDepositOf(settings: Settings): bigint {
   const found = wholeNumber("MIN_DEPOSIT", settings.MIN_DEPOSIT, U64_MAX);
@@ -461,16 +621,22 @@ export type CheckedLimits = {
 };
 
 /**
- * Why `update-market` would not send `next` over `kept`, or null: a figure that makes
- * no sense, a margin change the program refuses (on an active market, a rise of
- * maintenance past 100 bp, or any rise while the exchange is paused, when no seat can
- * add margin or reduce), and a cap more than doubled unless `override`, since the cap
- * is sized from insurance and a slip of a digit is likelier than a doubling.
+ * Why `update-market` would not send `next` over `kept` to a market of `status`, or
+ * null: a figure that makes no sense, a margin change the program refuses (any on an
+ * active market, and a rise of maintenance past 100 bp, while the exchange or the market
+ * is paused, when no seat can add margin or reduce, or on a market with no extension,
+ * where the program records the rise it announces), and a cap more than doubled unless
+ * `override`, since the cap is sized from insurance and a slip of a digit is likelier
+ * than a doubling.
  */
 export function limitsRefusal(
   kept: CheckedLimits,
   next: CheckedLimits,
-  { active, exchangePaused }: { active: boolean; exchangePaused: boolean },
+  {
+    status,
+    exchangePaused,
+    withExt,
+  }: { status: number; exchangePaused: boolean; withExt: boolean },
   override: boolean,
 ): string | null {
   if (next.openInterestCap === 0n) {
@@ -495,14 +661,21 @@ export function limitsRefusal(
     return `The initial margin ${next.imBps} bp must be above the maintenance margin ${next.mmBps} bp.`;
   }
   const marginsChange = next.imBps !== kept.imBps || next.mmBps !== kept.mmBps;
-  if (marginsChange && active) {
+  if (marginsChange && status === MARKET_STATUS.active) {
     return "The program changes a market's margins only while it is restricted: first ACTION=market-status MARKET=<id> STATUS=reduce-only.";
   }
   if (next.mmBps > kept.mmBps + MAX_MM_RISE_BPS) {
     return `Maintenance rises by ${MAX_MM_RISE_BPS} bp a restriction at most, not ${next.mmBps - kept.mmBps} bp.`;
   }
-  if (next.mmBps > kept.mmBps && exchangePaused) {
-    return "Maintenance does not rise while the exchange is paused: no seat can add margin or reduce then. Unpause first, and announce the rise a day ahead.";
+  const rises = next.mmBps > kept.mmBps;
+  if (rises && exchangePaused) {
+    return "Maintenance does not rise while the exchange is paused: no seat can add margin or reduce then. Unpause first.";
+  }
+  if (rises && status === MARKET_STATUS.paused) {
+    return "Maintenance does not rise while the market is paused: no seat can add margin or reduce on it then. First ACTION=market-status MARKET=<id> STATUS=reduce-only.";
+  }
+  if (rises && !withExt) {
+    return "Maintenance does not rise on a market with no extension: the program records the rise it announces there. First ACTION=market-ext MARKET=<id>.";
   }
   const doubled = (before: bigint, after: bigint) => after > 2n * before;
   if (
@@ -515,38 +688,151 @@ export function limitsRefusal(
   return null;
 }
 
-/** What a resume is checked on: the market's mark, its age and max age, in seconds, and its price health. */
+/** The program's `MARGIN_RISE_NOTICE`: a rise of maintenance lands a day after its announcement at the earliest, in seconds. */
+const MARGIN_RISE_NOTICE = 86_400n;
+
+/** The rise of maintenance a market's extension records: the figure announced, 0 for none, and the rollup time of the announcement. */
+export type AnnouncedRise = { bps: number; at: bigint };
+
+/** A rollup time in seconds, as an ISO date. */
+export const rollupTime = (at: bigint) =>
+  new Date(Number(at) * 1_000).toISOString();
+
+/**
+ * What an `update-market` send naming maintenance `mmBps` does with a rise
+ * over `keptMmBps`, with `announced` in the market's extension, or null when
+ * it raises nothing and lands at once: a figure not announced is announced and
+ * nothing else of the call lands; the figure announced is applied with the
+ * whole call, once a full day in which neither the exchange nor the market was
+ * paused has passed since the announcement
+ * (docs/next-layout/05-markets-risk-funding-and-sessions.md, 5.3).
+ */
+export function riseLine(
+  keptMmBps: number,
+  mmBps: number,
+  announced: AnnouncedRise,
+): string | null {
+  if (mmBps <= keptMmBps) return null;
+  if (announced.bps === mmBps) {
+    return `applies maintenance ${mmBps} bp, announced at ${rollupTime(announced.at)}, with every other limit of this call; the program refuses it (MarginRiseNotDue) until a full day has passed since the announcement and since the last pause change of the exchange and of the market`;
+  }
+  const replaced = announced.bps
+    ? ` in place of the ${announced.bps} bp announced at ${rollupTime(announced.at)}`
+    : "";
+  return `announces maintenance ${mmBps} bp${replaced}: nothing else of this call lands now. Send the same line again a full day later, a day in which neither the exchange nor the market is paused, and it applies the whole call; before then the program refuses it (MarginRiseNotDue)`;
+}
+
+/**
+ * How an `update-market` send of `sent` reads back on a market that now holds
+ * `read`, with `announced` in its extension, at rollup time `now`: "written"
+ * once the market holds every limit sent and no rise of that maintenance stands
+ * announced, "announced" once maintenance is below the figure sent and that
+ * figure stands announced within the last day, as this send announced it, or
+ * null. An application finds its own figure announced a day ago or more, so
+ * it never reads back as an announcement before it lands.
+ */
+export function updateReadsBack(
+  sent: CheckedLimits,
+  read: CheckedLimits,
+  announced: AnnouncedRise,
+  now: bigint,
+): "written" | "announced" | null {
+  const written = (Object.keys(sent) as (keyof CheckedLimits)[]).every(
+    (limit) => read[limit] === sent[limit],
+  );
+  if (written) return announced.bps === sent.mmBps ? null : "written";
+  const announcedNow =
+    read.mmBps < sent.mmBps &&
+    announced.bps === sent.mmBps &&
+    now - announced.at < MARGIN_RISE_NOTICE;
+  return announcedNow ? "announced" : null;
+}
+
+/**
+ * What a resume is checked on, as the mark check reads it on the current
+ * layout: the market's mark, its age and max age in seconds, its price health,
+ * the USDC guard, the greatest shortfall any perp market records, the lots
+ * insurance covers at this mark against the open interest cap, whether the
+ * admin holds the upgrade authority on mainnet, and why the keeper cannot be
+ * relied on (null when it is funded and seen running).
+ */
 export type ResumeFacts = {
   mark: bigint;
   ageSeconds: bigint;
   maxPriceAge: bigint;
   oracleHealth: number;
+  guardPasses: boolean;
+  shortfall: bigint;
+  covered: bigint;
+  openInterestCap: bigint;
+  adminUpgrades: boolean;
+  keeperWhy: string | null;
 };
 
 /**
- * Why a market should not be resumed at its mark, or null: the mark is more than
- * `RESUME_GAP_BPS` from `reference`, an outside price in USD of one whole base token
- * read as the market's quote atoms per `lot`; the mark is older than the market's max
- * price age; or a price incident is open. The figure the operator gives is the check:
- * nothing is fetched.
+ * Why a market should not be resumed at its mark, or null: the mark check's
+ * verdict (`resumeVerdict`) on `facts` against `reference`, the outside price
+ * in the market's quote atoms per lot.
  */
 export function resumeCheckRefusal(
   facts: ResumeFacts,
-  reference: DecimalPrice,
-  lot: Lot,
+  reference: bigint,
 ): string | null {
-  if (facts.oracleHealth !== ORACLE_HEALTH.healthy) {
-    return "A price incident is open on the market; resume once the crank shows it healthy.";
+  const verdict = resumeVerdict({
+    mark: facts.mark,
+    reference,
+    confirmed: true,
+    covered: facts.covered,
+    openInterestCap: facts.openInterestCap,
+    markAge: facts.ageSeconds,
+    maxPriceAge: facts.maxPriceAge,
+    guardPasses: facts.guardPasses,
+    marketHealthy: facts.oracleHealth === ORACLE_HEALTH.healthy,
+    shortfall: facts.shortfall,
+    adminUpgrades: facts.adminUpgrades,
+    keeperWhy: facts.keeperWhy,
+  });
+  return verdict.resume ? null : verdict.why;
+}
+
+/** Where a resume's outside price comes from: the market's public sources, or the operator's override. */
+export type ResumeReference =
+  { from: "sources" } | { from: "override"; price: DecimalPrice };
+
+/**
+ * Where a resume takes its outside price: the operator's override when one is
+ * given, else the market's public sources, fetched at the resume.
+ */
+export function resumeReference(
+  override: DecimalPrice | null,
+): ResumeReference {
+  return override === null
+    ? { from: "sources" }
+    : { from: "override", price: override };
+}
+
+/** `REFERENCE`, taken only with `REFERENCE_OVERRIDE=yes`: the outside price typed in place of the one the resume fetches, or null. */
+function referenceOverrideOf(settings: Settings): DecimalPrice | null {
+  const typed = settings.REFERENCE ?? "";
+  const overriding = settings.REFERENCE_OVERRIDE === "yes";
+  if (typed === "" && !overriding) return null;
+  if (typed === "") {
+    throw new Error(
+      "REFERENCE_OVERRIDE=yes needs REFERENCE=<the price in USD of one whole base token, from a public exchange, now>. Nothing was sent.",
+    );
   }
-  if (facts.ageSeconds > facts.maxPriceAge) {
-    return `The mark is ${facts.ageSeconds} s old, past its max price age of ${facts.maxPriceAge} s; check the crank.`;
+  if (!overriding) {
+    throw new Error(
+      `REFERENCE=${typed} overrides the outside price the resume fetches from the market's public sources: give it only with REFERENCE_OVERRIDE=yes, when fewer than two of them answer with a fresh price. Nothing was sent.`,
+    );
   }
-  const outside = atomsPerLot(reference, lot);
-  const gap = gapBps(facts.mark, outside);
-  if (gap > RESUME_GAP_BPS) {
-    return `The mark ${facts.mark} is ${gap} bp from the outside price, ${outside} quote atoms a lot: more than ${RESUME_GAP_BPS} bp. Check the market's feed and the price you gave.`;
+  try {
+    return decimalPrice(typed);
+  } catch {
+    throw new Error(
+      `REFERENCE is ${typed}: give a decimal price in USD, such as 180.25. Nothing was sent.`,
+    );
   }
-  return null;
 }
 
 /**
@@ -863,20 +1149,7 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
       const { status } = statusRequest(settings);
       const request = { action, apply, marketId: marketOf(settings), status };
       if (status !== "active") return request;
-      if (settings.REFERENCE === undefined || settings.REFERENCE === "") {
-        throw new Error(
-          "Set REFERENCE=<the price in USD of one whole base token, from a public exchange, now>: a market is resumed only within 100 bp of it. Nothing was sent.",
-        );
-      }
-      let reference: DecimalPrice;
-      try {
-        reference = decimalPrice(settings.REFERENCE);
-      } catch {
-        throw new Error(
-          `REFERENCE is ${settings.REFERENCE}: give a decimal price in USD, such as 180.25. Nothing was sent.`,
-        );
-      }
-      return { ...request, reference };
+      return { ...request, referenceOverride: referenceOverrideOf(settings) };
     }
     case "market-access":
       return {
@@ -978,6 +1251,17 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
         mode: eitherOf("MODE", settings.MODE, "1", "0")
           ? INBOX_MODE.readsInbox
           : INBOX_MODE.closed,
+      };
+    case "inbox-refund":
+      return {
+        action,
+        apply,
+        seq: aboveZero("SEQ", settings.SEQ, U64_MAX),
+        to: publicKeyNamed(
+          "TO",
+          settings.TO,
+          "a token account of the depositor's",
+        ),
       };
     case "sizing":
       return { action, apply, settings: sizingOf(settings) };
