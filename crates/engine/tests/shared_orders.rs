@@ -47,7 +47,10 @@ fn place_shared(
         w.trading,
         &mut w.fills,
     );
-    let refused = !matches!(&result, Ok(outcome) if outcome.rested > 0);
+    let refused = match &result {
+        Ok(outcome) => outcome.status == PlaceStatus::RefusedPostOnlyWouldMatch,
+        Err(_) => true,
+    };
     if refused {
         assert!(before == w.bytes(), "a refused shared order changed state");
     }
@@ -416,6 +419,91 @@ fn house_event() -> impl Strategy<Value = HouseEvent> {
 /// The house seat's base on `market` read straight from its slots.
 fn house_base(w: &World, house: u32, market: usize) -> i64 {
     w.seats[house as usize].perp()[market].base
+}
+
+/// Readies one way for the house's shared quote to end without resting and returns the quote.
+type EarlyEnd = fn(&mut World, u32, u32) -> NewOrder;
+
+/// Every way a shared quote of a house holding 5 lots ends without resting: a full side, a
+/// quote that would match a user or the house's own order, a price outside the band, a
+/// fill the house cannot margin and a step limit above the largest. The house count stays
+/// the seat's position, and nothing changes but, on the full side, the one order sequence
+/// a call that reaches matching takes
+/// (`docs/next-layout/07-orders-seats-and-trader-calls.md`, O17).
+#[test]
+fn a_shared_quote_that_does_not_rest_moves_no_position_and_takes_a_sequence_only_on_a_full_side() {
+    let cases: [(EarlyEnd, Result<PlaceStatus, EngineError>, u64); 6] = [
+        (
+            |w, _, taker| {
+                for _ in 0..w.book_capacity {
+                    w.place(0, taker, limit(Side::Bid, MARK - 10, 1)).unwrap();
+                }
+                post_only(Side::Bid, MARK - 10, 1)
+            },
+            Ok(PlaceStatus::RemainderCancelledBookFull),
+            1,
+        ),
+        (
+            |w, _, taker| {
+                w.place(0, taker, limit(Side::Ask, MARK, 1)).unwrap();
+                post_only(Side::Bid, MARK, 1)
+            },
+            Ok(PlaceStatus::RefusedPostOnlyWouldMatch),
+            0,
+        ),
+        (
+            |w, house, _| {
+                w.place(0, house, limit(Side::Ask, MARK + 10, 1)).unwrap();
+                post_only(Side::Bid, MARK + 10, 1)
+            },
+            Ok(PlaceStatus::RefusedPostOnlyWouldMatch),
+            0,
+        ),
+        (
+            |_, _, _| post_only(Side::Bid, MARK + 100, 1),
+            Err(EngineError::PriceOutsideBand),
+            0,
+        ),
+        (
+            |w, house, _| {
+                w.withdraw(house, Asset::Collateral, 9_500).unwrap();
+                post_only(Side::Bid, MARK, 1)
+            },
+            Err(EngineError::InsufficientMargin),
+            0,
+        ),
+        (
+            |w, _, _| {
+                w.max_steps = MAX_FILLS as u32 + 1;
+                post_only(Side::Bid, MARK - 10, 1)
+            },
+            Err(EngineError::StepLimitTooLarge),
+            0,
+        ),
+    ];
+    for (early_end, expected, sequences_taken) in cases {
+        let (mut w, house, taker) = house_world(1, 10_000);
+        holding(&mut w, 0, house, 5);
+        let quote = early_end(&mut w, house, taker);
+        let record = HouseSeat::of(house, &w.key(house)).unwrap();
+        let lots_before = house_lots(&w.seats, None, record, 0).unwrap();
+        let before = w.bytes();
+        let sequence = w.markets[0].book.next_order_seq;
+        let result = place_shared(&mut w, 0, house, quote, UNCAPPED);
+        assert_eq!(
+            result.map(|outcome| (outcome.status, outcome.rested)),
+            expected.map(|status| (status, 0))
+        );
+        let house_net_lots = 5 + house_lots(&w.seats, None, record, 0).unwrap() - lots_before;
+        assert_eq!(house_net_lots, house_base(&w, house, 0));
+        assert_eq!(house_net_lots, 5);
+        assert_eq!(w.markets[0].book.next_order_seq, sequence + sequences_taken);
+        w.markets[0].book.next_order_seq = sequence;
+        assert!(
+            before == w.bytes(),
+            "a shared quote that did not rest changed more than its sequence: {expected:?}"
+        );
+    }
 }
 
 #[test]

@@ -16,6 +16,7 @@
 
 use crate::error::{EngineError, EngineResult};
 use crate::journal::{commit_seat, commit_wide, Tx};
+use crate::liquidation::{pay_shortfall, ShortfallPaid};
 use crate::margin::{
     meets_initial_margin, require_fresh_positions, settle_in_focus, MarketRisk, Risk,
 };
@@ -219,52 +220,27 @@ pub(crate) fn close_buckets(stored: &Seat, wide: &mut Wide) -> EngineResult<()> 
 
 /// What `payer`'s collateral pays toward `owed` into the bucket of `slot` of `target`,
 /// as far as it is above zero.
-fn pay_into_bucket(
-    tx: &mut Tx<'_, '_, '_, '_>,
-    payer: u32,
-    target: u32,
-    slot: usize,
-    owed: u64,
-) -> EngineResult<u64> {
-    let funds = match tx.seat(payer) {
-        Ok(seat) => u64::try_from(seat.collateral).unwrap_or(0),
-        Err(_) => 0,
-    };
-    let paid = owed.min(funds);
-    if paid > 0 {
-        let amount = i128::from(paid);
-        let refund = amount.checked_neg().ok_or(EngineError::MathOverflow)?;
-        credit_signed(&mut tx.seat_mut(payer)?.collateral, refund)?;
-        tx.update(target, |wide| credit_signed(wide.cash_at(slot)?, amount))?;
-    }
-    Ok(paid)
-}
-
 /// RULES 8.5 for a bucket: a liquidation that leaves the isolated slot `slot` of `target`
-/// flat with its bucket below zero has the insurance seat pay into the bucket, then the
-/// fee seat. Returns what each paid and what neither could, which the market records as a
-/// shortfall. The target's collateral is never read or touched.
+/// flat with its bucket below zero has the insurance seat pay into the bucket, up to
+/// `room` when there is one, then the fee seat. Returns what each paid and what neither
+/// could, which the market records as a shortfall. The target's collateral is never read
+/// or touched. A bucket holds one market, so its whole debt is that market's.
 pub(crate) fn settle_bucket_shortfall(
     tx: &mut Tx<'_, '_, '_, '_>,
     target: u32,
     slot: usize,
-) -> EngineResult<(u64, u64, u64)> {
+    room: Option<u64>,
+) -> EngineResult<ShortfallPaid> {
     let wide = tx.wide(target)?;
     let flat = wide.seat.perp.get(slot).is_some_and(|held| held.base == 0);
     let cash = wide.cash_of(slot)?;
     if !flat || cash >= 0 {
-        return Ok((0, 0, 0));
+        return Ok(ShortfallPaid::default());
     }
     let shortfall = cash.unsigned_abs();
-    let insurance = pay_into_bucket(tx, INSURANCE_SEAT, target, slot, shortfall)?;
-    let left = shortfall
-        .checked_sub(insurance)
-        .ok_or(EngineError::InvariantBroken)?;
-    let fee_seat = pay_into_bucket(tx, FEE_SEAT, target, slot, left)?;
-    let uncovered = left
-        .checked_sub(fee_seat)
-        .ok_or(EngineError::InvariantBroken)?;
-    Ok((insurance, fee_seat, uncovered))
+    pay_shortfall(tx, shortfall, room.unwrap_or(shortfall), |tx, amount| {
+        tx.update(target, |wide| credit_signed(wide.cash_at(slot)?, amount))
+    })
 }
 
 /// What `payer`'s positive collateral gives toward `owed`, taken from it.

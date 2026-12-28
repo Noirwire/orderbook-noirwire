@@ -224,12 +224,16 @@ fn metered(asset: Asset) -> bool {
 /// counts it.
 fn owed(w: &World) -> i128 {
     let mut funding: FundingIndices = [None; MARKETS];
+    let mut markets = 0u8;
     for market in &w.markets {
         funding[usize::from(market.params.market_id)] = Some(market.book.funding_index);
+        markets |= 1 << market.params.market_id;
     }
     let mut census = Census::new(w.seats.len() as u32);
     for seat in &w.seats {
-        census.read(seat, &funding, usize::from(QUOTE)).unwrap();
+        census
+            .read(seat, markets, &funding, usize::from(QUOTE))
+            .unwrap();
     }
     census.owed()
 }

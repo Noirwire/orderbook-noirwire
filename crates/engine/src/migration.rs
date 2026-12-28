@@ -200,18 +200,21 @@ impl Census {
         self.finished != 0
     }
 
-    /// Reads `seat`, the one at `cursor`, with the funding index of each perp market and
-    /// the exchange's collateral token: adds its collateral, its balance of that token,
-    /// available and locked, and for each position `quote - base * (F - checkpoint)` to
-    /// what is owed, and its lots to its market's side. A slot a spot order left tagged
-    /// holds nothing a perp slot holds, and only its resting orders are counted; its locks
-    /// are in the seat's token balances. A seat the next layout would read differently, a
-    /// tag that names no market, or a slot of a market that is not a perp holding anything
-    /// a perp slot holds, is `MigrationSeatUnconvertible`; a census that has read its last
-    /// seat is `MigrationStepOrder`. A refused read changes nothing.
+    /// Reads `seat`, the one at `cursor`, with every market of the current layout
+    /// (`markets`, a bit per market id, as the root record step found them), the funding
+    /// index of each perp market and the exchange's collateral token: adds its collateral,
+    /// its balance of that token, available and locked, and for each position
+    /// `quote - base * (F - checkpoint)` to what is owed, and its lots to its market's
+    /// side. A slot a spot order left tagged holds nothing a perp slot holds, and only its
+    /// resting orders are counted; its locks are in the seat's token balances. A seat the
+    /// next layout would read differently, a tag that names no market of `markets` (even
+    /// on a slot holding nothing), or a slot of a market that is not a perp holding
+    /// anything a perp slot holds, is `MigrationSeatUnconvertible`; a census that has read
+    /// its last seat is `MigrationStepOrder`. A refused read changes nothing.
     pub fn read(
         &mut self,
         seat: &Seat,
+        markets: u8,
         funding: &FundingIndices,
         collateral_token: usize,
     ) -> EngineResult<()> {
@@ -236,7 +239,7 @@ impl Census {
             };
             let index = match funding.get(market) {
                 Some(Some(index)) => *index,
-                Some(None) if *slot == PerpSlot::zeroed() => {
+                Some(None) if *slot == PerpSlot::zeroed() && names(markets, market) => {
                     next.orders = next
                         .orders
                         .checked_add(u32::from(*orders))
@@ -342,7 +345,8 @@ pub struct Migration {
     pub counted: u32,
     /// What custody owes the seats, as the census found it.
     pub booked: u64,
-    /// Each perp market's heap capacity, as the heap step last wrote it.
+    /// Each perp market's heap capacity, as the heap step last wrote it: zero until the
+    /// heap step runs for the market after the freeze.
     pub heap_capacity: [u32; MARKETS],
     /// Pool page `p`'s capacity at index `p - 1`.
     pub page_capacity: [u32; HOME_PAGES],
@@ -434,6 +438,14 @@ fn bit_of(market: u8) -> EngineResult<u8> {
     1u8.checked_shl(u32::from(market))
         .filter(|_| usize::from(market) < MARKETS)
         .ok_or(EngineError::MigrationMarketMismatch)
+}
+
+/// Whether `markets`, a bit per market id, holds a market at `market`.
+fn names(markets: u8, market: usize) -> bool {
+    u8::try_from(market)
+        .ok()
+        .and_then(|market| bit_of(market).ok())
+        .is_some_and(|bit| markets & bit != 0)
 }
 
 impl Migration {
@@ -536,6 +548,15 @@ impl Migration {
         Ok(())
     }
 
+    /// The heap capacity recorded for each perp market of the freeze: zero until the heap
+    /// step runs for it.
+    fn perp_heaps(&self) -> impl Iterator<Item = u32> + '_ {
+        (0u8..)
+            .zip(self.heap_capacity.iter())
+            .filter(|(market, _)| self.require_perp(*market).is_ok())
+            .map(|(_, capacity)| *capacity)
+    }
+
     /// Records pool page `page`'s capacity and reserve. The reserve must be one slot for
     /// each seat of the frozen ledger the page is home to, and the capacity at least that,
     /// else `MigrationReserveShort` and nothing is recorded.
@@ -584,8 +605,9 @@ impl Migration {
     /// 3. every step is done since the freeze: every perp's trigger book cleared, the
     ///    census over every seat, the root record with every feature bit off, the
     ///    statistics, the cursor, the meter, the seven risk pages, the eight pool pages,
-    ///    the sidecar with a row for each seat and the pool on, and an extension for every
-    ///    perp (`MigrationIncomplete`);
+    ///    the sidecar with a row for each seat and the pool on, a heap for every perp (a
+    ///    capacity recorded since the freeze) and an extension for every perp
+    ///    (`MigrationIncomplete`);
     /// 4. each perp's heap holds two entries a seat (`MigrationHeapShort`);
     /// 5. each pool page's reserve is one slot for each seat it is home to, and its
     ///    capacity at least that (`MigrationReserveShort`);
@@ -613,20 +635,16 @@ impl Migration {
             && self.pool_pages == POOL_PAGES_ALL
             && self.sidecar_rows == self.seats
             && at.pool_on
+            && self.perp_heaps().all(|capacity| capacity != 0)
             && self.exts == self.perps
             && at.market_ext_mask == u64::from(self.perps);
         if !complete {
             return Err(EngineError::MigrationIncomplete);
         }
         let needed = heap_entries_needed(self.seats);
-        let short = (0..MARKETS).any(|market| {
-            let perp = u8::try_from(market)
-                .ok()
-                .and_then(|market| self.require_perp(market).ok())
-                .is_some();
-            let capacity = self.heap_capacity.get(market).copied().unwrap_or(0);
-            perp && u64::from(capacity) < needed
-        });
+        let short = self
+            .perp_heaps()
+            .any(|capacity| u64::from(capacity) < needed);
         if short || self.heaps != self.perps {
             return Err(EngineError::MigrationHeapShort);
         }

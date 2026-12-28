@@ -14,6 +14,8 @@ place <seat> <sl|tp>           answers  ok          (the seat's position holds t
 set <seat> <sl|tp>             answers  ok <place|guaranteed|best>  or  refused <reason>
 remove <index>                 answers  ok  or  refused no_record   (index 0 is the newest)
 grow                           answers  ok  or  refused grow        (the stated grow condition)
+grow safe                      answers  ok  or  refused grow        (`growSafe`, the heap's
+                                                                     `holds_ledger_of`)
 ```
 
 Reasons: `no_seat`, `heap_full`, `best_effort_full`, `no_record`. The counter line:
@@ -75,6 +77,10 @@ def answer (h : Heap) (line : String) : String × Option Heap :=
     | none => (s!"error {line}", none)
   | ["grow"] =>
     match growAsStated h with
+    | some h' => ("ok", some h')
+    | none => ("refused grow", some h)
+  | ["grow", "safe"] =>
+    match growSafe h with
     | some h' => ("ok", some h')
     | none => ("refused grow", some h)
   | _ => (s!"error {line}", none)

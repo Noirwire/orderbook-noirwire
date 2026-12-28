@@ -144,7 +144,7 @@ impl Ruled {
         LossRules {
             insurance_room: self.room.map(|room| room.saturating_sub(spent)),
             house: self.house,
-            settling: false,
+            ..LossRules::default()
         }
     }
 }

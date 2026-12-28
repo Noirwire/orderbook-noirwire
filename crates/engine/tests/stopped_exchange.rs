@@ -272,10 +272,15 @@ fn place_within(
 }
 
 const SKIPS_A_STEP: u32 = SKIPS_PER_STEP;
+/// What a fill costs of a metered call, in skips: its step and the walk of its maker's
+/// exits, a step and a half whether or not any ride on the order.
+const SKIPS_A_FILL: u32 = SKIPS_A_STEP + SKIPS_A_STEP / WALKS_PER_STEP;
+/// The skips three steps leave a fill.
+const WALLS_BEFORE_THE_FILL: usize = (3 * SKIPS_A_STEP - SKIPS_A_FILL) as usize;
 
 #[test]
 fn a_walk_that_shares_the_step_limit_leaves_the_fill_behind_it_the_steps_it_has_left() {
-    let walls = 2 * SKIPS_A_STEP as usize;
+    let walls = WALLS_BEFORE_THE_FILL;
     let (mut w, m, long, short) = walled(walls);
     w.max_steps = 3;
 
@@ -284,7 +289,7 @@ fn a_walk_that_shares_the_step_limit_leaves_the_fill_behind_it_the_steps_it_has_
     assert_eq!(
         sold.status,
         PlaceStatus::Filled,
-        "two steps walked, one filled"
+        "a step and a half walked, a step and a half filled"
     );
     assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
     assert_eq!(w.markets[m].resting(Side::Bid).len(), walls);
@@ -292,7 +297,7 @@ fn a_walk_that_shares_the_step_limit_leaves_the_fill_behind_it_the_steps_it_has_
 
 #[test]
 fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_nothing_changed() {
-    let walls = 2 * SKIPS_A_STEP as usize + 1;
+    let walls = WALLS_BEFORE_THE_FILL + 1;
     let (mut w, m, long, short) = walled(walls);
     w.max_steps = 3;
     let bids = w.markets[m].resting(Side::Bid);

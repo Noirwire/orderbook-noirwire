@@ -101,8 +101,9 @@ pub(crate) enum Blocked {
     /// budget, at most `MAX_SKIPS`.
     WalkPast { budget: usize, per_step: u32 },
     /// Holds it back: the first `removals` held back are removed, as an expired order is,
-    /// the open lots back to their maker, but only once the order fills behind them, so
-    /// an order that fills nothing removes nothing; the others stay on the book as they
+    /// the open lots back to their maker, once the order fills behind them or once its
+    /// budget ends with them still held back, so an order that walks every order it
+    /// crosses and fills nothing removes nothing; the others stay on the book as they
     /// were. An order resting under a shared budget (`ORDER_FLAG_SHARED`) is held back and
     /// never removed. Of the `per_step` units of a step, one to be removed costs `hold`
     /// and any other passed costs one; `per_step` is at least 1.
@@ -130,20 +131,34 @@ impl Blocked {
         }
     }
 
-    /// Whether `steps` steps and `passed` passed orders, `held` of them held back to be
-    /// removed, plus `next` units more stay within `max_steps`.
+    /// The units the next fill costs: `fill_units`, at most the whole budget of
+    /// `max_steps`, so a call of one step still fills one order.
+    fn fill_cost(self, max_steps: u32) -> EngineResult<u32> {
+        let budget = self
+            .per_step()
+            .checked_mul(max_steps.max(1))
+            .ok_or(EngineError::MathOverflow)?;
+        Ok(fill_units(self.per_step()).min(budget))
+    }
+
+    /// Whether `steps` steps, `fills` of them fills with their walks, and `passed` passed
+    /// orders, `held` of them held back to be removed, plus `next` units more stay within
+    /// `max_steps`.
     fn fits(
         self,
         max_steps: u32,
         steps: u32,
+        fills: u32,
         passed: usize,
         held: usize,
         next: u32,
     ) -> EngineResult<bool> {
         let per_step = u64::from(self.per_step());
+        let walk = u64::from(self.per_step() / WALKS_PER_STEP);
         let hold_extra = u64::from(self.pass_cost(true).saturating_sub(1));
         let spent = u64::from(steps)
             .checked_mul(per_step)
+            .and_then(|units| units.checked_add(u64::from(fills).checked_mul(walk)?))
             .and_then(|units| units.checked_add(u64::try_from(passed).ok()?))
             .and_then(|units| units.checked_add(u64::try_from(held).ok()?.checked_mul(hold_extra)?))
             .and_then(|units| units.checked_add(u64::from(next)))
@@ -827,9 +842,10 @@ fn checked_side(
     Ok(Some((reported, long_change)))
 }
 
-/// The order filled behind the orders it met and held back (`Blocked::Remove`), at the
-/// depths set in `held_back`: each is removed now, as an expired order is, the open lots
-/// back to its maker. The order met at depth `k` sat at `len - 1 - k` of `makers`.
+/// The order filled behind the orders it met and held back (`Blocked::Remove`), or its
+/// budget ended with them held back, at the depths set in `held_back`: each is removed
+/// now, as an expired order is, the open lots back to its maker. The order met at depth
+/// `k` sat at `len - 1 - k` of `makers`.
 #[inline(never)]
 fn remove_held_back(
     tx: &mut Tx<'_, '_, '_, '_>,
@@ -1286,6 +1302,19 @@ fn check_acceptance(
     Ok(())
 }
 
+/// Takes `order` off `side` of its seat, as `release_order` does, in one edit of the
+/// seat. Never inlined: each release `plan_place` makes would otherwise keep a copy of
+/// the seat in its frame, which then passes the 4 KB the program runs in.
+#[inline(never)]
+fn release_on_seat(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    params: &MarketParams,
+    side: Side,
+    order: &Order,
+) -> EngineResult<()> {
+    tx.update(order.seat, |seat| release_order(seat, params, side, order))
+}
+
 /// Never inlined: with its one caller it would pass the 4 KB frame the program runs in.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1392,6 +1421,7 @@ fn plan_place(
     let mut passed = Passed::default();
     let mut held_back = 0u128;
     let mut held = 0usize;
+    let mut walks = 0u32;
     let metered = blocked.per_step() != 0;
     let shrink_only = trading == Trading::Stopped && kind == MarketKind::Perp;
     let mut next_fill_seq = market.book.next_fill_seq;
@@ -1444,10 +1474,12 @@ fn plan_place(
             && matches!(blocked, Blocked::Remove { removals, .. } if held < removals);
         let next = if unfillable {
             blocked.pass_cost(removable)
-        } else {
+        } else if removed {
             blocked.per_step()
+        } else {
+            blocked.fill_cost(env.max_steps)?
         };
-        if metered && !blocked.fits(env.max_steps, steps, skips, held, next)? {
+        if metered && !blocked.fits(env.max_steps, steps, walks, skips, held, next)? {
             truncated = true;
             break;
         }
@@ -1472,9 +1504,7 @@ fn plan_place(
         }
         steps = steps.checked_add(1).ok_or(EngineError::MathOverflow)?;
         if removed {
-            tx.update(maker.seat, |seat| {
-                release_order(seat, params, maker_side, &maker)
-            })?;
+            release_on_seat(tx, params, maker_side, &maker)?;
             cursor = position;
             continue;
         }
@@ -1499,9 +1529,7 @@ fn plan_place(
                 continue;
             }
             if size == 0 {
-                tx.update(maker.seat, |seat| {
-                    release_order(seat, params, maker_side, &maker)
-                })?;
+                release_on_seat(tx, params, maker_side, &maker)?;
                 cursor = position;
                 continue;
             }
@@ -1517,9 +1545,7 @@ fn plan_place(
                 (fee, maker_locked_after)
             }
             FillVerdict::MakerFails => {
-                tx.update(maker.seat, |seat| {
-                    release_order(seat, params, maker_side, &maker)
-                })?;
+                release_on_seat(tx, params, maker_side, &maker)?;
                 cursor = position;
                 continue;
             }
@@ -1540,6 +1566,7 @@ fn plan_place(
             maker_sequence: maker.sequence,
             maker_flags: maker.flags,
         })?;
+        walks = walks.checked_add(1).ok_or(EngineError::MathOverflow)?;
         passed.fill(depth)?;
         remove_held_back(tx, params, maker_side, makers, &mut passed, held_back)?;
         held_back = 0;
@@ -1575,6 +1602,9 @@ fn plan_place(
         }
     }
 
+    if truncated && held_back != 0 {
+        remove_held_back(tx, params, maker_side, makers, &mut passed, held_back)?;
+    }
     let order_seq = market.book.next_order_seq;
     let rests_after_fills = remaining > 0 && filled > 0 && order.order_type.rests();
     if rests_after_fills && kind == MarketKind::Perp && tx.seat(trader.seat)?.isolated != 0 {
@@ -1594,9 +1624,7 @@ fn plan_place(
     let mut own_len_after = own.len();
     if let Some(removed) = evicted {
         let dropped = own.get(removed).ok_or(EngineError::InvariantBroken)?;
-        tx.update(dropped.seat, |seat| {
-            release_order(seat, params, order.side, dropped)
-        })?;
+        release_on_seat(tx, params, order.side, dropped)?;
         own_len_after = own_len_after
             .checked_sub(1)
             .ok_or(EngineError::InvariantBroken)?;
@@ -1769,10 +1797,28 @@ pub fn place_order_under(
 /// skips cost less than the fill they stand for (`docs/next-layout/README.md`, 5.1).
 pub const SKIPS_PER_STEP: u32 = 12;
 
+/// The walks of a maker seat's list of exits that cost one step of a metered call: every
+/// fill costs its step and half a step more, for the walk `credit_parent_fills` makes once
+/// the match is done to credit the fill to its maker's exits (at most `EXIT_LIMIT` records
+/// and two places, each read and some written, about 31,600 compute units against the
+/// 39,000 of half a step at twelve positions). Every fill pays it, whether or not its
+/// maker's order carries exits and whether or not the call filled that maker's seat
+/// before, so what a call fills says nothing about its makers' exits, nor whether two
+/// orders it filled were one seat's (`docs/next-layout/07-orders-seats-and-trader-calls.md`,
+/// 3.6).
+pub const WALKS_PER_STEP: u32 = 2;
+
+/// The units a fill of a metered call costs, of `per_step` a step: its step and its walk
+/// (`WALKS_PER_STEP`).
+pub(crate) const fn fill_units(per_step: u32) -> u32 {
+    per_step.saturating_add(per_step / WALKS_PER_STEP)
+}
+
 /// `place_order_under`, where every `skips_per_step` skips under a stop also spend one step
 /// of `env.max_steps`, so the walk and the fills of one call share one budget and a long
-/// walk leaves fewer fills (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R1).
-/// Zero leaves skips free of the step limit, as `place_order_under` does.
+/// walk leaves fewer fills (`docs/next-layout/07-orders-seats-and-trader-calls.md`, R1),
+/// and every fill also spends half a step for its walk (`WALKS_PER_STEP`, 3.6). Zero
+/// leaves both free of the step limit, as `place_order_under` does.
 #[allow(clippy::too_many_arguments)]
 pub fn place_order_within(
     ledger: &mut LedgerMut<'_>,

@@ -168,60 +168,51 @@ fn liquidation_price(mark: u64, penalty: u64, target_is_long: bool) -> EngineRes
 }
 
 /// What a flat target's negative equity was paid from, and what was left.
-struct ShortfallPaid {
-    insurance: u64,
-    fee_seat: u64,
-    uncovered: u64,
+#[derive(Default)]
+pub(crate) struct ShortfallPaid {
+    pub(crate) insurance: u64,
+    pub(crate) fee_seat: u64,
+    pub(crate) uncovered: u64,
 }
 
-/// What `payer` pays toward `owed`: as much of its collateral as is above zero, never
-/// more than `owed`. Nothing when the seat is not open.
-fn pay_from(tx: &mut Tx<'_, '_, '_, '_>, payer: u32, target: u32, owed: u64) -> EngineResult<u64> {
+/// What `payer` gives toward `owed`, debited from its collateral: as much as is above
+/// zero, never more than `owed`. Nothing when the seat is not open.
+fn debit_payer(tx: &mut Tx<'_, '_, '_, '_>, payer: u32, owed: u64) -> EngineResult<u64> {
     let funds = match tx.seat(payer) {
         Ok(seat) => u64::try_from(seat.collateral).unwrap_or(0),
         Err(_) => 0,
     };
     let paid = owed.min(funds);
     if paid > 0 {
-        let amount = i128::from(paid);
-        credit_signed(&mut tx.seat_mut(payer)?.collateral, sub(0, amount)?)?;
-        credit_signed(&mut tx.seat_mut(target)?.collateral, amount)?;
+        credit_signed(
+            &mut tx.seat_mut(payer)?.collateral,
+            sub(0, i128::from(paid))?,
+        )?;
     }
     Ok(paid)
 }
 
-/// RULES 8.5: a target left with no position and negative equity is made whole from
-/// the insurance seat's collateral, then from the fee seat's, as far as they reach. A
-/// target liquidated on a market it holds in isolated margin is judged on that bucket
-/// alone (`isolated::settle_bucket_shortfall`).
-fn settle_shortfall(
+/// RULES 8.5's order of payment toward a debt of `owed`: the insurance seat up to
+/// `insurable`, then the fee seat, each from its collateral above zero; `credit` puts
+/// each payment where the debt is. What neither pays is left uncovered.
+pub(crate) fn pay_shortfall(
     tx: &mut Tx<'_, '_, '_, '_>,
-    target: u32,
-    market: usize,
+    owed: u64,
+    insurable: u64,
+    mut credit: impl FnMut(&mut Tx<'_, '_, '_, '_>, i128) -> EngineResult<()>,
 ) -> EngineResult<ShortfallPaid> {
-    if let Some(slot) = tx.wide(target)?.isolated_slot(market)? {
-        let (insurance, fee_seat, uncovered) = settle_bucket_shortfall(tx, target, slot)?;
-        return Ok(ShortfallPaid {
-            insurance,
-            fee_seat,
-            uncovered,
-        });
-    }
-    let flat = tx.wide(target)?.is_flat();
-    let seat = tx.seat(target)?;
-    if !flat || seat.collateral >= 0 {
-        return Ok(ShortfallPaid {
-            insurance: 0,
-            fee_seat: 0,
-            uncovered: 0,
-        });
-    }
-    let shortfall = seat.collateral.unsigned_abs();
-    let insurance = pay_from(tx, INSURANCE_SEAT, target, shortfall)?;
-    let after_insurance = shortfall
+    let mut pay = |tx: &mut Tx<'_, '_, '_, '_>, payer: u32, wanted: u64| -> EngineResult<u64> {
+        let paid = debit_payer(tx, payer, wanted)?;
+        if paid > 0 {
+            credit(tx, i128::from(paid))?;
+        }
+        Ok(paid)
+    };
+    let insurance = pay(tx, INSURANCE_SEAT, owed.min(insurable))?;
+    let after_insurance = owed
         .checked_sub(insurance)
         .ok_or(EngineError::InvariantBroken)?;
-    let fee_seat = pay_from(tx, FEE_SEAT, target, after_insurance)?;
+    let fee_seat = pay(tx, FEE_SEAT, after_insurance)?;
     let uncovered = after_insurance
         .checked_sub(fee_seat)
         .ok_or(EngineError::InvariantBroken)?;
@@ -229,6 +220,41 @@ fn settle_shortfall(
         insurance,
         fee_seat,
         uncovered,
+    })
+}
+
+/// RULES 8.5: a target left with no position and negative equity is made whole from
+/// the insurance seat's collateral, then from the fee seat's, as far as they reach. A
+/// target liquidated on a market it holds in isolated margin is judged on that bucket
+/// alone (`isolated::settle_bucket_shortfall`).
+///
+/// With a room (`docs/next-layout/08-loss-bounds.md`, 3.1) the insurance seat pays at
+/// most the room, and of a cross account's debt at most the part this takeover's own
+/// loss made: what the target's collateral fell by in the call from `collateral_before`.
+/// The rest came from positions closed in earlier calls, whose markets the flat seat no
+/// longer shows, so it is never charged to this market's group: the fee seat pays it, and
+/// what it cannot is recorded. A bucket holds one market, so its whole debt is its own.
+pub(crate) fn settle_shortfall(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    target: u32,
+    market: usize,
+    room: Option<u64>,
+    collateral_before: i64,
+) -> EngineResult<ShortfallPaid> {
+    if let Some(slot) = tx.wide(target)?.isolated_slot(market)? {
+        return settle_bucket_shortfall(tx, target, slot, room);
+    }
+    let flat = tx.wide(target)?.is_flat();
+    let collateral = tx.seat(target)?.collateral;
+    if !flat || collateral >= 0 {
+        return Ok(ShortfallPaid::default());
+    }
+    let shortfall = collateral.unsigned_abs();
+    let own =
+        u64::try_from(sub(i128::from(collateral_before), i128::from(collateral))?).unwrap_or(0);
+    let insurable = room.map_or(shortfall, |room| room.min(own));
+    pay_shortfall(tx, shortfall, insurable, |tx, amount| {
+        credit_signed(&mut tx.seat_mut(target)?.collateral, amount)
     })
 }
 
@@ -312,7 +338,33 @@ fn liquidation_size(
 /// holds must have a mark a liquidation may value it at, and its equity must be below
 /// maintenance. Returns the position, or the status a single call ends with. A single
 /// liquidation and the account-wide sweep both decide here, so they cannot differ.
+///
+/// Under a group cap, `rules.insurance_room` set, the leg `held_back` names waits as not
+/// liquidatable while another leg of its account may be taken now
+/// (`docs/next-layout/08-loss-bounds.md`, 3.1).
 fn liquidatable_in_focus(
+    seat: &mut Wide,
+    risk: &Risk<'_>,
+    market_index: usize,
+    now: i64,
+    rules: &LossRules,
+) -> EngineResult<Result<i64, LiquidationStatus>> {
+    let position = match under_maintenance_in_focus(seat, risk, market_index, now, rules.settling)?
+    {
+        Ok(position) => position,
+        Err(status) => return Ok(Err(status)),
+    };
+    if rules.insurance_room.is_some()
+        && held_back(seat, risk, market_index, now, rules)? == Some(market_index)
+    {
+        return Ok(Err(LiquidationStatus::NotLiquidatable));
+    }
+    Ok(Ok(position))
+}
+
+/// `liquidatable_in_focus` before any leg is held back: the account in focus and its
+/// funding settled, a position on the market, every mark usable, equity under maintenance.
+fn under_maintenance_in_focus(
     seat: &mut Wide,
     risk: &Risk<'_>,
     market_index: usize,
@@ -334,18 +386,73 @@ fn liquidatable_in_focus(
     Ok(Ok(position))
 }
 
+/// The leg of a cross account in focus, below zero equity, that is taken last: its leg
+/// of the lowest value at the mark, the highest market id on a tie, while any other of its
+/// legs may be taken now, on a market whose mark may act and that is not in
+/// `rules.paused`. So a takeover that leaves the account flat with a debt is the one of
+/// its largest loss, and the insurance seat pays that loss from its own group's room
+/// (`settle_shortfall`). None for a bucket, an account with one leg or not below zero, or
+/// when no other leg may be taken now.
+fn held_back(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    market_index: usize,
+    now: i64,
+    rules: &LossRules,
+) -> EngineResult<Option<usize>> {
+    if seat.holds_isolated(market_index) || equity_of(seat, risk)? >= 0 {
+        return Ok(None);
+    }
+    let mut legs = 0usize;
+    let mut lowest: Option<(i128, usize)> = None;
+    for (market, slot) in seat.in_focus() {
+        if slot.base == 0 {
+            continue;
+        }
+        legs = legs.saturating_add(1);
+        let mark = i128::from(risk.priced(market)?.mark);
+        let value = add(mul(i128::from(slot.base), mark)?, i128::from(slot.quote))?;
+        if lowest.is_none_or(|(least, _)| value <= least) {
+            lowest = Some((value, market));
+        }
+    }
+    let Some((_, held)) = lowest.filter(|_| legs > 1) else {
+        return Ok(None);
+    };
+    let other_may_act = seat.in_focus().any(|(market, slot)| {
+        let open = u8::try_from(market)
+            .ok()
+            .and_then(market_bit)
+            .is_some_and(|bit| rules.paused & bit == 0);
+        market != held
+            && slot.base != 0
+            && open
+            && risk
+                .priced(market)
+                .is_ok_and(|priced| priced.liquidation_mark(now, rules.settling).is_some())
+    });
+    Ok(other_may_act.then_some(held))
+}
+
 /// The markets a takeover of `seat` is due on, as a mask of market ids, valued from
 /// `risk` once: the cross account once for every market it carries, and each bucket on
 /// its own. A market counts when the seat holds a position there in an account
-/// `liquidatable_in_focus` finds under maintenance and the market's mark may act. An
-/// account that cannot be valued counts nowhere, as a single call passes it over.
-fn takeover_candidates(seat: &Wide, risk: &Risk<'_>, now: i64, settling: bool) -> u64 {
-    let due = |market: usize| {
+/// `liquidatable_in_focus` finds under maintenance and the market's mark may act, and the
+/// market is not the leg that account holds back. An account that cannot be valued counts
+/// nowhere, as a single call passes it over.
+fn takeover_candidates(seat: &Wide, risk: &Risk<'_>, now: i64, rules: &LossRules) -> u64 {
+    let due = |market: usize| -> (bool, Option<usize>) {
         let mut account = *seat;
-        matches!(
-            liquidatable_in_focus(&mut account, risk, market, now, settling),
+        let under = matches!(
+            under_maintenance_in_focus(&mut account, risk, market, now, rules.settling),
             Ok(Ok(_))
-        )
+        );
+        let held = if under && rules.insurance_room.is_some() {
+            held_back(&account, risk, market, now, rules).unwrap_or(None)
+        } else {
+            None
+        };
+        (under, held)
     };
     let mut cross = None;
     let mut candidates = 0u64;
@@ -355,16 +462,16 @@ fn takeover_candidates(seat: &Wide, risk: &Risk<'_>, now: i64, settling: bool) -
         }
         let acts = risk
             .priced(market)
-            .is_ok_and(|priced| priced.liquidation_mark(now, settling).is_some());
+            .is_ok_and(|priced| priced.liquidation_mark(now, rules.settling).is_some());
         if !acts {
             continue;
         }
-        let under = if seat.holds_isolated(market) {
+        let (under, held) = if seat.holds_isolated(market) {
             due(market)
         } else {
             *cross.get_or_insert_with(|| due(market))
         };
-        if under {
+        if under && held != Some(market) {
             candidates |= u8::try_from(market).ok().and_then(market_bit).unwrap_or(0);
         }
     }
@@ -382,12 +489,12 @@ fn take_from_target(
     risk: &Risk<'_>,
     request: &LiquidationRequest,
     now: i64,
-    settling: bool,
+    rules: &LossRules,
 ) -> EngineResult<Result<Takeover, LiquidationStatus>> {
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
     let target = request.target;
-    let position = match liquidatable_in_focus(seat, risk, market_index, now, settling)? {
+    let position = match liquidatable_in_focus(seat, risk, market_index, now, rules)? {
         Ok(position) => position,
         Err(status) => return Ok(Err(status)),
     };
@@ -582,12 +689,15 @@ fn add_u128(a: u128, b: u128) -> EngineResult<u128> {
 }
 
 /// The house's offset of a bankrupt target (08, 5.1): when the target is below
-/// maintenance with equity at or below zero and the house seat holds the opposite side of
-/// this market in cross margin, the house closes `q` lots of both at the target's
-/// bankruptcy price, `q` the smaller position cut to what keeps the house at or above
-/// maintenance. Both seats only reduce, so neither needs a slot or opens risk, and the
-/// target's deficit on those lots becomes the house's loss at the mark. Writes both seats
-/// when it takes anything; any reason not to take is nothing taken, never an error.
+/// maintenance with equity at or below zero, this market is the only position of the
+/// account that carries it, and the house seat holds the opposite side of this market in
+/// cross margin, the house closes `q` lots of both at the target's bankruptcy price, `q`
+/// the smaller position cut to what keeps the house at or above maintenance. Both seats
+/// only reduce, so neither needs a slot or opens risk, and the target's deficit on those
+/// lots becomes the house's loss at the mark. The deficit priced in is the whole
+/// account's, so the house takes only an account's last leg: a target that kept another
+/// leg would keep its upside while the house paid its loss. Writes both seats when it
+/// takes anything; any reason not to take is nothing taken, never an error.
 fn house_first(
     tx: &mut Tx<'_, '_, '_, '_>,
     risk: &Risk<'_>,
@@ -604,7 +714,11 @@ fn house_first(
     seat.focus(market_index)?;
     settle_in_focus(&mut seat, risk)?;
     let base = seat.slot(market_index)?.base;
+    let other_legs = seat
+        .in_focus()
+        .any(|(market, slot)| market != market_index && slot.base != 0);
     if base == 0
+        || other_legs
         || taker.holds_isolated(market_index)
         || !positions_are_usable_for_liquidation(&seat, risk, now, settling)?
         || !positions_may_act(&taker, risk, now, settling)?
@@ -741,6 +855,7 @@ fn plan_liquidation(
         return Ok(Planned::NothingDone(LiquidationStatus::TargetSeatNotOpen));
     }
     let target_was_long = tx.wide(target)?.slot(market_index)?.base > 0;
+    let collateral_before = tx.seat(target)?.collateral;
     let took = match house {
         Some(house) => house_first(tx, &risk, market_index, target, house, env.now, settling)?,
         None => HouseTake::default(),
@@ -749,7 +864,7 @@ fn plan_liquidation(
         (house_only(tx, market, target, took, target_was_long)?, 0)
     } else {
         let taken = tx.wide(target).and_then(|mut seat| {
-            let taken = take_from_target(&mut seat, market, &risk, request, env.now, settling)?;
+            let taken = take_from_target(&mut seat, market, &risk, request, env.now, rules)?;
             tx.put(target, &seat)?;
             Ok(taken)
         });
@@ -764,7 +879,14 @@ fn plan_liquidation(
         }
     };
 
-    let Ok(paid) = settle_shortfall(tx, target, market_index) else {
+    let paid = settle_shortfall(
+        tx,
+        target,
+        market_index,
+        rules.insurance_room,
+        collateral_before,
+    );
+    let Ok(paid) = paid else {
         return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable));
     };
     let uncovered_shortfall = params.uncovered_shortfall.saturating_add(paid.uncovered);
@@ -1023,6 +1145,7 @@ pub(crate) fn liquidate_range_ruled(
     afford: &mut dyn FnMut(usize) -> bool,
 ) -> EngineResult<(RangeOutcome, LossTally)> {
     let mut tally = LossTally::default();
+    let mut rules = *rules;
     let market_index = usize::from(market.params.market_id);
     let seats = seats_in_range(ledger.seats.len(), request.start, request.count);
     let mut outcome = RangeOutcome {
@@ -1086,12 +1209,13 @@ pub(crate) fn liquidate_range_ruled(
             env,
             liquidator,
             &single,
-            rules,
+            &rules,
         )?;
         let Ok((result, taken)) = attempted else {
             continue;
         };
         tally.add(&taken)?;
+        rules.spend_room(taken.insurance_spent);
         match result.status {
             LiquidationStatus::Liquidated => add_takeover(&mut outcome, &result)?,
             LiquidationStatus::StalePrice
@@ -1271,6 +1395,7 @@ pub(crate) fn liquidate_accounts_ruled(
     afford: &mut dyn FnMut(SeatWork) -> bool,
 ) -> EngineResult<(AccountsOutcome, LossTally)> {
     let mut tally = LossTally::default();
+    let mut rules = *rules;
     let acting = market.params.market_id;
     let asked = &request.range;
     let seats = seats_in_range(ledger.seats.len(), asked.start, asked.count);
@@ -1328,7 +1453,7 @@ pub(crate) fn liquidate_accounts_ruled(
             }
             let candidates = match (seat, work) {
                 (Some(seat), SeatWork::Valued(_)) => {
-                    takeover_candidates(&seat, &rows, env.now, rules.settling)
+                    takeover_candidates(&seat, &rows, env.now, &rules)
                 }
                 _ => 0,
             };
@@ -1358,12 +1483,13 @@ pub(crate) fn liquidate_accounts_ruled(
                 env,
                 liquidator,
                 &single,
-                rules,
+                &rules,
             )?;
             let Ok((result, taken)) = attempted else {
                 continue;
             };
             tally.add(&taken)?;
+            rules.spend_room(taken.insurance_spent);
             match result.status {
                 LiquidationStatus::Liquidated => {
                     add_takeover(&mut outcome.range, &result)?;

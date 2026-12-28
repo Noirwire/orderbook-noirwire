@@ -1,0 +1,340 @@
+//! The dead-feed wind-down (`docs/next-layout/05-markets-risk-funding-and-sessions.md`,
+//! 7.9). A perp market whose feed has been silent for `dead_after` seconds is closed at
+//! one settlement price, within the market's move band of its last accepted mark. From
+//! then on anyone settles each seat's position on it at that price: its resting orders on
+//! the market are released, the position is closed with the trade every fill uses, and a
+//! debt the close leaves is paid as a liquidation's is. Nothing is divided, so nothing is
+//! rounded, and money is kept to the atom whatever the order of the settlements.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
+use crate::error::{EngineError, EngineResult};
+use crate::journal::{Journal, Tx};
+use crate::liquidation::settle_shortfall;
+use crate::margin::{apply_trade, settle_slot, MarketRisk};
+use crate::math::{add, count, mul, sub};
+use crate::overflow::{wide_of, OverflowStore};
+use crate::price::breaches_crossing_band;
+use crate::state::{
+    LedgerMut, MarketKind, MarketMut, Price, Seat, Side, MAX_PRICE, ORACLE_HEALTHY,
+    ORACLE_SETTLING, STATUS_PAUSED,
+};
+
+/// What a wound-down market keeps in its extension: the settlement price, zero while the
+/// market is not wound down, and the short lots not yet settled. The market's open
+/// interest counts the long ones.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct WindDown {
+    pub price: u64,
+    pub short_lots: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<WindDown>() == 16);
+
+/// What a start reads of the market's feed besides its mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadFeed {
+    pub now: i64,
+    /// `Root4.dead_after`: the seconds the feed must have been silent. Zero lets no
+    /// wind-down start.
+    pub dead_after: u32,
+    /// The newest observation the source gave, whether the mark took it or not
+    /// (`SourceRecord::publish_time`).
+    pub source_publish_time: i64,
+    /// The observation the bound oracle account holds now, read in the same call; none
+    /// when it holds none that can be read.
+    pub observed_publish_time: Option<i64>,
+}
+
+/// What one settlement did: all zero when the seat held nothing on the market.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindDownSettlement {
+    /// The position closed, in lots, long positive.
+    pub base: i64,
+    /// The seat's resting orders on the market that were released.
+    pub orders_cancelled: u32,
+    /// What the insurance seat paid toward the debt the close left.
+    pub insurance_paid: u64,
+    /// What the fee seat paid toward it, after the insurance seat.
+    pub fee_seat_paid: u64,
+    /// What neither could pay, added to the market's recorded shortfall.
+    pub uncovered: u64,
+}
+
+/// Entries one settlement can need: the seat, the insurance seat and the fee seat.
+const SETTLEMENT_JOURNAL_ENTRIES: usize = 3;
+
+/// Whether no publish time the feed shows is within `dead_after` of `now`: the mark's,
+/// the source's newest and the oracle account's. A time after `now` is never silent.
+fn silent(mark: &Price, feed: &DeadFeed) -> EngineResult<bool> {
+    let observed = feed.observed_publish_time.unwrap_or(i64::MIN);
+    let newest = mark
+        .publish_time
+        .max(feed.source_publish_time)
+        .max(observed);
+    let quiet = sub(i128::from(feed.now), i128::from(newest))?;
+    Ok(feed.dead_after > 0 && quiet >= i128::from(feed.dead_after))
+}
+
+/// Whether `price` may settle a market whose last accepted mark is `mark`: a price at
+/// all, no more than `MAX_PRICE`, and no further from the mark than `max_move_bps`,
+/// compared exactly. Above the mark that is the band a bid may not cross, below it the
+/// band an ask may not.
+fn settles_within_band(price: u64, mark: u64, max_move_bps: u16) -> EngineResult<bool> {
+    if price == 0 || price > MAX_PRICE || mark == 0 {
+        return Ok(false);
+    }
+    let above = breaches_crossing_band(Side::Bid, price, mark, max_move_bps)?;
+    let below = breaches_crossing_band(Side::Ask, price, mark, max_move_bps)?;
+    Ok(!above && !below)
+}
+
+/// SETTLING while any lot is still held on the market, so every collateral withdrawal
+/// waits for the last debt to be recorded; HEALTHY once none is.
+fn health_while(long_lots: u64, short_lots: u64) -> u8 {
+    if long_lots == 0 && short_lots == 0 {
+        ORACLE_HEALTHY
+    } else {
+        ORACLE_SETTLING
+    }
+}
+
+/// Starts the wind-down of `market` at `price`. Refused, changing nothing, with
+/// `WindDownState` for a market that is not a perp or is wound down already,
+/// `WindDownEarly` while the feed has not been silent for `dead_after` seconds or
+/// `dead_after` is zero, and `WindDownPrice` for a price that is zero, above `MAX_PRICE`
+/// or outside the market's `max_move_bps` of its mark, or a market with no mark.
+///
+/// The market becomes PAUSED, and SETTLING while it holds a position, and `wind_down`
+/// takes the price and, as the short lots to settle, the open interest, since total long
+/// equals total short. No seat, order, mark or funding index changes: the caller settles
+/// the funding clock first, and the market, paused, never charges funding again.
+pub fn start_wind_down(
+    market: &mut MarketMut<'_>,
+    wind_down: &mut WindDown,
+    feed: &DeadFeed,
+    price: u64,
+) -> EngineResult<()> {
+    if market.checked_kind()? != MarketKind::Perp || wind_down.price != 0 {
+        return Err(EngineError::WindDownState);
+    }
+    if !silent(market.price, feed)? {
+        return Err(EngineError::WindDownEarly);
+    }
+    if !settles_within_band(price, market.price.price, market.params.max_move_bps)? {
+        return Err(EngineError::WindDownPrice);
+    }
+    let open_interest = market.book.open_interest;
+    market.params.status = STATUS_PAUSED;
+    market.params.oracle_health = health_while(open_interest, open_interest);
+    *wind_down = WindDown {
+        price,
+        short_lots: open_interest,
+    };
+    Ok(())
+}
+
+struct SettlementPlan {
+    outcome: WindDownSettlement,
+    seat: u32,
+    bids: SeatRelease,
+    asks: SeatRelease,
+    bid_len: usize,
+    ask_len: usize,
+    bid_count: u32,
+    ask_count: u32,
+    open_interest: u64,
+    short_lots: u64,
+    uncovered_shortfall: u64,
+}
+
+impl SettlementPlan {
+    fn apply(&self, market: &mut MarketMut<'_>, wind_down: &mut WindDown) {
+        remove_seat_orders(market.bids, self.bid_len, self.seat, self.bids.from);
+        remove_seat_orders(market.asks, self.ask_len, self.seat, self.asks.from);
+        market.book.bid_count = self.bid_count;
+        market.book.ask_count = self.ask_count;
+        market.book.open_interest = self.open_interest;
+        market.params.uncovered_shortfall = self.uncovered_shortfall;
+        market.params.oracle_health = health_while(self.open_interest, self.short_lots);
+        wind_down.short_lots = self.short_lots;
+    }
+}
+
+/// The seat's side of a settlement, on the journal: none when the seat is not open or
+/// holds neither a position nor an order on the market.
+fn plan_settlement(
+    tx: &mut Tx<'_, '_, '_, '_>,
+    market: &MarketMut<'_>,
+    wind_down: &WindDown,
+    seat: u32,
+    room: Option<u64>,
+) -> EngineResult<Option<SettlementPlan>> {
+    let mut wide = match tx.wide(seat) {
+        Ok(wide) => wide,
+        Err(EngineError::SeatNotOpen) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let params = &*market.params;
+    let market_index = usize::from(params.market_id);
+    if !wide.holds_slot(market_index)? {
+        return Ok(None);
+    }
+    let base = wide.slot(market_index)?.base;
+    let (bids_live, asks_live) = (market.live(Side::Bid)?, market.live(Side::Ask)?);
+    let bids = release_seat_orders(&mut wide, params, Side::Bid, bids_live, seat, usize::MAX)?;
+    let asks = release_seat_orders(&mut wide, params, Side::Ask, asks_live, seat, usize::MAX)?;
+    let released = bids
+        .released
+        .checked_add(asks.released)
+        .ok_or(EngineError::MathOverflow)?;
+    if base == 0 && released == 0 {
+        return Ok(None);
+    }
+    let collateral_before = wide.seat.collateral;
+    if base != 0 {
+        settle_slot(wide.slot_mut(market_index)?, market.book.funding_index)?;
+        apply_trade(
+            &mut wide,
+            market_index,
+            sub(0, i128::from(base))?,
+            wind_down.price,
+        )?;
+    }
+    tx.put(seat, &wide)?;
+    let paid = settle_shortfall(tx, seat, market_index, room, collateral_before)?;
+
+    let (long, short) = if base > 0 {
+        (base.unsigned_abs(), 0)
+    } else {
+        (0, base.unsigned_abs())
+    };
+    let broken = EngineError::InvariantBroken;
+    let open_interest = market.book.open_interest.checked_sub(long).ok_or(broken)?;
+    let short_lots = wind_down.short_lots.checked_sub(short).ok_or(broken)?;
+    let uncovered_shortfall = params
+        .uncovered_shortfall
+        .checked_add(paid.uncovered)
+        .ok_or(EngineError::MathOverflow)?;
+    let bids_left = bids_live.len().checked_sub(bids.released).ok_or(broken)?;
+    let asks_left = asks_live.len().checked_sub(asks.released).ok_or(broken)?;
+    Ok(Some(SettlementPlan {
+        outcome: WindDownSettlement {
+            base,
+            orders_cancelled: count(released)?,
+            insurance_paid: paid.insurance,
+            fee_seat_paid: paid.fee_seat,
+            uncovered: paid.uncovered,
+        },
+        seat,
+        bids,
+        asks,
+        bid_len: bids_live.len(),
+        ask_len: asks_live.len(),
+        bid_count: count(bids_left)?,
+        ask_count: count(asks_left)?,
+        open_interest,
+        short_lots,
+        uncovered_shortfall,
+    }))
+}
+
+/// Settles `seat` on the wound-down `market` at `wind_down.price`, for anyone. Every
+/// resting order of the seat on the market is released, shared quotes included; the
+/// position's funding is settled at the market's index, which no longer moves; and the
+/// position is closed at the price with `apply_trade`, so its quote and `base * price`
+/// land in the money it lives in: collateral for a cross position, the bucket's cash for
+/// an isolated one, whose positive cash then returns to collateral as at every close. A
+/// debt the close leaves is paid as a liquidation's is (`settle_shortfall`): a cross
+/// account left flat below zero, or a bucket left flat below zero, by the insurance seat,
+/// up to `room` when there is one and of a cross account only what this close lost, then
+/// by the fee seat, and what neither pays is added to the market's recorded shortfall and
+/// moves `debt_epoch`. The status stays PAUSED. The open interest falls by a long
+/// position's lots and `wind_down.short_lots` by a short one's; once both are zero the
+/// market is HEALTHY again.
+///
+/// No fee, penalty or reward is taken or paid, and nothing is divided, so each seat moves
+/// by exactly its position's value at the price. A seat that is not open, or holds neither
+/// a position nor an order on the market, is a success that changes nothing, so a seat is
+/// settled once however often it is named. Refused, changing nothing, with
+/// `WindDownState` on a market that is not a wound-down perp, and with the error of any
+/// step that does not fit, such as a profit beyond the balance cap.
+pub fn settle_wound_down(
+    ledger: &mut LedgerMut<'_>,
+    market: &mut MarketMut<'_>,
+    journal: &mut Journal<'_>,
+    mut overflow: Option<&mut OverflowStore<'_>>,
+    wind_down: &mut WindDown,
+    seat: u32,
+    room: Option<u64>,
+) -> EngineResult<WindDownSettlement> {
+    if market.checked_kind()? != MarketKind::Perp || wind_down.price == 0 {
+        return Err(EngineError::WindDownState);
+    }
+    journal.require_capacity(SETTLEMENT_JOURNAL_ENTRIES)?;
+    journal.begin();
+    let planned = {
+        let mut tx = Tx {
+            seats: &mut *ledger.seats,
+            journal: &mut *journal,
+            overflow: overflow.as_deref_mut(),
+        };
+        plan_settlement(&mut tx, market, wind_down, seat, room)
+    };
+    let plan = match planned {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            journal.undo(ledger.seats, overflow);
+            return Ok(WindDownSettlement::default());
+        }
+        Err(error) => {
+            journal.undo(ledger.seats, overflow);
+            return Err(error);
+        }
+    };
+    let plan = journal.conclude(ledger.seats, overflow, Ok(plan))?;
+    plan.apply(market, wind_down);
+    if plan.outcome.uncovered > 0 {
+        ledger.header.debt_epoch = ledger.header.debt_epoch.wrapping_add(1);
+    }
+    Ok(plan.outcome)
+}
+
+/// The money a wind-down of `market` keeps: over every open seat, its collateral, the cash
+/// of every bucket and every position's quote with its funding settled at its market's
+/// index in `markets`, each position on `market` also valued at `wind_down.price`. Before
+/// the start and after the last settlement the price adds nothing, since total long
+/// equals total short, and this is the mark-free book value; in between no settlement
+/// changes it (`docs/next-layout/02-money-margin-and-liquidation.md`, 2.2).
+pub fn wound_down_value(
+    seats: &[Seat],
+    overflow: Option<&OverflowStore<'_>>,
+    markets: &[MarketRisk],
+    market: usize,
+    wind_down: &WindDown,
+) -> EngineResult<i128> {
+    let mut total = 0i128;
+    for (at, stored) in seats.iter().enumerate() {
+        if !stored.is_open() {
+            continue;
+        }
+        let wide = wide_of(count(at)?, stored, overflow)?;
+        total = add(total, i128::from(wide.seat.collateral))?;
+        for cash in wide.overflow.cash {
+            total = add(total, i128::from(cash))?;
+        }
+        for (held, slot) in wide.positions() {
+            let risk = markets.get(held).ok_or(EngineError::MarketDataMissing)?;
+            let mut settled = *slot;
+            settle_slot(&mut settled, risk.funding_index)?;
+            total = add(total, i128::from(settled.quote))?;
+            if held == market {
+                let at_price = mul(i128::from(settled.base), i128::from(wind_down.price))?;
+                total = add(total, at_price)?;
+            }
+        }
+    }
+    Ok(total)
+}

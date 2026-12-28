@@ -31,6 +31,13 @@ these steps:
 7. `crates/engine/tests/lean_vault.rs` sends the Rust vault share accounting and the
    `noirwire-vault` executable the same random sequences of operations and fails on the
    first difference in a reply or in the state line.
+8. `crates/engine/tests/lean_funding_clock.rs`, `lean_shared_fill.rs`, `lean_exit_room.rs`,
+   `lean_inbox.rs`, `lean_vault_account.rs`, `lean_migration.rs` and `lean_isolated.rs` do
+   the same for the funding clock, the shared fill, the exit room, the deposit inbox, the
+   vault account, the move to the next layout and isolated margin: named vectors for the
+   edges the theorems single out, then random sequences, each step sent to the engine and
+   to the model's executable, failing on the first difference in an answer, a refusal or
+   the state line. What each leaves out is at the top of its file.
 
 ## Read this first
 

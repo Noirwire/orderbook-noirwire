@@ -26,13 +26,25 @@ use crate::state::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LossRules {
     /// The most the insurance seat may pay toward shortfalls in the call: the room of the
-    /// market's group (`group_room`). None leaves it uncapped.
+    /// market's group (`group_room`). None leaves it uncapped. With a room the insurance
+    /// seat pays a cross account's debt only up to the loss of the leg whose takeover left
+    /// it flat, and that account's largest loss is taken last (08, 3.1).
     pub insurance_room: Option<u64>,
     /// The house seat, which takes a bankrupt position over at its bankruptcy price before
     /// any liquidator (08, 5).
     pub house: Option<u32>,
     /// A fresh mark whose gap is confirmed and still settling may act (08, 6).
     pub settling: bool,
+    /// The paused markets, as a mask of market ids, whose legs may not be taken now. Read
+    /// only with a room.
+    pub paused: u64,
+}
+
+impl LossRules {
+    /// The room left once the insurance seat has paid `spent` in the call.
+    pub(crate) fn spend_room(&mut self, spent: u64) {
+        self.insurance_room = self.insurance_room.map(|room| room.saturating_sub(spent));
+    }
 }
 
 /// What a liquidation under `LossRules` did that its outcome does not say.
@@ -161,15 +173,14 @@ pub fn liquidate_with(
     request: &LiquidationRequest,
     rules: &LossRules,
 ) -> EngineResult<(LiquidationOutcome, LossTally)> {
-    let hidden = hide(ledger.seats, rules.insurance_room)?;
-    let done = liquidate_ruled(
+    liquidate_ruled(
         ledger, market, journal, overflow, env, liquidator, request, rules,
-    );
-    restore(ledger.seats, hidden)?;
-    done
+    )
 }
 
-/// `liquidate_range` under `rules`, the room shared by every takeover of the sweep.
+/// `liquidate_range` under `rules`, the room shared by every takeover of the sweep: each
+/// pays from what the ones before it left, so the penalty share a takeover credits the
+/// insurance seat never widens it.
 #[allow(clippy::too_many_arguments)]
 pub fn liquidate_range_with(
     ledger: &mut LedgerMut<'_>,
@@ -211,12 +222,9 @@ pub fn liquidate_range_metered(
     rules: &LossRules,
     afford: &mut dyn FnMut(usize) -> bool,
 ) -> EngineResult<(RangeOutcome, LossTally)> {
-    let hidden = hide(ledger.seats, rules.insurance_room)?;
-    let done = liquidate_range_ruled(
+    liquidate_range_ruled(
         ledger, market, journal, overflow, env, liquidator, request, rules, afford,
-    );
-    restore(ledger.seats, hidden)?;
-    done
+    )
 }
 
 /// The account-wide sweep under `rules` and `afford`, as `liquidate_range_metered` is the
@@ -233,12 +241,9 @@ pub fn liquidate_accounts_metered(
     rules: &LossRules,
     afford: &mut dyn FnMut(SeatWork) -> bool,
 ) -> EngineResult<(AccountsOutcome, LossTally)> {
-    let hidden = hide(ledger.seats, rules.insurance_room)?;
-    let done = liquidate_accounts_ruled(
+    liquidate_accounts_ruled(
         ledger, market, journal, overflow, env, liquidator, request, rules, afford,
-    );
-    restore(ledger.seats, hidden)?;
-    done
+    )
 }
 
 /// What a cover paid and what of it came from the insurance seat.
@@ -310,7 +315,8 @@ pub struct ProfitWait {
     pub last_unsettled: i64,
 }
 
-/// Which withdrawal hold applies (08, 3.2 and 4). The default is the current one.
+/// Which withdrawal hold applies (08, 3.2 and 4), and how a withdrawal values a position
+/// whose mark is not fresh (05, 7.5). The default is the current rule for both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hold<'a> {
     /// The group of each market of `env.markets`, by market id, `NO_GROUP` for one with
@@ -320,6 +326,12 @@ pub struct Hold<'a> {
     pub scoped: bool,
     /// The profit wait replaces every hold.
     pub profit_wait: Option<ProfitWait>,
+    /// A cross position whose mark is not fresh is valued at a frozen mark or a
+    /// settlement price, its profit counted as zero, instead of refusing the withdrawal.
+    pub valuation_marks: bool,
+    /// The settlement price of each wound-down market of `env.markets`, by market id; 0,
+    /// or no entry, for one that is not wound down. Read only while `valuation_marks`.
+    pub settlement_prices: &'a [u64],
 }
 
 /// `withdraw` under `hold`. A spot withdrawal is never held. A collateral withdrawal:
@@ -333,6 +345,10 @@ pub struct Hold<'a> {
 ///   perp market is settling, `OracleIncident`, for every seat, as now;
 /// - else, while a perp market is dislocated, `OracleIncident` for every seat, or when
 ///   `scoped` only for a seat with a position or an order on a market of its group.
+///
+/// Then, with `valuation_marks`, the seat's own checks value each cross position as 05,
+/// 7.5 says (`MarketRisk::withdrawal_price`); without it every position needs a fresh
+/// mark, as now.
 #[allow(clippy::too_many_arguments)]
 pub fn withdraw_held(
     ledger: &mut LedgerMut<'_>,
@@ -346,7 +362,8 @@ pub fn withdraw_held(
     if asset == Asset::Collateral && amount > 0 {
         check_hold(ledger, overflow.as_deref(), env, trader, amount, hold)?;
     }
-    withdraw_unheld(ledger, overflow, env, trader, asset, amount)
+    let valuation = hold.valuation_marks.then_some(hold.settlement_prices);
+    withdraw_unheld(ledger, overflow, env, trader, asset, amount, valuation)
 }
 
 fn check_hold(

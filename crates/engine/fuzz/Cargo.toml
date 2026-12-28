@@ -21,3 +21,45 @@ path = "fuzz_targets/pool.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "liquidation_accounts"
+path = "fuzz_targets/liquidation_accounts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "loss"
+path = "fuzz_targets/loss.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "isolated"
+path = "fuzz_targets/isolated.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arithmetic"
+path = "fuzz_targets/arithmetic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inbox"
+path = "fuzz_targets/inbox.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault"
+path = "fuzz_targets/vault.rs"
+test = false
+doc = false
+bench = false

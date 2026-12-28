@@ -279,12 +279,13 @@ pub enum EngineError {
     LossSettingsInvalid = 312,
     /// The profit wait is on and the call does not name the seat's sidecar row writable.
     PrincipalUnnamed = 313,
-    /// A wind-down step before its time: a mark fresher than the dead feed limit, or a
-    /// settlement before its delay has passed.
+    /// A wind-down started before its time: no dead feed limit is set, or a publish time
+    /// the feed shows is within it.
     WindDownEarly = 314,
     /// A wind-down step out of order, or on a market that is not a perp.
     WindDownState = 315,
-    /// A settlement price of zero.
+    /// A settlement price of zero, above `MAX_PRICE` or outside the market's
+    /// `max_move_bps` of its mark, or a market with no mark.
     WindDownPrice = 316,
 }
 

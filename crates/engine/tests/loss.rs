@@ -12,6 +12,7 @@ const NO_ROOM: LossRules = LossRules {
     insurance_room: None,
     house: None,
     settling: false,
+    paused: 0,
 };
 
 fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
@@ -50,7 +51,19 @@ fn liquidate_ruled(
     rules: &LossRules,
 ) -> (LiquidationOutcome, LossTally) {
     let risks = w.risks();
-    let env = env_of(w, &risks);
+    liquidate_on_rows(w, &risks, m, liquidator, target, rules)
+}
+
+/// `liquidate_ruled` with the markets as `risks` reads them.
+fn liquidate_on_rows(
+    w: &mut World,
+    risks: &[MarketRisk],
+    m: usize,
+    liquidator: u32,
+    target: u32,
+    rules: &LossRules,
+) -> (LiquidationOutcome, LossTally) {
+    let env = env_of(w, risks);
     let key = w.key(liquidator);
     let long = base(w, target, m) > 0;
     let request = LiquidationRequest {
@@ -330,6 +343,7 @@ fn a_dislocated_market_holds_only_the_seats_in_its_group_when_scoped() {
         groups: &groups,
         scoped: true,
         profit_wait: None,
+        ..Hold::default()
     };
     assert_eq!(
         withdraw_under(&mut w, idle, 100, &global),
@@ -358,6 +372,7 @@ fn a_settling_market_or_a_recorded_shortfall_still_holds_every_seat_when_only_sc
         groups: &groups,
         scoped: true,
         profit_wait: None,
+        ..Hold::default()
     };
     w.markets[m].params.oracle_health = ORACLE_SETTLING;
     assert_eq!(
@@ -394,8 +409,8 @@ fn two_seats_across_a_gap_cost_the_fund_no_more_than_the_group_cap() {
     let room = group_room(&settings, 0, 10_000, &[0; GROUPS]).unwrap();
     let rules = LossRules {
         insurance_room: Some(room),
-        house: None,
         settling: true,
+        ..NO_ROOM
     };
     let (outcome, tally) = liquidate_ruled(&mut w, m, keeper, long, &rules);
     assert_eq!(outcome.liquidated, 50);
@@ -414,6 +429,7 @@ fn two_seats_across_a_gap_cost_the_fund_no_more_than_the_group_cap() {
             wait: 3_600,
             last_unsettled: w.now,
         }),
+        ..Hold::default()
     };
     assert_eq!(
         withdraw_under(&mut w, short, 5_001, &wait),
@@ -424,6 +440,225 @@ fn two_seats_across_a_gap_cost_the_fund_no_more_than_the_group_cap() {
         Err(EngineError::ShortfallOutstanding)
     );
     assert_eq!(withdraw_under(&mut w, short, 5_000, &wait), Ok(()));
+}
+
+/// One seat with 5,100 of collateral, long 1 lot of a crypto market (0) and 50 lots of a
+/// stock market (1), both bought at 1,000 from `seller`; then the stock gaps 25% to 750.
+/// A fund of 10,000 and a share of 3,000 bps for each group, so each room is 3,000.
+/// Returns (world, crypto, stock, seat, keeper, room).
+fn a_gap_beside_a_crypto_leg() -> (World, usize, usize, u32, u32, u64) {
+    let (mut w, crypto) = perp_world(free_perp());
+    let mut params = free_perp();
+    params.market_id = 1;
+    let stock = w.add_market(params);
+    let seat = funded(&mut w, 5_100);
+    let seller = funded(&mut w, 1_000_000);
+    let keeper = funded(&mut w, 1_000_000);
+    w.deposit(INSURANCE_SEAT, Asset::Collateral, 10_000)
+        .unwrap();
+    buy_from(&mut w, crypto, seat, seller, MARK, 1);
+    buy_from(&mut w, stock, seat, seller, MARK, 50);
+    w.set_price(stock, 750);
+    let settings = SizingSettings {
+        keeper_steps: 2,
+        gap_bps: [2_500; GROUPS],
+        share_bps: [3_000, 3_000, 3_000],
+    };
+    let room = group_room(&settings, 0, 10_000, &[0; GROUPS]).unwrap();
+    (w, crypto, stock, seat, keeper, room)
+}
+
+fn capped(room: u64) -> LossRules {
+    LossRules {
+        insurance_room: Some(room),
+        ..NO_ROOM
+    }
+}
+
+/// The stock's loss is paid from the stock group's room and nothing from the crypto
+/// group's: under the cap the account's largest loss waits until its other leg is taken,
+/// so the takeover that leaves it flat with a debt is the stock's own.
+#[test]
+fn a_gap_is_paid_from_its_own_groups_room_whichever_market_the_keeper_calls_first() {
+    let (mut w, crypto, stock, seat, keeper, room) = a_gap_beside_a_crypto_leg();
+    let (waits, _) = liquidate_ruled(&mut w, stock, keeper, seat, &capped(room));
+    assert_eq!(waits.status, LiquidationStatus::NotLiquidatable);
+    assert_eq!(base(&w, seat, stock), 50);
+
+    let (first, crypto_spend) = liquidate_ruled(&mut w, crypto, keeper, seat, &capped(room));
+    assert_eq!(
+        (first.status, first.liquidated),
+        (LiquidationStatus::Liquidated, 1)
+    );
+    assert_eq!(crypto_spend.insurance_spent, 0);
+    assert_eq!(w.markets[crypto].params.uncovered_shortfall, 0);
+
+    let (last, stock_spend) = liquidate_ruled(&mut w, stock, keeper, seat, &capped(room));
+    assert_eq!(
+        (last.status, last.liquidated),
+        (LiquidationStatus::Liquidated, 50)
+    );
+    assert_eq!(stock_spend.insurance_spent, 3_000);
+    assert!(stock_spend.insurance_spent <= room);
+    assert_eq!(last.uncovered, 4_400);
+    assert_eq!(w.markets[stock].params.uncovered_shortfall, 4_400);
+    assert_eq!(w.seat(INSURANCE_SEAT).collateral, 7_000);
+}
+
+/// When the other leg cannot be taken now (its market paused), the largest loss is taken
+/// first. The debt it leaves comes due on the crypto market's takeover later, which the
+/// insurance seat does not pay, the crypto leg having lost nothing: the fee seat pays,
+/// and the rest is recorded there.
+#[test]
+fn a_debt_left_by_another_markets_leg_is_never_charged_to_this_groups_room() {
+    let (mut w, crypto, stock, seat, keeper, room) = a_gap_beside_a_crypto_leg();
+    w.deposit(FEE_SEAT, Asset::Collateral, 1_000).unwrap();
+    let paused = LossRules {
+        paused: 1 << crypto,
+        ..capped(room)
+    };
+    let (first, stock_spend) = liquidate_ruled(&mut w, stock, keeper, seat, &paused);
+    assert_eq!(
+        (first.status, first.liquidated),
+        (LiquidationStatus::Liquidated, 50)
+    );
+    assert_eq!(stock_spend.insurance_spent, 0);
+    assert_eq!(w.seat(seat).collateral, -7_400);
+
+    let (last, crypto_spend) = liquidate_ruled(&mut w, crypto, keeper, seat, &capped(room));
+    assert_eq!(last.status, LiquidationStatus::Liquidated);
+    assert_eq!(crypto_spend.insurance_spent, 0);
+    assert_eq!((last.fee_seat_paid, last.uncovered), (1_000, 6_400));
+    assert_eq!(w.seat(INSURANCE_SEAT).collateral, 10_000);
+    assert_eq!(w.markets[crypto].params.uncovered_shortfall, 6_400);
+}
+
+/// With no cap the order and the payment are the current ones: the stock is taken at
+/// once and the insurance seat pays the whole debt on whichever takeover leaves the seat
+/// flat.
+#[test]
+fn without_a_cap_no_leg_waits_and_the_fund_pays_the_whole_debt() {
+    let (mut w, crypto, stock, seat, keeper, _) = a_gap_beside_a_crypto_leg();
+    let (first, _) = liquidate_ruled(&mut w, stock, keeper, seat, &NO_ROOM);
+    assert_eq!(first.liquidated, 50);
+    let (last, tally) = liquidate_ruled(&mut w, crypto, keeper, seat, &NO_ROOM);
+    assert_eq!(last.liquidated, 1);
+    assert_eq!(tally.insurance_spent, 7_400);
+}
+
+/// A sweep's room is spent once: the penalty share the first takeover credits the
+/// insurance seat never lets the second pay past the room.
+#[test]
+fn penalty_income_in_a_sweep_never_widens_the_room() {
+    let mut params = free_perp();
+    params.liq_insurance_share_bps = 5_000;
+    let (mut w, m) = perp_world(params);
+    let healthy_ish = funded(&mut w, 11_000);
+    let bankrupt = funded(&mut w, 6_000);
+    let maker = funded(&mut w, 1_000_000);
+    let keeper = funded(&mut w, 1_000_000);
+    w.deposit(INSURANCE_SEAT, Asset::Collateral, 10_000)
+        .unwrap();
+    buy_from(&mut w, m, healthy_ish, maker, MARK, 50);
+    buy_from(&mut w, m, bankrupt, maker, MARK, 50);
+    w.set_price(m, 820);
+    let risks = w.risks();
+    let env = env_of(&w, &risks);
+    let key = w.key(keeper);
+    let request = RangeRequest {
+        start: healthy_ish,
+        count: 2,
+        size: u64::MAX,
+        worst_price: u64::MAX,
+        max_takeovers: 2,
+    };
+    let before = money(&w);
+    let state = &mut w.markets[m];
+    let mut view = state.as_mut();
+    let mut ledger = ledger(&mut w.header, &mut w.seats);
+    let mut journal = Journal::new(&mut w.journal);
+    let (outcome, tally) = liquidate_range_with(
+        &mut ledger,
+        &mut view,
+        &mut journal,
+        None,
+        &env,
+        Trader {
+            seat: keeper,
+            owner: &key,
+        },
+        &request,
+        &capped(1_000),
+    )
+    .unwrap();
+    assert_eq!(money(&w), before);
+    w.check_invariants();
+    assert_eq!(outcome.taken, 2);
+    assert!(tally.insurance_spent <= 1_000);
+    assert_eq!(tally.insurance_spent, 1_000);
+}
+
+/// A target that keeps another leg, here one on a closed market valued at its frozen
+/// mark, is not taken by the house: the house would pay the whole account's debt and the
+/// target keep the upside of the leg it kept. The keeper takes the bankrupt leg at the
+/// mark instead.
+#[test]
+fn the_house_takes_nothing_from_a_target_that_keeps_another_leg() {
+    let (mut w, crypto) = perp_world(free_perp());
+    let mut params = free_perp();
+    params.market_id = 1;
+    let stock = w.add_market(params);
+    let long = funded(&mut w, 6_000);
+    let house = funded(&mut w, 1_000_000);
+    let seller = funded(&mut w, 1_000_000);
+    let keeper = funded(&mut w, 1_000_000);
+    buy_from(&mut w, crypto, long, house, MARK, 50);
+    buy_from(&mut w, stock, long, seller, MARK, 2);
+    let silent_since = w.markets[stock].price.publish_time;
+    w.now += 600;
+    w.set_price(crypto, 850);
+    let mut risks = w.risks();
+    risks[stock].session = SESSION_CLOSED;
+    risks[stock].session_changed_at = silent_since + 30;
+    let rules = LossRules {
+        house: Some(house),
+        ..NO_ROOM
+    };
+    let house_before = w.seat(house).collateral;
+
+    let (outcome, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, long, &rules);
+
+    assert_eq!(tally.house_lots, 0);
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    assert_eq!((outcome.liquidated, outcome.price), (50, 850));
+    assert_eq!(base(&w, house, crypto), -50);
+    assert_eq!(w.seat(house).collateral, house_before);
+    assert_eq!(base(&w, long, stock), 2);
+}
+
+proptest! {
+    /// The house's take of a target's last leg moves money and makes none, and never
+    /// leaves the house below maintenance, whatever the crash and the house's margin.
+    #[test]
+    fn the_houses_take_conserves_money_and_keeps_it_at_maintenance(
+        crash in 700u64..=890,
+        house_collateral in 5_000u64..40_000,
+        lots in 1u64..=50,
+    ) {
+        let (mut w, m) = perp_world(free_perp());
+        let long = funded(&mut w, lots * 120);
+        let house = funded(&mut w, house_collateral);
+        let keeper = funded(&mut w, 1_000_000);
+        buy_from(&mut w, m, long, house, MARK, lots);
+        w.set_price(m, crash);
+        let rules = LossRules { house: Some(house), ..NO_ROOM };
+        let (_, tally) = liquidate_ruled(&mut w, m, keeper, long, &rules);
+        let risks = w.risks();
+        if tally.house_lots > 0 {
+            let wide = Wide::inline(*w.seat(house));
+            prop_assert!(!wide.is_liquidatable(&risks, m, w.now).unwrap());
+        }
+    }
 }
 
 #[test]
@@ -446,6 +681,7 @@ fn profit_waits_its_time_after_the_last_market_settles_and_then_leaves() {
             wait: 3_600,
             last_unsettled: now_settled,
         }),
+        ..Hold::default()
     };
     assert_eq!(
         withdraw_under(&mut w, long, 5_500, &hold(settled_at)),

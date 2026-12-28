@@ -48,9 +48,11 @@ mod trigger_heap;
 mod triggers;
 mod vault;
 mod vault_account;
+mod wind_down;
 
 pub use claims::order_may_claim;
 pub use error::{EngineError, EngineResult};
+pub use exits::FIRED_ORDER_FILLS;
 pub use exits::{
     attach_exits, audit_heap_range, check_attached, check_attached_specs, exit_body_of, AttachPlan,
     AttachedExit, Parents, COMPANIONS_PER_PASS, EXIT_LIMIT, ORDER_FLAG_ATTACHED, RECORD_GUARANTEED,
@@ -62,6 +64,11 @@ pub use exits::{
     EXIT_SPEC_LEN, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, FIRED_ORDER_STEPS, MAX_LIST, PROMOTE_PER_PASS,
     RECORD_BELOW, RECORD_BLOCKED, RECORD_PLACE, RECORD_UNFILLABLE, RECORD_WHOLE, SPEC_WHOLE,
     STALE_POPS_PER_PASS, SUBTYPE_EXIT, SUBTYPE_PLACE, WAITING_POPS_PER_PASS,
+};
+pub use exits::{
+    cancel_exits, exit_views, lay_exit_views, replace_exit, ExitView, ExitViews, EXITS_LISTED,
+    EXIT_VIEW_ARMED, EXIT_VIEW_BELOW, EXIT_VIEW_BLOCKED, EXIT_VIEW_LEN, EXIT_VIEW_PARENT_DONE,
+    EXIT_VIEW_RETRY, EXIT_VIEW_UNFILLABLE, EXIT_VIEW_WAITING, EXIT_VIEW_WHOLE,
 };
 pub use exits::{
     fire_journal_entries, CHORES_PER_PASS, FIRED_ORDER_PASSES, FIRED_ORDER_REMOVALS,
@@ -114,6 +121,7 @@ pub use migration::{
     POOL_PAGES_ALL, RISK_PAGES_ALL, STEPS_ALL, STEP_CURSOR, STEP_METER, STEP_ROOT4, STEP_SIDECAR,
     STEP_STATS4,
 };
+pub use orders::WALKS_PER_STEP;
 pub use orders::{
     cancel_all, cancel_order, place_order, place_order_under, receipt, Fill, Fills,
     MinimumNotional, NewOrder, OrderType, PlaceOutcome, PlaceStatus, Trading, ROLE_MAKER,
@@ -184,4 +192,7 @@ pub use vault_account::{
     VaultState, VAULT_ALLOWED, VAULT_BOOT_EQUITY_MAX, VAULT_CAP_MAX, VAULT_ENTRY_LEN,
     VAULT_EPOCH_MIN, VAULT_MARK_AGE_MAX, VAULT_MODE_ALLOWLIST, VAULT_MODE_CLOSED, VAULT_MODE_OPEN,
     VAULT_STATE_LEN, VAULT_WINDOW_MAX,
+};
+pub use wind_down::{
+    settle_wound_down, start_wind_down, wound_down_value, DeadFeed, WindDown, WindDownSettlement,
 };

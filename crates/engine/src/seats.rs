@@ -5,7 +5,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::isolated::cover_buckets;
 use crate::journal::{commit_seat, commit_wide};
 use crate::margin::{
-    meets_initial_margin, require_fresh_positions, settle_positions, MarketRisk, Risk,
+    meets_initial_margin_to_withdraw, require_withdrawal_prices, settle_positions, MarketRisk, Risk,
 };
 use crate::math::{count, credit_signed, credit_token, debit, increment, index, signed, sub};
 use crate::overflow::{wide_of, OverflowStore, Wide};
@@ -714,11 +714,13 @@ pub fn withdraw(
     if asset == Asset::Collateral && incident_open {
         return Err(EngineError::OracleIncident);
     }
-    withdraw_unheld(ledger, overflow, env, trader, asset, amount)
+    withdraw_unheld(ledger, overflow, env, trader, asset, amount, None)
 }
 
 /// `withdraw` after its hold: the hold the caller applied instead (`loss::withdraw_held`)
-/// has passed, and the seat's own checks remain.
+/// has passed, and the seat's own checks remain. With `valuation`, the settlement price
+/// of each wound-down market by id, a cross position is valued as file 05, 7.5 says for
+/// a withdrawal (`require_withdrawal_prices`, `meets_initial_margin_to_withdraw`).
 pub(crate) fn withdraw_unheld(
     ledger: &mut LedgerMut<'_>,
     overflow: Option<&mut OverflowStore<'_>>,
@@ -726,6 +728,7 @@ pub(crate) fn withdraw_unheld(
     trader: Trader<'_>,
     asset: Asset,
     amount: u64,
+    valuation: Option<&[u64]>,
 ) -> EngineResult<()> {
     if amount == 0 {
         return Err(EngineError::ZeroAmount);
@@ -734,7 +737,7 @@ pub(crate) fn withdraw_unheld(
     let stored = owned_seat_mut(ledger.seats, trader)?;
     let mut working = wide_of(trader.seat, stored, overflow.as_deref())?;
     let risk = Risk::new(env.markets);
-    require_fresh_positions(&working, &risk, env.now)?;
+    require_withdrawal_prices(&working, &risk, env.now, valuation)?;
     settle_positions(&mut working, &risk)?;
     match asset {
         Asset::Collateral => {
@@ -745,7 +748,7 @@ pub(crate) fn withdraw_unheld(
                 .checked_neg()
                 .ok_or(EngineError::MathOverflow)?;
             credit_signed(&mut working.seat.collateral, debit_amount)?;
-            if !meets_initial_margin(&working, &risk, None)? {
+            if !meets_initial_margin_to_withdraw(&working, &risk, env.now, valuation)? {
                 return Err(EngineError::InsufficientMargin);
             }
         }

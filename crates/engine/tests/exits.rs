@@ -207,6 +207,46 @@ impl Rig {
         placed
     }
 
+    /// The seat's `order` as a next-layout call places it: `max_steps` steps, which its
+    /// skips under a stop share at `SKIPS_PER_STEP` a step (`place_order_within`).
+    fn place_metered(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: NewOrder,
+        max_steps: u32,
+    ) -> EngineResult<PlaceOutcome> {
+        let key = self.w.key(seat);
+        let w = &mut self.w;
+        let risks = risks_of(w);
+        let env = Env {
+            max_steps,
+            ..env_of(w, &risks)
+        };
+        let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+        if self.places {
+            store.open_places();
+        }
+        let mut view = w.markets[m].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        let mut journal = Journal::new(&mut w.journal);
+        let placed = place_order_within(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            Some(&mut store),
+            &env,
+            Trader { seat, owner: &key },
+            &order,
+            MinimumNotional::EveryOrderAtItsPrice,
+            Trading::Open,
+            SKIPS_PER_STEP,
+            &mut w.fills,
+        );
+        self.check();
+        placed
+    }
+
     /// Rests the seat's post-only `order` under its shared budget (`place_shared_order`).
     fn place_shared(&mut self, m: usize, seat: u32, order: NewOrder) -> EngineResult<PlaceOutcome> {
         let key = self.w.key(seat);
@@ -1167,9 +1207,9 @@ fn a_stop_is_tried_once_a_pass_and_never_fires_again_once_spent() {
     r.later(RETRY, 940);
     let (pass, fills) = r.fire(4);
     assert_eq!(
-        (pass.fired, pass.filled_lots, pass.retried),
-        (1, 0, 1),
-        "nothing to fill against"
+        (pass.fired, pass.unmatched, pass.filled_lots, pass.retried),
+        (0, 1, 0, 0),
+        "nothing to fill against: moved on with no step and no order"
     );
     assert!(fills.is_empty());
 
@@ -1379,9 +1419,9 @@ fn an_unfillable_root_does_not_hold_up_a_fillable_stop_behind_it() {
     assert_eq!(r.base(v, 0), 0, "the stop behind the stuck one fills");
     assert_eq!(r.base(x, 0), 1, "the stuck one crosses no bid");
     assert_eq!(
-        (pass.fired, pass.filled_lots, pass.released),
-        (2, LOTS, 1),
-        "each tried once"
+        (pass.fired, pass.unmatched, pass.filled_lots, pass.released),
+        (1, 1, LOTS, 1),
+        "each taken once, the stuck one with no step"
     );
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].taker_seat, v);
@@ -1390,7 +1430,7 @@ fn an_unfillable_root_does_not_hold_up_a_fillable_stop_behind_it() {
         [0, 0, 0, 0, 1],
         "the stuck stop waits in the retry region"
     );
-    assert_eq!(pass.retried, 1);
+    assert_eq!(pass.retried, 0);
     let record = r.record(x, stuck);
     assert_eq!(
         (record.region, record.next_attempt),
@@ -1412,7 +1452,7 @@ fn a_stuck_long_root_does_not_hold_up_a_crossed_short_stop() {
     let (pass, fills) = r.fire(4);
     assert_eq!(r.base(y, 0), 0, "the short buys back, 4 past its trigger");
     assert_eq!(r.base(x, 0), 1, "the long 6 past its trigger stands");
-    assert_eq!((pass.fired, pass.filled_lots), (2, LOTS));
+    assert_eq!((pass.fired, pass.unmatched, pass.filled_lots), (1, 1, LOTS));
     assert_eq!(fills[0].taker_seat, y);
     assert_eq!(r.lengths(), [0, 0, 0, 0, 1]);
 }
@@ -1477,8 +1517,7 @@ fn with_fresh_stops_due_a_pass_spends_at_most_half_its_fires_on_retried_ones() {
     let b = r.funded(COUNTERPARTY);
     let c = r.funded(COUNTERPARTY);
     for _ in 0..4 {
-        let x = r.funded(10_000);
-        unfillable_stop(&mut r, x, b);
+        blocked_stop(&mut r, b, 990);
     }
     let mut fresh = Vec::new();
     for _ in 0..3 {
@@ -1487,13 +1526,17 @@ fn with_fresh_stops_due_a_pass_spends_at_most_half_its_fires_on_retried_ones() {
         r.set(0, v, stop(980)).unwrap().unwrap();
         fresh.push(v);
     }
+    r.place(0, c, limit(Side::Bid, 970, 3 * LOTS)).unwrap();
     r.set_mark(0, 985);
     let (pass, _) = r.fire(4);
-    assert_eq!((pass.fired, pass.filled_lots), (4, 0));
+    assert_eq!(
+        (pass.fired, pass.filled_lots),
+        (4, 0),
+        "each close meets the bid and is refused for margin, a step each"
+    );
     assert_eq!(r.lengths(), [0, 3, 0, 0, 4]);
 
     r.later(RETRY, 975);
-    r.place(0, c, limit(Side::Bid, 970, 3 * LOTS)).unwrap();
     let (pass, _) = r.fire(4);
     assert_eq!(
         (pass.fired, pass.filled_lots, pass.retried),
@@ -2058,9 +2101,10 @@ fn blocked_stop(r: &mut Rig, counterparty: u32, trigger: u64) -> (u32, ExitHandl
 
 #[test]
 fn a_close_refused_for_margin_is_marked_blocked() {
-    let (mut r, _, b, _) = long_on_one_market();
+    let (mut r, _, b, c) = long_on_one_market();
     let (x, handle) = blocked_stop(&mut r, b, 950);
     r.set_mark(0, 900);
+    r.place(0, c, limit(Side::Bid, 900, LOTS)).unwrap();
     let (pass, _) = r.fire(4);
     assert_eq!((pass.fired, pass.placed, pass.retried), (1, 0, 1));
     assert_eq!(r.base(x, 0), LOTS as i64);
@@ -2092,6 +2136,7 @@ fn marked_records_take_at_most_half_a_pass_while_other_traders_stops_are_due() {
         fresh.push(v);
     }
     r.w.markets[0].params.min_size = 3;
+    r.place(0, c, limit(Side::Bid, 970, 3 * LOTS)).unwrap();
     r.set_mark(0, 985);
     let (pass, _) = r.fire(4);
     assert_eq!((pass.fired, pass.placed, pass.retried), (4, 0, 4));
@@ -2111,7 +2156,6 @@ fn marked_records_take_at_most_half_a_pass_while_other_traders_stops_are_due() {
     );
 
     r.later(RETRY, 975);
-    r.place(0, c, limit(Side::Bid, 970, 3 * LOTS)).unwrap();
     let (pass, _) = r.fire(4);
     assert_eq!(
         (pass.fired, pass.filled_lots, pass.retried),
@@ -2535,11 +2579,15 @@ fn passes_of_one_step_serve_retried_and_fresh_stops_in_turn_in_either_window() {
         let b = r.funded(COUNTERPARTY);
         let c = r.funded(COUNTERPARTY);
         for _ in 0..4 {
-            let x = r.funded(10_000);
-            unfillable_stop(&mut r, x, b);
+            blocked_stop(&mut r, b, 990);
         }
+        r.place(0, c, limit(Side::Bid, 970, 2 * LOTS)).unwrap();
         r.set_mark(0, 985);
-        assert_eq!(r.fire(4).0.retried, 4);
+        assert_eq!(
+            r.fire(4).0.retried,
+            4,
+            "each close meets the bid and is refused for margin, a step each"
+        );
         let fresh: Vec<u32> = (0..2)
             .map(|_| {
                 let v = r.funded(10_000);
@@ -2553,7 +2601,6 @@ fn passes_of_one_step_serve_retried_and_fresh_stops_in_turn_in_either_window() {
             wait += 1;
         }
         r.later(wait, 975);
-        r.place(0, c, limit(Side::Bid, 970, 2 * LOTS)).unwrap();
         let filled: Vec<u64> = (0..4).map(|_| r.fire(1).0.filled_lots).collect();
         assert_eq!(
             filled,
@@ -2573,7 +2620,12 @@ const FIRED_STEPS: usize = FIRED_ORDER_STEPS as usize;
 /// hold nothing on the market, which a fill could only grow, and behind them `behind`
 /// one-lot bids of `short` at 940, which every fill shrinks.
 fn walled_stop(lots: u64, flat: usize, behind: usize) -> (Rig, u32, u32) {
-    let mut r = Rig::with_book(1, 64, HEAP_CAP, 128);
+    walled_stop_in(128, lots, flat, behind)
+}
+
+/// `walled_stop` on a book of `book` orders a side.
+fn walled_stop_in(book: usize, lots: u64, flat: usize, behind: usize) -> (Rig, u32, u32) {
+    let mut r = Rig::with_book(1, 64, HEAP_CAP, book);
     r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
     let a = r.funded(10_000);
     let short = r.funded(COUNTERPARTY);
@@ -2681,8 +2733,8 @@ fn a_fired_order_passes_every_order_two_seats_can_rest_and_fills_behind_them() {
 }
 
 #[test]
-fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_step() {
-    assert_eq!(FIRED_ORDER_PASSES, 88);
+fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_fill() {
+    assert_eq!(FIRED_ORDER_PASSES, 82);
     let (mut r, a, _) = walled_stop(LOTS, FIRED_ORDER_PASSES, 2);
     let mut made = Vec::new();
     let pass = r.fire_as(1, stopped(), &mut made).unwrap();
@@ -2690,7 +2742,7 @@ fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_step() {
     assert_eq!(
         (pass.filled_lots, made.len()),
         (1, 1),
-        "one step is left after the removals' quarter steps and the skips' twelfths"
+        "one fill's step and a half is left after the removals' quarter steps and the skips' twelfths"
     );
     assert_eq!(
         bids_at(&r, 950).0,
@@ -2701,8 +2753,40 @@ fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_step() {
 }
 
 #[test]
-fn a_fired_order_that_reaches_nothing_it_can_fill_removes_nothing() {
-    let (mut r, a, _) = walled_stop(LOTS, FIRED_ORDER_PASSES + 1, 2);
+fn a_fired_order_whose_budget_ends_on_a_wall_removes_the_first_it_held_back_though_it_fills_nothing(
+) {
+    let (mut r, a, short) = walled_stop(LOTS, FIRED_ORDER_PASSES + 1, 2);
+    let book = r.w.markets[0].resting(Side::Bid);
+    let mut made = Vec::new();
+    let pass = r.fire_as(1, stopped(), &mut made).unwrap();
+    r.check();
+    assert_eq!((pass.placed, pass.filled_lots), (1, 0));
+    assert_eq!(
+        r.w.markets[0].resting(Side::Bid),
+        book[FIRED_ORDER_REMOVALS..],
+        "the first it held back go, best first, and the rest stay as they were"
+    );
+    assert_eq!(r.base(a, 0), LOTS as i64);
+    assert_eq!(r.exits_of(a), 1, "the stop is retried");
+    r.later(RETRY, 940);
+    made.clear();
+    let retried = r.fire_as(1, stopped(), &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (
+            retried.filled_lots,
+            made.len(),
+            made[0].price,
+            made[0].maker_seat
+        ),
+        (1, 1, 940, short),
+        "the retry reaches the reducing bid behind the wall"
+    );
+}
+
+#[test]
+fn a_fired_order_that_walks_every_order_it_crosses_and_fills_nothing_removes_nothing() {
+    let (mut r, a, _) = walled_stop(LOTS, 2 * MAX_OPEN_ORDERS, 0);
     let book = r.w.markets[0].resting(Side::Bid);
     for attempt in 0..3 {
         let mut made = Vec::new();
@@ -2712,12 +2796,479 @@ fn a_fired_order_that_reaches_nothing_it_can_fill_removes_nothing() {
         assert_eq!(
             r.w.markets[0].resting(Side::Bid),
             book,
-            "a wall its step budget cannot cross stays whole, attempt {attempt}"
+            "nothing stands between the order and a fill, so no bid goes, attempt {attempt}"
         );
         r.later(RETRY, 940);
     }
-    assert_eq!(r.base(a, 0), LOTS as i64, "the stop waits behind the wall");
+    assert_eq!(
+        r.base(a, 0),
+        LOTS as i64,
+        "the stop waits for a bid it can fill"
+    );
     assert_eq!(r.exits_of(a), 1);
+}
+
+/// Up to `passes` passes of one fire under a stop, `RETRY` seconds apart, each at the
+/// mark 940: the fills they made, and the pass each was made in.
+fn fired_under_a_stop(r: &mut Rig, passes: usize) -> Vec<(usize, Fill)> {
+    let mut fills = Vec::new();
+    for pass in 0..passes {
+        let mut made = Vec::new();
+        r.fire_as(1, stopped(), &mut made).unwrap();
+        r.check();
+        fills.extend(made.into_iter().map(|fill| (pass, fill)));
+        r.later(RETRY, 940);
+    }
+    fills
+}
+
+#[test]
+fn under_a_stop_flat_seats_that_rest_every_bid_they_may_hold_a_fired_stop_back_for_a_few_retries_only(
+) {
+    for seats in [3, 4] {
+        let wall = seats * MAX_OPEN_ORDERS;
+        assert!(wall > FIRED_ORDER_PASSES);
+        let (mut r, a, short) = walled_stop_in(wall + 1, LOTS, wall, 1);
+        let mut walls: Vec<u32> = r.w.markets[0]
+            .resting(Side::Bid)
+            .into_iter()
+            .filter(|bid| bid.price == 950)
+            .map(|bid| bid.seat)
+            .collect();
+        walls.dedup();
+        assert_eq!(walls.len(), seats);
+        let fills = fired_under_a_stop(&mut r, 20);
+        let landed: Vec<(u64, u64, u32)> = fills
+            .iter()
+            .map(|(_, fill)| (fill.price, fill.size, fill.maker_seat))
+            .collect();
+        assert_eq!(
+            landed,
+            vec![(940, 1, short)],
+            "{seats} seats: the reducing bid behind the wall fills, at its own price"
+        );
+        let retries = (wall - FIRED_ORDER_PASSES).div_ceil(FIRED_ORDER_REMOVALS);
+        assert_eq!(
+            fills[0].0, retries,
+            "{seats} seats: each attempt the wall stops removes the first it held back"
+        );
+        assert_eq!(
+            (r.base(a, 0), r.base(short, 0)),
+            (LOTS as i64 - 1, 1 - LOTS as i64)
+        );
+        for wall in walls {
+            assert_eq!(r.base(wall, 0), 0, "{seats} seats: no flat seat was opened");
+        }
+    }
+}
+
+/// `makers` flat seats, each with one-lot bids at `price` on market 0, `per_maker` of them,
+/// and an exit riding on each, which a fill opens: a stop below the mark, then a take
+/// profit above it, in turn; with the handle of each exit, in the order the bids rest.
+fn makers_with_exits(
+    r: &mut Rig,
+    makers: usize,
+    per_maker: usize,
+    price: u64,
+) -> Vec<(u32, ExitHandle)> {
+    let mut bids = Vec::new();
+    for _ in 0..makers {
+        let maker = r.funded(10_000);
+        for at in 0..per_maker {
+            let apart = 10 * at as u64;
+            let exit = if at % 2 == 0 {
+                stop(800 - apart)
+            } else {
+                take_profit(1_100 + apart)
+            };
+            let (_, outcomes) = r
+                .place_with_exits_seen(0, maker, limit(Side::Bid, price, 1), &[exit])
+                .unwrap()
+                .unwrap();
+            let handle = outcomes[0].unwrap_or_else(|refused| panic!("bid {at}: {refused:?}"));
+            bids.push((maker, handle.expect("the exit rides on the bid")));
+        }
+    }
+    bids
+}
+
+/// The units of a step of a metered call, and of a fill: its step and its walk.
+const FILL_UNITS: u32 = SKIPS_PER_STEP + SKIPS_PER_STEP / WALKS_PER_STEP;
+const FIRED_FILLS: usize = FIRED_ORDER_FILLS as usize;
+/// The steps the program gives an order on a market without an extension, whatever the
+/// order's class, and the fills they buy.
+const ORDER_STEPS: u32 = 13;
+const ORDER_FILLS: u32 = ORDER_STEPS * SKIPS_PER_STEP / FILL_UNITS;
+
+#[test]
+fn a_fired_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_it_fills() {
+    assert_eq!((FILL_UNITS, FIRED_ORDER_FILLS), (18, 6));
+    let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * FIRED_STEPS as u32, 16);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    r.set(0, a, stop(950)).unwrap().unwrap();
+    let bids = makers_with_exits(&mut r, FIRED_STEPS, 1, 950);
+    r.set_mark(0, 940);
+    let mut made = Vec::new();
+    let call = Call {
+        max_steps: PROGRAM_STEPS,
+        ..Call::default()
+    };
+    let pass = r.fire_as(1, call, &mut made).unwrap();
+    r.check();
+    assert_eq!(
+        (pass.filled_lots, made.len()),
+        (FIRED_FILLS as u64, FIRED_FILLS),
+        "18 units a fill of the order's 120"
+    );
+    for (at, (maker, handle)) in bids.iter().enumerate() {
+        let filled = u32::from(at < FIRED_FILLS);
+        assert_eq!(
+            (r.base(*maker, 0), r.record(*maker, *handle).cum),
+            (i64::from(filled), filled),
+            "maker {at}: filled and credited, or neither"
+        );
+    }
+    assert_eq!(r.base(a, 0), (LOTS - FIRED_FILLS as u64) as i64);
+    assert_eq!(r.exits_of(a), 1, "the rest of the stop is retried");
+}
+
+#[test]
+fn an_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_it_fills() {
+    const STEPS: u32 = 15;
+    let fills = STEPS * SKIPS_PER_STEP / FILL_UNITS;
+    assert_eq!(fills, 10);
+    let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * STEPS, 16);
+    let taker = r.funded(COUNTERPARTY);
+    let bids = makers_with_exits(&mut r, STEPS as usize, 1, MARK);
+    let sold = r
+        .place_metered(0, taker, ioc(Side::Ask, MARK, u64::from(STEPS)), STEPS)
+        .unwrap();
+    assert_eq!((sold.filled, sold.truncated), (u64::from(fills), true));
+    for (at, (maker, handle)) in bids.iter().enumerate() {
+        let filled = u32::from(at < fills as usize);
+        assert_eq!(r.record(*maker, *handle).cum, filled, "maker {at}");
+    }
+
+    for (steps, filled) in [(3, 2), (2, 1)] {
+        let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * STEPS, 16);
+        let taker = r.funded(COUNTERPARTY);
+        let bids = makers_with_exits(&mut r, 1, 2, MARK);
+        let sold = r
+            .place_metered(0, taker, ioc(Side::Ask, MARK, 2), steps)
+            .unwrap();
+        assert_eq!(
+            sold.filled, filled,
+            "{steps} steps: the second fill of one seat's orders costs what the first does"
+        );
+        let (maker, _) = bids[0];
+        assert_eq!(r.base(maker, 0), filled as i64);
+        let credited: Vec<u32> = bids
+            .iter()
+            .map(|(_, handle)| r.record(maker, *handle).cum)
+            .collect();
+        let expected: Vec<u32> = (0..2).map(|at| u32::from(at < filled)).collect();
+        assert_eq!(credited, expected, "{steps} steps");
+    }
+}
+
+#[test]
+fn a_call_of_one_step_still_fills_an_order_that_carries_exits() {
+    let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 8, 16);
+    let taker = r.funded(COUNTERPARTY);
+    let bids = makers_with_exits(&mut r, 2, 1, MARK);
+    let sold = r
+        .place_metered(0, taker, ioc(Side::Ask, MARK, 2), 1)
+        .unwrap();
+    assert_eq!((sold.filled, sold.truncated), (1, true));
+    let (maker, handle) = bids[0];
+    assert_eq!((r.base(maker, 0), r.record(maker, handle).cum), (1, 1));
+}
+
+/// `makers` flat seats with a one-lot bid each at `price` on market 0, each bid carrying an
+/// exit when `exits` holds (`makers_with_exits`) and none otherwise.
+fn makers_bidding(r: &mut Rig, exits: bool, makers: usize, price: u64) -> Vec<u32> {
+    if exits {
+        return makers_with_exits(r, makers, 1, price)
+            .into_iter()
+            .map(|(maker, _)| maker)
+            .collect();
+    }
+    (0..makers)
+        .map(|_| {
+            let maker = r.funded(10_000);
+            r.place(0, maker, limit(Side::Bid, price, 1)).unwrap();
+            maker
+        })
+        .collect()
+}
+
+/// A fill as the tape shows it (`record_fills`): no seat, and nothing of the maker's order
+/// but its receipt.
+type Taped = (u64, u64, u64, Side, [u8; 8], [u8; 8]);
+
+/// What a call left on market 0 that a taker, a maker or a stranger can compare: what the
+/// call answered, every fill, the tape's bytes of them, the open interest the program
+/// publishes, the book and every maker's position. The flag that says exits ride on an
+/// order is left out of the fills and the book: it lives in the sealed book alone.
+#[derive(Debug, PartialEq)]
+struct Swept<T> {
+    answer: T,
+    fills: Vec<Fill>,
+    taped: Vec<Taped>,
+    open_interest: u64,
+    book: Vec<Order>,
+    makers: Vec<i64>,
+}
+
+fn swept<T>(r: &Rig, answer: T, fills: &[Fill], makers: &[u32]) -> Swept<T> {
+    let market = &r.w.markets[0];
+    Swept {
+        answer,
+        fills: fills
+            .iter()
+            .map(|fill| Fill {
+                maker_flags: fill.maker_flags & !ORDER_FLAG_ATTACHED,
+                ..*fill
+            })
+            .collect(),
+        taped: fills
+            .iter()
+            .map(|fill| {
+                (
+                    fill.fill_seq,
+                    fill.price,
+                    fill.size,
+                    fill.taker_side,
+                    fill.maker_receipt,
+                    fill.taker_receipt,
+                )
+            })
+            .collect(),
+        open_interest: market.book.open_interest,
+        book: [Side::Bid, Side::Ask]
+            .into_iter()
+            .flat_map(|side| market.resting(side))
+            .map(|order| Order {
+                flags: order.flags & !ORDER_FLAG_ATTACHED,
+                ..order
+            })
+            .collect(),
+        makers: makers.iter().map(|maker| r.base(*maker, 0)).collect(),
+    }
+}
+
+#[test]
+fn a_taker_fills_the_same_whether_or_not_its_makers_orders_carry_exits() {
+    let makers = ORDER_FILLS as usize + 4;
+    let sweep = |exits: bool| {
+        let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * makers as u32, 16);
+        let taker = r.funded(COUNTERPARTY);
+        let seats = makers_bidding(&mut r, exits, makers, MARK);
+        let sold = r
+            .place_metered(0, taker, ioc(Side::Ask, MARK, makers as u64), ORDER_STEPS)
+            .unwrap();
+        let fills = r.w.fills.as_slice().to_vec();
+        swept(&r, sold, &fills, &seats)
+    };
+    let with = sweep(true);
+    let without = sweep(false);
+    assert_eq!(
+        (with.answer.filled, with.answer.truncated),
+        (u64::from(ORDER_FILLS), true),
+        "8 fills of 13 steps, every maker's order carrying exits"
+    );
+    assert_eq!(
+        with, without,
+        "fill for fill, step for step, and every byte the program publishes"
+    );
+}
+
+#[test]
+fn a_fired_order_fills_the_same_whether_or_not_its_makers_orders_carry_exits() {
+    let fire = |exits: bool| {
+        let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * FIRED_STEPS as u32, 16);
+        let a = r.funded(10_000);
+        let b = r.funded(COUNTERPARTY);
+        r.trade(0, a, b, MARK, LOTS);
+        r.set(0, a, stop(950)).unwrap().unwrap();
+        let seats = makers_bidding(&mut r, exits, FIRED_STEPS, 950);
+        r.set_mark(0, 940);
+        let mut made = Vec::new();
+        let call = Call {
+            max_steps: PROGRAM_STEPS,
+            ..Call::default()
+        };
+        let pass = r.fire_as(1, call, &mut made).unwrap();
+        r.check();
+        let holder = (r.base(a, 0), r.exits_of(a));
+        (swept(&r, pass, &made, &seats), holder)
+    };
+    let with = fire(true);
+    let without = fire(false);
+    assert_eq!(
+        (with.0.answer.filled_lots, with.0.answer.retried),
+        (FIRED_FILLS as u64, 1),
+        "6 fills of 10 steps, every maker's order carrying exits, the rest retried"
+    );
+    assert_eq!(
+        with, without,
+        "fill for fill, step for step, and every byte the program publishes"
+    );
+}
+
+/// The class of a taker's order, which sets none of its steps: the program gives every
+/// order on a market one step bound.
+#[derive(Clone, Copy, Debug)]
+enum Class {
+    Plain,
+    WithExits,
+    ReduceOnly,
+}
+
+#[test]
+fn takers_of_every_class_fill_the_same_against_the_same_book() {
+    let makers = ORDER_FILLS as usize + 4;
+    let lots = makers as u64;
+    let sweep = |class: Class| {
+        let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * makers as u32, 16);
+        let taker = r.funded(COUNTERPARTY);
+        let other = r.funded(COUNTERPARTY);
+        let seller = r.funded(COUNTERPARTY);
+        let buyer = match class {
+            Class::ReduceOnly => taker,
+            Class::Plain | Class::WithExits => other,
+        };
+        r.trade(0, buyer, seller, MARK, lots);
+        let seats = makers_bidding(&mut r, false, makers, MARK);
+        let order = ioc(Side::Ask, MARK, lots);
+        let sold = match class {
+            Class::Plain => r.place_metered(0, taker, order, ORDER_STEPS).unwrap(),
+            Class::ReduceOnly => r
+                .place_metered(0, taker, reduce_only(order), ORDER_STEPS)
+                .unwrap(),
+            Class::WithExits => {
+                let specs = [stop(1_100)];
+                let plan = r.check_exits(0, taker, &order, &specs).unwrap().unwrap();
+                let sold = r.place_metered(0, taker, order, ORDER_STEPS).unwrap();
+                let attached = r
+                    .attach(0, taker, &specs, &plan, sold.resting_order_seq)
+                    .unwrap();
+                assert!(attached[0].is_ok_and(|handle| handle.is_some()));
+                assert_eq!(r.records(), 1, "the order's exit rides on its fills");
+                sold
+            }
+        };
+        let fills = r.w.fills.as_slice().to_vec();
+        let swept = swept(&r, sold, &fills, &seats);
+        (
+            swept.answer,
+            swept.fills,
+            swept.taped,
+            swept.book,
+            swept.makers,
+        )
+    };
+    let plain = sweep(Class::Plain);
+    assert_eq!(
+        (plain.0.filled, plain.0.truncated),
+        (u64::from(ORDER_FILLS), true)
+    );
+    for class in [Class::WithExits, Class::ReduceOnly] {
+        assert_eq!(
+            sweep(class),
+            plain,
+            "{class:?}: what it was answered, every fill, the tape, the book and every maker"
+        );
+    }
+}
+
+/// `count` seats, each long one lot from `counterparty` with a stop that no resting order
+/// meets once the mark is under 990 (`unfillable_stop`), with their handles.
+fn unmatched_stops(r: &mut Rig, count: usize, counterparty: u32) -> Vec<(u32, ExitHandle)> {
+    (0..count)
+        .map(|_| {
+            let x = r.funded(10_000);
+            (x, unfillable_stop(r, x, counterparty))
+        })
+        .collect()
+}
+
+/// Seat `v`, long `LOTS` from `counterparty` with a stop at 980, and a bid of `LOTS` at 970
+/// of `bidder` that its close meets once the mark is at 975.
+fn honest_stop(r: &mut Rig, counterparty: u32, bidder: u32) -> u32 {
+    let v = r.funded(10_000);
+    r.trade(0, v, counterparty, MARK, LOTS);
+    r.set(0, v, stop(980)).unwrap().unwrap();
+    r.place(0, bidder, limit(Side::Bid, 970, LOTS)).unwrap();
+    v
+}
+
+#[test]
+fn stops_no_resting_order_meets_take_no_fire_step_from_a_stop_behind_them() {
+    let mut r = Rig::new(1, 8, 2 * LEDGER_SEATS);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    let stuck = unmatched_stops(&mut r, 8, b);
+    let v = honest_stop(&mut r, b, c);
+    r.set_mark(0, 975);
+    let before: Vec<ExitRecord> = stuck.iter().map(|(x, h)| r.record(*x, *h)).collect();
+    let (pass, fills) = r.fire(1);
+    assert_eq!(
+        (pass.unmatched, pass.fired, pass.placed, pass.filled_lots),
+        (8, 1, 1, LOTS),
+        "the eight deeper stops are chores, and the one fire goes to the stop behind them"
+    );
+    assert_eq!((pass.retried, pass.released), (0, 1));
+    assert_eq!(fills.len(), 1);
+    assert_eq!((fills[0].taker_seat, r.base(v, 0)), (v, 0));
+    for ((x, handle), before) in stuck.iter().zip(before) {
+        assert_eq!(r.base(*x, 0), 1);
+        assert_eq!(
+            r.record(*x, *handle),
+            ExitRecord {
+                region: HeapRegion::Retry.number(),
+                next_attempt: r.w.now + RETRY,
+                ..before
+            },
+            "moved to retry and tried no order, its marks as they were"
+        );
+    }
+    assert_eq!(r.lengths(), [0, 0, 0, 0, 8]);
+}
+
+#[test]
+fn a_pass_whose_chores_are_spent_fires_a_stop_no_resting_order_meets_as_a_step() {
+    let mut r = Rig::new(1, 8, 2 * LEDGER_SEATS);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    let stuck = CHORES_PER_PASS + 2;
+    unmatched_stops(&mut r, stuck, b);
+    let v = honest_stop(&mut r, b, c);
+    r.set_mark(0, 975);
+    let (pass, fills) = r.fire(1);
+    assert_eq!(
+        (
+            pass.unmatched,
+            pass.fired,
+            pass.placed,
+            pass.filled_lots,
+            pass.retried
+        ),
+        (CHORES_PER_PASS as u32, 1, 1, 0, 1),
+        "the chores spent, the next stop takes the step as before and fills nothing"
+    );
+    assert!(fills.is_empty());
+    assert_eq!(r.base(v, 0), LOTS as i64);
+    let (pass, _) = r.fire(1);
+    assert_eq!(
+        (pass.unmatched, pass.fired, pass.filled_lots),
+        (1, 1, LOTS),
+        "the last chore, then the stop behind"
+    );
+    assert_eq!(r.base(v, 0), 0);
+    assert_eq!(r.lengths(), [0, 0, 0, 0, stuck as u32]);
 }
 
 #[test]
@@ -2803,7 +3354,7 @@ fn under_a_stop_the_owners_own_order_still_walks_past_the_bids_it_cannot_fill_an
 
 #[test]
 fn a_fired_order_fills_at_most_its_own_step_budget_and_its_record_is_retried() {
-    let lots = 2 * FIRED_STEPS as u64;
+    let lots = 2 * FIRED_FILLS as u64;
     let (mut r, a, _) = walled_stop(lots, 0, lots as usize);
     let mut made = Vec::new();
     let call = Call {
@@ -2814,9 +3365,10 @@ fn a_fired_order_fills_at_most_its_own_step_budget_and_its_record_is_retried() {
     r.check();
     assert_eq!(
         (pass.placed, pass.filled_lots, made.len()),
-        (1, FIRED_STEPS as u64, FIRED_STEPS)
+        (1, FIRED_FILLS as u64, FIRED_FILLS),
+        "its ten steps buy six fills"
     );
-    assert_eq!(r.base(a, 0), (lots - FIRED_STEPS as u64) as i64);
+    assert_eq!(r.base(a, 0), (lots - FIRED_FILLS as u64) as i64);
     assert_eq!((r.exits_of(a), r.lengths()), (1, [0, 0, 0, 0, 1]));
 
     r.later(RETRY, 940);
@@ -2825,7 +3377,7 @@ fn a_fired_order_fills_at_most_its_own_step_budget_and_its_record_is_retried() {
     r.check();
     assert_eq!(
         (again.filled_lots, made.len()),
-        (FIRED_STEPS as u64, FIRED_STEPS),
+        (FIRED_FILLS as u64, FIRED_FILLS),
         "the rest at its retry"
     );
     assert_eq!((r.base(a, 0), r.exits_of(a), r.records()), (0, 0, 0));
@@ -5008,4 +5560,649 @@ fn a_heap_range_audit_checks_each_entry_against_its_record_and_names_the_next_cu
         Err(EngineError::HeapCorrupt),
         "a record of another market"
     );
+}
+
+impl Rig {
+    /// The seat's own list of its live exits on market `m`, as its owner reads it. The
+    /// list writes nothing.
+    fn views_on(&mut self, m: u8, seat: u32) -> Vec<ExitView> {
+        let before = self.snapshot();
+        let key = self.w.key(seat);
+        let now = self.w.now;
+        let listed = {
+            let store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            let view = self.w.markets[usize::from(m)].as_mut();
+            let parents = Parents::of(&view, now);
+            exit_views(
+                &self.w.seats,
+                &store,
+                m,
+                Trader { seat, owner: &key },
+                now,
+                Some(&parents),
+            )
+            .unwrap()
+        };
+        assert!(before == self.snapshot(), "a list wrote state");
+        listed.listed().to_vec()
+    }
+
+    fn views(&mut self, seat: u32) -> Vec<ExitView> {
+        self.views_on(0, seat)
+    }
+
+    fn replace(
+        &mut self,
+        m: usize,
+        seat: u32,
+        handle: ExitHandle,
+        spec: ExitSpec,
+    ) -> EngineResult<Result<ExitHandle, EngineError>> {
+        let owner = self.w.key(seat);
+        let before = self.snapshot();
+        let mark = self.mark(m);
+        let replaced = {
+            let now = self.w.now;
+            let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
+            let view = self.w.markets[m].as_mut();
+            let parents = Parents::of(&view, now);
+            replace_exit(
+                &mut self.w.seats,
+                &mut store,
+                &mut heap,
+                &*view.params,
+                mark,
+                now,
+                Trader {
+                    seat,
+                    owner: &owner,
+                },
+                handle,
+                &spec,
+                Some(&parents),
+            )
+        };
+        if !matches!(replaced, Ok(Ok(_))) {
+            assert!(
+                before == self.snapshot(),
+                "a refused replacement changed state"
+            );
+        }
+        self.check();
+        replaced
+    }
+
+    fn cancel_all_exits(&mut self, m: u8, seat: u32) -> u32 {
+        let owner = self.w.key(seat);
+        let cancelled = {
+            let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
+            cancel_exits(
+                &mut self.w.seats,
+                &mut store,
+                &mut heap,
+                m,
+                Trader {
+                    seat,
+                    owner: &owner,
+                },
+            )
+            .unwrap()
+        };
+        self.check();
+        cancelled
+    }
+
+    /// Every exit of market `m` on the seat's lists, with its handle, in walk order.
+    fn walked(&self, seat: u32, m: u8) -> Vec<(ExitHandle, ExitRecord)> {
+        let mut found = Vec::new();
+        for (head, _) in self.lists(seat) {
+            let mut next = head;
+            while let Some(handle) = next {
+                let body = self.body(seat, handle);
+                let stored = u64::from_le_bytes(body[RECORD_NEXT..][..8].try_into().unwrap());
+                next = handle_from_stored(stored);
+                if body[RECORD_SUBTYPE] == SUBTYPE_EXIT {
+                    let record = ExitRecord::read(&body).unwrap();
+                    if record.market == m {
+                        found.push((handle, record));
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+fn view_of(views: &[ExitView], handle: ExitHandle) -> ExitView {
+    let stored = stored_handle(handle).unwrap();
+    *views
+        .iter()
+        .find(|view| view.handle == stored)
+        .expect("the handle is listed")
+}
+
+#[test]
+fn the_owner_lists_each_exit_it_holds_with_the_handle_that_cancels_it_and_never_its_secret() {
+    let (mut r, a, _, _) = long_with_room(8);
+    assert!(r.views(a).is_empty(), "nothing set yet");
+    let [profit, loss] = r
+        .set_pair(0, a, [take_profit(1_100), stop(950)])
+        .unwrap()
+        .unwrap();
+    let part = r.set(0, a, sized(stop(900), 4)).unwrap().unwrap();
+    let views = r.views(a);
+    assert_eq!(views.len(), 3);
+
+    let p = view_of(&views, profit);
+    assert_eq!(
+        (p.kind, p.state, p.flags),
+        (EXIT_TAKE_PROFIT, EXIT_VIEW_ARMED, EXIT_VIEW_WHOLE)
+    );
+    assert_eq!(
+        (
+            p.trigger,
+            p.armed,
+            p.lots,
+            p.executed,
+            p.parent_seq,
+            p.share_bps
+        ),
+        (1_100, LOTS as u32, 0, 0, 0, 0)
+    );
+    let l = view_of(&views, loss);
+    assert_eq!(
+        (l.kind, l.flags, l.trigger, l.worst, l.expiry),
+        (
+            EXIT_STOP_LOSS,
+            EXIT_VIEW_WHOLE | EXIT_VIEW_BELOW,
+            950,
+            r.record(a, loss).worst,
+            0
+        )
+    );
+    let s = view_of(&views, part);
+    assert_eq!(
+        (s.state, s.flags, s.lots, s.armed),
+        (EXIT_VIEW_ARMED, EXIT_VIEW_BELOW, 4, 4)
+    );
+    for view in &views {
+        let bytes = bytemuck::bytes_of(view);
+        assert_eq!(bytes.len(), EXIT_VIEW_LEN);
+        assert!(
+            !bytes.windows(SECRET.len()).any(|window| window == SECRET),
+            "the receipt secret is never listed"
+        );
+    }
+
+    let read = handle_from_stored(s.handle).unwrap();
+    assert_eq!(r.cancel(0, a, read).unwrap(), Ok(()), "the listed handle");
+    let mut left: Vec<u64> = r.views(a).iter().map(|view| view.handle).collect();
+    left.sort_unstable();
+    let mut kept = vec![stored_handle(profit).unwrap(), stored_handle(loss).unwrap()];
+    kept.sort_unstable();
+    assert_eq!(left, kept);
+}
+
+#[test]
+fn an_exit_an_order_carries_lists_as_waiting_until_its_order_fills_and_then_as_armed() {
+    let (mut r, a, b, _) = long_with_room(8);
+    let (placed, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, 990, 4), &[take_share(1_100, 5_000)])
+        .unwrap()
+        .unwrap();
+    let seq = placed.resting_order_seq.unwrap();
+    let carried = handles[0].unwrap();
+    let waiting = view_of(&r.views(a), carried);
+    assert_eq!(
+        (waiting.state, waiting.parent_seq, waiting.share_bps),
+        (EXIT_VIEW_WAITING, seq, 5_000)
+    );
+    assert_eq!((waiting.armed, waiting.cum, waiting.lots), (0, 0, 0));
+
+    r.place(0, b, ioc(Side::Ask, 990, 4)).unwrap();
+    let armed = view_of(&r.views(a), carried);
+    assert_eq!(
+        (armed.state, armed.cum, armed.armed),
+        (EXIT_VIEW_ARMED, 4, 2),
+        "half of the four lots its order filled"
+    );
+    assert_eq!(armed.flags & EXIT_VIEW_PARENT_DONE, EXIT_VIEW_PARENT_DONE);
+}
+
+#[test]
+fn a_position_that_ended_lists_no_exit_though_its_records_wait_to_be_reaped() {
+    let (mut r, a, b, _) = long_on_one_market();
+    r.set(0, a, stop(950)).unwrap().unwrap();
+    r.trade(0, b, a, MARK, LOTS);
+    assert_eq!(r.base(a, 0), 0);
+    assert_eq!(r.exits_of(a), 1, "the record waits for a reap");
+    assert!(r.views(a).is_empty());
+    assert!(r.views_on(1, a).is_empty(), "nor on a market it never held");
+}
+
+#[test]
+fn a_stop_tried_and_marked_lists_as_retried_with_its_mark() {
+    let (mut r, _, b, c) = long_on_one_market();
+    let (x, handle) = blocked_stop(&mut r, b, 950);
+    r.set_mark(0, 900);
+    r.place(0, c, limit(Side::Bid, 900, LOTS)).unwrap();
+    r.fire(4);
+    let view = view_of(&r.views(x), handle);
+    assert_eq!(
+        (view.state, view.flags, view.armed),
+        (
+            EXIT_VIEW_RETRY,
+            EXIT_VIEW_WHOLE | EXIT_VIEW_BELOW | EXIT_VIEW_BLOCKED,
+            LOTS as u32
+        )
+    );
+}
+
+#[test]
+fn a_replaced_exit_keeps_its_place_and_its_room_fires_only_at_its_new_trigger_and_its_old_handle_dies(
+) {
+    let (mut r, a, _, c) = long_on_one_market();
+    let [_, loss] = r
+        .set_pair(0, a, [take_profit(1_100), stop(950)])
+        .unwrap()
+        .unwrap();
+    let kinds = |r: &mut Rig| -> Vec<u8> { r.views(a).iter().map(|view| view.kind).collect() };
+    let order = kinds(&mut r);
+    let room = (free_on(&r, a), r.heap_counts(), r.live_exits(a));
+    let flags = r.record(a, loss).flags;
+
+    let new = r.replace(0, a, loss, stop(900)).unwrap().unwrap();
+    assert_ne!(new, loss);
+    assert_eq!(
+        (free_on(&r, a), r.heap_counts(), r.live_exits(a)),
+        room,
+        "no slot and no heap room taken or given"
+    );
+    let record = r.record(a, new);
+    assert_eq!((record.trigger, record.flags), (900, flags), "its place");
+    assert_eq!(kinds(&mut r), order, "where it was on the list");
+    assert_eq!(
+        r.cancel(0, a, loss).unwrap(),
+        Err(EngineError::ExitNotFound),
+        "the old handle names nothing"
+    );
+    assert_eq!(
+        r.replace(0, a, loss, stop(940)).unwrap(),
+        Err(EngineError::ExitNotFound)
+    );
+
+    r.set_mark(0, 940);
+    r.place(0, c, limit(Side::Bid, 940, LOTS)).unwrap();
+    assert_eq!(r.fire(4).0.fired, 0, "the old trigger is gone");
+    r.set_mark(0, 890);
+    r.place(0, c, limit(Side::Bid, 890, LOTS)).unwrap();
+    assert_eq!(r.fire(4).0.filled_lots, LOTS, "the new one fires");
+    assert_eq!(r.base(a, 0), 0);
+}
+
+#[test]
+fn a_replacement_the_position_or_the_mark_does_not_allow_changes_nothing() {
+    let (mut r, a, _, _) = long_on_one_market();
+    let [_, loss] = r
+        .set_pair(0, a, [take_profit(1_100), stop(950)])
+        .unwrap()
+        .unwrap();
+    for spec in [
+        stop(1_000),
+        take_profit(1_200),
+        sized(stop(950), LOTS as u32 + 1),
+        ExitSpec {
+            worst: 960,
+            ..stop(950)
+        },
+    ] {
+        assert_eq!(
+            r.replace(0, a, loss, spec).unwrap(),
+            Err(EngineError::ExitInvalid),
+            "{spec:?}"
+        );
+    }
+    let carried_form = ExitSpec {
+        share_bps: 1,
+        ..stop(950)
+    };
+    assert_eq!(
+        r.replace(0, a, loss, carried_form),
+        Err(EngineError::ExitInvalid),
+        "a spec that contradicts itself is an error"
+    );
+    r.w.now += 3_600;
+    assert_eq!(
+        r.replace(0, a, loss, stop(940)).unwrap(),
+        Err(EngineError::ExitInvalid),
+        "no usable mark"
+    );
+}
+
+#[test]
+fn a_replacement_names_only_the_callers_own_live_exit_on_the_market() {
+    let (mut r, a, b, _) = long_on_one_market();
+    let loss = r.set(0, a, stop(950)).unwrap().unwrap();
+    let mut neighbour = r.funded(10_000);
+    while home_page(neighbour) != home_page(a) {
+        neighbour = r.funded(10_000);
+    }
+    r.trade(0, neighbour, b, MARK, LOTS);
+    let theirs = r.set(0, neighbour, stop(950)).unwrap().unwrap();
+    assert_eq!(
+        r.replace(0, a, theirs, stop(940)).unwrap(),
+        Err(EngineError::ExitNotFound),
+        "another seat's, on the same page"
+    );
+    assert_eq!(r.record(neighbour, theirs).trigger, 950);
+    assert_eq!(
+        r.replace(1, a, loss, stop(940)).unwrap(),
+        Err(EngineError::ExitNotFound),
+        "another market's"
+    );
+    r.trade(0, b, a, MARK, LOTS);
+    assert_eq!(
+        r.replace(0, a, loss, stop(940)).unwrap(),
+        Err(EngineError::ExitNotFound),
+        "an exit of a position that ended"
+    );
+}
+
+#[test]
+fn replacing_an_exit_an_order_carried_makes_it_a_standalone_exit_in_its_place() {
+    let (mut r, a, b, _) = long_with_room(8);
+    let (_, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, 990, 4), &[take_share(1_100, 5_000)])
+        .unwrap()
+        .unwrap();
+    r.place(0, b, ioc(Side::Ask, 990, 4)).unwrap();
+    let carried = handles[0].unwrap();
+    let room = r.record(a, carried).flags & (RECORD_PLACE | RECORD_GUARANTEED);
+    let new = r
+        .replace(0, a, carried, take_profit(1_200))
+        .unwrap()
+        .unwrap();
+    let record = r.record(a, new);
+    assert_eq!(
+        (
+            record.share_bps,
+            record.parent_seq,
+            record.cum,
+            record.trigger
+        ),
+        (0, 0, 0, 1_200)
+    );
+    assert_eq!(
+        record.flags & (RECORD_PLACE | RECORD_GUARANTEED | RECORD_WHOLE),
+        room | RECORD_WHOLE
+    );
+    let view = view_of(&r.views(a), new);
+    assert_eq!((view.state, view.armed), (EXIT_VIEW_ARMED, LOTS as u32 + 4));
+}
+
+#[test]
+fn a_list_lays_its_exits_where_a_sync_lays_orders_and_marks_the_snapshot() {
+    const MARKER_AT: usize = 304 + 144 + 4 + 4 + 1 + 1;
+    const VIEWS_AT: usize = MARKER_AT + 6;
+    let (mut r, a, _, _) = long_on_one_market();
+    r.set_pair(0, a, [take_profit(1_100), stop(950)])
+        .unwrap()
+        .unwrap();
+    let mut listed = ExitViews::default();
+    let views = r.views(a);
+    for view in &views {
+        listed.push(*view).unwrap();
+    }
+    let mut snapshot = SeatSnapshot::zeroed();
+    snapshot.order_count = 3;
+    snapshot.orders[31].price = 1;
+    lay_exit_views(&mut snapshot, &listed);
+    let bytes = bytemuck::bytes_of(&snapshot);
+    assert_eq!(snapshot.order_count, 0, "no order is listed beside them");
+    assert_eq!(&bytes[MARKER_AT..MARKER_AT + 2], &[EXITS_LISTED, 2]);
+    assert_eq!(
+        &bytes[VIEWS_AT..VIEWS_AT + 2 * EXIT_VIEW_LEN],
+        bytemuck::cast_slice::<ExitView, u8>(&views)
+    );
+    assert!(
+        bytes[VIEWS_AT + 2 * EXIT_VIEW_LEN..]
+            .iter()
+            .all(|byte| *byte == 0),
+        "the rest of the order region is clear"
+    );
+    assert!(VIEWS_AT + EXIT_LIMIT as usize * EXIT_VIEW_LEN <= bytes.len());
+}
+
+#[test]
+fn cancelling_every_exit_of_a_position_gives_back_their_room_and_keeps_the_position() {
+    for pooled in [false, true] {
+        let (mut r, a, _, _) = long_held(pooled);
+        let empty = (r.heap_counts(), r.live_exits(a));
+        assert_eq!(r.cancel_all_exits(0, a), 0, "nothing to cancel");
+        r.set_pair(0, a, [take_profit(1_100), stop(950)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.cancel_all_exits(0, a), 2, "pooled {pooled}");
+        assert!(r.views(a).is_empty());
+        assert_eq!(r.records(), 0);
+        assert_eq!((r.heap_counts(), r.live_exits(a)), empty);
+        assert_eq!(r.base(a, 0), LOTS as i64, "the position stays");
+        assert_eq!(r.cancel_all_exits(0, a), 0);
+    }
+}
+
+#[test]
+fn cancelling_every_exit_takes_records_that_no_longer_protect_anything_too() {
+    let (mut r, a, b, _) = long_with_room(8);
+    r.set_pair(0, a, [take_profit(1_100), stop(950)])
+        .unwrap()
+        .unwrap();
+    r.set(0, a, sized(stop(900), 4)).unwrap().unwrap();
+    r.trade(0, b, a, MARK, 4);
+    let left = r.exits_of(a);
+    assert_eq!(left, 3);
+    assert_eq!(r.cancel_all_exits(0, a), left);
+    assert_eq!((r.records(), r.exits_of(a)), (0, 0));
+}
+
+#[derive(Clone, Debug)]
+enum Listing {
+    Set {
+        seat: usize,
+        exit: Planned,
+    },
+    Replace {
+        seat: usize,
+        at: usize,
+        exit: Planned,
+    },
+    Cancel {
+        seat: usize,
+        at: usize,
+    },
+    CancelAll {
+        seat: usize,
+    },
+    Carried {
+        seat: usize,
+        buy: bool,
+        share: u16,
+        away: u64,
+    },
+    Mark(u64),
+    Bids(u64),
+    Asks(u64),
+    Trade {
+        seat: usize,
+        buy: bool,
+        lots: u64,
+    },
+    Fire(usize),
+    Wait,
+}
+
+fn listing() -> impl Strategy<Value = Listing> {
+    prop_oneof![
+        (0..3usize, planned()).prop_map(|(seat, exit)| Listing::Set { seat, exit }),
+        (0..3usize, 0..8usize, planned()).prop_map(|(seat, at, exit)| Listing::Replace {
+            seat,
+            at,
+            exit
+        }),
+        (0..3usize, 0..8usize).prop_map(|(seat, at)| Listing::Cancel { seat, at }),
+        (0..3usize).prop_map(|seat| Listing::CancelAll { seat }),
+        (0..3usize, any::<bool>(), 1..=10_000u16, 1..20u64).prop_map(|(seat, buy, share, away)| {
+            Listing::Carried {
+                seat,
+                buy,
+                share,
+                away,
+            }
+        }),
+        (90..110u64).prop_map(Listing::Mark),
+        (1..30u64).prop_map(Listing::Bids),
+        (1..30u64).prop_map(Listing::Asks),
+        (0..3usize, any::<bool>(), 1..15u64).prop_map(|(seat, buy, lots)| Listing::Trade {
+            seat,
+            buy,
+            lots
+        }),
+        (1..=MAX_FIRES_PER_PASS).prop_map(Listing::Fire),
+        Just(Listing::Wait),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Exits set, carried by orders, replaced, cancelled one by one by the handle the list
+    /// gave, cancelled all at once, fired and partly closed, on positions inline and in
+    /// the pool. After every step the owner's list is exactly the records its position's
+    /// list holds that a reap would keep, in walk order, field for field, with the handle
+    /// that names each; a reap changes no line of it; and no line arms more lots than the
+    /// position holds.
+    #[test]
+    fn the_owners_list_is_the_walk_of_its_live_records(
+        steps in proptest::collection::vec(listing(), 1..40),
+    ) {
+        let mut r = Rig::new(5, 32, 2 * LEDGER_SEATS + 8);
+        let traders: Vec<u32> = (0..3).map(|_| r.funded(1_000_000)).collect();
+        let maker = r.funded(COUNTERPARTY);
+        for (at, trader) in traders.iter().enumerate() {
+            if at > 0 {
+                for m in 1..5 {
+                    r.trade(m, *trader, maker, MARK, LOTS);
+                }
+            }
+            if at % 2 == 0 {
+                r.trade(0, *trader, maker, MARK, LOTS);
+            } else {
+                r.trade(0, maker, *trader, MARK, LOTS);
+            }
+        }
+        for step in steps {
+            match step {
+                Listing::Set { seat, exit } => {
+                    let trader = traders[seat];
+                    let mark = r.mark(0).unwrap();
+                    let long = r.base(trader, 0) > 0;
+                    let _ = r.set(0, trader, exit.spec(mark, long)).unwrap();
+                }
+                Listing::Replace { seat, at, exit } => {
+                    let trader = traders[seat];
+                    let views = r.views(trader);
+                    if let Some(view) = views.get(at % views.len().max(1)) {
+                        let mark = r.mark(0).unwrap();
+                        let long = r.base(trader, 0) > 0;
+                        let handle = handle_from_stored(view.handle).unwrap();
+                        let replaced = r.replace(0, trader, handle, exit.spec(mark, long)).unwrap();
+                        if let Ok(new) = replaced {
+                            prop_assert_eq!(
+                                r.cancel(0, trader, handle).unwrap(),
+                                Err(EngineError::ExitNotFound)
+                            );
+                            let new = stored_handle(new).unwrap();
+                            let listed = r.views(trader).iter().any(|line| line.handle == new);
+                            prop_assert!(listed, "the new handle is listed");
+                        }
+                    }
+                }
+                Listing::Cancel { seat, at } => {
+                    let trader = traders[seat];
+                    let views = r.views(trader);
+                    if let Some(view) = views.get(at % views.len().max(1)) {
+                        let handle = handle_from_stored(view.handle).unwrap();
+                        prop_assert_eq!(r.cancel(0, trader, handle).unwrap(), Ok(()));
+                    }
+                }
+                Listing::CancelAll { seat } => {
+                    let trader = traders[seat];
+                    let listed = r.walked(trader, 0).len();
+                    prop_assert_eq!(r.cancel_all_exits(0, trader) as usize, listed);
+                    prop_assert!(r.views(trader).is_empty());
+                }
+                Listing::Carried { seat, buy, share, away } => {
+                    let trader = traders[seat];
+                    let mark = r.mark(0).unwrap();
+                    let (side, price, trigger) = if buy {
+                        (Side::Bid, mark - 10, mark + away * 10)
+                    } else {
+                        (Side::Ask, mark + 10, mark - away * 10)
+                    };
+                    let spec = take_share(trigger, share);
+                    let _ = r.place_with_exits(0, trader, limit(side, price, 2), &[spec]);
+                }
+                Listing::Mark(tens) => r.set_mark(0, tens * 10),
+                Listing::Bids(lots) => {
+                    let price = r.mark(0).unwrap();
+                    let _ = r.place(0, maker, limit(Side::Bid, price, lots));
+                }
+                Listing::Asks(lots) => {
+                    let price = r.mark(0).unwrap();
+                    let _ = r.place(0, maker, limit(Side::Ask, price, lots));
+                }
+                Listing::Trade { seat, buy, lots } => {
+                    let price = r.mark(0).unwrap();
+                    let side = if buy { Side::Bid } else { Side::Ask };
+                    let _ = r.place(0, traders[seat], ioc(side, price, lots));
+                }
+                Listing::Fire(max) => {
+                    r.fire(max);
+                }
+                Listing::Wait => {
+                    let mark = r.mark(0).unwrap();
+                    r.later(RETRY, mark);
+                }
+            }
+            for trader in &traders {
+                let views = r.views(*trader);
+                let mut reaped = r.clone();
+                reaped.reap_on(*trader, 0, 64);
+                prop_assert_eq!(reaped.views(*trader), views.clone(), "a reap moves no line");
+                let walked = reaped.walked(*trader, 0);
+                prop_assert_eq!(views.len(), walked.len());
+                let held = r.base(*trader, 0).unsigned_abs();
+                for (view, (handle, record)) in views.iter().zip(&walked) {
+                    prop_assert_eq!(view.handle, stored_handle(*handle).unwrap());
+                    prop_assert_eq!(
+                        (view.kind, view.trigger, view.worst, view.expiry),
+                        (record.exit_kind, record.trigger, record.worst, record.expiry)
+                    );
+                    prop_assert_eq!(
+                        (view.parent_seq, view.share_bps, view.executed, view.cum, view.lots),
+                        (record.parent_seq, record.share_bps, record.executed, record.cum, record.size)
+                    );
+                    prop_assert!(u64::from(view.armed) <= held);
+                    match view.state {
+                        EXIT_VIEW_WAITING => prop_assert_eq!(view.armed, 0),
+                        EXIT_VIEW_ARMED => prop_assert!(matches!(record.region, 1 | 2)),
+                        EXIT_VIEW_RETRY => prop_assert_eq!(record.region, 5),
+                        other => prop_assert!(false, "state {}", other),
+                    }
+                }
+            }
+        }
+    }
 }

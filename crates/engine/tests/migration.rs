@@ -18,6 +18,13 @@ use trigger_rig::*;
 
 const NO_FUNDING: FundingIndices = [None; MARKETS];
 
+/// Every market of `w`, a bit per market id, as the root record step lists them.
+fn markets_of(w: &World) -> u8 {
+    w.markets
+        .iter()
+        .fold(0, |markets, state| markets | 1 << state.params.market_id)
+}
+
 fn funding_of(w: &World) -> FundingIndices {
     let mut funding = NO_FUNDING;
     for state in &w.markets {
@@ -39,22 +46,27 @@ fn open_interest_of(w: &World) -> OpenInterest {
 }
 
 /// The census of every seat of `seats`, read in calls of the sizes `calls` gives in turn.
-fn census_in_calls(seats: &[Seat], funding: &FundingIndices, calls: &[usize]) -> Census {
+fn census_in_calls(
+    seats: &[Seat],
+    markets: u8,
+    funding: &FundingIndices,
+    calls: &[usize],
+) -> Census {
     let mut census = Census::new(u32::try_from(seats.len()).unwrap());
     let mut sizes = calls.iter().copied().filter(|size| *size > 0).cycle();
     let mut at = 0;
     while at < seats.len() {
         let size = sizes.next().unwrap_or(seats.len());
         for seat in seats.iter().skip(at).take(size) {
-            census.read(seat, funding, 0).unwrap();
+            census.read(seat, markets, funding, 0).unwrap();
         }
         at += size;
     }
     census
 }
 
-fn census_of(seats: &[Seat], funding: &FundingIndices) -> Census {
-    census_in_calls(seats, funding, &[seats.len()])
+fn census_of(seats: &[Seat], markets: u8, funding: &FundingIndices) -> Census {
+    census_in_calls(seats, markets, funding, &[seats.len()])
 }
 
 fn trader(collateral: i64) -> Seat {
@@ -100,6 +112,9 @@ fn small_exchange() -> Vec<Seat> {
     seats
 }
 
+/// The small exchange's one market, SOL at id 0.
+const SOL: u8 = 0b1;
+
 const SOL_FUNDING: FundingIndices = {
     let mut funding = NO_FUNDING;
     funding[0] = Some(130);
@@ -109,7 +124,7 @@ const SOL_FUNDING: FundingIndices = {
 #[test]
 fn the_small_exchange_owes_its_seats_what_each_balance_and_position_adds_up_to() {
     let seats = small_exchange();
-    let mut census = census_of(&seats, &SOL_FUNDING);
+    let mut census = census_of(&seats, SOL, &SOL_FUNDING);
     // 1,234 + 50,000,000 + 10,000,000 + (-750,000 - 5 * 30) + 20,000,000
     // + (752,500 + 5 * 40) + 3,000,000 + 500 + 250
     assert_eq!(census.owed(), 83_004_534);
@@ -138,8 +153,8 @@ fn a_balance_of_another_token_is_read_past_and_left_out_of_the_booked_sum() {
         locked: 3_000,
     };
     let kept = other[4];
-    let mut census = census_of(&other, &SOL_FUNDING);
-    assert_eq!(census, census_of(&seats, &SOL_FUNDING));
+    let mut census = census_of(&other, SOL, &SOL_FUNDING);
+    assert_eq!(census, census_of(&seats, SOL, &SOL_FUNDING));
     let mut held = [None; MARKETS];
     held[0] = Some(5);
     assert_eq!(census.finish(&held), Ok(83_004_534));
@@ -157,13 +172,13 @@ fn the_contract_vector_books_one_million_seven_hundred_fifty_thousand() {
     let b = holding(trader(500_000), 0, 0, position(-3, 3_000_000, 100), 0);
     let mut funding = NO_FUNDING;
     funding[0] = Some(110);
-    let mut census = census_of(&[Seat::zeroed(), Seat::zeroed(), a, b], &funding);
+    let mut census = census_of(&[Seat::zeroed(), Seat::zeroed(), a, b], SOL, &funding);
     let mut held = [None; MARKETS];
     held[0] = Some(3);
     assert_eq!(census.finish(&held), Ok(1_750_000));
     let mut stale = NO_FUNDING;
     stale[0] = Some(100);
-    let census = census_of(&[Seat::zeroed(), Seat::zeroed(), a, b], &stale);
+    let census = census_of(&[Seat::zeroed(), Seat::zeroed(), a, b], SOL, &stale);
     assert_eq!(census.owed(), 1_750_000, "the total hides a stale index");
 }
 
@@ -185,7 +200,7 @@ fn a_seat_with_every_slot_held_and_every_order_resting_is_read_whole() {
     for owed in funding.iter_mut().take(SEAT_SLOTS) {
         *owed = Some(10);
     }
-    let census = census_of(&[seat], &funding);
+    let census = census_of(&[seat], 0b1111, &funding);
     // Each slot owes `-base * 1,000 - base * 7`, and the bases cancel two by two.
     assert_eq!(census.owed(), 1_000_000);
     assert_eq!(census.positions, 4);
@@ -211,12 +226,12 @@ fn a_seat_the_next_layout_reads_differently_is_refused_and_the_census_does_not_m
         |seat: &mut Seat| seat.slot_markets[1] = u8::try_from(MARKETS).unwrap() + 1,
     ] {
         let mut census = Census::new(8);
-        census.read(&seats[0], &SOL_FUNDING, 0).unwrap();
+        census.read(&seats[0], SOL, &SOL_FUNDING, 0).unwrap();
         let mut bad = seats[2];
         poke(&mut bad);
         let before = census;
         assert_eq!(
-            census.read(&bad, &SOL_FUNDING, 0),
+            census.read(&bad, SOL, &SOL_FUNDING, 0),
             Err(E::MigrationSeatUnconvertible)
         );
         assert_eq!(census, before);
@@ -227,26 +242,52 @@ fn a_seat_the_next_layout_reads_differently_is_refused_and_the_census_does_not_m
     }
 }
 
+/// A slot tagged with a market id at which no market exists is refused though it holds
+/// nothing, at every id below `MARKETS`; once the id names a market that is not a perp,
+/// the same slot is a spot order's tag and only its orders are counted.
+#[test]
+fn a_tag_naming_no_market_is_refused_though_its_slot_holds_nothing() {
+    let seats = small_exchange();
+    for id in 1..u8::try_from(MARKETS).unwrap() {
+        let mut tagged = seats[2];
+        tagged.slot_markets[1] = id + 1;
+        tagged.slot_orders[1] = 1;
+        let mut census = Census::new(8);
+        census.read(&seats[0], SOL, &SOL_FUNDING, 0).unwrap();
+        let before = census;
+        assert_eq!(
+            census.read(&tagged, SOL, &SOL_FUNDING, 0),
+            Err(E::MigrationSeatUnconvertible),
+            "id {id}"
+        );
+        assert_eq!(census, before);
+        census
+            .read(&tagged, SOL | 1 << id, &SOL_FUNDING, 0)
+            .unwrap();
+        assert_eq!((census.orders, census.positions), (1, 1), "id {id}");
+    }
+}
+
 #[test]
 fn the_census_ends_once_after_its_last_seat_and_reads_nothing_after() {
     let seats = small_exchange();
     let mut census = Census::new(8);
     for seat in &seats[..7] {
-        census.read(seat, &SOL_FUNDING, 0).unwrap();
+        census.read(seat, SOL, &SOL_FUNDING, 0).unwrap();
     }
     let mut held = [None; MARKETS];
     held[0] = Some(5);
     assert_eq!(census.finish(&held), Err(E::MigrationStepOrder));
-    census.read(&seats[7], &SOL_FUNDING, 0).unwrap();
+    census.read(&seats[7], SOL, &SOL_FUNDING, 0).unwrap();
     assert_eq!(
-        census.read(&seats[7], &SOL_FUNDING, 0),
+        census.read(&seats[7], SOL, &SOL_FUNDING, 0),
         Err(E::MigrationStepOrder),
         "a ninth seat of eight"
     );
     assert!(census.finish(&held).is_ok());
     assert_eq!(census.finish(&held), Err(E::MigrationStepOrder));
     assert_eq!(
-        census.read(&seats[0], &SOL_FUNDING, 0),
+        census.read(&seats[0], SOL, &SOL_FUNDING, 0),
         Err(E::MigrationStepOrder)
     );
 }
@@ -255,7 +296,7 @@ fn the_census_ends_once_after_its_last_seat_and_reads_nothing_after() {
 fn lots_one_off_a_book_or_a_side_and_a_negative_total_are_refused() {
     let seats = small_exchange();
     for (held, why) in [(4, "below the book"), (6, "above the book")] {
-        let mut census = census_of(&seats, &SOL_FUNDING);
+        let mut census = census_of(&seats, SOL, &SOL_FUNDING);
         let mut open_interest = [None; MARKETS];
         open_interest[0] = Some(held);
         assert_eq!(
@@ -267,12 +308,12 @@ fn lots_one_off_a_book_or_a_side_and_a_negative_total_are_refused() {
     }
     let mut lopsided = seats.clone();
     lopsided[3].perp[0].base = -4;
-    let mut census = census_of(&lopsided, &SOL_FUNDING);
+    let mut census = census_of(&lopsided, SOL, &SOL_FUNDING);
     let mut open_interest = [None; MARKETS];
     open_interest[0] = Some(5);
     assert_eq!(census.finish(&open_interest), Err(E::MigrationSumMismatch));
 
-    let mut lots_on_a_spot_id = census_of(&seats, &SOL_FUNDING);
+    let mut lots_on_a_spot_id = census_of(&seats, SOL, &SOL_FUNDING);
     assert_eq!(
         lots_on_a_spot_id.finish(&[None; MARKETS]),
         Err(E::MigrationSumMismatch)
@@ -280,7 +321,7 @@ fn lots_one_off_a_book_or_a_side_and_a_negative_total_are_refused() {
 
     let mut indebted = vec![trader(-10)];
     indebted.push(trader(3));
-    let mut census = census_of(&indebted, &NO_FUNDING);
+    let mut census = census_of(&indebted, 0, &NO_FUNDING);
     assert_eq!(
         census.finish(&[None; MARKETS]),
         Err(E::MigrationSumMismatch)
@@ -468,9 +509,9 @@ proptest! {
         calls in prop::collection::vec(1usize..7, 1..5),
     ) {
         let (w, _) = traded(&ops);
-        let funding = funding_of(&w);
-        let whole = census_of(&w.seats, &funding);
-        let split = census_in_calls(&w.seats, &funding, &calls);
+        let (markets, funding) = (markets_of(&w), funding_of(&w));
+        let whole = census_of(&w.seats, markets, &funding);
+        let split = census_in_calls(&w.seats, markets, &funding, &calls);
         prop_assert_eq!(split, whole);
 
         let mut census = whole;
@@ -567,7 +608,7 @@ fn the_traded_exchanges_hold_positions_resting_orders_and_funding_owed() {
             "a spot ask tags a slot, and the tag stays after its cancel"
         );
     }
-    let census = census_of(&w.seats, &funding_of(&w));
+    let census = census_of(&w.seats, markets_of(&w), &funding_of(&w));
     assert!(census.positions >= 4);
     assert_eq!(
         census.orders, 2,
@@ -612,11 +653,11 @@ fn the_clearing_step_drops_each_record_as_its_owner_cancelling_it_would_and_move
     let mut cleared = armed();
     let a = cleared.a;
     let seats = cleared.w.seats.clone();
-    let funding = funding_of(&cleared.w);
-    let owed = census_of(&seats, &funding).owed();
+    let (markets, funding) = (markets_of(&cleared.w), funding_of(&cleared.w));
+    let owed = census_of(&seats, markets, &funding).owed();
     assert_eq!(clear_triggers(&mut cleared.book(), 0, SEATS + 100), Ok(2));
     assert_eq!(cleared.w.seats, seats, "no seat is read or written");
-    assert_eq!(census_of(&cleared.w.seats, &funding).owed(), owed);
+    assert_eq!(census_of(&cleared.w.seats, markets, &funding).owed(), owed);
     {
         let book = cleared.book();
         assert_eq!(book.check_invariants(), Ok(()));
@@ -712,8 +753,8 @@ fn a_slot_a_spot_order_left_tagged_is_read_with_no_lots_and_only_its_orders_coun
         .position(|tag| *tag == 2)
         .expect("the resting spot order tags a slot");
     assert_eq!(tagged.perp[at], PerpSlot::zeroed());
-    let funding = funding_of(&w);
-    let resting = census_of(&w.seats, &funding);
+    let (markets, funding) = (markets_of(&w), funding_of(&w));
+    let resting = census_of(&w.seats, markets, &funding);
     assert_eq!(
         (resting.orders, resting.long[1], resting.short[1]),
         (1, 0, 0)
@@ -721,7 +762,7 @@ fn a_slot_a_spot_order_left_tagged_is_read_with_no_lots_and_only_its_orders_coun
 
     assert_eq!(w.cancel_all(spot, seat, 4), Ok(1));
     assert_eq!(w.seats[seat as usize].slot_markets[at], 2, "the tag stays");
-    let mut census = census_of(&w.seats, &funding);
+    let mut census = census_of(&w.seats, markets, &funding);
     assert_eq!(census.orders, 0);
     assert_eq!(
         census.finish(&open_interest_of(&w)).map(i128::from),
@@ -877,7 +918,7 @@ fn ready_for(ledger: u32, heap: u32) -> (Migration, Meter) {
     record.record_cleared(0, ledger).unwrap();
     let mut seats = small_exchange();
     seats.resize(ledger as usize, Seat::zeroed());
-    let mut census = census_of(&seats, &SOL_FUNDING);
+    let mut census = census_of(&seats, SOL, &SOL_FUNDING);
     let mut held = [None; MARKETS];
     held[0] = Some(5);
     assert_eq!(record.finish_census(&mut census, &held), Ok(BOOKED));
@@ -1016,6 +1057,20 @@ fn the_switch_is_refused_with_one_account_missing() {
     ] {
         assert_eq!(record.require_switch(&at), Err(E::MigrationIncomplete));
     }
+    let no_heap = Migration {
+        heaps: 0,
+        heap_capacity: [0; MARKETS],
+        ..record
+    };
+    let unpublished = Switch {
+        published_heaps: [0; MARKETS],
+        ..at
+    };
+    assert_eq!(
+        no_heap.require_switch(&unpublished),
+        Err(E::MigrationIncomplete),
+        "the heap step, a step missing before any heap is judged short"
+    );
 }
 
 #[test]
