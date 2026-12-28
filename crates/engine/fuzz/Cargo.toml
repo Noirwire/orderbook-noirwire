@@ -63,3 +63,17 @@ path = "fuzz_targets/vault.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "orders"
+path = "fuzz_targets/orders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exits"
+path = "fuzz_targets/exits.rs"
+test = false
+doc = false
+bench = false
