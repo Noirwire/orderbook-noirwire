@@ -1,0 +1,106 @@
+{
+  "programId": "9YiFamFrLbCiNYQczPwKfSwnnaTjDNWm9guokUGxB1z8",
+  "program": null,
+  "layoutWord": 861427534,
+  "layout": "current",
+  "paused": false,
+  "seatCapacity": 8192,
+  "seatsInUse": null,
+  "sweepAt": null,
+  "exchange": {
+    "admin": "3iRc7QCcFuRS5D92KDCbcBBMiuYCS3B5ByPC9SZnFmxx",
+    "gate": "ETDkHaNCnoFa5prTWy9wyXBXHe7XNcCfvuqA9bkPeamR",
+    "oracle": "2qmdUg7xSV8KVDJ9B8Ys4T2oCEJMaYErKeRBVCHovbiU",
+    "maxSteps": 16,
+    "collateralToken": 0,
+    "maxSeatsPerDay": 5,
+    "minSeatDeposit": "0",
+    "perpMarkets": [0],
+    "quote": {
+      "account": "11111111111111111111111111111111",
+      "feed": 7,
+      "depegBps": 100,
+      "maxAge": "180",
+      "price": "0",
+      "publishTime": "0",
+      "okUntil": "0",
+      "state": 2
+    }
+  },
+  "tokens": [
+    {
+      "index": 0,
+      "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "custody": "11111111111111111111111111111111",
+      "custodyVisibility": "public",
+      "custodyBalance": "4210000000"
+    }
+  ],
+  "stats": {
+    "orders": "41337",
+    "fills": "9871"
+  },
+  "insurance": null,
+  "fees": null,
+  "markets": [
+    {
+      "id": 0,
+      "baseSymbol": "SOL",
+      "quoteSymbol": "USDC",
+      "capacity": 1024,
+      "params": {
+        "tick": "10",
+        "baseLot": "1000000",
+        "minSize": "1",
+        "minNotional": "1000000",
+        "uncoveredShortfall": "0",
+        "fundingInterval": "60",
+        "maxPriceAge": "10",
+        "openInterestCap": "111111",
+        "settleWindow": "900",
+        "positionCap": "22222",
+        "bandBps": 400,
+        "imBps": 2000,
+        "mmBps": 500,
+        "takerFeeBps": 5,
+        "liqPenaltyBps": 200,
+        "fundingCapBps": 50,
+        "maxMoveBps": 250,
+        "maxOpenOrders": 32,
+        "liqBufferBps": 100,
+        "liqInsuranceShareBps": 5000,
+        "feeInsuranceShareBps": 10000,
+        "minPublishGap": 1,
+        "kind": 2,
+        "status": 0,
+        "marketId": 0,
+        "baseToken": 0,
+        "quoteToken": 0,
+        "oracleHealth": 0,
+        "access": 0
+      },
+      "price": {
+        "mark": "150120",
+        "publishTime": "1766800000",
+        "feed": 6,
+        "expo": -8,
+        "baseDecimals": 9,
+        "quoteDecimals": 6,
+        "account": "ENYwebBThHzmzwPLAQvCucUTsjyfBSZdD9ViXksS4jPu"
+      },
+      "openInterest": "4321",
+      "volume": "123456789"
+    }
+  ],
+  "accounts": [
+    { "name": "exchange", "address": "HDSHJEuEedVgRDFJaGiU1NDTGoYrwgqvC6Rr1ftwYsoi", "served": true, "length": 596, "lamports": 20992, "owner": "9YiFamFrLbCiNYQczPwKfSwnnaTjDNWm9guokUGxB1z8" },
+    { "name": "ledger", "address": "EJZqYi1HGajZNahxxzWmUivT9wJrok2Q12mxdaS2BZzf", "served": false, "length": null, "lamports": null, "owner": null },
+    { "name": "stats", "address": "6bRQpR28ej8cQyt8UAhw7wnH9VDsuSAfsGAJFW43CDNq", "served": true, "length": 160, "lamports": 7040, "owner": "9YiFamFrLbCiNYQczPwKfSwnnaTjDNWm9guokUGxB1z8" },
+    { "name": "market 0", "address": "9agLMrWusSG8rJ1wt9kVM278HcQPtaLgC3XRRQ3TLvw8", "served": true, "length": 160, "lamports": 7040, "owner": "9YiFamFrLbCiNYQczPwKfSwnnaTjDNWm9guokUGxB1z8" },
+    { "name": "book 0", "address": "9BqhnFcgFCXAjePiwbSXw6DzV3eF5spcYqW3vm7XNdPr", "served": false, "length": null, "lamports": null, "owner": null },
+    { "name": "tape 0", "address": "7yVb1e1NNom3RNgSAfZ1kShdi9pWxe7gBWTa2Ak7Kbo8", "served": true, "length": 28712, "lamports": 920704, "owner": "9YiFamFrLbCiNYQczPwKfSwnnaTjDNWm9guokUGxB1z8" },
+    { "name": "price feed 0", "address": "2nhzEaxoDtRQPQrb1oGtUd8XbTRVrb6VWhCDJBc85uYE", "served": true, "length": 176, "lamports": 7552, "owner": "9YiFamFrLbCiNYQczPwKfSwnnaTjDNWm9guokUGxB1z8" },
+    { "name": "trigger book 0", "address": "37SAChkijAZrZgaePBzGM3dRWhmqTiXBhFh9nLta72T1", "served": false, "length": null, "lamports": null, "owner": null },
+    { "name": "custody 0", "address": "11111111111111111111111111111111", "served": true, "length": 165, "lamports": 2039280, "owner": "TokenkegQfeZyiNwAJbNBGKPFXCWuBvf9Ss623VQ5DA" }
+  ]
+}

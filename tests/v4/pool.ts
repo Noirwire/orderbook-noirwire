@@ -31,6 +31,7 @@ import {
   ATTACHED_EXITS,
   CORE4,
   EXIT_KIND,
+  EXIT_LIMIT,
   EXIT_WHOLE,
   FIRED_ORDER_STEPS,
   HOME_PAGES_ON,
@@ -41,6 +42,7 @@ import {
   MAX_FILLS,
   NEXT_LAYOUT_MAX_STEPS,
   MAX_FIRES_PER_PASS,
+  MAX_OPEN_ORDERS,
   MAX_POSITIONS,
   MAX_SKIPS,
   NEW_CLAIMS,
@@ -48,6 +50,7 @@ import {
   ORDER_TYPE,
   POOL_CREATE_SLOTS,
   POOL_GROW_SLOTS,
+  POOL_LOW_PERCENT,
   POOL_PAGES,
   POOL_PAGE_NUMBERS,
   POOL_SLOT_LEN,
@@ -99,6 +102,7 @@ import {
   SEAT_CLOSED,
   SEAT_OPEN,
   USD,
+  attempted,
   custodyOf,
   exchangeBalance,
   limits,
@@ -138,7 +142,12 @@ import {
   walkedTo,
   type KeyedBuild,
 } from "./tracer";
-import { grownForTheLedger, perpsOnChain } from "./protection-support";
+import {
+  grownForTheLedger,
+  ledgerSeats,
+  perpsOnChain,
+  resultsFor,
+} from "./protection-support";
 
 const BPS = 10_000n;
 const PRICE = 150_000n;
@@ -362,11 +371,20 @@ const BLOCKING_MAKERS = 2;
 const BIDS_PER_BLOCKING_MAKER = 4;
 const WALL_BIDS = BLOCKING_MAKERS * BIDS_PER_BLOCKING_MAKER;
 /**
- * The bids behind the wall a fired order on a reduce-only market fills in the attempt
- * that removes the wall, the rest of its step budget: it removes a bid it could only grow
- * only when that same attempt fills behind it.
+ * A fill costs a call its step and half a step for the walk of its maker's exits, whatever
+ * the maker's order carries (the engine's `WALKS_PER_STEP`).
  */
-const FILLED_BEHIND_THE_WALL = FIRED_ORDER_STEPS - WALL_BIDS / HOLDS_PER_STEP;
+const STEPS_A_FILL = 1.5;
+/** The fills of a fired order's steps: 6. */
+const FIRED_ORDER_FILLS = Math.floor(FIRED_ORDER_STEPS / STEPS_A_FILL);
+/**
+ * The bids behind the wall a fired order on a reduce-only market fills in the attempt
+ * that removes the wall, what the rest of its step budget buys: 5. It removes a bid it
+ * could only grow only when that same attempt fills behind it.
+ */
+const FILLED_BEHIND_THE_WALL = Math.floor(
+  (FIRED_ORDER_STEPS - WALL_BIDS / HOLDS_PER_STEP) / STEPS_A_FILL,
+);
 /** The first holder's stop fires on an open market, the second's on a reduce-only one. */
 const OPEN_STOP = PRICE - 1_000n;
 const OPEN_FALL = PRICE - 1_500n;
@@ -374,8 +392,8 @@ const STOPPED_STOP = PRICE - 2_500n;
 const STOPPED_FALL = PRICE - 3_000n;
 /**
  * The costliest pass of one fire: the most retried records a pass moves back to their
- * region and the most stale ones it releases beside its fire. Four take profits fire at
- * `RETRIED_TAKE_PROFIT` into no bid and wait in the retry region; eight stops at
+ * region and the most stale ones it releases beside its fire. Four take profits cross at
+ * `RETRIED_TAKE_PROFIT`, meet no bid and wait in the retry region; eight stops at
  * `STALE_STOP` go stale as their seats close; the fire is a stop at `VICTIM_STOP`, the
  * stale stops deeper below the mark at `VICTIM_FALL`.
  */
@@ -385,7 +403,25 @@ const RETRIED_TAKE_PROFIT = PRICE + 2_000n;
 const STALE_STOP = PRICE - 1_000n;
 const VICTIM_STOP = PRICE - 2_000n;
 const VICTIM_FALL = PRICE - 2_500n;
-/** The root record's published pool supply: eight pages of a capacity and a free count, from byte 128. */
+/**
+ * The costliest fill of an order that carries exits: the call walks its maker's list of
+ * exits on the market to credit the fill. Ten seats at twelve positions, long on a market
+ * they hold in the pool, each rest a one-lot bid at `ATTACHED_BID` carrying a stop and set
+ * seven exits more on the position, `EXIT_LIMIT` in all; a stop at `VICTIM_STOP` fires
+ * into those bids, and an order of an order's whole step bound sells into them. Every fill
+ * costs a call a step and a half (`STEPS_A_FILL`), its own and the walk's, whether or not
+ * the maker's order carries exits.
+ */
+const ATTACHED_MAKERS = 10;
+/** The steps of an order on a market without an extension, whatever its class: 13. */
+const ORDER_STEPS = NEXT_LAYOUT_MAX_STEPS - 2;
+/** The fills they buy: 8. */
+const ORDER_FILLS = Math.floor(ORDER_STEPS / STEPS_A_FILL);
+const ATTACHED_BID = PRICE + 1_200n;
+const SET_BESIDE = EXIT_LIMIT - 1;
+const MAKER_STOP = PRICE - 20_000n;
+const MAKER_TAKE_PROFIT = PRICE + 20_000n;
+/** The root record's published pool supply: eight pages of a capacity, a low flag and three reserved bytes, from byte 128. */
 const ROOT4_POOL_SUPPLY_AT = 128;
 const ROOT4_POOL_SUPPLY_END = ROOT4_POOL_SUPPLY_AT + 8 * 8;
 /** A reserve set on one page while the supply is published, so the figure is seen to leave it out. */
@@ -530,6 +566,13 @@ async function soldBack(
 
 const poolPage = async (page: number) =>
   decodePoolPage(await throughThePort(nextAddresses.poolPage(page)));
+const rootBytes = () => throughThePort(nextAddresses.root4);
+/** `publish_pool_supply_v4` by a wallet with no seat, naming `pages`. */
+const publishing = (pages: number[] = POOL_PAGE_NUMBERS) =>
+  send(rollup, next.publishPoolSupply(pages), stranger);
+/** Whether a page of `capacity` slots with `open` free above its reserve runs low. */
+const runsLow = (capacity: number, open: number) =>
+  Math.max(0, open) * 100 < POOL_LOW_PERCENT * capacity;
 const homePage = (trader: Trader) => poolPage(homePageOf(trader.seat));
 const poolPageBytes = (page: number) =>
   throughThePort(nextAddresses.poolPage(page));
@@ -674,9 +717,14 @@ async function openBidsOn(trader: Trader, marketId: number): Promise<bigint> {
 
 /** Grows the seat's home page until an ordinary claim there has a slot. */
 async function roomForAnExit(trader: Trader) {
+  await roomForExits(trader, 1);
+}
+
+/** Grows the seat's home page until ordinary claims there have `count` slots. */
+async function roomForExits(trader: Trader, count: number) {
   for (;;) {
     const { free, reserve } = await homePage(trader);
-    if (free > reserve) return;
+    if (free - reserve >= count) return;
     await send(
       rollup,
       next.growPoolPage(
@@ -689,9 +737,14 @@ async function roomForAnExit(trader: Trader) {
   }
 }
 
-/** `set_trigger_v4` of a whole stop loss at `trigger` on `marketId`. */
+/** `set_trigger_v4` of a whole stop loss at `trigger` on `marketId`, dead after `expiry` when given. */
 const settingStop =
-  (trader: Trader, marketId: number, trigger: bigint): KeyedBuild =>
+  (
+    trader: Trader,
+    marketId: number,
+    trigger: bigint,
+    expiry = 0n,
+  ): KeyedBuild =>
   (use, clientOrderId, expiresAt) =>
     next.setTrigger(
       {
@@ -703,6 +756,7 @@ const settingStop =
         kind: EXIT_KIND.stopLoss,
         flags: EXIT_WHOLE,
         trigger,
+        expiry,
         secret: order(SIDE.bid, ORDER_TYPE.limit, ONE, ONE).secret,
       },
     );
@@ -733,6 +787,18 @@ const turnedOnExits = async () => {
     next.setFeatures(admin.publicKey, CORE4 | NEW_CLAIMS | ATTACHED_EXITS),
     admin,
   );
+};
+
+/** Grows `marketId`'s heap until it holds `bestEffort` records beyond two a ledger seat. */
+const grownForBestEffort = async (marketId: number, bestEffort: number) => {
+  const seats = await ledgerSeats();
+  for (;;) {
+    const { capacity } = decodeHeap(
+      await throughThePort(nextAddresses.heap(marketId)),
+    );
+    if (capacity >= 2 * seats + bestEffort) return;
+    await send(rollup, next.growHeap(admin.publicKey, marketId), admin);
+  }
 };
 
 /** The records `marketId`'s heap counts and its five region lengths. */
@@ -1857,15 +1923,12 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     expect((await homePage(second)).reserve).to.equal(0);
   });
 
-  it("publishes each pool page's capacity and free slots above its reserve in the root record, for anyone and while paused, writes nothing else there, and refuses a call that does not name the eight pages once each", async () => {
-    const rootBytes = () => throughThePort(nextAddresses.root4);
+  it("publishes each pool page's capacity and whether its free slots above its reserve run low in the root record, for anyone and while paused, writes nothing else there, and refuses a call that does not name the eight pages once each", async () => {
     const before = await rootBytes();
     expect(
       decodeRoot4(before).poolSupply,
       "nothing published yet",
-    ).to.deep.equal(POOL_PAGE_NUMBERS.map(() => ({ capacity: 0, open: 0 })));
-    const publishing = (pages: number[]) =>
-      send(rollup, next.publishPoolSupply(pages), stranger);
+    ).to.deep.equal(POOL_PAGE_NUMBERS.map(() => ({ capacity: 0, low: false })));
     await refuses(
       publishing(POOL_PAGE_NUMBERS.slice(1)),
       "PoolPageMismatch",
@@ -1903,7 +1966,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       );
       expect(published[page - 1], `page ${page}`).to.deep.equal({
         capacity,
-        open: Math.max(0, free - reserve),
+        low: runsLow(capacity, free - reserve),
       });
     }
     expect(
@@ -2078,7 +2141,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         `seat ${maker.seat}'s offer`,
       ).to.equal(RESULT_STATUS.rested);
     });
-    const fills = NEXT_LAYOUT_MAX_STEPS;
+    const fills = ORDER_FILLS;
     const lotsBefore = new Map<Trader, bigint>();
     await inBatches(makers, async (maker) => {
       lotsBefore.set(maker, await lotsOn(maker, OFFERED));
@@ -2261,10 +2324,10 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       }
     }
     const [openHolder, stoppedHolder, ...makers] = atTwelve;
-    const filling = makers.slice(0, FIRED_ORDER_STEPS);
+    const filling = makers.slice(0, FIRED_ORDER_FILLS);
     const blocking = makers.slice(
-      FIRED_ORDER_STEPS,
-      FIRED_ORDER_STEPS + BLOCKING_MAKERS,
+      FIRED_ORDER_FILLS,
+      FIRED_ORDER_FILLS + BLOCKING_MAKERS,
     );
     expect(blocking.length, "seats at twelve positions enough").to.equal(
       BLOCKING_MAKERS,
@@ -2399,12 +2462,12 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
 
       await movedTo(marketId, OPEN_FALL);
       await firedOnce(
-        `fire_triggers_v4 of one stop on ${where}, the holder at twelve positions, its order filling ${FIRED_ORDER_STEPS} one-lot bids of makers at twelve positions`,
+        `fire_triggers_v4 of one stop on ${where}, the holder at twelve positions, its order filling ${FIRED_ORDER_FILLS} one-lot bids of makers at twelve positions`,
       );
       expect(
         await lotsOn(openHolder, marketId),
         "the fired order's own fill budget",
-      ).to.equal(HOLDER_LOTS - BigInt(FIRED_ORDER_STEPS));
+      ).to.equal(HOLDER_LOTS - BigInt(FIRED_ORDER_FILLS));
       expect(await lotsOf(filling), "one bid of each short seat").to.deep.equal(
         filling.map(() => ONE - MEASURED_LOTS),
       );
@@ -2481,7 +2544,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         );
         await movedTo(marketId, STOPPED_FALL);
         await firedOnce(
-          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order filling ${FIRED_ORDER_STEPS} one-lot bids of makers at twelve positions at its retry`,
+          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order filling ${FIRED_ORDER_FILLS} one-lot bids of makers at twelve positions at its retry`,
         );
       } finally {
         await send(
@@ -2495,7 +2558,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         "the whole fill budget at the next attempt",
       ).to.equal(
         STOPPED_HOLDER_LOTS -
-          BigInt(FILLED_BEHIND_THE_WALL + FIRED_ORDER_STEPS),
+          BigInt(FILLED_BEHIND_THE_WALL + FIRED_ORDER_FILLS),
       );
       expect(
         await lotsOf(filling),
@@ -2527,8 +2590,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         atTwelve.push(seat);
       }
     }
-    const filling = atTwelve.slice(2, 2 + FIRED_ORDER_STEPS);
-    const fresh = atTwelve.slice(2 + FIRED_ORDER_STEPS + BLOCKING_MAKERS);
+    const filling = atTwelve.slice(2, 2 + FIRED_ORDER_FILLS);
+    const fresh = atTwelve.slice(2 + FIRED_ORDER_FILLS + BLOCKING_MAKERS);
     const [victim, ...others] = fresh;
     const promoted = others.slice(0, PROMOTED_PER_PASS);
     const stale = others.slice(
@@ -2646,7 +2709,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     const retriedAt = BigInt(await rollupNow());
     expect(
       [await heapOn(marketId), await lotsOf(promoted)],
-      "the take profits fired, filled nothing and wait for their retry",
+      "the take profits crossed, met no bid and wait for their retry",
     ).to.deep.equal([
       {
         records: 1 + PROMOTED_PER_PASS + STALE_PER_PASS,
@@ -2669,7 +2732,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       "the take profits' retry time",
     );
     await movedTo(marketId, VICTIM_FALL);
-    const label = `fire_triggers_v4 of one stop on a position in the pool, the holder at twelve positions, its order filling ${FIRED_ORDER_STEPS} one-lot bids of makers at twelve positions, beside ${PROMOTED_PER_PASS} retried take profits moved back and ${STALE_PER_PASS} stale stops of seats at twelve positions released`;
+    const label = `fire_triggers_v4 of one stop on a position in the pool, the holder at twelve positions, its order filling ${FIRED_ORDER_FILLS} one-lot bids of makers at twelve positions, beside ${PROMOTED_PER_PASS} retried take profits moved back and ${STALE_PER_PASS} stale stops of seats at twelve positions released`;
     const signature = await sentAsTheCrankSends(
       rollup,
       firePass(instructions, marketId, 1, perps),
@@ -2689,7 +2752,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       lengths: [PROMOTED_PER_PASS, 0, 0, 0, 1],
     });
     expect(await lotsOn(victim, marketId)).to.equal(
-      HOLDER_LOTS - BigInt(FIRED_ORDER_STEPS),
+      HOLDER_LOTS - BigInt(FIRED_ORDER_FILLS),
     );
     expect(await lotsOf(filling)).to.deep.equal(
       shortBefore.map((lots) => lots + ONE),
@@ -2716,6 +2779,241 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         RESULT_STATUS.done,
       );
     }
+    expect((await heapOn(marketId)).records).to.equal(0);
+    await updating(marketId, { minNotional: limits().minNotional });
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
+  });
+
+  it("charges a call a step and a half for every fill, whether or not the maker's order carries exits, so a stop fired into bids of ten makers at twelve positions, each with the most exits a list holds, fills six and an order of its whole step bound fills eight, each within the compute a transaction may have, measured", async function () {
+    this.timeout(1_800_000);
+    const { dealer, crowd } = story;
+    const marketId = FIRED_POOLED;
+    const perps = [...EARLIER_PERPS, ...CREATED];
+    const atTwelve = MAX_POSITIONS - INLINE.length;
+    const long: Trader[] = [];
+    const flat: Trader[] = [];
+    for (const seat of crowd.slice(0, CROWD_SEATS - UNDERWATER_SEATS)) {
+      const count = await countInLedger(seat);
+      const lots = await lotsOn(seat, marketId);
+      if (count === atTwelve && lots > 0n) long.push(seat);
+      if (count === atTwelve - 1 && lots === 0n) flat.push(seat);
+    }
+    const missing = Math.max(0, ATTACHED_MAKERS + 1 - long.length);
+    expect(
+      flat.length,
+      "seats flat on the market at eleven positions, to buy back to twelve",
+    ).to.be.at.least(missing);
+    const lotsOf = (seats: Trader[]) =>
+      Promise.all(seats.map((seat) => lotsOn(seat, marketId)));
+    const callOf = (seat: Trader, ...keyed: Parameters<KeyedBuild>) => ({
+      ...keyedCall(seat, keyed[0], marketId, keyed[1], keyed[2]),
+      riskPages: PAGES,
+      poolPages: POOL_PAGE_NUMBERS,
+    });
+    const exit = (kind: number, trigger: bigint): ExitSpec => ({
+      kind,
+      flags: EXIT_WHOLE,
+      trigger,
+      secret: order(SIDE.bid, ORDER_TYPE.limit, ONE, ONE).secret,
+    });
+    const attachedStops = new Map<Trader, bigint>();
+    /** A one-lot bid at `ATTACHED_BID` carrying a whole stop, which takes the position's stop place. */
+    const restedWithAStop = async (maker: Trader) => {
+      await roomForAnExit(maker);
+      const { clientOrderId } = await attempted(maker, (...keyed) =>
+        next.placeOrder(
+          callOf(maker, ...keyed),
+          restingBid(ATTACHED_BID, ONE),
+          [exit(EXIT_KIND.stopLoss, MAKER_STOP)],
+        ),
+      );
+      const [placed, attached] = await resultsFor(maker, clientOrderId, 2);
+      expect(
+        [placed.status, placed.filled, attached.status],
+        `seat ${maker.seat}'s bid and the stop it carries`,
+      ).to.deep.equal([RESULT_STATUS.rested, 0n, RESULT_STATUS.done]);
+      attachedStops.set(maker, attached.orderSeq);
+    };
+
+    await turnedOnExits();
+    await grownForBestEffort(marketId, ATTACHED_MAKERS * (EXIT_LIMIT - 2));
+    await updating(marketId, { minNotional: WALL_MIN_NOTIONAL });
+    await walkedTo(marketId, PRICE);
+    const back = flat.slice(0, missing);
+    expect(
+      (
+        await ordered(
+          dealer,
+          marketId,
+          offer(DEALER_PRICE, MEASURED_LOTS * BigInt(back.length + 1)),
+        )
+      ).status,
+      "the dealer's offer",
+    ).to.equal(RESULT_STATUS.rested);
+    for (const seat of back) {
+      await roomForAnExit(seat);
+      const bought = await ordered(
+        seat,
+        marketId,
+        bid(DEALER_PRICE, MEASURED_LOTS),
+      );
+      expect(
+        [bought.status, bought.filled],
+        `seat ${seat.seat} back at twelve positions`,
+      ).to.deep.equal([RESULT_STATUS.filled, MEASURED_LOTS]);
+    }
+    const [holder, ...others] = [...long, ...back];
+    const makers = others.slice(0, ATTACHED_MAKERS);
+    expect(makers.length).to.equal(ATTACHED_MAKERS);
+    const bought = await ordered(
+      holder,
+      marketId,
+      bid(DEALER_PRICE, MEASURED_LOTS),
+    );
+    expect([bought.status, bought.filled]).to.deep.equal([
+      RESULT_STATUS.filled,
+      MEASURED_LOTS,
+    ]);
+    const holderLots = await lotsOn(holder, marketId);
+    await roomForAnExit(holder);
+    const stop = await resultOf(
+      holder,
+      settingStop(holder, marketId, VICTIM_STOP),
+    );
+    expect(stop.status, "the holder's stop").to.equal(RESULT_STATUS.done);
+
+    await inBatches(makers, restedWithAStop);
+    await inBatches(makers, async (maker) => {
+      await roomForExits(maker, SET_BESIDE);
+      const specs = Array.from({ length: SET_BESIDE }, (_, at) =>
+        at % 2 === 0
+          ? exit(EXIT_KIND.takeProfit, MAKER_TAKE_PROFIT + 1_000n * BigInt(at))
+          : exit(EXIT_KIND.stopLoss, MAKER_STOP - 1_000n * BigInt(at)),
+      );
+      const { clientOrderId } = await attempted(maker, (...keyed) =>
+        next.setTrigger(callOf(maker, ...keyed), ...specs),
+      );
+      const sets = await resultsFor(maker, clientOrderId, SET_BESIDE);
+      expect(
+        sets.map((result) => result.status),
+        `seat ${maker.seat}'s exits beside the one its bid carries`,
+      ).to.deep.equal(sets.map(() => RESULT_STATUS.done));
+    });
+    expect(
+      (await heapOn(marketId)).records,
+      "the holder's stop and every maker's whole list",
+    ).to.equal(1 + ATTACHED_MAKERS * EXIT_LIMIT);
+    const makerLots = await lotsOf(makers);
+
+    const fired = FIRED_ORDER_FILLS;
+    await walkedTo(marketId, VICTIM_FALL);
+    await movedTo(marketId, VICTIM_FALL);
+    const label = `fire_triggers_v4 of one stop on a position in the pool, the holder at twelve positions, its order filling ${fired} one-lot bids that carry exits, of makers at twelve positions with ${EXIT_LIMIT} exits each on the market`;
+    const signature = await sentAsTheCrankSends(
+      rollup,
+      firePass(instructions, marketId, 1, perps),
+      stranger,
+    );
+    await reportedUnits(label, signature);
+    const units = await computeUnits(signature);
+    console.log(
+      `      CU | ${label}: ${FIRE_COMPUTE_UNITS - units} units to spare of ${FIRE_COMPUTE_UNITS}`,
+    );
+    expect(units).to.be.below(FIRE_COMPUTE_UNITS);
+    expect(
+      await lotsOn(holder, marketId),
+      "a step and a half of the fired order's ten for each maker it credited",
+    ).to.equal(holderLots - BigInt(fired));
+    const gained = (await lotsOf(makers)).map(
+      (lots, at) => lots - makerLots[at],
+    );
+    const credited = makers.filter((_, at) => gained[at] === ONE);
+    expect(
+      [credited.length, gained.filter((lots) => lots === 0n).length],
+      "one bid each of six makers, the others' left",
+    ).to.deep.equal([fired, ATTACHED_MAKERS - fired]);
+    expect(
+      (await heapOn(marketId)).records,
+      "the stop retried with the rest, every maker's exits kept",
+    ).to.equal(1 + ATTACHED_MAKERS * EXIT_LIMIT);
+    expect(
+      (await resultOf(holder, cancellingExit(holder, marketId, stop.orderSeq)))
+        .status,
+      "the holder's stop taken back",
+    ).to.equal(RESULT_STATUS.done);
+
+    await walkedTo(marketId, PRICE);
+    for (const maker of credited) {
+      expect(
+        (
+          await resultOf(
+            maker,
+            cancellingExit(maker, marketId, attachedStops.get(maker)!),
+          )
+        ).status,
+        `seat ${maker.seat}'s credited stop taken back, which frees its stop place`,
+      ).to.equal(RESULT_STATUS.done);
+      await restedWithAStop(maker);
+    }
+    const taken = ORDER_FILLS;
+    await send(
+      rollup,
+      instructions.updateExchange(
+        admin.publicKey,
+        settings({ maxSteps: MAX_FILLS }),
+      ),
+      admin,
+    );
+    try {
+      const sold = await measured(
+        dealer,
+        ordering(
+          dealer,
+          marketId,
+          order(
+            SIDE.ask,
+            ORDER_TYPE.immediateOrCancel,
+            ATTACHED_BID,
+            BigInt(ATTACHED_MAKERS),
+          ),
+        ),
+      );
+      expect(
+        [sold.result.status, sold.result.filled],
+        `the order's step bound, a step and a half a fill`,
+      ).to.deep.equal([
+        RESULT_STATUS.remainderCancelledStepLimit,
+        BigInt(taken),
+      ]);
+      await reportedUnits(
+        `place_order_v4 that fills ${taken} one-lot bids that carry exits, of makers at twelve positions with ${EXIT_LIMIT} exits each on the market, and stops at the step limit`,
+        sold.signature,
+      );
+      expect(await computeUnits(sold.signature)).to.be.below(
+        FIRE_COMPUTE_UNITS,
+      );
+    } finally {
+      await send(
+        rollup,
+        instructions.updateExchange(admin.publicKey, settings()),
+        admin,
+      );
+    }
+
+    await inBatches(makers, async (maker) => {
+      const cancelled = await resultOf(maker, (...keyed) =>
+        next.cancelAll(callOf(maker, ...keyed), MAX_OPEN_ORDERS),
+      );
+      expect(cancelled.status, `seat ${maker.seat}'s bids`).to.equal(
+        RESULT_STATUS.done,
+      );
+      const takenBack = await resultOf(maker, (...keyed) =>
+        next.cancelExits(callOf(maker, ...keyed)),
+      );
+      expect(takenBack.status, `seat ${maker.seat}'s exits`).to.equal(
+        RESULT_STATUS.done,
+      );
+    });
     expect((await heapOn(marketId)).records).to.equal(0);
     await updating(marketId, { minNotional: limits().minNotional });
     await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
@@ -2755,5 +3053,104 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     expect(cancelled.status).to.equal(RESULT_STATUS.done);
     await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
     await custodyMatchesLedgerAndPool();
+  });
+
+  it("publishes no byte that a stop set, cancelled or reaped by a stranger moves, though each takes or gives back a slot of the seat's home page, and a page that ran low reads low until it grows", async () => {
+    let found: Trader | undefined;
+    for (const seat of story.crowd) {
+      if ((await lotsOn(seat, FIRED_POOLED)) > 0n) {
+        found = seat;
+        break;
+      }
+    }
+    expect(found, "a crowd seat still long there").to.not.equal(undefined);
+    if (found === undefined) return;
+    const holder: Trader = found;
+    const page = homePageOf(holder.seat);
+    await turnedOnExits();
+    await roomForAnExit(holder);
+    const free = async () => (await poolPage(page)).free;
+    /** Publishes, then says whether the root record is what it was before `step`, and the page's free slots after it less before. */
+    const aroundStep = async (step: () => Promise<unknown>) => {
+      await publishing();
+      const [root, slots] = [await rootBytes(), await free()];
+      await step();
+      const moved = (await free()) - slots;
+      await publishing();
+      return { same: Buffer.compare(await rootBytes(), root) === 0, moved };
+    };
+
+    let handle = 0n;
+    expect(
+      await aroundStep(async () => {
+        const set = await resultOf(
+          holder,
+          settingStop(holder, FIRED_POOLED, VICTIM_FALL - 1_000n),
+        );
+        expect(set.status).to.equal(RESULT_STATUS.done);
+        handle = set.orderSeq;
+      }),
+      "a stop set into a slot of its own",
+    ).to.deep.equal({ same: true, moved: -1 });
+    expect(
+      await aroundStep(async () => {
+        const cancelled = await resultOf(
+          holder,
+          cancellingExit(holder, FIRED_POOLED, handle),
+        );
+        expect(cancelled.status).to.equal(RESULT_STATUS.done);
+      }),
+      "the stop cancelled",
+    ).to.deep.equal({ same: true, moved: 1 });
+    const expiry = BigInt(await rollupNow()) + 2n;
+    const dying = await resultOf(
+      holder,
+      settingStop(holder, FIRED_POOLED, VICTIM_FALL - 1_000n, expiry),
+    );
+    expect(dying.status).to.equal(RESULT_STATUS.done);
+    await until(
+      async () => BigInt(await rollupNow()) > expiry,
+      "the stop's expiry",
+    );
+    expect(
+      await aroundStep(() =>
+        send(
+          rollup,
+          next.reapExits(holder.seat, FIRED_POOLED, 1, [page]),
+          stranger,
+        ),
+      ),
+      "an expired stop reaped by a stranger",
+    ).to.deep.equal({ same: true, moved: 1 });
+    await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
+
+    const publishedOf = async () => {
+      await publishing();
+      return decodeRoot4(await rootBytes()).poolSupply[page - 1];
+    };
+    const { capacity, reserve } = await poolPage(page);
+    const reserving = (slots: number) =>
+      send(rollup, next.devPoolReserve(admin.publicKey, page, slots), admin);
+    await reserving(capacity);
+    expect(await publishedOf(), "no slot open").to.deep.equal({
+      capacity,
+      low: true,
+    });
+    await reserving(reserve);
+    expect(
+      await publishedOf(),
+      "slots open again leave it low at the same capacity",
+    ).to.deep.equal({ capacity, low: true });
+    await send(
+      rollup,
+      next.growPoolPage(admin.publicKey, page, POOL_GROW_SLOTS),
+      admin,
+    );
+    const grown = await poolPage(page);
+    expect(grown.capacity).to.equal(capacity + POOL_GROW_SLOTS);
+    expect(await publishedOf(), "a grown page read afresh").to.deep.equal({
+      capacity: grown.capacity,
+      low: runsLow(grown.capacity, grown.free - grown.reserve),
+    });
   });
 });

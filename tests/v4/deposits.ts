@@ -177,7 +177,7 @@ const orderedOnC = (trader: Trader, sample: OrderInput) =>
     ),
   );
 
-/** `deposit_v4` of `amount` nUSD into the trader's own seat, from its balance in the rollup. */
+/** `deposit_v4` of `amount` nUSD into the trader's own seat, from its balance in the rollup, raising its principal, the pool being on. */
 async function depositingInTheRollup(trader: Trader, amount: bigint) {
   await fundedWith(trader, mints.nUSD, amount);
   return send(
@@ -189,6 +189,7 @@ async function depositingInTheRollup(trader: Trader, amount: bigint) {
       trader.owner.publicKey,
       { collateral: true },
       amount,
+      true,
     ),
     trader.owner,
   );
@@ -200,9 +201,10 @@ const depositing = (owner: Keypair, amount: bigint) =>
     owner,
   ]);
 
+/** `inbox_credit_v4` of the next records, raising each credited seat's principal, the pool being on. */
 const crediting = (depositors: PublicKey[], refundable: boolean[] = []) =>
   measuredSend(
-    inbox.inboxCredit(depositors, refundable),
+    inbox.inboxCredit(depositors, refundable, true),
     `inbox_credit_v4 of ${depositors.length} records`,
   );
 
@@ -850,10 +852,13 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
     expect(await balanceOf(payee)).to.equal(1n + DEPOSIT);
     expect((await meterOnChain()).booked, "booked out once").to.equal(booked);
     expect(
-      decodeDepositClaim(
-        await throughThePort(inbox.depositClaim(viewless.publicKey)),
-      ).amount,
-    ).to.equal(0n);
-    await refuses(refunding(viewless, payee), "DepositClaimEmpty");
+      await rollup.getAccountInfo(inbox.depositClaim(viewless.publicKey)),
+      "the emptied claim is closed, its rent back to the exchange",
+    ).to.equal(null);
+    await refuses(
+      refunding(viewless, payee),
+      "WrongOwner",
+      "a closed claim pays nothing again",
+    );
   });
 });

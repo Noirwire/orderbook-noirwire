@@ -98,24 +98,21 @@ describe("the crank's trigger passes", () => {
     expect([passes, sent]).to.deep.equal([1, 1]);
   });
 
-  it("follows a pass that moved the saturated-pass counter by one, whatever it fired, and stops at one that did not", async () => {
-    let saturated = 0n;
+  it("sends one pass with no public counter to read, whatever it fired, and checks for an abort before it", async () => {
     let sent = 0;
-    const moved = [1n, 1n, 0n];
+    let checked = 0;
     const passes = await firePasses(
       async () => {
-        saturated += moved[sent] ?? 0n;
         sent += 1;
-        return 1;
       },
-      async () => saturated,
+      null,
       MAX_FIRES_PER_PASS,
-      () => expect.fail("the round was not saturated"),
-      () => {},
-      0,
-      () => 1,
+      () => expect.fail("no counter, no alert"),
+      () => {
+        checked += 1;
+      },
     );
-    expect([passes, sent]).to.deep.equal([3, 3]);
+    expect([passes, sent, checked]).to.deep.equal([1, 1, 1]);
   });
 
   it("stops at the round's limit when every pass is full, and says so once", async () => {

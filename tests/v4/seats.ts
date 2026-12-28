@@ -84,6 +84,7 @@ import {
   onPerp,
   placed,
   placing,
+  poolOn,
   rested,
   resultOf,
   riskRowOnChain,
@@ -225,8 +226,8 @@ export async function openedOnNext(
   };
 }
 
-/** `deposit_v4` of `amount` collateral by the trader into its own view. */
-const depositing = (trader: Trader, amount: bigint) =>
+/** `deposit_v4` of `amount` collateral by the trader into its own view, raising the seat's principal once the pool is on. */
+const depositing = async (trader: Trader, amount: bigint) =>
   send(
     rollup,
     next.deposit(
@@ -236,6 +237,7 @@ const depositing = (trader: Trader, amount: bigint) =>
       trader.owner.publicKey,
       COLLATERAL,
       amount,
+      await poolOn(),
     ),
     trader.owner,
   );

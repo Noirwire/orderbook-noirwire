@@ -2,7 +2,12 @@ import { expect } from "chai";
 import { readFileSync } from "fs";
 import { join } from "path";
 import { PublicKey } from "@solana/web3.js";
-import { Instructions, PROGRAM_ID } from "../sdk/dist/index.js";
+import {
+  Instructions,
+  InstructionsV4,
+  PROGRAM_ID,
+  marketExtAddress,
+} from "../sdk/dist/index.js";
 import { builtInstructions, limits, snapshot } from "./builders";
 import { decodeArgs, idl } from "./idl";
 
@@ -162,6 +167,50 @@ describe("the client's instruction builders", () => {
       isSigner: false,
       isWritable: false,
     });
+  });
+
+  it("name the extensions of the wound-down markets a withdrawal is given read only and last, after the pool pages, in both withdrawals, and nothing more without them", () => {
+    const programId = new PublicKey(idl.address);
+    const next = new InstructionsV4(programId);
+    const [owner, to, orderKey, replacement] = [1, 2, 3, 4].map(() =>
+      PublicKey.unique(),
+    );
+    const token = { mint: PublicKey.unique(), custodyNonce: 7n };
+    const asset = { collateral: true } as const;
+    const builds = (woundDown?: number[]) => [
+      next.withdraw(owner, to, token, asset, 1n, [0], [1], true, woundDown),
+      next.withdrawByKey(
+        orderKey,
+        owner,
+        replacement,
+        1n,
+        to,
+        token,
+        asset,
+        1n,
+        [0],
+        [1],
+        true,
+        woundDown,
+      ),
+    ];
+    const extensions = [20, 5].map((id) => ({
+      pubkey: marketExtAddress(programId, id),
+      isSigner: false,
+      isWritable: false,
+    }));
+    const without = builds();
+    builds([20, 5]).forEach((withdrawal, at) => {
+      const before = without[at].keys;
+      expect(withdrawal.keys.slice(0, before.length)).to.deep.equal(before);
+      expect(withdrawal.keys.slice(before.length)).to.deep.equal(extensions);
+      expect(withdrawal.data.equals(without[at].data)).to.equal(true);
+    });
+    expect(
+      without[0].keys[without[0].keys.length - 1].pubkey.equals(
+        next.next.poolPage(1),
+      ),
+    ).to.equal(true);
   });
 
   it("send both key resets to the owner, the view, the exchange and the ledger, with no trigger book and the ledger writable", () => {

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -316,7 +317,6 @@ import {
   growRequest,
   pageAlert,
   pageLine,
-  pageRunsLow,
   pageSupply,
   poolAlerts,
   publishedSupply,
@@ -357,11 +357,9 @@ import {
 } from "../ops/keeper-layout";
 import {
   HEAP_SPARE_MARGIN,
-  MAX_PASSES_PER_ROUND,
   bundleWaitMs,
   failedInstruction,
   firePasses,
-  followUpsToStart,
   heapRoomAlerts,
   isComputeFailure,
   oneAtATime,
@@ -1381,13 +1379,13 @@ describe("what the ops scripts decide and report, without a network", () => {
     expect(insuranceAtMost(funded, 0n, 0n)).to.equal(0n);
   });
 
-  it("lets the operator's figure from the console lower the insurance the cover is sized from, never raise it", () => {
+  it("lets the operator's figure lower the insurance the cover is sized from, never raise it", () => {
     const funded = 3_000_000_000n;
     const keeper = 200_000_000n;
     expect(insuranceAtMost(funded, null, keeper, null)).to.equal(funded);
     expect(
       insuranceAtMost(funded, null, keeper, 1_200_000_000n),
-      "a deficit insurance paid, read from the console",
+      "a deficit insurance paid, less in the operator's figure",
     ).to.equal(1_200_000_000n);
     expect(
       insuranceAtMost(funded, null, keeper, 9_000_000_000n),
@@ -1443,7 +1441,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       );
     });
 
-    it("refuses to size the cover from unreadable custody without the console's figure", () => {
+    it("refuses to size the cover from unreadable custody without the operator's figure, and says how to take it", () => {
       let thrown: Error | undefined;
       try {
         insuranceSizing(funded, "unreadable", keeper, null);
@@ -1455,10 +1453,15 @@ describe("what the ops scripts decide and report, without a network", () => {
       );
       expect(thrown?.message).to.include("no resume is safe");
       expect(thrown?.message).to.include("INSURANCE_HELD=<whole USDC>");
-      expect(thrown?.message).to.include("admin console");
+      expect(thrown?.message).to.include("ACTION=fund-insurance");
+      expect(thrown?.message).to.include("shortfall the keeper's log");
+      expect(thrown?.message).to.include(
+        '"Checking the mark before a resume" in docs/LAUNCH.md',
+      );
+      expect(thrown?.message).not.to.match(/console/);
     });
 
-    it("sizes from the lesser of the insurance funded and the console's figure, with a caveat", () => {
+    it("sizes from the lesser of the insurance funded and the operator's figure, with a caveat", () => {
       const lower = insuranceSizing(
         funded,
         "unreadable",
@@ -1469,6 +1472,9 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(lower.notes).to.have.length(1);
       expect(lower.notes[0]).to.include("CAVEAT");
       expect(lower.notes[0]).to.include("could not be read");
+      expect(lower.notes[0]).to.include(
+        "INSURANCE_HELD=1200 USDC, as the operator gave it",
+      );
       expect(
         insuranceSizing(funded, "unreadable", keeper, 9_000_000_000n).atMost,
         "the figure can only lower it",
@@ -2648,7 +2654,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         "the current layout has no account-wide sweep",
       ).to.throw("next layout only");
       expect(flat(client.syncView(call))).to.deep.equal(
-        flat(next.syncView(call)),
+        flat(next.syncView(valued)),
       );
       named(client.syncView(call), "sync_view_v4");
       expect(flat(client.placeOrder(call, unwind))).to.deep.equal(
@@ -3002,7 +3008,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         flat(next.placeOrder(valued, unwind)),
       );
       expect(flat(client.syncView(call))).to.deep.equal(
-        flat(next.syncView({ ...call, poolPages: POOL_PAGE_NUMBERS })),
+        flat(next.syncView(valued)),
       );
       const reconcile = on.reconcileShortfall([], RECONCILE_SEATS_PER_CALL);
       const cover = on.coverShortfallRange(8, 0, 256);
@@ -3409,10 +3415,10 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.deep.equal(flat(sent[1].sync));
     });
 
-    it("refreshes the rows before the reconcile and the liquidation sweep, and a refused sync never fails the sweep", () => {
+    it("refreshes the rows of every market but a wound-down one, which nothing syncs again, before the reconcile and the liquidation sweep, and a refused sync never fails the sweep", () => {
       const keeper = readFileSync("ops/keeper.ts", "utf8");
-      const refreshing = keeper.indexOf(
-        "await refreshed(on, owner, calls, markets, signal);",
+      const refreshing = keeper.search(
+        /await refreshed\(\s*on,\s*owner,\s*calls,\s*markets\.filter\(\(\{ id \}\) => !windingDown\.includes\(id\)\),\s*signal,\s*\);/,
       );
       expect(refreshing).to.be.greaterThan(0);
       expect(refreshing).to.be.lessThan(
@@ -3421,22 +3427,23 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(refreshing).to.be.lessThan(
         keeper.indexOf("const result = await swept("),
       );
-      const body = keeper.slice(
-        keeper.indexOf("async function refreshed("),
-        keeper.indexOf("async function covered("),
-      );
+      const start = keeper.indexOf("async function refreshed(");
+      const body = keeper.slice(start, keeper.indexOf("\n}\n", start));
       expect(body).to.include("if (!calls.refreshes) return;");
       expect(body).to.not.match(/failed = true|throw /);
     });
 
-    it("hands its client the layout's builders and sends no trigger or release sweep where the layout has none", () => {
+    it("hands its client the layout's builders, sends no trigger sweep where the layout has none, and the release sweep with the layout's own release", () => {
       const keeper = readFileSync("ops/keeper.ts", "utf8");
       expect(keeper).to.include("{ push: false, instructions: calls.client }");
       expect(
         keeper.match(/if \(!\(await callsNow\(on\)\)\.upkeep\) return/g),
-        "the release sweep and the trigger sweep",
-      ).to.have.length(2);
-      expect(keeper).to.not.match(/on\.instructions\.(reconcile|cover)/);
+        "the trigger sweep",
+      ).to.have.length(1);
+      expect(keeper).to.include("calls.release(owner.publicKey, start, count)");
+      expect(keeper).to.not.match(
+        /on\.instructions\.(reconcile|cover|releaseEmptySeats)/,
+      );
     });
   });
 
@@ -4233,7 +4240,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(answered, "market 1's pass still unanswered").to.equal(false);
       const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
       const syncs = crank.indexOf(
-        "for (const source of found) { const result = await syncedOrFailed(",
+        "const rounds = await Promise.all( found.map((source) =>",
       );
       const started = crank.indexOf(
         "startFire(rig, fires, marketId, perp, layout, deadlineSeconds);",
@@ -4331,45 +4338,35 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(bundle.indexOf(sync), "the sync's place in the pair").to.equal(1);
     });
 
-    it("follows a pair that used every fire slot with passes on their own, four in the round counting it, and raises the alert when the fourth is saturated too", async () => {
+    it("sends a market whose pass went with its sync no other pass that round, and on the next layout one pass a market, which reads no public counter", async () => {
       expect(
-        followUpsToStart(
+        marketsToFire(
           [
-            { marketId: 1, moved: true, passed: true, saturated: true },
-            { marketId: 2, moved: true, passed: true, saturated: false },
-            { marketId: 3, moved: true, passed: false },
-            { marketId: 4, moved: true, passed: true, saturated: true },
+            { marketId: 1, moved: true, passed: true },
+            { marketId: 2, moved: true, passed: false },
             { marketId: null, moved: true },
           ],
-          new Set([4]),
+          new Map(),
+          0,
         ),
-        "market 1: 2 used fewer slots, 3 had no pass with its sync, 4 has one in flight",
-      ).to.deep.equal([1]);
+        "market 1's pass went with its sync",
+      ).to.deep.equal([2]);
 
-      let orders = 0n;
-      const alerts: number[] = [];
+      let sent = 0;
       const passes = await firePasses(
         async () => {
-          orders += 2n;
-          return 2;
+          sent += 1;
         },
-        async () => orders,
+        null,
         MAX_FIRES_PER_PASS,
-        (count) => alerts.push(count),
-        () => {},
-        1,
+        () => expect.fail("no counter, no alert"),
       );
-      expect(
-        [passes, alerts],
-        "three passes of two on their own, every slot used each time",
-      ).to.deep.equal([MAX_PASSES_PER_ROUND, [MAX_PASSES_PER_ROUND]]);
+      expect([passes, sent], "one pass, whatever it fired").to.deep.equal([
+        1, 1,
+      ]);
       const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
-      expect(crank).to.include(
-        'afterPass(before, after, 1, fullPass(true)(fires)) === "again"',
-      );
-      expect(crank).to.include(
-        "for (const marketId of followUpsToStart(results, fires.inFlight)) { startFire(rig, fires, marketId, perp, layout, deadlineSeconds, 1); }",
-      );
+      expect(crank).to.include("next ? null : () => passCounter(on),");
+      expect(crank).to.not.include("stats4");
     });
   });
 
@@ -4450,7 +4447,7 @@ describe("what the ops scripts decide and report, without a network", () => {
     expect(mayPing(true, afterFire(failing, 1, false))).to.equal(true);
   });
 
-  it("builds the crank's fire pass and the keeper's trigger sweep with only the fee payer signing, and has the keeper hold a failed or overrun trigger sweep as an alert, after the liquidation sweep and outside its deadline", () => {
+  it("builds the crank's fire pass and the keeper's trigger sweep with only the fee payer signing, and has the keeper hold a failed or overrun trigger sweep as an alert, after the liquidation sweep and outside its deadline, as it holds a failed settlement of a wound-down market after the covers", () => {
     const instructions = new Instructions(PROGRAM_ID);
     const fire = instructions.fireTriggers(1, MAX_FIRES_PER_PASS, [1]);
     const sweep = instructions.sweepTriggers(1, SWEEP_TRIGGER_SLOTS_PER_CALL);
@@ -4464,7 +4461,7 @@ describe("what the ops scripts decide and report, without a network", () => {
     }
     const keeper = readFileSync("ops/keeper.ts", "utf8");
     expect(keeper).to.match(
-      /covered\(on, owner, toCover, capacity, signal\)\)\) \{\s*failed = true;\s*\}\s*outcome = \{ failed, stale, alert, markets \};/,
+      /covered\(on, owner, toCover, capacity, signal\)\)\) \{\s*failed = true;\s*\}\s*if \(\s*await settledWoundDown\([^;{]*\)\s*\) \{\s*alert = true;\s*\}\s*outcome = \{ failed, stale, alert, markets \};/,
     );
     expect(keeper).to.match(
       /if \(!triggerSweep\.inFlight\) \{\s*triggerSweep\.inFlight = true;\s*startUntilSettled\(\s*"The trigger sweep",\s*passDeadline,/,
@@ -5464,26 +5461,52 @@ describe("what the handover commands decide, without a network", () => {
     );
   });
 
-  it("tells the nominee to accept from the console and to check the address another way, and says when nothing was sent", () => {
+  it("tells the nominee to sign accept_admin with its own key on a signing path of its own, to check the address another way, and says when nothing was sent", () => {
     const steps = acceptSteps(hardware, "mainnet", false).join("\n");
     expect(steps).to.include(`${hardware.toBase58()} is now the pending admin`);
     expect(steps).to.include("second channel");
-    expect(steps).to.include("admin console");
-    expect(steps).to.include("accept_admin");
+    expect(steps).to.include(`signs accept_admin with ${hardware.toBase58()}`);
+    expect(steps).to.match(/no make target signs with a hardware wallet/);
+    expect(steps).to.match(/signing path of its own, rehearsed first/);
+    expect(steps).to.include("on the device before signing");
     expect(steps).to.include("make mainnet-status");
     expect(steps).to.include("can no longer send as admin");
+    expect(steps).to.match(
+      /every make mainnet-\S+ target that sends as the admin refuses it/,
+    );
+    expect(steps).not.to.match(/console/);
     expect(acceptSteps(hardware, "mainnet", true)[0]).to.match(
       /already the pending admin\. Nothing was sent/,
     );
   });
 
-  it("refuses to sign as an admin the exchange no longer has, and says the console is the admin then", () => {
+  it("refuses to sign as an admin the exchange no longer has, and says the key that accepted the role is the admin then", () => {
     expect(adminRefusal(admin, admin, ".keys/mainnet-admin.json")).to.equal(
       null,
     );
-    expect(adminRefusal(hardware, admin, ".keys/mainnet-admin.json")).to.match(
-      /admin is .*not .*mainnet-admin\.json.*console is the admin.*Nothing was sent/,
+    const refusal = adminRefusal(hardware, admin, ".keys/mainnet-admin.json");
+    expect(refusal).to.match(
+      /admin is .*not .*mainnet-admin\.json.*the key that accepted it is the admin now.*Nothing was sent/,
     );
+    expect(refusal).not.to.match(/console/);
+  });
+
+  it("names no retired console in any ops script or the Makefile", () => {
+    const scripts = readdirSync("ops")
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => `ops/${name}`);
+    expect(scripts).to.include.members([
+      "ops/launch.ts",
+      "ops/keeping.ts",
+      "ops/handover.ts",
+    ]);
+    for (const file of [...scripts, "Makefile"]) {
+      const said = readFileSync(file, "utf8").replace(
+        /console\.(log|error|warn|info)\b/g,
+        "",
+      );
+      expect(said, file).not.to.match(/console/i);
+    }
   });
 
   it("prints the exact solana command for the upgrade authority, with no signature asked of the vault", () => {
@@ -6710,6 +6733,7 @@ describe("the pool pages, without a network", () => {
       capacity: 4_400,
       reserve: 64,
       open: 3_336,
+      low: false,
     });
     expect(pageLine(1, roomy)).to.equal(
       "page 1: 3336 of 4400 slots free above a reserve of 64 (75%)",
@@ -6725,15 +6749,11 @@ describe("the pool pages, without a network", () => {
       /^page 3: 436 of 4400 .*\(9%\), under 30%: grow it$/,
     );
     expect(pageAlert(tight)).to.match(
-      /^pool page 3: ALERT, 436 of 4400 slots free above its reserve, under 30%.*PAGE=3 APPLY=yes, up to 80 slots a call$/,
+      /^pool page 3: ALERT, 436 of 4400 slots free above a reserve of 64 \(9%\), under 30%: .*PAGE=3 APPLY=yes, up to 80 slots a call$/,
     );
 
-    expect(pageRunsLow(pageSupply(2, pageBytes(2, 100, 0, 70))!)).to.equal(
-      false,
-    );
-    expect(pageRunsLow(pageSupply(2, pageBytes(2, 100, 0, 71))!)).to.equal(
-      true,
-    );
+    expect(pageSupply(2, pageBytes(2, 100, 0, 70))!.low).to.equal(false);
+    expect(pageSupply(2, pageBytes(2, 100, 0, 71))!.low).to.equal(true);
     expect(
       pageSupply(4, pageBytes(4, 100, 40, 80))!.open,
       "a reserve above the free slots leaves none open",
@@ -6748,7 +6768,7 @@ describe("the pool pages, without a network", () => {
   });
 
   /** A root record whose published supply holds `supply` for pages 1, 2 and so on, zero after. */
-  const rootWith = (...supply: { capacity: number; open: number }[]) => ({
+  const rootWith = (...supply: { capacity: number; low: boolean }[]) => ({
     ready: true,
     createdMask: 0n,
     perpMask: 0n,
@@ -6756,35 +6776,52 @@ describe("the pool pages, without a network", () => {
     homePages: 8,
     houseSeat: null,
     poolSupply: POOL_PAGE_NUMBERS.map(
-      (page) => supply[page - 1] ?? { capacity: 0, open: 0 },
+      (page) => supply[page - 1] ?? { capacity: 0, low: false },
     ),
     heapCapacities: [] as number[],
   });
 
-  it("reads a page's supply from the root record where the page is sealed, and nothing before the first publish", () => {
+  it("reads from the root record where the page is sealed only a page's capacity and whether it runs low, and nothing before the first publish", () => {
     const root = rootWith(
-      { capacity: 4_400, open: 3_336 },
-      { capacity: 4_400, open: 436 },
+      { capacity: 4_400, low: false },
+      { capacity: 4_400, low: true },
     );
     expect(publishedSupply(1, root)).to.deep.equal({
       page: 1,
       capacity: 4_400,
       reserve: null,
-      open: 3_336,
+      open: null,
+      low: false,
     });
     expect(pageLine(1, publishedSupply(1, root))).to.equal(
-      "page 1: 3336 of 4400 slots free above its reserve, as last published (75%)",
+      "page 1: 4400 slots, at least 30% free above its reserve, as last published",
+    );
+    expect(pageAlert(publishedSupply(1, root)!)).to.equal(null);
+    expect(pageLine(2, publishedSupply(2, root))).to.equal(
+      "page 2: 4400 slots, under 30% free above its reserve at a publish since it last grew: grow it",
     );
     expect(pageAlert(publishedSupply(2, root)!)).to.match(
-      /^pool page 2: ALERT, 436 of 4400 slots free above its reserve, under 30%/,
+      /^pool page 2: ALERT, 4400 slots, under 30% free above its reserve at a publish since it last grew: an open .*PAGE=2 APPLY=yes/,
     );
     expect(publishedSupply(3, root), "never published").to.equal(null);
     expect(publishedSupply(1, null), "no root record").to.equal(null);
   });
 
   it("alerts on each page that runs low, and when the pool is on and no page's supply can be read", () => {
-    const fine = { page: 1, capacity: 100, reserve: null, open: 50 };
-    const low = { page: 2, capacity: 100, reserve: null, open: 10 };
+    const fine = {
+      page: 1,
+      capacity: 100,
+      reserve: null,
+      open: null,
+      low: false,
+    };
+    const low = {
+      page: 2,
+      capacity: 100,
+      reserve: null,
+      open: null,
+      low: true,
+    };
     expect(poolAlerts([fine, null])).to.deep.equal([]);
     expect(poolAlerts([fine, low])).to.deep.equal([pageAlert(low)]);
     const [unread, ...rest] = poolAlerts(POOL_PAGE_NUMBERS.map(() => null));
@@ -6890,9 +6927,14 @@ describe("what a mainnet launch refuses to guess, without a network", () => {
   });
 
   it("asks for INSURANCE_FIRST_SEND once where custody cannot be read and nothing records a send", () => {
-    expect(insuranceFirstSendRefusal("unreadable", false, undefined)).to.match(
+    const asked = insuranceFirstSendRefusal("unreadable", false, undefined);
+    expect(asked).to.match(
       /does not serve the custody token account.*INSURANCE_FIRST_SEND=yes.*Nothing was sent/,
     );
+    expect(asked).to.match(
+      /admin's transactions on Solana and in the rollup, by the admin address make <network>-status prints/,
+    );
+    expect(asked).not.to.match(/console/);
     expect(insuranceFirstSendRefusal("unreadable", false, "yes")).to.equal(
       null,
     );
@@ -8529,13 +8571,13 @@ describe("the crank's funding updates on the next layout, without a network", ()
     expect(crank).to.include(
       "syncPrice(id, binding.account, extended.includes(id))",
     );
-    const followUps = crank.indexOf(
-      "followUpsToStart(results, fires.inFlight)",
+    const passes = crank.indexOf(
+      "startFire(rig, fires, marketId, perp, layout, deadlineSeconds);",
     );
     const funding = crank.indexOf(
       "for (const target of fundingDue(funding, fundingSentAtMs, now))",
     );
-    expect([followUps > 0, funding > followUps]).to.deep.equal([true, true]);
+    expect([passes > 0, funding > passes]).to.deep.equal([true, true]);
     expect(crank).to.not.include("await startFundingUpdate(");
     const lines: string[] = [];
     let sent = 0;

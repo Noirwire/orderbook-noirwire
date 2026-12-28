@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, statSync } from "fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { expect } from "chai";
@@ -8,6 +14,7 @@ import {
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
   Instructions,
+  InstructionsV4,
   LIQUIDATION_STATUS,
   SESSION,
   type MeterState,
@@ -15,7 +22,23 @@ import {
 } from "../sdk/dist/index.js";
 import { Health, healthFile, usedPercent } from "../ops/bot-health";
 import { groupShortfalls, markAges, sessionStatesOf } from "../ops/bot-reads";
+import {
+  fundingSendable,
+  fundingSettled,
+  startFundingUpdate,
+} from "../ops/crank-funding";
 import { afterHeld, countedByHours } from "../ops/crank-hours";
+import {
+  ROLLUP_READ,
+  ROUND,
+  SOCKET,
+  SOURCE_MAX_BACKOFF_MS,
+  crankFaults,
+  sourceBackoff,
+  sourceDeadlineSeconds,
+  sourceDue,
+  type SourceBackoff,
+} from "../ops/crank-sources";
 import {
   accountsLanes,
   afterAccountsCall,
@@ -58,7 +81,19 @@ import {
   sessionPlan,
   type MarketSessionState,
 } from "../ops/session-plan";
-import { afterOutcome, floatAlert, givenUp } from "../ops/upkeep";
+import {
+  overrideOf,
+  overrideReader,
+  withOverride,
+} from "../ops/session-override";
+import {
+  afterOutcome,
+  failingSince,
+  floatAlert,
+  givenUp,
+  roundWasGood,
+  type SyncOutcome,
+} from "../ops/upkeep";
 
 const NEW_YORK = "America/New_York";
 const HOUR_MS = 3_600_000;
@@ -435,6 +470,319 @@ describe("the crank on a closed market", () => {
   });
 });
 
+describe("the crank with one market in trouble", () => {
+  const MARKETS = Array.from({ length: 11 }, (_, id) => `market ${id}`);
+  const SOURCES = [...MARKETS, "USDC guard"];
+
+  it("keeps every other source synced every round for 900 s while one market settles and another is refused, and stops only on its own faults", () => {
+    let streaks = new Map<string, number>();
+    let since = new Map<string, number>();
+    const backoffs = new Map<string, SourceBackoff | null>();
+    let tries = 0;
+    let pings = 0;
+    for (let now = 0; now <= 900_000; now += 200) {
+      for (const source of SOURCES) {
+        if (!sourceDue(backoffs.get(source), now)) continue;
+        let outcome: SyncOutcome = "synced";
+        if (source === "market 3") {
+          outcome = countedByHours("settling", "open").counted;
+        }
+        if (source === "market 5") {
+          tries += 1;
+          outcome = "refused";
+        }
+        streaks = afterOutcome(streaks, source, outcome);
+        backoffs.set(
+          source,
+          sourceBackoff(backoffs.get(source) ?? null, outcome, 200, now),
+        );
+      }
+      for (const fault of [ROLLUP_READ, SOCKET, ROUND]) {
+        streaks = afterOutcome(streaks, fault, "synced");
+      }
+      since = failingSince(since, streaks, now);
+      expect(
+        givenUp(crankFaults(streaks), since, now, 6_000),
+        `at ${now} ms`,
+      ).to.equal(null);
+      for (const healthy of SOURCES.filter(
+        (name) => name !== "market 3" && name !== "market 5",
+      )) {
+        expect(streaks.get(healthy), `${healthy} at ${now} ms`).to.equal(0);
+      }
+      if (roundWasGood(streaks, false)) pings += 1;
+    }
+    expect(pings, "the dead-man's switch is held throughout").to.equal(0);
+    expect(streaks.get("market 3")).to.be.greaterThan(4_000);
+    expect(
+      tries,
+      "the refused market is tried on its own backoff, at least every 10 s",
+    ).to.be.within(90, 100);
+    expect(
+      givenUp(streaks, since, 900_000, 6_000),
+      "without the filter the same streaks would have stopped it",
+    ).to.not.equal(null);
+
+    for (let now = 900_200; now <= 907_000; now += 200) {
+      streaks = afterOutcome(streaks, ROLLUP_READ, "unreadable");
+      since = failingSince(since, streaks, now);
+    }
+    expect(givenUp(crankFaults(streaks), since, 907_000, 6_000)).to.equal(
+      ROLLUP_READ,
+    );
+  });
+
+  it("backs a refused or unreadable source off on its own, doubling to 10 s, and clears it on anything else", () => {
+    let backoff: SourceBackoff | null = null;
+    const waits: number[] = [];
+    for (let round = 0; round < 8; round += 1) {
+      backoff = sourceBackoff(backoff, "unreadable", 200, 1_000);
+      waits.push(backoff!.retryAtMs - 1_000);
+    }
+    expect(waits).to.deep.equal([
+      200,
+      400,
+      800,
+      1_600,
+      3_200,
+      6_400,
+      SOURCE_MAX_BACKOFF_MS,
+      SOURCE_MAX_BACKOFF_MS,
+    ]);
+    expect(sourceDue(backoff, 1_000 + SOURCE_MAX_BACKOFF_MS - 1)).to.equal(
+      false,
+    );
+    expect(sourceDue(backoff, 1_000 + SOURCE_MAX_BACKOFF_MS)).to.equal(true);
+    for (const outcome of [
+      "synced",
+      "unchanged",
+      "raced",
+      "silent",
+      "future",
+      "dislocated",
+      "settling",
+      "depegged",
+    ] as SyncOutcome[]) {
+      expect(sourceBackoff(backoff, outcome, 200, 2_000), outcome).to.equal(
+        null,
+      );
+    }
+    expect(sourceDue(null, 0)).to.equal(true);
+    expect(sourceDue(undefined, 0)).to.equal(true);
+    expect(sourceDeadlineSeconds(15), "two thirds of the round").to.equal(10);
+    expect(sourceDeadlineSeconds(1)).to.equal(1);
+  });
+
+  it("alerts an incident on an open market or the USDC guard when it begins, every three minutes and when it ends, and counts it for the ping only", () => {
+    expect(countedByHours("settling", "open")).to.deep.equal({
+      counted: "settling",
+      silent: false,
+      held: { kind: "open incident", outcome: "settling" },
+    });
+    const depeg = countedByHours("depegged", "open").held;
+    let step = afterHeld(new Map(), new Map([["USDC guard", depeg]]), 0, 1_800);
+    expect(step.lines[0]).to.match(
+      /^ALERT USDC guard: depegged\. The crank goes on syncing it and every other source/,
+    );
+    const gap = countedByHours("dislocated", "open").held;
+    step = afterHeld(new Map(), new Map([["market 3", gap]]), 0, 1_800);
+    expect(step.lines[0]).to.match(
+      /^ALERT market 3: dislocated\. The crank goes on syncing it and every other source; .*ACTION=market-status MARKET=<its id> STATUS=active/,
+    );
+    step = afterHeld(step.after, new Map([["market 3", gap]]), 180_000, 1_800);
+    expect(step.lines[0]).to.match(/^ALERT market 3: dislocated, still\./);
+    step = afterHeld(step.after, new Map([["market 3", null]]), 200_000, 1_800);
+    expect(step.lines).to.deep.equal([
+      "market 3: open incident ended after about 200 s",
+    ]);
+  });
+
+  it("puts each source's outcome, its failing rounds and its retry in the health file", () => {
+    const health = new Health("crank", "devnet");
+    health.source("market 5", {
+      outcome: "refused",
+      failingRounds: 3,
+      retryAtMs: 1_800,
+    });
+    health.source("market 3", {
+      outcome: "settling",
+      failingRounds: 40,
+      retryAtMs: null,
+    });
+    expect(health.report(1_000).sources).to.deep.equal({
+      "market 3": { outcome: "settling", failingRounds: 40, retryAtMs: null },
+      "market 5": { outcome: "refused", failingRounds: 3, retryAtMs: 1_800 },
+    });
+    expect(new Health("keeper", "devnet").report(0)).to.not.have.property(
+      "sources",
+    );
+  });
+
+  it("gives up only on its own faults, sends every source's sync at once under its own deadline, and does not back the whole round off for one source", () => {
+    const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+    expect(crank).to.include("givenUp( crankFaults(streaks),");
+    expect(crank).to.include("await Promise.all( found.map(");
+    expect(crank).to.include("sourceDeadlineSeconds(deadlineSeconds)");
+    expect(crank).to.not.include("errored ||= result.errored");
+  });
+});
+
+describe("the session bot's override file", () => {
+  const stock = (marketId: number, session: number) => ({
+    marketId,
+    assetClass: ASSET_CLASS.stock,
+    session,
+    sessionChangedAt: 0,
+  });
+  const tuesdayNoonNewYork = Date.parse("2027-03-09T17:00:00Z");
+
+  it("closes a schedule for an unscheduled closure and holds a market the admin closed by hand, without a new image", () => {
+    const override = overrideOf({
+      closures: {
+        usEquity: [{ from: "2027-03-09T11:00", to: "2027-03-09T14:00" }],
+      },
+      held: [5],
+    });
+    const calendar = withOverride(CALENDAR, override);
+    expect(sessionAt(CALENDAR.usEquity, tuesdayNoonNewYork)).to.equal("open");
+    expect(sessionAt(calendar.usEquity, tuesdayNoonNewYork)).to.equal("closed");
+    expect(
+      CALENDAR.usEquity.closures,
+      "the image's calendar",
+    ).to.not.deep.include({ from: "2027-03-09T11:00", to: "2027-03-09T14:00" });
+    const plan = sessionPlan(
+      [stock(4, SESSION.closed), stock(5, SESSION.closed)],
+      CALENDAR,
+      tuesdayNoonNewYork,
+      true,
+      override.held,
+    );
+    expect(plan.steps, "market 5 stays closed while held").to.deep.equal([
+      { marketId: 4, to: SESSION.open },
+    ]);
+    expect(plan.lines.join("\n")).to.match(
+      /market 5: held closed by the override file/,
+    );
+    const open = sessionPlan(
+      [stock(5, SESSION.open)],
+      CALENDAR,
+      tuesdayNoonNewYork,
+      true,
+      override.held,
+    );
+    expect(open.steps).to.deep.equal([{ marketId: 5, to: SESSION.closed }]);
+  });
+
+  it("refuses an override it cannot read whole", () => {
+    expect(overrideOf({})).to.deep.equal({ closures: {}, held: new Set() });
+    for (const bad of [
+      { held: [56] },
+      { held: ["5"] },
+      { closures: { crypto: [] } },
+      { closures: { usEquity: [{ from: "2027-03-09", to: "x" }] } },
+      {
+        closures: {
+          usEquity: [{ from: "2027-03-09T14:00", to: "2027-03-09T11:00" }],
+        },
+      },
+      [],
+    ]) {
+      expect(() => overrideOf(bad), JSON.stringify(bad)).to.throw(
+        /^The session override /,
+      );
+    }
+  });
+
+  it("reads the file at the start and again whenever it changes, keeping the last good one over a broken edit", () => {
+    const path = join(
+      mkdtempSync(join(tmpdir(), "sessions-")),
+      "override.json",
+    );
+    const lines: string[] = [];
+    expect(overrideReader(undefined, (line) => lines.push(line))()).to.equal(
+      null,
+    );
+    writeFileSync(path, JSON.stringify({ held: [4] }));
+    const read = overrideReader(path, (line) => lines.push(line));
+    expect([...(read()?.held ?? [])]).to.deep.equal([4]);
+    expect(read(), "unchanged, not read again").to.equal(read());
+    writeFileSync(path, JSON.stringify({ held: [4, 6] }));
+    utimesSync(path, new Date(), new Date(Date.now() + 5_000));
+    expect([...(read()?.held ?? [])]).to.deep.equal([4, 6]);
+    writeFileSync(path, "{ broken");
+    utimesSync(path, new Date(), new Date(Date.now() + 10_000));
+    expect([...(read()?.held ?? [])], "the last good one").to.deep.equal([
+      4, 6,
+    ]);
+    expect(lines.join("\n")).to.match(
+      /ALERT the session override .* cannot be read/,
+    );
+    expect(
+      lines.filter((line) => line.startsWith("session override read")),
+    ).to.have.length(2);
+  });
+});
+
+describe("the crank's funding updates while paused", () => {
+  const targets = [
+    { marketId: 0, withExt: true },
+    { marketId: 4, withExt: true },
+    { marketId: 9, withExt: false },
+  ];
+
+  it("sends no update the program would refuse for a pause, and every one whose clock runs", () => {
+    expect(fundingSendable(targets, false, false, new Set())).to.deep.equal(
+      targets,
+    );
+    expect(
+      fundingSendable(targets, false, true, new Set()),
+      "every clock off while the exchange is paused",
+    ).to.deep.equal([]);
+    expect(
+      fundingSendable(targets, true, true, new Set()),
+      "a clock runs where there is an extension",
+    ).to.deep.equal(targets.slice(0, 2));
+    expect(
+      fundingSendable(targets, true, false, new Set([4, 9])),
+      "a paused market without a running clock",
+    ).to.deep.equal(targets.slice(0, 2));
+    expect(fundingSendable(targets, false, false, new Set([4]))).to.deep.equal([
+      targets[0],
+      targets[2],
+    ]);
+  });
+
+  it("counts each market's failed updates in a row in the health file, back to zero on a success", async () => {
+    const health = new Health("crank", "devnet");
+    const failures = new Map<number, number>();
+    const settle = (failed: boolean) =>
+      fundingSettled(health, failures, 4, failed);
+    settle(true);
+    settle(true);
+    expect(health.report(0).markets[4]).to.deep.equal({ fundingFailures: 2 });
+    settle(false);
+    expect(health.report(0).markets[4]).to.deep.equal({ fundingFailures: 0 });
+
+    const settled: boolean[] = [];
+    startFundingUpdate(
+      PublicKey.default,
+      { marketId: 4, withExt: true },
+      1,
+      async () => {
+        throw new Error("refused");
+      },
+      () => {},
+      (failed) => settled.push(failed),
+    );
+    await new Promise((done) => setTimeout(done, 20));
+    expect(settled).to.deep.equal([true]);
+    const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+    expect(crank).to.include(
+      "(failed) => fundingSettled(rig.health, fundingFailures, target.marketId, failed)",
+    );
+  });
+});
+
 describe("the keeper's pass bounds", () => {
   it("starts the next pass at half the smallest range that ran out of compute, and wins the size back only after clean passes, up to the configured range", () => {
     let window = initialRangeWindow(64);
@@ -540,6 +888,24 @@ describe("the keeper's pass bounds", () => {
     expect(meterRefusal(custom(6202))).to.equal("clear");
     expect(meterRefusal(custom(6265))).to.equal("scan range");
     expect(meterRefusal(custom(6000))).to.equal("failed");
+  });
+
+  it("gives back empty seats on both layouts, with the next layout's own release there", () => {
+    const instructions = new Instructions(PublicKey.unique());
+    const caller = PublicKey.unique();
+    const hex = (calls: ReturnType<typeof keeperCalls>) =>
+      calls.release(caller, 64, 32).data.toString("hex");
+    expect(hex(keeperCalls(instructions, EXCHANGE_LAYOUT, [1]))).to.equal(
+      instructions.releaseEmptySeats(caller, 64, 32).data.toString("hex"),
+    );
+    expect(hex(keeperCalls(instructions, EXCHANGE_LAYOUT_NEXT, [1]))).to.equal(
+      new InstructionsV4(instructions.programId)
+        .releaseEmptySeats(caller, 64, 32)
+        .data.toString("hex"),
+    );
+    const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
+    expect(keeper).to.include("calls.release(owner.publicKey, start, count)");
+    expect(keeper).to.not.include("if (!(await callsNow(on)).upkeep) return;");
   });
 
   it("builds the meter's scan and apply on the next layout and none on the current one", () => {
@@ -867,6 +1233,21 @@ describe("the bots' health", () => {
     });
   });
 
+  it("puts the keeper's signer balance and its last pass's length in its health file", () => {
+    const health = new Health("keeper", "devnet");
+    expect(health.report(0)).to.not.have.property("signerLamports");
+    health.keeper({ signerLamports: 49_000_000, lastPassSeconds: 4.8 });
+    expect(health.report(0)).to.include({
+      signerLamports: 49_000_000,
+      lastPassSeconds: 4.8,
+    });
+    const keeper = readFileSync("ops/keeper.ts", "utf8").replace(/\s+/g, " ");
+    expect(keeper).to.include("health.keeper({");
+    expect(keeper).to.include(
+      "signerLamports: await on.rollup.getBalance(owner.publicKey)",
+    );
+  });
+
   it("writes the report readable by all, whole, and says a failing write once", () => {
     const dir = mkdtempSync(join(tmpdir(), "bot-health-"));
     const path = join(dir, "health.json");
@@ -883,5 +1264,30 @@ describe("the bots' health", () => {
     expect(said).to.have.length(1);
     expect(said[0]).to.match(/health to X failed/);
     healthFile(undefined, "X")(new Health("crank", "devnet").report(8));
+  });
+});
+
+describe("the bots' make targets and image commands", () => {
+  const makefile = readFileSync("Makefile", "utf8");
+  const blocks = makefile.split("\n\n");
+  const ruleOf = (network: string) =>
+    blocks.find((block) => block.includes(`: ${network}-%: sdk-build`)) ?? "";
+  const phony = blocks.find((block) => block.startsWith(".PHONY:")) ?? "";
+  const entrypoint = readFileSync("docker/entrypoint.sh", "utf8");
+
+  it("runs every bot through the rehearsal and mainnet rules, and from the image, the inbox crediting bot among them", () => {
+    for (const bot of ["crank", "keeper", "sessions", "inbox-credit"]) {
+      expect(makefile, bot).to.include(`TOOL_${bot} := $(RUN) ops/${bot}.ts`);
+      for (const network of ["rehearsal", "mainnet"]) {
+        expect(ruleOf(network), `${network}-${bot}`).to.match(
+          new RegExp(`(^|\\s)${network}-${bot}(\\s|:)`),
+        );
+        expect(phony, `${network}-${bot}`).to.match(
+          new RegExp(`\\s${network}-${bot}\\s`),
+        );
+      }
+      expect(entrypoint, bot).to.match(new RegExp(`'${bot}'`));
+    }
+    expect(entrypoint).to.include('  inbox-credit) role="$tool" ;;');
   });
 });

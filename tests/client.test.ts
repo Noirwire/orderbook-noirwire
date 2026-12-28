@@ -59,6 +59,23 @@ import {
   instructionData,
   statsAccountOf,
   writtenSince,
+  EXITS_LISTED,
+  EXIT_KIND,
+  EXIT_RESULT_KIND,
+  EXIT_VIEW_LEN,
+  EXIT_VIEW_STATE,
+  EXIT_WHOLE,
+  HOME_PAGES_ON,
+  InstructionsV4,
+  MAX_COMPUTE_UNITS,
+  POOL_PAGE_NUMBERS,
+  PROGRAM_ID,
+  ROOT4_LEN,
+  ROOT4_TAG,
+  exitsOfView,
+  type ExitSpec,
+  type OrderInput,
+  type OrderKeyCall,
   type OrderResult,
   type Socket,
 } from "../sdk/dist/index.js";
@@ -76,7 +93,66 @@ const KIND_OF: [string, number][] = [
   ["transfer_between_balances", RESULT_KIND.transfer],
   ["set_trigger", TRIGGER_RESULT_KIND.setTrigger],
   ["cancel_trigger", TRIGGER_RESULT_KIND.cancelTrigger],
+  ["place_order_v4", RESULT_KIND.place],
+  ["cancel_order_v4", RESULT_KIND.cancel],
+  ["cancel_all_v4", RESULT_KIND.cancelAll],
+  ["sync_view_v4", RESULT_KIND.sync],
+  ["set_trigger_v4", TRIGGER_RESULT_KIND.setTrigger],
+  ["list_exits_v4", EXIT_RESULT_KIND.listExits],
+  ["replace_trigger_v4", EXIT_RESULT_KIND.replaceTrigger],
+  ["cancel_exits_v4", EXIT_RESULT_KIND.cancelExits],
 ];
+
+/** Where a view's snapshot keeps its market, its list's marker and count, and the list. */
+const VIEW_SNAPSHOT_MARKET_AT = 1672;
+const VIEW_EXITS_LISTED_AT = 1674;
+const VIEW_EXITS_AT = 1680;
+
+/** Eight exits, as an order or a set carries them at most. */
+const EIGHT_EXITS: ExitSpec[] = Array.from({ length: 8 }, (_, at) => ({
+  kind: at % 2 === 0 ? EXIT_KIND.takeProfit : EXIT_KIND.stopLoss,
+  flags: EXIT_WHOLE,
+  trigger: 1_000n + BigInt(at),
+  secret: new Uint8Array(16).fill(at + 1),
+}));
+
+/**
+ * The next layout's builders for the calls these tests send through the
+ * client: an order carries `exits`, and a trigger set sends them.
+ */
+class NextLayoutCalls extends Instructions {
+  private readonly v4 = new InstructionsV4();
+  exits: ExitSpec[] = [];
+
+  private valued(call: OrderKeyCall) {
+    return { ...call, riskPages: [0], withExt: false };
+  }
+
+  override placeOrder(call: OrderKeyCall, order: OrderInput) {
+    return this.v4.placeOrder(this.valued(call), order, this.exits);
+  }
+
+  override cancelOrder(call: OrderKeyCall, orderSeq: bigint) {
+    return this.v4.cancelOrder(this.valued(call), orderSeq);
+  }
+
+  override cancelAll(call: OrderKeyCall, maxCancels: number) {
+    return this.v4.cancelAll(this.valued(call), maxCancels);
+  }
+
+  override syncView(call: OrderKeyCall) {
+    return this.v4.syncView(this.valued(call));
+  }
+
+  override setTrigger(call: OrderKeyCall) {
+    return this.v4.setTrigger(this.valued(call), ...this.exits);
+  }
+}
+
+const ROOT4_ADDRESS = new InstructionsV4().next.root4;
+
+/** What the exit calls read from the next layout's root record. */
+type RootRecord = { perps: number[]; extended: number[]; poolOn: boolean };
 
 const EVERY_MARKET = Array.from({ length: MAX_MARKETS }, (_, id) => id);
 const EVERY_MARKET_PERP = 2 ** MAX_MARKETS - 1;
@@ -105,10 +181,20 @@ class FakeRollup {
   readonly addresses = new Addresses();
   /** One bit per perp market, by market id, as the exchange records them. */
   perpMarkets = 0;
+  /**
+   * The next layout's root record as the exit calls read it: its perp markets,
+   * the markets with an extension and whether the pool is on. Null for an
+   * exchange with none.
+   */
+  root: RootRecord | null = { perps: [], extended: [], poolOn: false };
   orderKeys: PublicKey[];
   /** The counter of the owner's key replacements, signed or not. */
   ownerNonce = 0;
   written: Written[] = [];
+  /** The lines `list_exits_v4` writes into the view, 64 bytes each. */
+  exitLines: Uint8Array[] = [];
+  /** What the view's snapshot holds after the last list, until a sync writes over it. */
+  private listed: { marketId: number; lines: Uint8Array[] } | null = null;
 
   /** What `set_order_keys` does to the view: new keys, and the counter moves. */
   ownerResetsKeys(keys: PublicKey[]) {
@@ -176,7 +262,10 @@ class FakeRollup {
    * expiry by the rollup's clock, else swap the key and write a result.
    */
   land(transaction: Transaction): void {
-    const data = transaction.instructions[0].data;
+    const data = transaction.instructions.find(
+      (instruction) =>
+        !instruction.programId.equals(ComputeBudgetProgram.programId),
+    )!.data;
     const slot = this.orderKeys.findIndex((key) =>
       key.equals(transaction.feePayer!),
     );
@@ -198,6 +287,12 @@ class FakeRollup {
         bytesEqual(data.subarray(0, 8), instructionData(name).build()),
       )![1];
       this.written.push({ clientOrderId: data.readBigUInt64LE(48), kind });
+      this.listed =
+        kind === EXIT_RESULT_KIND.listExits
+          ? { marketId: data[56], lines: this.exitLines }
+          : kind === RESULT_KIND.sync
+            ? null
+            : this.listed;
     }
     this.statuses.set(FakeRollup.id(transaction), null);
     this.notify();
@@ -223,7 +318,19 @@ class FakeRollup {
       at.setUint8(56, result.kind);
     });
     const head = writer.bytes(ring).build();
-    return Buffer.concat([head, Buffer.alloc(ACCOUNT_LEN.view - head.length)]);
+    const view = Buffer.concat([
+      head,
+      Buffer.alloc(ACCOUNT_LEN.view - head.length),
+    ]);
+    if (this.listed) {
+      view[VIEW_SNAPSHOT_MARKET_AT] = this.listed.marketId;
+      view[VIEW_EXITS_LISTED_AT] = EXITS_LISTED;
+      view[VIEW_EXITS_LISTED_AT + 1] = this.listed.lines.length;
+      this.listed.lines.forEach((line, at) =>
+        view.set(line, VIEW_EXITS_AT + at * EXIT_VIEW_LEN),
+      );
+    }
+    return view;
   }
 
   private market(): Buffer {
@@ -261,6 +368,18 @@ class FakeRollup {
     writer.bytes(new Uint8Array(32 + 32 + 4 + 2 + 2 + 8 * 5)).u8(2);
     for (let token = 0; token < TOKENS; token += 1) writer.u64(0n);
     return Buffer.from(writer.build());
+  }
+
+  private static root4({ perps, extended, poolOn }: RootRecord): Buffer {
+    const mask = (ids: number[]) =>
+      ids.reduce((bits, id) => bits | (1n << BigInt(id)), 0n);
+    const data = Buffer.alloc(ROOT4_LEN);
+    data.set(new TextEncoder().encode(ROOT4_TAG));
+    data[8] = 1;
+    data.writeBigUInt64LE(mask(perps), 24);
+    data[36] = poolOn ? HOME_PAGES_ON : 0;
+    data.writeBigUInt64LE(mask(extended), 64);
+    return data;
   }
 
   get connection(): Connection {
@@ -315,6 +434,9 @@ class FakeRollup {
         }
         if (address.equals(this.addresses.exchange)) {
           return { data: this.exchange() };
+        }
+        if (address.equals(ROOT4_ADDRESS)) {
+          return this.root && { data: FakeRollup.root4(this.root) };
         }
         if (!address.equals(this.addresses.view(this.owner))) {
           return { data: this.market() };
@@ -1034,6 +1156,299 @@ describe("the client, against a fake rollup", () => {
       ).to.equal(false);
     }
     sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("with computeUnits set, asks for the same compute in an order, an order with eight exits, a cancel, a cancel of all, an exit set, a list and a view sync, and sends none with extend_compute", async () => {
+    const keys = OrderKeyManager.fresh(seed());
+    const rollup = new FakeRollup(keys);
+    const calls = new NextLayoutCalls();
+    const client = new TraderClient(
+      rollup.connection,
+      rollup.connection,
+      rollup.owner,
+      keys,
+      PROGRAM_ID,
+      { instructions: calls, computeUnits: 600_000 },
+    );
+    const sentBy = async (call: () => Promise<unknown>) => {
+      await call();
+      return Transaction.from(rollup.sent[rollup.sent.length - 1]);
+    };
+    const extendCompute = new Instructions().extendCompute();
+    const sent = {
+      order: await sentBy(() => client.placeOrder(0, bid)),
+      orderWithEightExits: await sentBy(() => {
+        calls.exits = EIGHT_EXITS;
+        return client.placeOrder(0, bid).finally(() => (calls.exits = []));
+      }),
+      cancel: await sentBy(() => client.cancelOrder(0, 1n)),
+      cancelAll: await sentBy(() => client.cancelAll(0)),
+      exitSet: await sentBy(() => {
+        calls.exits = EIGHT_EXITS;
+        return client
+          .setTrigger(0, someTrigger)
+          .finally(() => (calls.exits = []));
+      }),
+      list: await sentBy(() => client.listExits(0)),
+      sync: await sentBy(() => client.syncView(0)),
+    };
+    const requests = Object.entries(sent).map(([name, transaction]) => {
+      const budget = transaction.instructions.filter((instruction) =>
+        instruction.programId.equals(ComputeBudgetProgram.programId),
+      );
+      expect(budget, name).to.have.length(1);
+      expect(
+        transaction.instructions.filter(
+          (instruction) =>
+            instruction.programId.equals(extendCompute.programId) &&
+            instruction.data.equals(extendCompute.data),
+        ),
+        name,
+      ).to.have.length(0);
+      expect(transaction.instructions, name).to.have.length(2);
+      return { name, data: budget[0].data.toString("hex") };
+    });
+    const expected = ComputeBudgetProgram.setComputeUnitLimit({
+      units: 600_000,
+    }).data.toString("hex");
+    for (const { name, data } of requests) {
+      expect(data, name).to.equal(expected);
+    }
+    sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("refuses a computeUnits that the compute budget program would not grant", () => {
+    const keys = OrderKeyManager.fresh(seed());
+    const rollup = new FakeRollup(keys);
+    for (const computeUnits of [0, 1.5, MAX_COMPUTE_UNITS + 1]) {
+      expect(
+        () =>
+          new TraderClient(
+            rollup.connection,
+            rollup.connection,
+            rollup.owner,
+            keys,
+            PROGRAM_ID,
+            { computeUnits },
+          ),
+        String(computeUnits),
+      ).to.throw("computeUnits must be a whole number");
+    }
+  });
+
+  it("names the same public accounts with the same flags in every call an order key signs on a market of the next layout: an order with or without exits, a cancel, a cancel of all, a sync, and an exit set, cancelled, replaced, listed or all taken back", () => {
+    const next = new InstructionsV4();
+    const marketId = 0;
+    const sealedAccounts = new Set(
+      [
+        next.addresses.ledger,
+        next.addresses.book(marketId),
+        next.next.heap(marketId),
+        next.next.sidecar,
+        ...POOL_PAGE_NUMBERS.map((page) => next.next.poolPage(page)),
+      ].map(String),
+    );
+    const publicAccounts = (instruction: TransactionInstruction) =>
+      instruction.keys
+        .filter((key) => !sealedAccounts.has(String(key.pubkey)))
+        .map(
+          (key) =>
+            `${String(key.pubkey)} ${key.isSigner ? "s" : "-"}${key.isWritable ? "w" : "-"}`,
+        )
+        .sort();
+    for (const withExt of [false, true]) {
+      const call = {
+        orderKey: Keypair.generate().publicKey,
+        owner: Keypair.generate().publicKey,
+        expiresAt: 1n,
+        replacement: Keypair.generate().publicKey,
+        clientOrderId: 7n,
+        marketId,
+        riskPages: [0],
+        withExt,
+        poolPages: POOL_PAGE_NUMBERS,
+      };
+      const order = { ...bid, secret: new Uint8Array(16).fill(3) };
+      const built = {
+        order: next.placeOrder(call, order),
+        orderWithEightExits: next.placeOrder(call, order, EIGHT_EXITS),
+        cancel: next.cancelOrder(call, 1n),
+        cancelAll: next.cancelAll(call, 32),
+        sync: next.syncView(call),
+        exitSet: next.setTrigger(call, ...EIGHT_EXITS),
+        exitCancel: next.cancelTrigger(call, 1n),
+        exitReplace: next.replaceTrigger(call, 1n, EIGHT_EXITS[0]),
+        exitList: next.listExits(call),
+        exitsTakenBack: next.cancelExits(call),
+      };
+      const expected = publicAccounts(built.order);
+      for (const [name, instruction] of Object.entries(built)) {
+        expect(
+          publicAccounts(instruction),
+          `${name}, extension ${withExt}`,
+        ).to.deep.equal(expected);
+      }
+    }
+  });
+
+  it("lists the exits list_exits_v4 laid in the view, each with its handle, and reads none once a sync has written over them", async () => {
+    const keys = OrderKeyManager.fresh(seed());
+    const rollup = new FakeRollup(keys);
+    const client = new TraderClient(
+      rollup.connection,
+      rollup.connection,
+      rollup.owner,
+      keys,
+      PROGRAM_ID,
+      { instructions: new NextLayoutCalls(), push: false },
+    );
+    const line = new Writer()
+      .u8(EXIT_KIND.stopLoss)
+      .u8(EXIT_VIEW_STATE.armed)
+      .u8(EXIT_WHOLE | 2)
+      .u8(0)
+      .u16(0)
+      .u16(0)
+      .u64(900n)
+      .u64(850n)
+      .i64(0n)
+      .u64(0n)
+      .u32(0)
+      .u32(0)
+      .u32(3)
+      .u32(0)
+      .u64((7n << 32n) | 2n)
+      .build();
+    expect(line).to.have.length(EXIT_VIEW_LEN);
+    rollup.exitLines = [line];
+
+    const { exits } = await client.listExits(0);
+    expect(exits).to.deep.equal([
+      {
+        kind: EXIT_KIND.stopLoss,
+        state: EXIT_VIEW_STATE.armed,
+        flags: EXIT_WHOLE | 2,
+        shareBps: 0,
+        trigger: 900n,
+        worst: 850n,
+        expiry: 0n,
+        parentSeq: 0n,
+        lots: 0,
+        executed: 0,
+        armed: 3,
+        cum: 0,
+        handle: (7n << 32n) | 2n,
+      },
+    ]);
+    rollup.exitLines = [];
+    expect((await client.listExits(0)).exits).to.deep.equal([]);
+
+    await client.syncView(0);
+    const account = await rollup.connection.getAccountInfo(
+      rollup.addresses.view(rollup.owner),
+    );
+    expect(exitsOfView(account!.data)).to.equal(null);
+    client.close();
+  });
+
+  it("lists, replaces and takes back every exit with no builders passed, valued from the root record: every perp market's page, the market's extension when it has one, and the pool once it is on", async () => {
+    const { keys, rollup, client } = trader();
+    const next = new InstructionsV4();
+    const marketId = 9;
+    const spec = EIGHT_EXITS[1];
+    const sentOnce = async (call: () => Promise<unknown>) => {
+      const before = rollup.sent.length;
+      await call();
+      expect(rollup.sent).to.have.length(before + 1);
+      const [instruction] = Transaction.from(
+        rollup.sent[before],
+      ).instructions.filter((each) => each.programId.equals(PROGRAM_ID));
+      const { data } = instruction;
+      return {
+        instruction,
+        call: {
+          orderKey: instruction.keys[0].pubkey,
+          owner: rollup.owner,
+          expiresAt: data.readBigInt64LE(8),
+          replacement: new PublicKey(data.subarray(16, 48)),
+          clientOrderId: data.readBigUInt64LE(48),
+          marketId,
+        },
+      };
+    };
+    const shape = ({
+      keys: [orderKey, ...accounts],
+      data,
+    }: TransactionInstruction) => ({
+      signer: [orderKey.pubkey.toBase58(), orderKey.isSigner],
+      accounts: accounts.map(
+        ({ pubkey, isSigner, isWritable }) =>
+          `${pubkey.toBase58()} ${isSigner} ${isWritable}`,
+      ),
+      data: data.toString("hex"),
+    });
+    const cases: {
+      root: RootRecord;
+      valued: { riskPages: number[]; withExt: boolean; poolPages?: number[] };
+    }[] = [
+      {
+        root: { perps: [1, 9, 17], extended: [9], poolOn: true },
+        valued: {
+          riskPages: [0, 1, 2],
+          withExt: true,
+          poolPages: POOL_PAGE_NUMBERS,
+        },
+      },
+      {
+        root: { perps: [9], extended: [3], poolOn: false },
+        valued: { riskPages: [1], withExt: false },
+      },
+    ];
+    for (const { root, valued } of cases) {
+      const named = JSON.stringify(root);
+      rollup.root = root;
+      const list = await sentOnce(() => client.listExits(marketId));
+      expect(shape(list.instruction), `list, ${named}`).to.deep.equal(
+        shape(next.listExits({ ...list.call, ...valued })),
+      );
+      const replace = await sentOnce(() =>
+        client.replaceExit(marketId, 5n, spec),
+      );
+      expect(shape(replace.instruction), `replace, ${named}`).to.deep.equal(
+        shape(next.replaceTrigger({ ...replace.call, ...valued }, 5n, spec)),
+      );
+      const cancel = await sentOnce(() => client.cancelExits(marketId));
+      expect(shape(cancel.instruction), `cancel, ${named}`).to.deep.equal(
+        shape(next.cancelExits({ ...cancel.call, ...valued })),
+      );
+    }
+    expect(rollup.written.map(({ kind }) => kind)).to.deep.equal(
+      cases.flatMap(() => [
+        EXIT_RESULT_KIND.listExits,
+        EXIT_RESULT_KIND.replaceTrigger,
+        EXIT_RESULT_KIND.cancelExits,
+      ]),
+    );
+    sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("refuses an exit call where the exchange has no root record, before anything is signed", async () => {
+    const { rollup, client } = trader();
+    rollup.root = null;
+    for (const call of [
+      () => client.listExits(0),
+      () => client.replaceExit(0, 1n, EIGHT_EXITS[0]),
+      () => client.cancelExits(0),
+    ]) {
+      const refused = await call().catch((error: unknown) => error);
+      expect(String(refused)).to.include(
+        "exits run on the next layout only, and its root record does not exist: market 0",
+      );
+    }
+    expect(rollup.sent).to.have.length(0);
     client.close();
   });
 

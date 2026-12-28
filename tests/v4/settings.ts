@@ -458,6 +458,26 @@ describe("market settings on the next layout", () => {
       updating(PERP, { mmBps: MM + MM_RISE + 1 }),
       "LeverageChangeUnsafe",
     );
+    /*
+     * A paused exchange takes no deposit and no order while liquidations go on, so a
+     * rise of maintenance then is refused: the pause and the rise in one transaction
+     * are refused whole, and the exchange stays open.
+     */
+    await unchanged(
+      send(
+        rollup,
+        [
+          instructions.setPaused(admin.publicKey, true),
+          next.updateMarket(admin.publicKey, PERP, {
+            ...limitsOf(await marketOf(PERP)),
+            mmBps: MM + MM_RISE,
+          }),
+        ],
+        admin,
+      ),
+      "MarginRiseWhilePaused",
+    );
+    expect((await exchangeOnChain()).paused).to.equal(false);
     await updating(PERP, { mmBps: MM + MM_RISE });
     expect((await riskRowOnChain(PERP)).mmBps, "a rise of 100").to.equal(
       MM + MM_RISE,

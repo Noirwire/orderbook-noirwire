@@ -204,6 +204,10 @@ export const exchangeOnChain = async () =>
 export const gatesOnChain = async () =>
   decodeRoot4(await throughThePort(nextAddresses.root4)).gates;
 
+/** Whether the root record has turned the pool on, from when every collateral payment keeps the seat's principal. */
+export const poolOn = async () =>
+  decodeRoot4(await throughThePort(nextAddresses.root4)).homePages !== 0;
+
 /** `set_paused` as the admin; a resume names every market extension the root record lists. */
 export async function exchangePausing(paused: boolean) {
   return paused
@@ -214,8 +218,8 @@ export async function exchangePausing(paused: boolean) {
       );
 }
 
-/** `withdraw_v4` of `amount` collateral to `trader`'s own token account, naming `riskPages`. */
-export const withdrawing = (
+/** `withdraw_v4` of `amount` collateral to `trader`'s own token account, naming `riskPages`, and lowering the seat's principal once the pool is on. */
+export const withdrawing = async (
   trader: Trader,
   amount: bigint,
   riskPages: number[] = [0],
@@ -229,6 +233,8 @@ export const withdrawing = (
       COLLATERAL,
       amount,
       riskPages,
+      undefined,
+      await poolOn(),
     ),
     trader.owner,
   );

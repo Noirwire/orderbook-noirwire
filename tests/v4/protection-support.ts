@@ -33,6 +33,7 @@ import {
   decodeStats4,
   decodeTape,
   exitBucketOf,
+  heapBestEffortOf,
   homePageOf,
   overflowCountOf,
   placeholderOf,
@@ -239,10 +240,28 @@ export async function sentOnRollup(
  * result for it.
  */
 export async function resultOnRollupOf(trader: Trader, build: KeyedBuild) {
+  const { clientOrderId } = await sentByKeyOnRollup(trader, build);
+  return resultFor(trader, clientOrderId);
+}
+
+/** `resultOnRollupOf` for a call that writes `count` results, oldest first, and its signature. */
+export async function resultsOnRollupOf(
+  trader: Trader,
+  build: KeyedBuild,
+  count: number,
+) {
+  const { clientOrderId, signature } = await sentByKeyOnRollup(trader, build);
+  return {
+    results: await resultsFor(trader, clientOrderId, count),
+    signature,
+  };
+}
+
+async function sentByKeyOnRollup(trader: Trader, build: KeyedBuild) {
   const use = trader.keys.take();
   const clientOrderId = randomClientOrderId();
   try {
-    await sentOnRollup(
+    const signature = await sentOnRollup(
       [
         ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNITS }),
         build(use, clientOrderId, soon()),
@@ -251,11 +270,56 @@ export async function resultOnRollupOf(trader: Trader, build: KeyedBuild) {
       [],
     );
     trader.keys.confirm(use);
+    return { clientOrderId, signature };
   } catch (error) {
     trader.keys.release(use);
     throw error;
   }
-  return resultFor(trader, clientOrderId);
+}
+
+/** The call of an exit on G by `trader`, valued against every perp market's page, naming the pool. */
+const exitCallOnG = (
+  trader: Trader,
+  use: Parameters<KeyedBuild>[0],
+  clientOrderId: bigint,
+  expiresAt: bigint,
+) => ({
+  ...keyedCall(trader, use, G, clientOrderId, expiresAt),
+  riskPages: story.pages,
+  poolPages: POOL_PAGE_NUMBERS,
+});
+
+/** `list_exits_v4` of `trader`'s exits on G, with the accounts of a set. */
+export const listing =
+  (trader: Trader): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.listExits(exitCallOnG(trader, use, clientOrderId, expiresAt));
+
+/** `replace_trigger_v4` of the exit on G that `handle` names with `spec`, with the accounts of a set. */
+export const replacing =
+  (trader: Trader, handle: bigint, spec: ExitSpec): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.replaceTrigger(
+      exitCallOnG(trader, use, clientOrderId, expiresAt),
+      handle,
+      spec,
+    );
+
+/** `cancel_exits_v4` of every exit of `trader`'s position on G, with the accounts of a set. */
+export const cancellingAll =
+  (trader: Trader): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.cancelExits(exitCallOnG(trader, use, clientOrderId, expiresAt));
+
+/** Grows G's heap until `wanted` more best-effort records fit beside two entries a ledger seat. */
+export async function bestEffortRoomOnG(wanted: number) {
+  const seats = await ledgerSeats();
+  for (;;) {
+    const data = await throughThePort(nextAddresses.heap(G));
+    const { capacity } = decodeHeap(data);
+    if (capacity - 2 * seats - heapBestEffortOf(data) >= wanted) return;
+    await send(rollup, next.growHeap(admin.publicKey, G), admin);
+  }
 }
 
 /** A pass over G's exits that anyone may send, here a wallet with no seat. */

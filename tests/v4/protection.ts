@@ -74,6 +74,7 @@ import {
   LIQUIDATION_STATUS,
   MARKET_STATUS,
   MAX_FIRES_PER_PASS,
+  MAX_OPEN_ORDERS,
   NEW_CLAIMS,
   NO_SEAT,
   ORACLE_HEALTH,
@@ -94,9 +95,18 @@ import {
   positionOn,
   randomClientOrderId,
   rollupRent,
+  EXIT_RESULT_KIND,
+  EXIT_VIEW_FLAG,
+  EXIT_VIEW_STATE,
+  MAX_COMPUTE_UNITS,
+  PROGRAM_ID,
+  TraderClient,
+  exitsOfView,
+  type ExitLine,
   type ExitSpec,
   type OrderInput,
 } from "../../sdk/dist/index.js";
+import { permissionPdaFromAccount } from "@magicblock-labs/ephemeral-rollups-sdk";
 import { firePass, priceSync, riskPagesOf } from "../../ops/keeper-layout";
 import { finishedPerps, marketsWithHeaps } from "../../ops/keeper-reads";
 import { send as sentAsTheCrankSends } from "../../ops/sending";
@@ -111,9 +121,11 @@ import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 import {
   addresses,
   admin,
+  anonymous,
   computeUnits,
   instructions,
   ledgerThroughThePort,
+  readingAs,
   rollup,
   rollupNow,
   send,
@@ -159,10 +171,12 @@ import {
   SLOT_FREE,
   SLOT_LIVE,
   atItsReserve,
+  bestEffortRoomOnG,
   bought,
   bucket,
   cancel,
   cancelling,
+  cancellingAll,
   clearedOnG,
   closed,
   exitsOf,
@@ -176,6 +190,7 @@ import {
   inThePool,
   ledgerSeats,
   liquidating,
+  listing,
   noSpecs,
   olderThan,
   oneLotOn,
@@ -194,6 +209,7 @@ import {
   reaping,
   reduceOnlySell,
   reissued,
+  replacing,
   restingBid,
   resultsFor,
   roomOnHomePage,
@@ -203,6 +219,7 @@ import {
   setting,
   settingAll,
   resultOnRollupOf,
+  resultsOnRollupOf,
   sold,
   stopLoss,
   story,
@@ -214,6 +231,7 @@ import {
   exchangePausing,
   gatesOnChain,
   keyedCall,
+  movedTo,
   next,
   nextAddresses,
   restricting,
@@ -247,6 +265,9 @@ const LAST_STOP = 131_000n;
 const STUCK_STOP = 132_000n;
 const BEHIND_STOP = 131_000n;
 const PAST_BOTH = 130_000n;
+/** Under 130,000: a stop whose worst price is its trigger, which no bid meets, and where the mark falls past it. */
+const QUIET_STOP = 129_500n;
+const QUIET_FALL = 129_000n;
 /** 2.3% under 130,000. */
 const FINAL_STOP = 127_000n;
 /** A long of twice the lots, bought over the bid the stories leave resting at 130,000. */
@@ -322,6 +343,51 @@ const EXIT_NOT_FOUND = 205;
 const POOL_RESERVE_ONLY = 84;
 /** The most writable accounts a transaction may have. */
 const MAX_WRITABLE = 37;
+/** G's tick. */
+const G_TICK = 100n;
+/**
+ * A log line the runtime writes for any call: its start, its compute and its success.
+ * Return data shows as a `Program return:` line, so it is none of them.
+ */
+const RUNTIME_LOG =
+  /^Program \S+ (invoke \[\d+\]|consumed \d+ of \d+ compute units|success)$/;
+/** The flat seats that rest every bid they may on G to wall a fired stop. */
+const WALL_SEATS = 4;
+/** The orders a fired order passes under a stop and still fills behind (the engine's `FIRED_ORDER_PASSES`). */
+const FIRED_ORDER_PASSES = 82;
+/** The held-back orders one attempt of a fired order removes at most (the engine's `FIRED_ORDER_REMOVALS`). */
+const FIRED_ORDER_REMOVALS = 10;
+
+const byHandle = (a: ExitLine, b: ExitLine) =>
+  a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0;
+
+/**
+ * What anyone reads of the accounts a pass over G names but the sealed ones: every byte of
+ * the exchange, the root record, G's market, price feed and tape, and the statistics, and
+ * G's risk row but its funding index and the time it was found unsettled, which move with
+ * the clock alone.
+ */
+async function publicBytesOfAPassOnG(): Promise<Record<string, unknown>> {
+  const named = {
+    exchange: addresses.exchange,
+    root4: nextAddresses.root4,
+    market: addresses.market(G),
+    priceFeed: addresses.priceFeed(G),
+    tape: addresses.tape(G),
+    stats4: nextAddresses.stats4,
+  };
+  const bytes: Record<string, unknown> = {};
+  for (const [name, key] of Object.entries(named)) {
+    bytes[name] = Buffer.from(await throughThePort(key)).toString("hex");
+  }
+  const row: Partial<Awaited<ReturnType<typeof riskRowOnChain>>> = {
+    ...(await riskRowOnChain(G)),
+  };
+  delete row.fundingIndex;
+  delete row.settledAt;
+  bytes.riskRow = row;
+  return bytes;
+}
 
 describe("take profits and stop losses on the next layout", () => {
   before(async () => {
@@ -527,8 +593,8 @@ describe("take profits and stop losses on the next layout", () => {
     await reportedUnits("set_trigger_v4, a stop loss", signature);
     expect(
       accounts,
-      "11 accounts, the risk pages, the sidecar and 8 pages",
-    ).to.equal(11 + story.pages.length + 9);
+      "an order's 11 accounts, the market's extension among them, the heap, the risk pages, the sidecar and 8 pages",
+    ).to.equal(12 + story.pages.length + 9);
     expect(
       [result.kind, result.status, result.code],
       "the set's result",
@@ -859,7 +925,7 @@ describe("take profits and stop losses on the next layout", () => {
     );
     await reportedUnits("cancel_trigger_v4, a stop loss", signature);
     expect(accounts, "the accounts of a set").to.equal(
-      11 + story.pages.length + 9,
+      12 + story.pages.length + 9,
     );
     expect([
       result.kind,
@@ -1104,7 +1170,7 @@ describe("take profits and stop losses on the next layout", () => {
     );
   });
 
-  it("gives back the seat of a trader who lists no exit and withdraws everything with the pool on, naming the sidecar read only and no pool page", async () => {
+  it("gives back the seat of a trader who lists no exit and withdraws everything with the pool on, naming the sidecar writable for the principal and no pool page", async () => {
     const leaver = await seatedWith(USD);
     const owner = leaver.owner.publicKey;
     const { collateral } = await seatOf(leaver);
@@ -1115,14 +1181,16 @@ describe("take profits and stop losses on the next layout", () => {
       COLLATERAL,
       collateral,
       story.pages,
+      undefined,
+      true,
     );
     const named = withdrawal.keys.filter((meta) =>
       meta.pubkey.equals(nextAddresses.sidecar),
     );
     expect(
       named.map((meta) => meta.isWritable),
-      "the sidecar once, read only",
-    ).to.deep.equal([false]);
+      "the sidecar once, writable",
+    ).to.deep.equal([true]);
     await send(rollup, withdrawal, leaver.owner);
     expect(
       (await ledgerThroughThePort()).seats[leaver.seat].status,
@@ -1131,7 +1199,7 @@ describe("take profits and stop losses on the next layout", () => {
     expect((await viewThroughThePort(owner)).seat).to.equal(NO_SEAT);
   });
 
-  it("gives back the seat of a trader who lists no exit and withdraws everything by an order key with the pool on, naming the sidecar read only and no pool page", async () => {
+  it("gives back the seat of a trader who lists no exit and withdraws everything by an order key with the pool on, naming the sidecar writable for the principal and no pool page", async () => {
     const leaver = await seatedWith(USD);
     const owner = leaver.owner.publicKey;
     const { collateral } = await seatOf(leaver);
@@ -1147,13 +1215,15 @@ describe("take profits and stop losses on the next layout", () => {
         COLLATERAL,
         collateral,
         story.pages,
+        undefined,
+        true,
       );
       sidecarNamed = withdrawal.keys
         .filter((meta) => meta.pubkey.equals(nextAddresses.sidecar))
         .map((meta) => meta.isWritable);
       return withdrawal;
     });
-    expect(sidecarNamed, "the sidecar once, read only").to.deep.equal([false]);
+    expect(sidecarNamed, "the sidecar once, writable").to.deep.equal([true]);
     expect(
       (await ledgerThroughThePort()).seats[leaver.seat].status,
       "the seat is given back",
@@ -1247,6 +1317,47 @@ describe("take profits and stop losses on the next layout", () => {
     });
     const { records, lengths } = await heap();
     expect([records, lengths]).to.deep.equal([0, [0, 0, 0, 0, 0]]);
+  });
+
+  it("fires a crossed stop whose close no bid meets, as a pass of one fire, and moves no byte of any public account the pass names, as a pass with nothing due moves none", async () => {
+    const { maker } = story;
+    const stuck = await seatedWith(2n * USD);
+    await roomOnHomePage(stuck);
+    await bought(maker, stuck, LOTS, PAST_BOTH);
+    const placed = await set(
+      stuck,
+      stopLoss(QUIET_STOP, { worst: QUIET_STOP }),
+    );
+    expect(placed.status).to.equal(RESULT_STATUS.done);
+    const { slot } = exitHandleOf(placed.orderSeq)!;
+    await walkedTo(G, QUIET_FALL);
+
+    const aroundAPass = async () => {
+      const before = await publicBytesOfAPassOnG();
+      await fired(1);
+      return { before, after: await publicBytesOfAPassOnG() };
+    };
+    const fire = await aroundAPass();
+    expect(
+      fire.after,
+      "a pass that fires the stop and fills nothing",
+    ).to.deep.equal(fire.before);
+    const record = exitRecordOf((await homePage(stuck)).slots[slot])!;
+    expect(
+      [record.region, (await held(stuck)).base],
+      "tried, to be tried again, and the position stands",
+    ).to.deep.equal([HEAP_REGION.retry, LOTS]);
+    const quiet = await aroundAPass();
+    expect(
+      quiet.after,
+      "a pass with nothing due before the stop's retry time",
+    ).to.deep.equal(quiet.before);
+
+    expect((await cancel(stuck, placed.orderSeq)).status).to.equal(
+      RESULT_STATUS.done,
+    );
+    await closed(maker, stuck, QUIET_FALL);
+    await walkedTo(G, PAST_BOTH);
   });
 
   it("refuses alike, for a seat with a stop and a seat with no exit, a reap that names no home page", async () => {
@@ -1380,7 +1491,7 @@ describe("take profits and stop losses on the next layout", () => {
       signature,
     );
     expect(named, "the accounts of a set of one").to.equal(
-      11 + story.pages.length + 9,
+      12 + story.pages.length + 9,
     );
     const results = await resultsFor(holder, clientOrderId, 2);
     expect(
@@ -1571,7 +1682,7 @@ describe("take profits and stop losses on the next layout", () => {
       signature,
     );
     expect(accounts, "the accounts of a set on an inline slot").to.equal(
-      11 + story.pages.length + 9,
+      12 + story.pages.length + 9,
     );
     expect([result.kind, result.status, result.code]).to.deep.equal([
       TRIGGER_RESULT_KIND.setTrigger,
@@ -2375,5 +2486,383 @@ describe("take profits and stop losses on the next layout", () => {
       "one fill",
     ).to.deep.equal([1n, 1n]);
     expect((await heap(BOUND)).records, "the stop released").to.equal(0);
+  });
+
+  it("lists to the owner alone, through a client that knows none of them, the eight exits a position holds, each with the handle that cancels or replaces it, measured, the list naming the same accounts and data for none; cancels one by its listed handle, replaces one in its place under a new handle, measured, after which the old one names nothing, and takes all the rest back at once, measured, leaving the position; a position that closed lists none; and no call writes a log line, return data or a permission member", async () => {
+    const { maker } = story;
+    let gates = await gatesOnChain();
+    for (const bit of [NEW_CLAIMS, ATTACHED_EXITS]) {
+      if ((gates & bit) !== 0) continue;
+      gates |= bit;
+      await send(rollup, next.setFeatures(admin.publicKey, gates), admin);
+    }
+    const entry = ((await riskRowOnChain(G)).mark / G_TICK) * G_TICK;
+    await send(
+      rollup,
+      [
+        next.resetPrice(admin.publicKey, G, entry, BigInt(await rollupNow())),
+        next.resumeMarket(admin.publicKey, G, story.pages),
+      ],
+      admin,
+    );
+    const holder = await seatedWith(4n * USD);
+    await roomOnHomePage(holder, EXIT_LIMIT);
+    await bestEffortRoomOnG(EXIT_LIMIT - 2);
+    const owner = holder.owner.publicKey;
+    const permissions = async () => {
+      const read = async (account: PublicKey) =>
+        Buffer.from(await throughThePort(permissionPdaFromAccount(account)));
+      return {
+        view: await read(addresses.view(owner)),
+        heap: await read(nextAddresses.heap(G)),
+        page: await read(nextAddresses.poolPage(homePageOf(holder.seat))),
+      };
+    };
+    const sealedBefore = await permissions();
+    expect(
+      [sealedBefore.heap.length, sealedBefore.page.length],
+      "the heap and the home page are sealed with no member",
+    ).to.deep.equal([SEALED_PERMISSION_LEN, SEALED_PERMISSION_LEN]);
+    expect(
+      [
+        sealedBefore.view.includes(owner.toBuffer()),
+        sealedBefore.view.includes(stranger.publicKey.toBuffer()),
+      ],
+      "the view's permission names its owner",
+    ).to.deep.equal([true, false]);
+    const fresh = () =>
+      new TraderClient(rollup, holder.reader, owner, holder.keys, PROGRAM_ID, {
+        push: false,
+        computeUnits: MAX_COMPUTE_UNITS,
+      });
+    const listedNow = async () => {
+      const client = fresh();
+      try {
+        return (await client.listExits(G)).exits;
+      } finally {
+        client.close();
+      }
+    };
+    const signatures: Record<string, string> = {};
+    let built: TransactionInstruction | undefined;
+    const listedAs = async (name: string) => {
+      const listed = await measured(holder, (use, clientOrderId, expiresAt) => {
+        built = listing(holder)(use, clientOrderId, expiresAt);
+        return built;
+      });
+      signatures[name] = listed.signature;
+      expect(
+        [listed.result.kind, listed.result.status],
+        `${name}: the list's result`,
+      ).to.deep.equal([EXIT_RESULT_KIND.listExits, RESULT_STATUS.done]);
+      const shape = listed.keys
+        .slice(1)
+        .map((key) => `${key.pubkey.toBase58()} ${key.isWritable ? "w" : "-"}`);
+      return { ...listed, shape, dataLength: built!.data.length };
+    };
+
+    const none = await listedAs("list_exits_v4, no exit");
+    await reportedUnits("list_exits_v4, no exit", none.signature);
+    expect(
+      exitsOfView(await throughThePort(addresses.view(owner))),
+      "a list of none",
+    ).to.deep.equal({ marketId: G, exits: [] });
+
+    await bought(maker, holder, LOTS, entry);
+    const above = (steps: bigint) => entry + steps * 1_000n;
+    const below = (steps: bigint) => entry - steps * 1_000n;
+    const takeProfit = (trigger: bigint) =>
+      stopLoss(trigger, { kind: EXIT_KIND.takeProfit });
+    const eight = [
+      takeProfit(above(3n)),
+      stopLoss(below(3n)),
+      takeProfit(above(4n)),
+      stopLoss(below(4n)),
+      takeProfit(above(5n)),
+      stopLoss(below(5n)),
+      takeProfit(above(6n)),
+      stopLoss(below(6n)),
+    ];
+    const set = await resultsOnRollupOf(
+      holder,
+      settingAll(holder, eight),
+      EXIT_LIMIT,
+    );
+    signatures["set_trigger_v4, eight exits"] = set.signature;
+    expect(
+      set.results.map((result) => [result.kind, result.status]),
+      "eight exits set",
+    ).to.deep.equal(
+      Array(EXIT_LIMIT).fill([
+        TRIGGER_RESULT_KIND.setTrigger,
+        RESULT_STATUS.done,
+      ]),
+    );
+    const page = await homePage(holder);
+    const expected = set.results
+      .map((result, at): ExitLine => {
+        const record = exitRecordOf(
+          page.slots[exitHandleOf(result.orderSeq)!.slot],
+        )!;
+        const loss = eight[at].kind === EXIT_KIND.stopLoss;
+        return {
+          kind: eight[at].kind,
+          state: EXIT_VIEW_STATE.armed,
+          flags: EXIT_VIEW_FLAG.whole | (loss ? EXIT_VIEW_FLAG.firesBelow : 0),
+          shareBps: 0,
+          trigger: eight[at].trigger,
+          worst: record.worst,
+          expiry: 0n,
+          parentSeq: 0n,
+          lots: 0,
+          executed: 0,
+          armed: Number(LOTS),
+          cum: 0,
+          handle: result.orderSeq,
+        };
+      })
+      .sort(byHandle);
+
+    const listed = await listedNow();
+    expect(
+      [...listed].sort(byHandle),
+      "every exit, as only its owner reads it, with its handle",
+    ).to.deep.equal(expected);
+    for (const reader of [anonymous, await readingAs(stranger)]) {
+      expect(
+        await reader.getAccountInfo(addresses.view(owner)),
+        "nobody but the owner reads the list",
+      ).to.equal(null);
+    }
+    const full = await listedAs("list_exits_v4, eight exits");
+    await reportedUnits("list_exits_v4, eight exits", full.signature);
+    expect(
+      [full.shape, full.dataLength],
+      "a list of eight names what a list of none names, with the same data",
+    ).to.deep.equal([none.shape, none.dataLength]);
+
+    const dropped = listed[listed.length - 1];
+    const cancelled = await measured(
+      holder,
+      cancelling(holder, dropped.handle),
+    );
+    signatures["cancel_trigger_v4, a listed handle"] = cancelled.signature;
+    expect([cancelled.result.status, cancelled.result.code]).to.deep.equal([
+      RESULT_STATUS.done,
+      0,
+    ]);
+    const seven = await listedNow();
+    expect(
+      seven.map((line) => line.handle),
+      "the rest in their order",
+    ).to.deep.equal(listed.slice(0, -1).map((line) => line.handle));
+
+    const last = seven.length - 1;
+    const moved = seven.findIndex(
+      (line, at) => line.kind === EXIT_KIND.stopLoss && at !== last,
+    );
+    const client = fresh();
+    const replaced = await client
+      .replaceExit(G, seven[moved].handle, stopLoss(below(7n)))
+      .finally(() => client.close());
+    expect(
+      [replaced.kind, replaced.status, replaced.code],
+      "the replacement's result",
+    ).to.deep.equal([EXIT_RESULT_KIND.replaceTrigger, RESULT_STATUS.done, 0]);
+    expect(replaced.orderSeq, "under a new handle").to.not.equal(
+      seven[moved].handle,
+    );
+    const worst = await measured(
+      holder,
+      replacing(
+        holder,
+        seven[last].handle,
+        stopLoss(
+          seven[last].kind === EXIT_KIND.stopLoss ? below(8n) : above(8n),
+          { kind: seven[last].kind },
+        ),
+      ),
+    );
+    await reportedUnits(
+      "replace_trigger_v4, the last of seven exits",
+      worst.signature,
+    );
+    signatures["replace_trigger_v4, the last of seven"] = worst.signature;
+    expect([worst.result.status, worst.result.code]).to.deep.equal([
+      RESULT_STATUS.done,
+      0,
+    ]);
+    const after = await listedNow();
+    expect(
+      after.map((line) => line.handle),
+      "each replacement in the place of the exit it replaced",
+    ).to.deep.equal(
+      seven.map((line, at) =>
+        at === moved
+          ? replaced.orderSeq
+          : at === last
+            ? worst.result.orderSeq
+            : line.handle,
+      ),
+    );
+    expect(after[moved].trigger).to.equal(below(7n));
+    const stale = await resultOf(
+      holder,
+      cancelling(holder, seven[moved].handle),
+    );
+    expect(
+      [stale.status, stale.code],
+      "the replaced handle names nothing",
+    ).to.deep.equal([RESULT_STATUS.refused, EXIT_NOT_FOUND]);
+
+    const all = await measured(holder, cancellingAll(holder));
+    await reportedUnits("cancel_exits_v4, seven exits", all.signature);
+    signatures["cancel_exits_v4, seven exits"] = all.signature;
+    expect(
+      [all.result.kind, all.result.status, all.result.cancelled],
+      "every exit taken back",
+    ).to.deep.equal([EXIT_RESULT_KIND.cancelExits, RESULT_STATUS.done, 7n]);
+    expect(await listedNow(), "none left").to.deep.equal([]);
+    expect((await held(holder)).base, "the position stays").to.equal(LOTS);
+
+    await pairSet(holder, above(3n), below(3n));
+    expect(await listedNow()).to.have.length(2);
+    await closed(maker, holder, entry);
+    expect(
+      await listedNow(),
+      "a position that closed lists none, though its records wait for a reap",
+    ).to.deep.equal([]);
+    await reaped(holder);
+
+    for (const [name, signature] of Object.entries(signatures)) {
+      const shown = await rollup.getTransaction(signature, {
+        commitment: "confirmed",
+        maxSupportedTransactionVersion: 0,
+      });
+      const logs = shown?.meta?.logMessages;
+      expect(logs, `${name}: its logs`).to.not.equal(undefined);
+      expect(
+        logs!.filter((line) => !RUNTIME_LOG.test(line)),
+        `${name}: no log line and no return data, only the runtime's own lines`,
+      ).to.deep.equal([]);
+    }
+    expect(await permissions(), "no permission gained a member").to.deep.equal(
+      sealedBefore,
+    );
+  });
+
+  it("fires a stop on a reduce-only market through a wall of every bid four flat seats may rest, which a fill could only open: each attempt the wall stops removes the first ten it held back, filling nothing, nobody rests them again, and the sixth attempt fills the reducing bid behind them at its own price, measured", async function () {
+    this.timeout(1_800_000);
+    const { maker } = story;
+    await clearedOnG(maker);
+    const mark = ((await riskRowOnChain(G)).mark / G_TICK) * G_TICK;
+    await send(
+      rollup,
+      [
+        next.resetPrice(admin.publicKey, G, mark, BigInt(await rollupNow())),
+        next.resumeMarket(admin.publicKey, G, story.pages),
+      ],
+      admin,
+    );
+    const stop = mark - 5n * G_TICK;
+    const fall = stop - G_TICK;
+    const holder = await seatedWith(2n * USD);
+    await roomOnHomePage(holder);
+    await bought(maker, holder, LOTS, mark);
+    const placed = await set(holder, stopLoss(stop, { worst: fall - G_TICK }));
+    expect(placed.status).to.equal(RESULT_STATUS.done);
+    const { slot } = exitHandleOf(placed.orderSeq)!;
+    const retryTime = async () =>
+      exitRecordOf((await homePage(holder)).slots[slot])!.nextAttempt;
+    const reducer = await seatedWith(2n * USD);
+    await sold(maker, reducer, 1n, mark);
+    expect(
+      (await ordered(reducer, restingBid(fall, 1n))).status,
+      "a short seat's bid behind the wall, which a fill shrinks",
+    ).to.equal(RESULT_STATUS.rested);
+    const walls: Trader[] = [];
+    for (let at = 0; at < WALL_SEATS; at += 1) {
+      const wall = await seatedWith(USD);
+      for (let bid = 0; bid < MAX_OPEN_ORDERS; bid += 1) {
+        expect(
+          (await ordered(wall, restingBid(stop, 1n))).status,
+          `flat seat ${at}, bid ${bid}`,
+        ).to.equal(RESULT_STATUS.rested);
+      }
+      walls.push(wall);
+    }
+    const wallBids = async () =>
+      (await Promise.all(walls.map((wall) => held(wall)))).reduce(
+        (sum, position) => sum + position.openBidLots,
+        0n,
+      );
+    const wall = WALL_SEATS * MAX_OPEN_ORDERS;
+    expect(await wallBids()).to.equal(BigInt(wall));
+
+    await walkedTo(G, fall);
+    await restricting(G, MARKET_STATUS.reduceOnly);
+    try {
+      await refuses(
+        ordered(walls[0], restingBid(stop, 1n)),
+        "MarketReduceOnly",
+        "no bid of the wall rests again while the market is reduce-only",
+      );
+      const stopped = Math.ceil(
+        (wall - FIRED_ORDER_PASSES) / FIRED_ORDER_REMOVALS,
+      );
+      const passedAtTheFill = wall - stopped * FIRED_ORDER_REMOVALS;
+      for (let attempt = 1; attempt <= stopped + 1; attempt += 1) {
+        await movedTo(G, fall);
+        const signature = await fired(1);
+        const label =
+          attempt === 1
+            ? `fire_triggers_v4 of one stop on a reduce-only market, its order walking past ${wall} bids of ${WALL_SEATS} flat seats and removing ${FIRED_ORDER_REMOVALS} of them, filling nothing`
+            : `fire_triggers_v4 of one stop on a reduce-only market, its order walking past ${passedAtTheFill} bids of flat seats, removing ${FIRED_ORDER_REMOVALS} and filling the bid behind them`;
+        if (attempt === 1 || attempt === stopped + 1) {
+          await reportedUnits(label, signature);
+        }
+        if (attempt <= stopped) {
+          expect(
+            [(await held(holder)).base, await wallBids()],
+            `attempt ${attempt}: nothing filled and the first ten it held back are gone`,
+          ).to.deep.equal([
+            LOTS,
+            BigInt(wall - attempt * FIRED_ORDER_REMOVALS),
+          ]);
+          const due = await retryTime();
+          await until(
+            async () => BigInt(await rollupNow()) >= due,
+            `the stop's retry time after attempt ${attempt}`,
+          );
+        }
+      }
+      expect(
+        [(await held(holder)).base, (await held(reducer)).base],
+        "the reducing bid behind the wall fills, and the short is flat",
+      ).to.deep.equal([LOTS - 1n, 0n]);
+      expect(
+        await wallBids(),
+        "the ten held back before that fill went with it",
+      ).to.equal(BigInt(passedAtTheFill - FIRED_ORDER_REMOVALS));
+      for (const seat of walls) {
+        expect((await held(seat)).base, "no flat seat was opened").to.equal(0n);
+      }
+    } finally {
+      await send(
+        rollup,
+        next.resumeMarket(admin.publicKey, G, story.pages),
+        admin,
+      );
+    }
+    for (const seat of walls) await clearedOnG(seat);
+    expect(await wallBids()).to.equal(0n);
+    expect((await ordered(maker, restingBid(fall, LOTS - 1n))).status).to.equal(
+      RESULT_STATUS.rested,
+    );
+    expect(
+      (await ordered(holder, reduceOnlySell(fall, LOTS - 1n))).filled,
+      "the rest of the position closes",
+    ).to.equal(LOTS - 1n);
+    await reaped(holder);
   });
 });

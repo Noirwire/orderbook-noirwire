@@ -17,6 +17,7 @@ import {
   SIZING,
   decodeRoot4,
   lossSettingsOf,
+  principalOf,
 } from "../../sdk/dist/index.js";
 import { riskPagesOf } from "../../ops/keeper-layout";
 import {
@@ -171,6 +172,34 @@ describe("the loss bounds' settings on the next layout", () => {
     await send(rollup, withdrawing(true), trader.owner);
     expect((await balanceOf(destination)) - paid).to.equal(DEPOSIT / 2n);
     expect((await seatOf(trader)).collateral).to.equal(DEPOSIT / 2n);
+  });
+
+  it("with the pool on and the profit wait off, still keeps the principal of every collateral deposit, so the wait opens on true figures", async () => {
+    const gates = await gatesOnChain();
+    await featuring(gates & ~PROFIT_WAIT);
+    const { trader } = await openedOnNext();
+    await fundedWith(trader, mints.nUSD, DEPOSIT);
+    const depositing = (principal: boolean) =>
+      next.deposit(
+        trader.owner.publicKey,
+        tokenAccount(trader, mints.nUSD),
+        custodyOf(mints.nUSD),
+        trader.owner.publicKey,
+        COLLATERAL,
+        DEPOSIT,
+        principal,
+      );
+    await refuses(
+      send(rollup, depositing(false), trader.owner),
+      "PrincipalUnnamed",
+      "a deposit that names no sidecar, the wait off",
+    );
+    await send(rollup, depositing(true), trader.owner);
+    trader.seat = (await viewThroughThePort(trader.owner.publicKey)).seat;
+    expect(
+      principalOf(await throughThePort(nextAddresses.sidecar), trader.seat),
+    ).to.equal(DEPOSIT);
+    await featuring(gates);
   });
 
   it("clears a market's insurance spend for the admin alone", async () => {

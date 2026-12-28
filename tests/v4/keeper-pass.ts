@@ -205,7 +205,7 @@ async function ordering(filler: Filler, id: number, sample: OrderInput) {
   }
 }
 
-/** A new wallet's view, opened by the gate and seated by `funder`'s deposit of `SEAT_COLLATERAL`. */
+/** A new wallet's view, opened by the gate and seated by `funder`'s deposit of `SEAT_COLLATERAL`, which keeps the seat's principal, the pool being on. */
 async function seatedFiller(funder: Keypair, from: PublicKey): Promise<Filler> {
   const owner = Keypair.generate();
   const keys = OrderKeyManager.fresh(orderKeySeed());
@@ -224,6 +224,7 @@ async function seatedFiller(funder: Keypair, from: PublicKey): Promise<Filler> {
       owner.publicKey,
       COLLATERAL,
       SEAT_COLLATERAL,
+      true,
     ),
     funder,
   );
