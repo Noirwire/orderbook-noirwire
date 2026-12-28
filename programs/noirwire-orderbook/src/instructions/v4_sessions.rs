@@ -28,7 +28,11 @@ use super::v4_funding::MARKET_EXT_SEED;
 
 /// The session stored in `market_id`'s risk row, read from its page among `pages`.
 pub(crate) fn stored_session(pages: &[AccountInfo], market_id: u8) -> Result<u8> {
-    let page = page_of(pages, market_id)?;
+    Ok(stored_row(page_of(pages, market_id)?, market_id)?.session)
+}
+
+/// `market_id`'s risk row, read from `page`, which must be the page that holds it.
+pub(crate) fn stored_row(page: &AccountInfo, market_id: u8) -> Result<RiskRow> {
     let (page_id, _) = risk_location(market_id).ok_or(engine(EngineError::RiskRowMissing))?;
     let data = ready_data(
         page,
@@ -37,7 +41,7 @@ pub(crate) fn stored_session(pages: &[AccountInfo], market_id: u8) -> Result<u8>
         RiskPageData::SEED,
         RiskPageData::LEN,
     )?;
-    Ok(risk_row(&data, market_id).map_err(engine)?.session)
+    risk_row(&data, market_id).map_err(engine)
 }
 
 /// The accounts of `set_session_v4`.

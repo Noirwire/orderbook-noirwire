@@ -20,7 +20,7 @@ use noirwire_orderbook_engine::{
     self as engine_api, has_market, open_vault_seats, order_may_claim, order_needs_isolated_margin,
     session_trading, EngineError, Env, Fills, Journal, JournalEntry, MinimumNotional, NewOrder,
     OverflowStore, PlaceOutcome, Trader, Trading, Vault, VaultClose, VaultLimits, VaultState,
-    MAX_OPEN_ORDERS, PLACE_JOURNAL_EXTRA_ENTRIES, SKIPS_PER_STEP, VAULT_MODE_OPEN, VAULT_SHARE_MAX,
+    MAX_OPEN_ORDERS, SKIPS_PER_STEP, VAULT_MODE_OPEN, VAULT_SHARE_MAX,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -754,9 +754,12 @@ fn place_for_vault(call: &mut VaultOrder<'_, '_, '_, '_>) -> Result<PlaceOutcome
     let is_perp = call.loaded.is_perp();
     let mut entries = vec![
         JournalEntry::zeroed();
-        usize::try_from(call.env.max_steps)
-            .map_err(|_| OrderbookError::MathOverflow)?
-            + PLACE_JOURNAL_EXTRA_ENTRIES
+        engine_api::place_journal_entries(
+            call.env.max_steps,
+            call.trading,
+            call.order.reduce_only
+        )
+        .ok_or(OrderbookError::MathOverflow)?
     ];
     let mut journal = Journal::new(&mut entries);
     let mut fills = Fills::new();
@@ -937,5 +940,18 @@ mod tests {
     fn the_door_is_set_through_the_engine_which_never_opens_it_to_everyone() {
         let set_mode = body_of(SOURCE, "pub fn vault_set_mode_v4(");
         assert!(set_mode.contains(".set_door(mode)"));
+    }
+
+    #[test]
+    fn an_order_sizes_its_journal_for_the_orders_it_may_remove_under_a_stop() {
+        for (call, source, start) in [
+            ("place_for_vault", SOURCE, "fn place_for_vault("),
+            ("matched", include_str!("trading.rs"), "fn matched("),
+        ] {
+            assert!(
+                body_of(source, start).contains("engine_api::place_journal_entries("),
+                "{call}: the journal the engine checks, removals included"
+            );
+        }
     }
 }

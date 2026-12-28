@@ -6,7 +6,6 @@ use noirwire_orderbook_engine::{
     Journal, JournalEntry, LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind,
     MarketMut, MinimumNotional, NewOrder, OrderType, OverflowStore, RangeOutcome, RangeRequest,
     Seat, SeatSnapshot, SeatWork, Side, Trader, Trading, LIQUIDATION_JOURNAL_ENTRIES,
-    PLACE_JOURNAL_EXTRA_ENTRIES,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -266,9 +265,12 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_>) -> Result<()> {
     let market_id = placement.market_id;
     let mut entries = vec![
         JournalEntry::zeroed();
-        usize::try_from(placement.env.max_steps)
-            .map_err(|_| OrderbookError::MathOverflow)?
-            + PLACE_JOURNAL_EXTRA_ENTRIES
+        engine_api::place_journal_entries(
+            placement.env.max_steps,
+            placement.trading,
+            placement.order.reduce_only,
+        )
+        .ok_or(OrderbookError::MathOverflow)?
     ];
     let mut journal = Journal::new(&mut entries);
     let mut fills = Fills::new();

@@ -10,23 +10,27 @@ use anchor_lang::prelude::*;
 use anchor_lang::InstructionData;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
-    deposit as engine_deposit, init_risk_page, move_isolated, place_order_under, set_margin_mode,
-    start_clock, take_seat, Asset, BookHeader, Fills, FundingClock, Journal, JournalEntry,
-    MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow, Side, Trader, Trading, WindDown,
-    MAX_FILLS, ORACLE_HEALTHY, ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, STATUS_PAUSED,
+    deposit as engine_deposit, init_risk_page, move_isolated, place_order_under, risk_row,
+    set_margin_mode, start_clock, take_seat, Asset, BookHeader, Fills, FundingClock, Journal,
+    JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow, Side, Trader,
+    Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_HEALTHY, ORACLE_SETTLING,
+    PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
 };
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
     account, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, signer, write,
 };
+use crate::instructions::price_source::rebind_to_feed;
 use crate::instructions::v4_funding::{update_market_ext, MarketExtData, MarketExtSettings};
 use crate::instructions::v4_wind_down::{
     settle_wound_down, settle_wound_down_range, start_wind_down, SettleWoundDownV4, StartWindDownV4,
 };
 use crate::instructions::UpdateMarketExtV4;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
-use crate::magicblock_oracle::{ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, PRICE_UPDATE_DISCRIMINATOR};
+use crate::magicblock_oracle::{
+    feed_account, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, PRICE_UPDATE_DISCRIMINATOR,
+};
 use crate::market::{env, MarketAccounts};
 use crate::pool::{
     pool_page_len, sidecar_len, write_page_number, PoolAccounts, PoolPageData, SidecarData,
@@ -38,9 +42,10 @@ use crate::state::{
 };
 use crate::trigger_tests::{global, market_stamped, perp_params, stamped};
 use crate::v4::{
-    put_row, refresh_row, RiskPageData, Root4Data, GROUP_CAPS, NEW_FUNDING, SESSIONS, SIZING,
-    WIND_DOWN,
+    put_row, refresh_row, with_prerequisites, RiskPageData, Root4Data, GROUP_CAPS, NEW_FUNDING,
+    PROFIT_WAIT, SESSIONS, SIZING, WIND_DOWN,
 };
+use crate::withdraw_tests::read_only;
 
 const ID: u8 = 0;
 /// When the mark was last published, a multiple of the funding interval.
@@ -69,16 +74,21 @@ fn owner(key: u8) -> [u8; 32] {
     [key; 32]
 }
 
-/// The bound oracle account holding an observation published at `publish_time`.
-fn observed(publish_time: i64) -> AccountInfo<'static> {
-    let info = account(ORACLE, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, false, false);
+/// The oracle account at `key` holding an observation published at `publish_time`.
+fn observation(key: Pubkey, publish_time: i64) -> AccountInfo<'static> {
+    let info = account(key, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, false, false);
     write(&info, 0, &PRICE_UPDATE_DISCRIMINATOR);
     write(&info, 40, &[1]);
-    write(&info, 41, &ORACLE.to_bytes());
+    write(&info, 41, &key.to_bytes());
     write(&info, 73, &100_000_000_000i64.to_le_bytes());
     write(&info, 89, &8i32.to_le_bytes());
     write(&info, 93, &publish_time.to_le_bytes());
     info
+}
+
+/// The bound oracle account holding an observation published at `publish_time`.
+fn observed(publish_time: i64) -> AccountInfo<'static> {
+    observation(ORACLE, publish_time)
 }
 
 /// Pool page `page`, ready, of `SLOTS` slots.
@@ -111,9 +121,9 @@ fn sidecar() -> AccountInfo<'static> {
 }
 
 /// Perp market 0 on the next layout with an extension and its row on risk page 0, its mark
-/// `MARK` published at `NOW`, bound to the oracle account `ORACLE`, which holds nothing
-/// that can be read. Bit 14 is set and the dead feed limit is `DEAD_AFTER`. With `pool`
-/// the pool is on, and the sidecar and the eight pages follow the risk page.
+/// `MARK` taken from an observation published at `NOW`, which the oracle account `ORACLE`
+/// it is bound to still holds. Bit 14 is set and the dead feed limit is `DEAD_AFTER`. With
+/// `pool` the pool is on, and the sidecar and the eight pages follow the risk page.
 struct Desk {
     exchange: Exchange,
     root4: AccountInfo<'static>,
@@ -168,6 +178,7 @@ impl Desk {
                 publish_time: NOW,
                 accepted_at: NOW,
             };
+            feed.source.publish_time = NOW;
             feed.binding.account = ORACLE.to_bytes();
             feed.binding.expo = -8;
         }
@@ -199,7 +210,7 @@ impl Desk {
             market,
             book,
             price,
-            oracle: account(ORACLE, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, false, false),
+            oracle: observed(NOW),
             ext: market_stamped::<MarketExtData>(ID, MarketExtData::LEN),
             page,
             pool,
@@ -211,10 +222,27 @@ impl Desk {
     }
 
     fn mark(&self, price: u64) {
-        load_mut::<PriceData>(&self.price, Scope::Market(ID))
-            .unwrap()
-            .price
-            .price = price;
+        self.feed(|feed| feed.price.price = price);
+    }
+
+    fn feed(&self, change: impl FnOnce(&mut PriceData)) {
+        change(&mut load_mut::<PriceData>(&self.price, Scope::Market(ID)).unwrap());
+    }
+
+    /// The admin pauses the market and binds it to oracle feed `feed` at `now`.
+    fn rebind(&self, feed: u32, now: i64) {
+        let scope = Scope::Market(ID);
+        let mut market = load_mut::<MarketData>(&self.market, scope).unwrap();
+        market.params.status = STATUS_PAUSED;
+        rebind_to_feed(
+            &mut market,
+            &mut load_mut::<BookData>(&self.book, scope).unwrap(),
+            &self.price,
+            ID,
+            feed,
+            now,
+        )
+        .unwrap();
     }
 
     fn start_accounts(
@@ -272,6 +300,11 @@ impl Desk {
     }
 
     fn settle_range(&self, start: u32, count: u16) -> Result<()> {
+        self.settle_range_passing(start, count).map(drop)
+    }
+
+    /// A range settlement and the seats it passed over.
+    fn settle_range_passing(&self, start: u32, count: u16) -> Result<Vec<u32>> {
         settle_wound_down_range(
             &self.settle_accounts(),
             &self.remaining(),
@@ -280,6 +313,12 @@ impl Desk {
             count,
             DEAD,
         )
+    }
+
+    /// Writes `amount` as `seat`'s collateral, as no call could.
+    fn force_collateral(&self, seat: u32, amount: i64) {
+        let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+        ledger.seats[seat as usize].collateral = amount;
     }
 
     fn pool_accounts(&self) -> Option<PoolAccounts<'_, 'static>> {
@@ -521,6 +560,156 @@ fn an_observation_the_bound_oracle_account_holds_keeps_the_feed_alive() {
 }
 
 #[test]
+fn a_start_reads_the_bound_account_and_a_read_that_fails_refuses_it() {
+    let desk = Desk::new(false);
+    let before = desk.snapshot();
+    let long_after = DEAD + 100_000;
+    let not_the_oracles = account(
+        ORACLE,
+        Pubkey::default(),
+        ORIGINAL_PRICE_UPDATE_LEN,
+        false,
+        false,
+    );
+    refused(
+        desk.start_by(ADMIN, &not_the_oracles, PRICE, long_after),
+        OrderbookError::WrongPriceAccountOwner,
+    );
+    let empty = account(ORACLE, ORACLE_ID, 0, false, false);
+    refused(
+        desk.start_by(ADMIN, &empty, PRICE, long_after),
+        OrderbookError::WrongPriceAccountSize,
+    );
+    let holds_nothing = account(ORACLE, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, false, false);
+    refused(
+        desk.start_by(ADMIN, &holds_nothing, PRICE, long_after),
+        OrderbookError::WrongPriceAccountKind,
+    );
+    assert_eq!(before, desk.snapshot(), "no refusal wrote a byte");
+    desk.start(PRICE, long_after).unwrap();
+}
+
+#[test]
+fn a_source_the_market_took_no_observation_from_refuses_the_start() {
+    let desk = Desk::new(false);
+    desk.feed(|feed| feed.source.publish_time = 0);
+    let before = desk.snapshot();
+    refused(
+        desk.start(PRICE, DEAD + 100_000),
+        OrderbookError::WindDownEarly,
+    );
+    assert_eq!(before, desk.snapshot(), "the refusal wrote no byte");
+}
+
+#[test]
+fn a_change_of_source_is_never_counted_as_silence() {
+    let desk = Desk::new(false);
+    let long = desk.funded(1, FUNDS);
+    let short = desk.funded(2, FUNDS);
+    desk.trade((long, 1), (short, 2), LOTS);
+    let new_feed = 4_242;
+    let changed_at = NOW + 600;
+    desk.rebind(new_feed, changed_at);
+    let bound = feed_account(new_feed);
+    let long_after = changed_at + 100_000;
+
+    let no_oracle_account = account(bound, Pubkey::default(), 0, false, false);
+    refused(
+        desk.start_by(ADMIN, &no_oracle_account, PRICE, long_after),
+        OrderbookError::WrongPriceAccountOwner,
+    );
+    let last_published = changed_at - 30;
+    let holding = observation(bound, last_published);
+    refused(
+        desk.start_by(ADMIN, &holding, PRICE, long_after),
+        OrderbookError::WindDownEarly,
+    );
+    desk.feed(|feed| {
+        feed.source.publish_time = last_published;
+        feed.price.publish_time = last_published;
+    });
+    let before = desk.snapshot();
+    let silent_since_the_change = changed_at + i64::from(DEAD_AFTER);
+    refused(
+        desk.start_by(ADMIN, &holding, PRICE, silent_since_the_change - 1),
+        OrderbookError::WindDownEarly,
+    );
+    assert_eq!(before, desk.snapshot(), "no refusal wrote a byte");
+    desk.start_by(ADMIN, &holding, PRICE, silent_since_the_change)
+        .unwrap();
+    assert_eq!(desk.record().price, PRICE);
+}
+
+#[test]
+fn a_closed_session_refuses_the_start_and_silence_counts_from_the_last_opening() {
+    let desk = Desk::new(false);
+    let stored = |session: u8, changed_at: i64| {
+        refresh_row(&desk.page, ID, 0, |row| {
+            Ok(RiskRow {
+                session,
+                session_changed_at: changed_at,
+                ..row
+            })
+        })
+        .unwrap();
+    };
+    stored(SESSION_CLOSED, NOW - 10 * i64::from(DEAD_AFTER));
+    let closed = desk.snapshot();
+    refused(
+        desk.start(PRICE, DEAD + 100_000),
+        OrderbookError::WindDownEarly,
+    );
+    assert_eq!(closed, desk.snapshot(), "the refusal wrote no byte");
+
+    let opened_at = DEAD;
+    stored(SESSION_OPEN, opened_at);
+    let opened = desk.snapshot();
+    refused(
+        desk.start(PRICE, opened_at + i64::from(DEAD_AFTER) - 1),
+        OrderbookError::WindDownEarly,
+    );
+    assert_eq!(opened, desk.snapshot(), "the refusal wrote no byte");
+    desk.start(PRICE, opened_at + i64::from(DEAD_AFTER))
+        .unwrap();
+    assert_eq!(desk.record().price, PRICE);
+}
+
+/// The market bound to no source, as a test network's build alone creates it, named by
+/// the start with the account its binding holds, the zero address.
+fn bound_to_nothing(desk: &Desk) -> AccountInfo<'static> {
+    desk.feed(|feed| {
+        feed.source.publish_time = 0;
+        feed.binding.account = [0; 32];
+    });
+    account(Pubkey::default(), Pubkey::default(), 0, false, false)
+}
+
+#[cfg(feature = "test-oracle")]
+#[test]
+fn a_market_bound_to_no_source_counts_silence_from_its_mark_and_its_incident() {
+    let desk = Desk::new(false);
+    let nothing = bound_to_nothing(&desk);
+    desk.feed(|feed| feed.incident.since = NOW + 1);
+    refused(
+        desk.start_by(ADMIN, &nothing, PRICE, DEAD),
+        OrderbookError::WindDownEarly,
+    );
+    desk.start_by(ADMIN, &nothing, PRICE, DEAD + 1).unwrap();
+    assert_eq!(desk.record().price, PRICE);
+}
+
+#[cfg(not(feature = "test-oracle"))]
+#[test]
+fn a_mainnet_build_never_winds_down_a_market_bound_to_no_source() {
+    let desk = Desk::new(false);
+    let nothing = bound_to_nothing(&desk);
+    refused(
+        desk.start_by(ADMIN, &nothing, PRICE, DEAD + 100_000),
+        OrderbookError::WrongPriceAccountOwner,
+    );
+}
+
+#[test]
 fn the_start_settles_a_running_funding_clock_before_it_pauses_the_market() {
     let desk = Desk::new(false);
     desk.root(|root| root.gates = WIND_DOWN | NEW_FUNDING);
@@ -543,34 +732,35 @@ fn the_start_settles_a_running_funding_clock_before_it_pauses_the_market() {
 
 #[test]
 fn the_settlements_refuse_in_their_order_and_change_nothing_when_they_do() {
-    let mut desk = Desk::new(false);
+    let desk = Desk::new(false);
     let long = desk.funded(1, FUNDS);
     let short = desk.funded(2, FUNDS);
     desk.trade((long, 1), (short, 2), LOTS);
-    desk.exchange.paused = true;
-    desk.root(|root| {
-        root.gates = 0;
-        root.market_ext_mask = 0;
-    });
+    desk.root(|root| root.market_ext_mask = 0);
     let before = desk.snapshot();
     let both = |desk: &Desk, error: OrderbookError| {
         refused(desk.settle(long), error);
         refused(desk.settle_range(0, u16::MAX), error);
     };
-    both(&desk, OrderbookError::ExchangePaused);
-    desk.exchange.paused = false;
-    both(&desk, OrderbookError::FeatureGateClosed);
-    desk.root(|root| root.gates = WIND_DOWN);
     both(&desk, OrderbookError::MarketExtMissing);
     desk.root(|root| root.market_ext_mask = 1);
     both(&desk, OrderbookError::WindDownState);
     assert_eq!(before[1..], desk.snapshot()[1..], "no refusal wrote a byte");
+}
 
+#[test]
+fn the_settlements_run_while_the_exchange_is_paused_as_a_liquidation_does() {
+    let mut desk = Desk::new(false);
+    let long = desk.funded(1, FUNDS);
+    let short = desk.funded(2, FUNDS);
+    desk.trade((long, 1), (short, 2), LOTS);
     desk.start(PRICE, DEAD).unwrap();
     desk.exchange.paused = true;
-    let started = desk.snapshot();
-    both(&desk, OrderbookError::ExchangePaused);
-    assert_eq!(started, desk.snapshot());
+    desk.settle(long).unwrap();
+    assert_eq!(desk.base(long), 0);
+    desk.settle_range(0, u16::MAX).unwrap();
+    assert_eq!(desk.base(short), 0);
+    assert_eq!((desk.open_interest(), desk.record().short_lots), (0, 0));
 }
 
 #[test]
@@ -659,6 +849,38 @@ fn three_seats(desk: &Desk) -> [u32; 3] {
 }
 
 #[test]
+fn a_range_passes_over_a_seat_its_own_numbers_refuse_and_names_it() {
+    let desk = Desk::new(false);
+    let first = desk.funded(1, FUNDS);
+    let second = desk.funded(2, FUNDS);
+    let short = desk.funded(3, FUNDS);
+    desk.trade((first, 1), (short, 3), LOTS);
+    desk.trade((second, 2), (short, 3), 2 * LOTS);
+    desk.start(PRICE, DEAD).unwrap();
+    let near_cap = (1i64 << 62) - 100;
+    desk.force_collateral(first, near_cap);
+    let before = desk.collateral(first);
+
+    refused(desk.settle(first), OrderbookError::BalanceCapExceeded);
+    let start = first.min(second).min(short);
+    let count = first.max(second).max(short) - start + 1;
+    let passed_over = desk
+        .settle_range_passing(start, u16::try_from(count).unwrap())
+        .unwrap();
+    assert_eq!(passed_over, vec![first]);
+    assert_eq!(desk.collateral(first), before);
+    assert_eq!(desk.base(first), i64::try_from(LOTS).unwrap());
+    assert_eq!((desk.base(second), desk.base(short)), (0, 0));
+    assert_eq!(desk.record().short_lots, 0);
+    assert_eq!(
+        desk.open_interest(),
+        LOTS,
+        "the long passed over still holds"
+    );
+    assert_eq!(desk.status(), (STATUS_PAUSED, ORACLE_SETTLING));
+}
+
+#[test]
 fn a_range_is_the_single_calls_in_order() {
     let singles = Desk::new(false);
     let range = Desk::new(false);
@@ -727,6 +949,152 @@ fn one_group_room_is_lowered_across_a_range_and_a_shortfall_under_it_is_marked()
         ),
         (250, 1, 90)
     );
+}
+
+/// A takeover marked market 0 while it was closed, and it opened with its feed silent, so
+/// its mark stays, and no fresh price clears it once the feed is dead. The start clears
+/// it: the market is settling while it holds lots, which keeps its row unsettled until
+/// the last settlement, whose write stamps the moment the wait runs from.
+#[test]
+fn the_start_clears_the_mark_of_its_market_and_its_settling_holds_profit() {
+    let desk = Desk::new(false);
+    let long = desk.funded(1, FUNDS);
+    let short = desk.funded(2, FUNDS);
+    desk.trade((long, 1), (short, 2), LOTS);
+    let closed_at = NOW + 10;
+    refresh_row(&desk.page, ID, closed_at, |row| {
+        Ok(RiskRow {
+            session: SESSION_CLOSED,
+            session_changed_at: closed_at,
+            debt_waits: 1,
+            ..row
+        })
+    })
+    .unwrap();
+    let opened_at = NOW + 600;
+    refresh_row(&desk.page, ID, opened_at, |row| {
+        Ok(RiskRow {
+            session: SESSION_OPEN,
+            session_changed_at: opened_at,
+            ..row
+        })
+    })
+    .unwrap();
+    assert_eq!(desk.row().debt_waits, 1, "an open with the feed silent");
+
+    let started_at = opened_at + i64::from(DEAD_AFTER);
+    desk.start(PRICE, started_at).unwrap();
+    let row = desk.row();
+    assert_eq!(
+        (row.debt_waits, row.incident_open, row.settled_at),
+        (0, 1, started_at)
+    );
+    assert!(row.is_unsettled(), "the settling market holds profit");
+
+    let first = started_at + 60;
+    settle_wound_down(&desk.settle_accounts(), &desk.remaining(), ID, long, first).unwrap();
+    assert!(desk.row().is_unsettled(), "a short still holds");
+    let last = first + 60;
+    settle_wound_down(&desk.settle_accounts(), &desk.remaining(), ID, short, last).unwrap();
+    let row = desk.row();
+    assert!(!row.is_unsettled());
+    assert_eq!(
+        row.settled_at, last,
+        "the wait runs from the last settlement"
+    );
+}
+
+/// Perp market `CLOSED` on risk page 1, closed 30 seconds after its last price at `NOW`.
+const CLOSED: u8 = 8;
+
+impl Desk {
+    /// Adds market `CLOSED` beside market 0 under `gates`, its row on the page it returns,
+    /// with each group planned to gap 2,500 bps, and gives seat `seat` a long of `LOTS` on
+    /// it bought at `MARK`, as no call on this desk could.
+    fn closed_leg(&self, gates: u32, seat: u32) -> AccountInfo<'static> {
+        self.root(|root| {
+            root.gates = gates;
+            root.created_mask |= 1 << CLOSED;
+            root.perp_mask |= 1 << CLOSED;
+            root.share_bps[0] = 2_500;
+            root.gap_bps = [2_500; GROUPS];
+        });
+        let page = market_stamped::<RiskPageData>(1, RiskPageData::LEN);
+        init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 1).unwrap();
+        let row = RiskRow::default()
+            .mirrored(
+                &perp_params(CLOSED),
+                &Price {
+                    price: MARK,
+                    publish_time: NOW,
+                    accepted_at: NOW,
+                },
+                &BookHeader::zeroed(),
+            )
+            .unwrap();
+        let closed = RiskRow {
+            session: SESSION_CLOSED,
+            session_changed_at: NOW + 30,
+            ..row
+        };
+        put_row(&page, CLOSED, &closed, 0).unwrap();
+        let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+        let held = &mut ledger.seats[seat as usize];
+        let slot = held.slot_markets.iter().position(|id| *id == 0).unwrap();
+        held.slot_markets[slot] = CLOSED + 1;
+        held.perp[slot].base = i64::try_from(LOTS).unwrap();
+        held.perp[slot].quote = -i64::try_from(LOTS * MARK).unwrap();
+        page
+    }
+
+    /// `settle_wound_down_v4` of `seat` at `DEAD`, every perp market's page named, page 1
+    /// as `closed_page`.
+    fn settle_beside(&self, seat: u32, closed_page: &AccountInfo<'static>) -> Result<()> {
+        let pages = [self.page.clone(), closed_page.clone()];
+        settle_wound_down(&self.settle_accounts(), &pages, ID, seat, DEAD)
+    }
+}
+
+/// A cross seat long on market 0 and on market `CLOSED`, which is closed with its feed
+/// silent, settles a loss on market 0 that leaves it only the closed leg. Valued at its
+/// group's planned gap, 750 a lot, that leg leaves it 1,730 - 2,500 below zero, a debt no
+/// takeover can record before `CLOSED` opens: with bit 12 set the settlement marks
+/// `CLOSED`'s row, as a takeover would, and needs its page writable. With bit 12 clear it
+/// marks nothing.
+#[test]
+fn a_settlement_marks_the_closed_markets_it_leaves_a_debt_on() {
+    let marking = WIND_DOWN | with_prerequisites(PROFIT_WAIT);
+    let closed_row = |page: &AccountInfo<'static>| risk_row(&bytes_of(page), CLOSED).unwrap();
+    for (gates, marked) in [(marking, 1), (WIND_DOWN | SIZING | GROUP_CAPS, 0)] {
+        let desk = Desk::new(false);
+        let long = desk.funded(1, 3_000);
+        let short = desk.funded(3, 1_000_000);
+        desk.trade((long, 1), (short, 3), LOTS);
+        let page = desk.closed_leg(gates, long);
+        desk.mark(900);
+        desk.start(873, DEAD).unwrap();
+
+        desk.settle_beside(long, &page).unwrap();
+        assert_eq!(desk.collateral(long), 3_000 - 1_270);
+        let row = closed_row(&page);
+        assert_eq!(row.debt_waits, marked, "gates {gates:#x}");
+        assert_eq!(row.settled_at, if marked == 1 { DEAD } else { 0 });
+        assert_eq!(risk_row(&bytes_of(&desk.page), ID).unwrap().debt_waits, 0);
+    }
+
+    let desk = Desk::new(false);
+    let long = desk.funded(1, 3_000);
+    let short = desk.funded(3, 1_000_000);
+    desk.trade((long, 1), (short, 3), LOTS);
+    let page = desk.closed_leg(marking, long);
+    desk.mark(900);
+    desk.start(873, DEAD).unwrap();
+    let before = bytes_of(&page);
+    refused(
+        desk.settle_beside(long, &read_only(&page)),
+        OrderbookError::DebtMarkUnnamed,
+    );
+    assert_eq!(bytes_of(&page), before, "a refused mark wrote the page");
 }
 
 #[test]
@@ -907,7 +1275,7 @@ fn every_call_that_would_move_a_wound_down_market_refuses_it() {
 }
 
 #[test]
-fn with_bit_14_clear_no_wind_down_call_runs_or_writes_a_byte() {
+fn with_bit_14_clear_no_start_runs_and_a_wind_down_already_started_still_settles() {
     let desk = Desk::new(false);
     let long = desk.funded(1, FUNDS);
     let short = desk.funded(2, FUNDS);
@@ -915,23 +1283,22 @@ fn with_bit_14_clear_no_wind_down_call_runs_or_writes_a_byte() {
     desk.root(|root| root.gates = 0);
     let before = desk.snapshot();
     refused(desk.start(PRICE, DEAD), OrderbookError::FeatureGateClosed);
-    refused(desk.settle(long), OrderbookError::FeatureGateClosed);
+    refused(desk.settle(long), OrderbookError::WindDownState);
     refused(
         desk.settle_range(0, u16::MAX),
-        OrderbookError::FeatureGateClosed,
+        OrderbookError::WindDownState,
     );
     assert_eq!(before, desk.snapshot());
 
     desk.root(|root| root.gates = WIND_DOWN);
     desk.start(PRICE, DEAD).unwrap();
     desk.root(|root| root.gates = 0);
-    let started = desk.snapshot();
-    refused(desk.settle(long), OrderbookError::FeatureGateClosed);
-    refused(
-        desk.settle_range(0, u16::MAX),
-        OrderbookError::FeatureGateClosed,
-    );
-    assert_eq!(started, desk.snapshot());
+    desk.settle(long).unwrap();
+    assert_eq!(desk.base(long), 0);
+    desk.settle_range(0, u16::MAX).unwrap();
+    assert_eq!(desk.base(short), 0);
+    assert_eq!((desk.open_interest(), desk.record().short_lots), (0, 0));
+    assert_eq!(desk.status(), (STATUS_PAUSED, ORACLE_HEALTHY));
 }
 
 /// The body of `name` in `source`, up to the end of the item.

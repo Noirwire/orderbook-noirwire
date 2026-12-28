@@ -766,8 +766,10 @@ pub fn replace_trigger_v4(
 /// listed, those set on their own and those an order carried, each with the handle that
 /// cancels or replaces it; the receipt secret, the heap entry, the list link and the key
 /// epoch never are. Reads the ledger, the sidecar, the pool pages and the book and writes
-/// none of them; the heap is checked as the market's and not read. Gated as
-/// `set_trigger_v4`. The view is the owner's alone to read.
+/// none of them; the heap is checked as the market's and not read. Reads no feature bit
+/// and runs while the exchange is paused, as `cancel_exits_v4`, so an owner reads its exits
+/// under any stop. The view is the owner's alone to read, and holds the exits live when
+/// the call ran.
 pub fn list_exits_v4(
     ctx: Context<ExitCallV4>,
     expires_at: i64,
@@ -777,11 +779,7 @@ pub fn list_exits_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "list_exits_v4")?;
-    let root = {
-        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        root.require_open(ATTACHED_EXITS)?;
-        RootFacts::of(&root)
-    };
+    let root = RootFacts::of(&*load::<Root4Data>(&accounts.root4, Scope::Global)?);
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
         accounts.order_key.key,

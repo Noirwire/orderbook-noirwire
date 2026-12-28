@@ -14,7 +14,7 @@ use crate::instructions::setup::{
     NewMarketAccounts,
 };
 use crate::instructions::treasury::resume;
-use crate::instructions::v4_funding::settle_named;
+use crate::instructions::v4_funding::{record_market_pause, settle_named};
 use crate::instructions::v4_sizing::check_created;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
@@ -249,7 +249,8 @@ pub struct AdministerMarketV4<'info> {
 
 /// `restrict_market` on the next layout: the same status change, and the status is set in
 /// the market's risk row in the same instruction. A market with an extension names it
-/// writable, with its book writable, and its funding clock is settled before the change.
+/// writable, with its book writable, and its funding clock is settled before the change;
+/// a change into or out of PAUSED is recorded in it (`record_market_pause`).
 pub fn restrict_market_v4(
     ctx: Context<AdministerMarketV4>,
     market_id: u8,
@@ -266,7 +267,17 @@ pub fn restrict_market_v4(
         &accounts.price_feed,
         market_id,
     )?;
+    let before = load::<MarketData>(&accounts.market, Scope::Market(market_id))?
+        .params
+        .status;
     restrict(&accounts.market, market_id, status)?;
+    record_market_pause(
+        &accounts.root4,
+        &accounts.market_ext,
+        market_id,
+        (before, status),
+        now,
+    )?;
     mirror_market(
         &accounts.risk_page,
         &accounts.market,
@@ -336,7 +347,8 @@ pub(crate) fn perp_markets_of(
 /// resumed, by rising page number; the page the market's own row is in is writable. The
 /// market's status and health are set in its risk row in the same instruction. A market
 /// with an extension names it writable, with its book writable, and its funding clock is
-/// settled before the resume, so the paused span charges nothing.
+/// settled before the resume, so the paused span charges nothing; the resume of a paused
+/// market is recorded in it (`record_market_pause`).
 pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "resume_market_v4")?;
@@ -351,10 +363,19 @@ pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<(
         &accounts.price_feed,
         market_id,
     )?;
-    {
+    let status = {
         let mut market = load_mut::<MarketData>(&accounts.market, Scope::Market(market_id))?;
+        let before = market.params.status;
         resume(&mut market, &markets)?;
-    }
+        (before, market.params.status)
+    };
+    record_market_pause(
+        &accounts.root4,
+        &accounts.market_ext,
+        market_id,
+        status,
+        now,
+    )?;
     mirror_market(
         page_of(ctx.remaining_accounts, market_id)?,
         &accounts.market,

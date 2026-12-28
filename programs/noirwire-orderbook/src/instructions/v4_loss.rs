@@ -5,11 +5,12 @@
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     group_of, group_room, market_bit, principal_after_deposit, principal_after_withdrawal,
-    principal_of, set_principal, spent_by_group, Hold, LossRules, LossTally, ProfitWait, RiskRow,
-    Seat, MARKET_IDS, NO_GROUP, STATUS_PAUSED,
+    principal_of, set_principal, spent_by_group, Hold, LossRules, LossTally, PlannedGaps,
+    ProfitWait, RiskRow, Seat, GROUPS, MARKET_IDS, NO_GROUP, STATUS_PAUSED,
 };
 
 use crate::errors::{engine, OrderbookError};
+use crate::instructions::trader::AssetKind;
 use crate::instructions::v4_liquidation::with_shortfall;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, load_view_mut, Scope};
@@ -17,6 +18,7 @@ use crate::pool::{read_sidecar, seats_of, sidecar_rows, sidecar_rows_mut};
 use crate::state::{Exchange, ViewData, EXCHANGE_SEED};
 use crate::v4::{
     each_row, refresh_row, Root4Data, GROUP_CAPS, HOUSE_FIRST, PROFIT_WAIT, RISK_SEED, ROOT4_SEED,
+    SESSIONS,
 };
 use crate::view::seated_index;
 
@@ -38,7 +40,9 @@ pub struct LiquidationLoss {
 
 /// The loss rules of a liquidation of `market_id`: with `GROUP_CAPS`, the room of the
 /// market's group from every perp market's row in `pages` and the insurance seat's
-/// collateral, the paused markets, and a settling mark may act; with `HOUSE_FIRST`, the
+/// collateral, the paused markets, and a settling mark may act; with `PROFIT_WAIT` as
+/// well, each group's planned gap and markets, by which a takeover marks a debt it leaves
+/// on closed markets (`docs/next-layout/08-loss-bounds.md`, 4.5); with `HOUSE_FIRST`, the
 /// house seat.
 pub(crate) fn liquidation_rules(
     root: &Root4Data,
@@ -51,6 +55,7 @@ pub(crate) fn liquidation_rules(
         let mut spends = [(0u8, 0u64); MARKET_IDS];
         let mut group = None;
         let mut paused = 0u64;
+        let mut groups = [0u64; GROUPS];
         let traded = market_bit(market_id).unwrap_or(0);
         each_row(
             pages,
@@ -61,8 +66,12 @@ pub(crate) fn liquidation_rules(
                 if let Some(slot) = spends.get_mut(usize::from(id)) {
                     *slot = (row.asset_class, row.insurance_spent);
                 }
+                let row_group = group_of(row.asset_class)?;
+                if let Some(markets) = groups.get_mut(row_group) {
+                    *markets |= market_bit(id).unwrap_or(0);
+                }
                 if id == market_id {
-                    group = Some(group_of(row.asset_class)?);
+                    group = Some(row_group);
                 }
                 if row.status == STATUS_PAUSED {
                     paused |= market_bit(id).unwrap_or(0);
@@ -80,6 +89,12 @@ pub(crate) fn liquidation_rules(
         let room = group_room(&root.sizing(), group, insurance, &spent).map_err(engine)?;
         rules.insurance_room = Some(room);
         rules.settling = true;
+        if root.require_open(PROFIT_WAIT).is_ok() {
+            rules.debt_marks = Some(PlannedGaps {
+                gap_bps: root.gap_bps,
+                markets: groups,
+            });
+        }
     }
     if root.require_open(HOUSE_FIRST).is_ok() {
         rules.house = root.house().seat_plus_one.checked_sub(1);
@@ -148,6 +163,7 @@ pub(crate) fn record_cover(
 /// principal it writes back, once the pool is on.
 pub(crate) struct WithdrawLoss {
     groups: [u8; MARKET_IDS],
+    gap_bps: [u16; GROUPS],
     scoped: bool,
     wait: Option<ProfitWait>,
     seat: Option<u32>,
@@ -176,6 +192,7 @@ impl WithdrawLoss {
     pub(crate) fn hold(&self) -> Hold<'_> {
         Hold {
             groups: &self.groups,
+            gap_bps: self.gap_bps,
             scoped: self.scoped,
             profit_wait: self.wait,
             ..Hold::default()
@@ -185,9 +202,14 @@ impl WithdrawLoss {
 
 /// The hold of a withdrawal: the current one while `GROUP_CAPS` is clear; else scoped by
 /// the perp rows' groups in `pages`, and with `PROFIT_WAIT` the profit wait from the
-/// seat's principal, which the sidecar, named writable, holds (`PrincipalUnnamed`). Once
-/// the pool is on the seat's principal is read whatever the bits, for the withdrawal to
-/// lower it.
+/// seat's principal, which the sidecar holds. Only a collateral withdrawal, or one that
+/// gives the seat back, writes the principal back, so only they need the sidecar writable
+/// (`after_payout`). While `SESSIONS` is set the groups and the root record's planned gaps
+/// are read whatever the caps, so a closed market's leg is valued across its group's gap
+/// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5). Once the pool is on
+/// the seat's principal is read whatever the bits, for the withdrawal to lower it. A row
+/// still unsettled, a debt marked on it among the rest (08, 4.5), is seen unsettled now
+/// and to the end of time, so profit waits for as long as it stays so.
 pub(crate) fn withdraw_loss(
     root: &Root4Data,
     pages: &[AccountInfo],
@@ -199,6 +221,7 @@ pub(crate) fn withdraw_loss(
 ) -> Result<WithdrawLoss> {
     let mut loss = WithdrawLoss {
         groups: [NO_GROUP; MARKET_IDS],
+        gap_bps: [0; GROUPS],
         scoped: false,
         wait: None,
         seat: None,
@@ -214,23 +237,32 @@ pub(crate) fn withdraw_loss(
         principal = principal_of(sidecar_rows(&data)?, seat).map_err(engine)?;
         loss.seat = Some(seat);
     }
-    if root.require_open(GROUP_CAPS).is_err() {
+    let caps = root.require_open(GROUP_CAPS).is_ok();
+    if !caps && root.require_open(SESSIONS).is_err() {
         return Ok(loss);
     }
-    loss.scoped = true;
+    loss.gap_bps = root.gap_bps;
     let mut last_unsettled = 0i64;
     let groups = &mut loss.groups;
     each_row(pages, root.created_mask, root.perp_mask, 0, |id, row| {
         if let Some(slot) = groups.get_mut(usize::from(id)) {
             *slot = u8::try_from(group_of(row.asset_class)?).unwrap_or(NO_GROUP);
         }
-        last_unsettled = last_unsettled.max(row.settled_at);
+        let seen = if row.is_unsettled() {
+            i64::MAX
+        } else {
+            row.settled_at
+        };
+        last_unsettled = last_unsettled.max(seen);
         Ok(())
     })?;
+    if !caps {
+        return Ok(loss);
+    }
+    loss.scoped = true;
     if root.require_open(PROFIT_WAIT).is_err() {
         return Ok(loss);
     }
-    require!(sidecar.is_writable, OrderbookError::PrincipalUnnamed);
     loss.wait = Some(ProfitWait {
         principal,
         wait: profit_wait_of(root),
@@ -240,38 +272,50 @@ pub(crate) fn withdraw_loss(
 }
 
 /// Writes seat `seat`'s principal after a payment: `deposited` paid in or else paid out,
-/// `amount` of it, with `after` the seat's collateral once it was made.
+/// `amount` of it, reading the seat's collateral once it was made.
 pub(crate) fn write_principal(
     sidecar: &AccountInfo,
+    exchange: &Exchange,
     ledger: &AccountInfo,
     seat: u32,
     amount: u64,
-    after: i64,
     deposited: bool,
 ) -> Result<()> {
-    let seats = seats_of(ledger)?;
-    drop(read_sidecar(sidecar, seats)?);
+    let after = collateral_of(exchange, ledger, seat)?;
+    rewrite_principal(sidecar, ledger, seat, |principal| {
+        let signed = i64::try_from(amount).map_err(|_| OrderbookError::MathOverflow)?;
+        Ok(if deposited {
+            let before = after
+                .checked_sub(signed)
+                .ok_or(OrderbookError::MathOverflow)?;
+            principal_after_deposit(principal, before, amount)
+        } else {
+            let before = after
+                .checked_add(signed)
+                .ok_or(OrderbookError::MathOverflow)?;
+            principal_after_withdrawal(principal, before, amount)
+        })
+    })
+}
+
+/// Replaces seat `seat`'s principal in the sidecar with `next` of it.
+fn rewrite_principal(
+    sidecar: &AccountInfo,
+    ledger: &AccountInfo,
+    seat: u32,
+    next: impl FnOnce(u64) -> Result<u64>,
+) -> Result<()> {
+    drop(read_sidecar(sidecar, seats_of(ledger)?)?);
     let mut data = sidecar.try_borrow_mut_data()?;
     let rows = sidecar_rows_mut(&mut data)?;
     let principal = principal_of(rows, seat).map_err(engine)?;
-    let signed = i64::try_from(amount).map_err(|_| OrderbookError::MathOverflow)?;
-    let next = if deposited {
-        let before = after
-            .checked_sub(signed)
-            .ok_or(OrderbookError::MathOverflow)?;
-        principal_after_deposit(principal, before, amount)
-    } else {
-        let before = after
-            .checked_add(signed)
-            .ok_or(OrderbookError::MathOverflow)?;
-        principal_after_withdrawal(principal, before, amount)
-    };
-    set_principal(rows, seat, next).map_err(engine)
+    set_principal(rows, seat, next(principal)?).map_err(engine)
 }
 
-/// Once the pool is on, the sidecar a call that credits deposits to seats writes their
-/// principal to: its first account of `remaining`, writable (`PrincipalUnnamed`
-/// otherwise), and the accounts after it; before, none and all of them.
+/// Once the pool is on, the sidecar a call that credits deposits to seats, or moves money
+/// between a seat's balances, writes the principal to: its first account of `remaining`,
+/// writable (`PrincipalUnnamed` otherwise), and the accounts after it; before, none and
+/// all of them.
 pub(crate) fn principal_sidecar<'a, 'info>(
     root: &Root4Data,
     remaining: &'a [AccountInfo<'info>],
@@ -342,15 +386,45 @@ impl WithdrawLoss {
             return Ok(());
         };
         require!(sidecar.is_writable, OrderbookError::PrincipalUnnamed);
-        let after = collateral_of(exchange, ledger, seat)?;
-        write_principal(sidecar, ledger, seat, amount, after, false)
+        write_principal(sidecar, exchange, ledger, seat, amount, false)
+    }
+
+    /// After a withdrawal of `amount` of `asset` once the pool is on (08, 4.1 and 4.4):
+    /// `after_withdrawal` for collateral; for a spot balance, a withdrawal that gave the
+    /// seat back sets its principal to zero, as `close_trader_v4` does, in the sidecar,
+    /// which it then names writable (`PrincipalUnnamed` when it does not), and one that
+    /// keeps the seat writes nothing, so it may name the sidecar read only.
+    pub(crate) fn after_payout(
+        &self,
+        sidecar: &AccountInfo,
+        ledger: &AccountInfo,
+        exchange: &Exchange,
+        asset: AssetKind,
+        amount: u64,
+    ) -> Result<()> {
+        if matches!(asset, AssetKind::Collateral) {
+            return self.after_withdrawal(sidecar, ledger, exchange, amount);
+        }
+        let Some(seat) = self.seat else {
+            return Ok(());
+        };
+        if seat_at(exchange, ledger, seat)?.is_some_and(|stored| stored.is_open()) {
+            return Ok(());
+        }
+        require!(sidecar.is_writable, OrderbookError::PrincipalUnnamed);
+        rewrite_principal(sidecar, ledger, seat, |_| Ok(0))
     }
 }
 
 fn collateral_of(exchange: &Exchange, ledger: &AccountInfo, seat: u32) -> Result<i64> {
+    Ok(seat_at(exchange, ledger, seat)?.map_or(0, |stored| stored.collateral))
+}
+
+/// Seat `seat` as the ledger holds it, if the ledger holds it.
+fn seat_at(exchange: &Exchange, ledger: &AccountInfo, seat: u32) -> Result<Option<Seat>> {
     let ledger = crate::loader::load_next_ledger_mut(exchange, ledger)?;
     let at = usize::try_from(seat).map_err(|_| OrderbookError::MathOverflow)?;
-    Ok(ledger.seats.get(at).map_or(0, |seat| seat.collateral))
+    Ok(ledger.seats.get(at).copied())
 }
 
 /// After a collateral deposit of `amount` once the pool is on: the principal of the seat
@@ -370,19 +444,17 @@ pub(crate) fn after_deposit(
     let sidecar = remaining.first().ok_or(OrderbookError::PrincipalUnnamed)?;
     require!(sidecar.is_writable, OrderbookError::PrincipalUnnamed);
     let seat = seat_of_view(exchange, ledger, view)?;
-    let after = collateral_of(exchange, ledger, seat)?;
-    write_principal(sidecar, ledger, seat, amount, after, true)
+    write_principal(sidecar, exchange, ledger, seat, amount, true)
 }
 
 /// While `PROFIT_WAIT` is set, a move from collateral to a spot balance is refused with
 /// `ProfitWaiting` while profit waits, since a spot withdrawal is never held.
 pub(crate) fn require_transfer_free(
-    root4: &AccountInfo,
+    root: &Root4Data,
     pages: &[AccountInfo],
     to_collateral: bool,
     now: i64,
 ) -> Result<()> {
-    let root = *load::<Root4Data>(root4, Scope::Global)?;
     if to_collateral || root.require_open(PROFIT_WAIT).is_err() {
         return Ok(());
     }
@@ -390,7 +462,7 @@ pub(crate) fn require_transfer_free(
     each_row(pages, root.created_mask, root.perp_mask, 0, |_, row| {
         let ends = row
             .settled_at
-            .saturating_add(i64::from(profit_wait_of(&root)));
+            .saturating_add(i64::from(profit_wait_of(root)));
         waiting |= row.is_unsettled() || now < ends;
         Ok(())
     })?;

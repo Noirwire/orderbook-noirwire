@@ -10,7 +10,7 @@ use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 
 use noirwire_orderbook_engine::{
-    close_seat_listing, exit_slots_of, release_empty_seats_listing, release_listing, SEAT_SLOTS,
+    close_seat, close_seat_pooled, release_empty_seats_listing, LedgerMut, Trader,
 };
 
 use crate::ephemeral::PermissionAccounts;
@@ -19,15 +19,13 @@ use crate::instructions::trader::{
     check_open_proof, close_own_trader, deposit_core, open_trader_core, replace_own_keys,
     replace_signed_keys, AssetKind, Closing, DepositAccounts, OwnView, OwnViewSigned, SignedKeys,
 };
-use crate::instructions::trading::{
-    key_call_of, move_between_balances, result, snapshot_view, TransferInput,
-};
-use crate::instructions::v4_exits::{cancel_pool_accounts, own_seat_accounts, perp_rows, CancelV4};
+use crate::instructions::trading::{key_call_of, result, snapshot_view, TransferInput};
+use crate::instructions::v4_exits::{cancel_pool_accounts, transfer_next, CancelV4};
 use crate::instructions::v4_reconcile::{book_inflow, METER_SEED};
 use crate::instructions::v4_vault::VAULT_SEED;
 use crate::layout::require_gate;
 use crate::loader::{load, load_next_ledger_mut, Scope};
-use crate::pool::{named_pool, read_sidecar, sidecar_rows, PoolAccounts, SIDECAR_SEED};
+use crate::pool::{named_pool, ready_sidecar, sidecar_rows_mut, PoolAccounts, SIDECAR_SEED};
 use crate::state::{
     Exchange, EXCHANGE_SEED, LEDGER_SEED, ORDER_KEYS, PERMISSION_SEED, RELEASE_SEATS_PER_CALL,
     RESULT_SYNC, VIEW_SEED,
@@ -300,8 +298,9 @@ pub fn sync_view_v4(
 
 /// The accounts of `transfer_between_balances_v4`. The remaining accounts are the risk
 /// pages that hold the rows of the perp markets, by rising page number, then, once the
-/// pool is on, optionally the sidecar and the pool pages the seat's slots live on; a seat
-/// that holds a position in the pool must name them.
+/// pool is on, the sidecar, writable, whose row keeps the seat's principal, and the pool
+/// pages the seat's slots live on; a seat that holds a position in the pool must name
+/// them.
 #[derive(Accounts)]
 pub struct TransferV4<'info> {
     pub order_key: Signer<'info>,
@@ -339,33 +338,25 @@ pub fn transfer_between_balances_v4(
         expires_at,
         &replacement,
     )?;
-    let (pages, mut pool) =
-        own_seat_accounts(&accounts.root4, &accounts.ledger, ctx.remaining_accounts)?;
-    crate::instructions::v4_loss::require_transfer_free(
-        &accounts.root4,
-        pages,
-        transfer.to_collateral,
-        now,
-    )?;
-    let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
-    let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    move_between_balances(
+    transfer_next(
         &accounts.exchange,
-        &mut ledger,
+        &accounts.root4,
+        &accounts.ledger,
         &mut view,
         &owner,
         now,
-        || perp_rows(&accounts.root4, pages),
-        overflow.as_mut(),
+        ctx.remaining_accounts,
         client_order_id,
         transfer,
     )
 }
 
 /// The accounts of `close_trader_v4`: those of `close_trader`, then the root record and
-/// the sidecar, whose row says whether the seat still lists an exit. The sidecar is read
-/// only once the root record has turned the pool on, so before that it need not exist; it
-/// is named read only, since the rollup refuses a writable account that does not exist.
+/// the sidecar, whose row says whether the seat still lists an exit and holds its
+/// principal. The sidecar is used only once the root record has turned the pool on, so
+/// before that it need not exist and is named read only, since the rollup refuses a
+/// writable account that does not exist; once the pool is on, a close of a seat names it
+/// writable, which `close_next_seat` checks.
 #[derive(Accounts)]
 pub struct CloseTraderV4<'info> {
     pub owner: Signer<'info>,
@@ -397,8 +388,8 @@ pub struct CloseTraderV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(seeds = [ROOT4_SEED], bump)]
     pub root4: UncheckedAccount<'info>,
-    /// CHECK: Read only once the pool is on, and then checked by the loader against its
-    /// seeds, tag, size and readiness.
+    /// CHECK: Used only once the pool is on, and then checked by the loader against its
+    /// seeds, tag, size and readiness, and writable by `close_next_seat`.
     #[account(seeds = [SIDECAR_SEED], bump)]
     pub sidecar: UncheckedAccount<'info>,
 }
@@ -408,8 +399,9 @@ pub struct CloseTraderV4<'info> {
 /// balance, a position or a resting order on any market is refused with `SeatNotEmpty`;
 /// that is read from the seat's own bytes, so no market account is named. Once the pool
 /// is on, a seat whose inline slots still list an exit is `SeatNotEmpty` too, read from
-/// its sidecar row, until the exit is cancelled or reaped. A view opened on its owner's
-/// signed message is refused with `SignedOpenStillValid` until that message has expired.
+/// its sidecar row, until the exit is cancelled or reaped, and the seat given back has its
+/// principal set to zero. A view opened on its owner's signed message is refused with
+/// `SignedOpenStillValid` until that message has expired.
 pub fn close_trader_v4(ctx: Context<CloseTraderV4>) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "close_trader_v4")?;
@@ -430,16 +422,26 @@ pub fn close_trader_v4(ctx: Context<CloseTraderV4>) -> Result<()> {
         },
         load_next_ledger_mut,
         ctx.bumps.view,
-        |ledger, trader| {
-            let listing = if pool_on {
-                let sidecar = read_sidecar(&accounts.sidecar, ledger.seats.len())?;
-                exit_slots_of(sidecar_rows(&sidecar)?, trader.seat).map_err(engine)?
-            } else {
-                [false; SEAT_SLOTS]
-            };
-            close_seat_listing(ledger, trader, &listing).map_err(engine)
-        },
+        |ledger, trader| close_next_seat(pool_on, &accounts.sidecar, ledger, trader),
     )
+}
+
+/// What `close_trader_v4` does to the seat its view holds: before the pool is on, the
+/// current close; once it is, `close_seat_pooled` on the sidecar's rows, which must be
+/// named writable (`PrincipalUnnamed`), since the seat given back has its principal set
+/// to zero (`docs/next-layout/08-loss-bounds.md`, 4.1).
+pub(crate) fn close_next_seat(
+    pool_on: bool,
+    sidecar: &AccountInfo,
+    ledger: &mut LedgerMut<'_>,
+    trader: Trader<'_>,
+) -> Result<()> {
+    if !pool_on {
+        return close_seat(ledger, trader).map_err(engine);
+    }
+    require!(sidecar.is_writable, OrderbookError::PrincipalUnnamed);
+    let mut data = ready_sidecar(sidecar, ledger.seats.len())?;
+    close_seat_pooled(ledger, trader, sidecar_rows_mut(&mut data)?).map_err(engine)
 }
 
 #[derive(Accounts)]
@@ -454,7 +456,7 @@ pub struct ReleaseEmptySeatsV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
-    /// CHECK: Read only once the pool is on, and then checked by the loader against its
+    /// CHECK: Used only once the pool is on, and then checked by the loader against its
     /// seeds, tag, size and readiness.
     #[account(mut, seeds = [SIDECAR_SEED], bump)]
     pub sidecar: UncheckedAccount<'info>,
@@ -464,8 +466,9 @@ pub struct ReleaseEmptySeatsV4<'info> {
 /// `start..start + count` that hold nothing and are not pinned, as the current call does,
 /// keeping a seat whose row lists an exit or holds a placeholder, whose row flags name it a
 /// house, vault, shared budget or escrow seat, that the root record names its house seat,
-/// or that the vault owns. It reads each seat's row only, the accounts are the same for
-/// every call and it returns nothing, so it tells nobody which seats it released.
+/// or that the vault owns. Once the pool is on it reads each seat's row and sets the
+/// principal of each seat it gives back to zero, and nothing else; the accounts are the
+/// same for every call and it returns nothing, so it tells nobody which seats it released.
 pub fn release_empty_seats_v4(
     ctx: Context<ReleaseEmptySeatsV4>,
     start: u32,
@@ -488,21 +491,15 @@ pub fn release_empty_seats_v4(
         .0
         .to_bytes();
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let sidecar = pool_on
-        .then(|| read_sidecar(&accounts.sidecar, ledger.seats.len()))
+    let mut sidecar = pool_on
+        .then(|| ready_sidecar(&accounts.sidecar, ledger.seats.len()))
         .transpose()?;
     let rows = sidecar
-        .as_ref()
-        .map(|data| sidecar_rows(data))
+        .as_mut()
+        .map(|data| sidecar_rows_mut(data))
         .transpose()?;
-    release_empty_seats_listing(&mut ledger.engine(), start, count, |seat, stored| {
-        if Some(seat) == house || stored.owner == vault_owner {
-            return None;
-        }
-        match rows {
-            Some(rows) => release_listing(rows, seat).ok().flatten(),
-            None => Some([false; SEAT_SLOTS]),
-        }
-    });
-    Ok(())
+    release_empty_seats_listing(&mut ledger.engine(), start, count, rows, |seat, stored| {
+        Some(seat) == house || stored.owner == vault_owner
+    })
+    .map_err(engine)
 }

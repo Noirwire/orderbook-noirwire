@@ -494,7 +494,7 @@ pub enum OrderbookError {
     ProfitWaiting = 311,
     #[msg("The loss settings are outside their bounds, or a loss feature lacks what it needs")]
     LossSettingsInvalid = 312,
-    #[msg("The profit wait is on and the call does not name the seat's sidecar row writable")]
+    #[msg("The pool is on and the call does not name the sidecar writable for the principal")]
     PrincipalUnnamed = 313,
     #[msg("A wind-down step came before its time")]
     WindDownEarly = 314,
@@ -502,8 +502,16 @@ pub enum OrderbookError {
     WindDownState = 315,
     #[msg("The settlement price is zero, too high, or outside the band of the market's mark")]
     WindDownPrice = 316,
+    #[msg("A takeover left a debt on a closed market whose risk page the call names read only")]
+    DebtMarkUnnamed = 317,
     #[msg("Maintenance margin does not rise while the exchange is paused, since no seat can then add margin or reduce before it is liquidated")]
     MarginRiseWhilePaused = 326,
+    #[msg("An announced rise of maintenance margin lands only a full day after the announcement and the last pause of the exchange or the market")]
+    MarginRiseNotDue = 327,
+    #[msg(
+        "A rise of maintenance margin needs the market's extension, which records its announcement"
+    )]
+    MarginRiseNeedsExt = 328,
     #[msg("The deposit claim holds nothing")]
     DepositClaimEmpty = 331,
     // 332 was the refusal of an inbox that had released a record at the migration. The
@@ -829,6 +837,8 @@ mod tests {
             (OrderbookError::WindDownState, 315),
             (OrderbookError::WindDownPrice, 316),
             (OrderbookError::MarginRiseWhilePaused, 326),
+            (OrderbookError::MarginRiseNotDue, 327),
+            (OrderbookError::MarginRiseNeedsExt, 328),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

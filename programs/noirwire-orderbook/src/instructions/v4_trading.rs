@@ -80,8 +80,10 @@ pub struct PlaceOrderV4<'info> {
 /// blocks a reduce (docs/next-layout/02-money-margin-and-liquidation.md, M18). While
 /// either stop holds, and on a reduce-only market, each fill may only shrink its maker: it
 /// is capped where the maker is flat, a resting order whose maker it would grow is skipped
-/// and stays on the book, and what is left once matching ends is cancelled
-/// (`Trading::Stopped`, docs/next-layout/07-orders-seats-and-trader-calls.md, R1). A perp
+/// and stays on the book, unless the order's budget ends on it among the first ten it
+/// skipped, which go as a fired close's would, and what is left once matching ends is
+/// cancelled (`Trading::Stopped`, docs/next-layout/07-orders-seats-and-trader-calls.md, R1
+/// and 3.6). A perp
 /// market's order is valued against every perp market the root record names, each from
 /// its risk row in a page the transaction passes, and the traded market from its own
 /// accounts. The traded market's row is then rewritten from its accounts, in the same
@@ -149,20 +151,10 @@ pub fn place_order_v4(
         &accounts.price_feed,
         market_id,
     )?;
-    settle_market(
-        &accounts.root4,
-        &accounts.market_ext,
-        &accounts.exchange,
-        &accounts.book,
-        market_id,
-        &mut loaded,
-        now,
-    )?;
     let mut tape = load_mut::<TapeData>(&accounts.tape, Scope::Market(market_id))?;
     let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
 
     let mut risk = RiskTable::next_layout();
-    risk.set(market_id, loaded.risk())?;
     if !has_market(created_mask, market_id) {
         return Err(engine(EngineError::RiskRowMissing));
     }
@@ -212,14 +204,20 @@ pub fn place_order_v4(
         &new_order,
         exits_call,
     )? {
-        ExitsBefore::Refused => {
-            return refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
-                loaded.mirror(row)
-            });
-        }
+        ExitsBefore::Refused => return Ok(()),
         ExitsBefore::None => None,
         ExitsBefore::Planned(exits) => Some(exits),
     };
+    settle_market(
+        &accounts.root4,
+        &accounts.market_ext,
+        &accounts.exchange,
+        &accounts.book,
+        market_id,
+        &mut loaded,
+        now,
+    )?;
+    risk.set(market_id, loaded.risk())?;
     {
         let max_steps = u32::from(accounts.exchange.place_steps(extended));
         let env = if new_order.reduce_only {
@@ -284,4 +282,35 @@ pub fn place_order_v4(
     refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
         loaded.mirror(row)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    const SOURCE: &str = include_str!("v4_trading.rs");
+
+    fn place_order_v4() -> &'static str {
+        let start = SOURCE.find("pub fn place_order_v4(").unwrap();
+        let rest = &SOURCE[start..];
+        &rest[..rest.find("\n}\n").unwrap()]
+    }
+
+    fn at(body: &str, call: &str) -> usize {
+        body.find(call)
+            .unwrap_or_else(|| panic!("place_order_v4 never calls {call}"))
+    }
+
+    #[test]
+    fn an_order_its_exits_refuse_moves_no_clock_and_writes_no_public_account() {
+        let body = place_order_v4();
+        assert!(
+            at(body, "exits_before(") < at(body, "settle_market("),
+            "the exits are judged before the market's funding clock is settled"
+        );
+        let refused = &body[at(body, "ExitsBefore::Refused =>")..at(body, "ExitsBefore::None =>")];
+        assert_eq!(
+            refused.split_whitespace().collect::<String>(),
+            "ExitsBefore::Refused=>returnOk(()),",
+            "a refused order returns with its result in the trader's view alone"
+        );
+    }
 }

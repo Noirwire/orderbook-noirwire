@@ -683,16 +683,18 @@ fn setting_an_exit_reads_its_gate_and_firing_reads_none() {
 }
 
 #[test]
-fn listing_and_replacing_exits_read_their_gate_and_taking_them_all_back_reads_none() {
+fn replacing_exits_reads_its_gate_and_listing_or_taking_them_all_back_reads_none() {
     let source = include_str!("instructions/v4_triggers.rs");
-    for gated in ["pub fn list_exits_v4(", "pub fn replace_trigger_v4("] {
+    assert!(
+        body_of(source, "pub fn replace_trigger_v4(").contains("require_open(ATTACHED_EXITS)?;")
+    );
+    for ungated in ["pub fn list_exits_v4(", "pub fn cancel_exits_v4("] {
+        let body = body_of(source, ungated);
         assert!(
-            body_of(source, gated).contains("require_open(ATTACHED_EXITS)?;"),
-            "{gated}"
+            !body.contains("require_open") && !body.contains("require_core"),
+            "{ungated} runs under any stop"
         );
     }
-    let all = body_of(source, "pub fn cancel_exits_v4(");
-    assert!(!all.contains("require_open") && !all.contains("require_core"));
     for call in [
         "pub fn list_exits_v4(",
         "pub fn replace_trigger_v4(",

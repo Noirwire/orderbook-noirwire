@@ -474,8 +474,9 @@ fn every_call_that_changes_a_position_the_mark_or_a_clock_setting_settles_the_cl
         settings,
         "pub fn update_market_v4(",
         "settle_named(",
-        "change_leverage(",
+        "update_market(",
     );
+    assert!(body_of(settings, "pub(crate) fn update_market(").contains("change_leverage("));
     let funding = include_str!("instructions/v4_funding.rs");
     settles_before(
         funding,

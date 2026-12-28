@@ -1635,6 +1635,44 @@ fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
     &rest[..rest.find("\n}\n").unwrap()]
 }
 
+/// The code of `source` the overflow scan reads: all of it but its test module, the
+/// `mod tests` a line `#[cfg(test)]` opens, which must be the file's last item. A test seam,
+/// an item of its own marked `#[cfg(test)]`, is read.
+fn scanned(source: &str) -> &str {
+    let Some(at) = source.find("\n#[cfg(test)]\nmod tests {\n") else {
+        return source;
+    };
+    let module = &source[at..];
+    assert!(
+        module.ends_with("\n}\n") && module.matches("\n}\n").count() == 1,
+        "the test module is not the file's last item"
+    );
+    &source[..at]
+}
+
+/// The scan reads every item of a file but its test module, test seams marked
+/// `#[cfg(test)]` among them, and stops at nothing else.
+#[test]
+fn the_overflow_scan_reads_every_item_but_the_test_module() {
+    let source = "fn first() {}\n#[cfg(test)]\npub(crate) fn seam() {}\nfn after_the_seam() {}\n#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n";
+    let code = scanned(source);
+    for kept in ["fn first(", "fn seam(", "fn after_the_seam("] {
+        assert!(code.contains(kept), "{kept}");
+    }
+    assert!(!code.contains("mod tests") && !code.contains("fn test("));
+    let (_, trader) = CURRENT_LAYOUT_FILES
+        .into_iter()
+        .find(|(name, _)| *name == "trader.rs")
+        .unwrap();
+    for kept in [
+        "pub(crate) fn reset_keys_on(",
+        "pub fn withdraw_tokens(",
+        "pub fn release_empty_seats(",
+    ] {
+        assert!(scanned(trader).contains(kept), "trader.rs: {kept}");
+    }
+}
+
 /// The census stops on a seat whose overflow count or isolated bytes are set. Those bytes
 /// are written only through an overflow store or the margin mode, and both are reached
 /// only from instructions of the next layout, so a ledger the current layout's
@@ -1644,7 +1682,7 @@ fn only_the_next_layouts_instructions_reach_a_seats_overflow_or_isolated_bytes()
     let pool = include_str!("pool.rs");
     assert_eq!(pool.matches("OverflowStore::new(").count(), 1);
     for (name, source) in CURRENT_LAYOUT_FILES {
-        let code = source.split("#[cfg(test)]").next().unwrap();
+        let code = scanned(source);
         for reach in OVERFLOW_REACHES {
             let expected = usize::from(
                 name == "access.rs" && ["named_pool(", "PoolAccounts::store"].contains(&reach),
@@ -1678,4 +1716,105 @@ fn only_the_next_layouts_instructions_reach_a_seats_overflow_or_isolated_bytes()
     for call in ["engine_api::set_margin_mode(", "engine_api::move_isolated("] {
         assert_eq!(margin.matches(call).count(), 1, "{call}");
     }
+}
+
+/// Every engine source file under `dir`, by its path from there, with its comment lines
+/// and the breaks between lines taken out.
+fn engine_code(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let code = source
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("//"))
+                .collect();
+            let name = path.strip_prefix(dir).unwrap().display().to_string();
+            files.push((name, code));
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn every_tag_a_current_layout_seat_holds_names_a_market_the_root_step_records() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/engine/src");
+    let mut written = Vec::new();
+    let mut claims = Vec::new();
+    for (name, code) in engine_code(&dir) {
+        for (at, tag) in code.match_indices(".slot_markets") {
+            let next = &code[at + tag.len()..];
+            if !next.starts_with(".iter()") && !next.starts_with(".contains(") {
+                let within = code[..at].rfind("fn ").unwrap();
+                written.push((name.clone(), code[within..].starts_with("fn claim_slot(")));
+            }
+        }
+        let calls = code.matches("claim_slot(").count() - code.matches("fn claim_slot(").count();
+        if calls > 0 {
+            claims.push((name, calls));
+        }
+    }
+    assert_eq!(written, [("state.rs".to_string(), true)]);
+    let claims: Vec<_> = claims
+        .iter()
+        .map(|(name, calls)| (name.as_str(), *calls))
+        .collect();
+    assert_eq!(
+        claims,
+        [
+            ("isolated.rs", 1),
+            ("liquidation.rs", 1),
+            ("orders.rs", 2),
+            ("overflow.rs", 1)
+        ]
+    );
+    for source in [
+        include_str!("../../../crates/engine/src/orders.rs"),
+        include_str!("../../../crates/engine/src/liquidation.rs"),
+    ] {
+        assert!(source.contains("let market_index = usize::from(params.market_id);"));
+    }
+    assert_eq!(gate_of("set_margin_mode_v4"), Gate::NextOnly);
+    assert_eq!(gate_of("create_market_v2"), Gate::ActiveOnly);
+    assert_eq!(gate_of("migrate_root_v4"), Gate::Frozen);
+    assert_eq!(gate_of("count_seats_v4"), Gate::Frozen);
+    let (_, setup) = CURRENT_LAYOUT_FILES[6];
+    assert!(body_of(setup, "pub(crate) fn checked_new_market(")
+        .contains("usize::from(market_id) < MAX_MARKETS"));
+    let root_step = body_of(
+        include_str!("instructions/v4_migration.rs"),
+        "fn existing_markets(",
+    );
+    assert!(root_step.contains("(0u8..).take(MAX_MARKETS)"));
+    assert!(root_step.contains("data_is_empty()"));
+    for (name, source) in CURRENT_LAYOUT_FILES {
+        for closes in ["close =", ".assign(", "realloc("] {
+            assert!(!source.contains(closes), "{name}: {closes}");
+        }
+        let lamports = source.matches("try_borrow_mut_lamports").count();
+        assert_eq!(
+            lamports,
+            if name == "exchange.rs" { 2 } else { 0 },
+            "{name}"
+        );
+        let closed = source.matches("ephemeral::close(").count();
+        assert_eq!(closed, usize::from(name == "trader.rs"), "{name}");
+    }
+    let (_, trader) = CURRENT_LAYOUT_FILES[7];
+    let view = body_of(trader, "fn close_view<'info>(");
+    assert!(view.contains("ephemeral::close_permission::<ViewData>("));
+    assert!(view.contains("ephemeral::close(exchange, view, permission.vault)"));
+    let (_, exchange) = CURRENT_LAYOUT_FILES[1];
+    let withdraw = body_of(exchange, "pub fn withdraw_exchange(");
+    assert!(withdraw.contains("**exchange.try_borrow_mut_lamports()? = remaining;"));
+    assert!(withdraw.contains("**admin.try_borrow_mut_lamports()? = paid;"));
 }

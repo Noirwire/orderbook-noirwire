@@ -9,10 +9,14 @@ use crate::errors::OrderbookError;
 use crate::instructions::trader::{
     keyed_owner, withdraw_core, AssetKind, SeatPool, WithdrawAccounts,
 };
-use crate::instructions::trading::{cancel_one_in, cancel_seat_orders_in, key_call_of};
+use crate::instructions::trading::{
+    cancel_one_in, cancel_seat_orders_in, key_call_of, move_between_balances, TransferInput,
+};
 use crate::instructions::v4_funding::MarketExtData;
 use crate::instructions::v4_inbox::CURSOR_SEED;
-use crate::instructions::v4_loss::withdraw_loss;
+use crate::instructions::v4_loss::{
+    principal_sidecar, require_transfer_free, withdraw_loss, write_principal,
+};
 use crate::instructions::v4_reconcile::{book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
 use crate::loader::{load, load_market_ref, load_next_ledger_mut, Scope};
@@ -23,7 +27,7 @@ use crate::pool::{
 };
 use crate::risk::RiskTable;
 use crate::state::{
-    Exchange, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
+    Exchange, ViewData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
 };
 use crate::v4::{Root4Data, ROOT4_SEED, SESSIONS};
 
@@ -191,10 +195,65 @@ pub(crate) fn own_seat_accounts<'a, 'info>(
     Ok((pages, pool))
 }
 
+/// `transfer_between_balances_v4` once its order key is used, at `now`: the move between
+/// the seat's collateral and its spot balance, every perp market valued from its row in
+/// the risk pages that open `remaining`, every position at a fresh mark. Once the pool is
+/// on, the sidecar, writable, comes first after the risk pages (`PrincipalUnnamed`
+/// otherwise), and the seat's principal moves with the money
+/// (`docs/next-layout/08-loss-bounds.md`, 4.1): down as a collateral withdrawal moves it
+/// for a move out of collateral, which is refused while profit waits, and up as a
+/// collateral deposit moves it for a move in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transfer_next(
+    exchange: &Exchange,
+    root4: &AccountInfo,
+    ledger: &AccountInfo,
+    view: &mut ViewData,
+    owner: &[u8; 32],
+    now: i64,
+    remaining: &[AccountInfo],
+    client_order_id: u64,
+    transfer: TransferInput,
+) -> Result<()> {
+    let root = *load::<Root4Data>(root4, Scope::Global)?;
+    let (pages, pool_accounts) = split_remaining(remaining, root.home_pages);
+    let (sidecar, _) = principal_sidecar(&root, pool_accounts)?;
+    require_transfer_free(&root, pages, transfer.to_collateral, now)?;
+    {
+        let mut pool = named_pool(pool_accounts, seats_of(ledger)?, false)?;
+        let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+        let mut seats = load_next_ledger_mut(exchange, ledger)?;
+        move_between_balances(
+            exchange,
+            &mut seats,
+            view,
+            owner,
+            now,
+            || perp_rows(root4, pages),
+            overflow.as_mut(),
+            client_order_id,
+            transfer,
+        )?;
+    }
+    match sidecar {
+        Some(sidecar) => write_principal(
+            sidecar,
+            exchange,
+            ledger,
+            view.seat,
+            transfer.amount,
+            transfer.to_collateral,
+        ),
+        None => Ok(()),
+    }
+}
+
 /// The accounts of `withdraw_v4`. The sidecar, whose row says whether the seat still
 /// lists an exit, is read only once the root record has turned the pool on, so before
 /// that it need not exist; it is named read only, since the rollup refuses a writable
-/// account that does not exist, and writable when the call names pool pages. The
+/// account that does not exist, and writable when the call names pool pages. Once the
+/// pool is on, a collateral withdrawal, and a spot one that gives the seat back, write the
+/// seat's principal to it and so name it writable (`PrincipalUnnamed` otherwise). The
 /// remaining accounts are exactly the risk pages that hold the rows of the perp markets,
 /// by rising page number, then, once the pool is on, optionally the pool pages the
 /// seat's slots live on. A seat that holds a position in the pool must name them, or the
@@ -284,7 +343,8 @@ pub fn withdraw_v4<'info>(
 /// RULES 6, 9 and 11 on the next layout, for both withdrawals: every perp market valued
 /// from its row in the risk pages that open `remaining`. Once the root record turns the
 /// pool on, the seat's exit lists are read from `sidecar`, so a withdrawal that empties
-/// a seat that lists no exit gives the seat back whether or not it names a pool page;
+/// a seat that lists no exit gives the seat back whether or not it names a pool page,
+/// and the principal is written back after it (`WithdrawLoss::after_payout`);
 /// pool pages named after the risk pages bring the seat's overflow positions, and
 /// without them a seat that holds any is refused with `ChainIncomplete`. While bit 9
 /// `sessions` is set, a position whose mark is not fresh is valued as
@@ -342,10 +402,7 @@ fn withdraw_next<'info>(
         let mut store = pool.store()?;
         withdrawn(SeatPool::Named(&mut store))?;
     }
-    if matches!(asset, AssetKind::Collateral) {
-        loss.after_withdrawal(sidecar, accounts.ledger, accounts.exchange, amount)?;
-    }
-    Ok(())
+    loss.after_payout(sidecar, accounts.ledger, accounts.exchange, asset, amount)
 }
 
 /// How a withdrawal values a cross position whose mark is not fresh

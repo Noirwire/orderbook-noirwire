@@ -9,25 +9,42 @@
 //! transfer stay the instructions' own.
 
 use anchor_lang::prelude::*;
+use anchor_lang::InstructionData;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
-    deposit as engine_deposit, init_risk_page, place_order_under, take_seat, Asset, BookHeader,
-    Fills, Hold, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price, ProfitWait,
-    RiskRow, Side, Trader, Trading, CLOSED_VALUATION_MAX, MAX_FILLS, ORACLE_SETTLING,
-    PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED,
+    deposit as engine_deposit, init_risk_page, place_order_under, principal_after_deposit,
+    principal_after_withdrawal, principal_of, risk_row, set_principal, take_seat, Asset,
+    BookHeader, Fills, Hold, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price,
+    ProfitWait, RiskRow, Side, Trader, Trading, CLOSED_VALUATION_MAX, GROUPS, MAX_FILLS,
+    ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN,
 };
 
 use crate::errors::OrderbookError;
-use crate::growth_tests::{account, bytes_of, ledger_of, live_exchange, refused_with, write};
-use crate::instructions::trader::{credit_view, debit_view_held, SeatPool};
-use crate::instructions::v4_exits::{perp_rows, valued_hold, withdrawal_valuation};
+use crate::growth_tests::{
+    account, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, write,
+};
+use crate::instructions::trader::{credit_view, debit_view_held, AssetKind, SeatPool};
+use crate::instructions::trading::TransferInput;
+use crate::instructions::v4_exits::{perp_rows, transfer_next, valued_hold, withdrawal_valuation};
 use crate::instructions::v4_funding::MarketExtData;
+use crate::instructions::v4_liquidation::mark_debts;
+use crate::instructions::v4_loss::{withdraw_loss, write_principal, MIN_PROFIT_WAIT};
+use crate::instructions::v4_seats::close_next_seat;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, MarketAccounts};
-use crate::state::{BookData, Exchange, MarketData, PriceData, RollupAccount, ViewData, LAYOUT_V4};
+use crate::pool::{
+    read_sidecar, sidecar_len, sidecar_rows, SidecarData, HOME_PAGES_ON, SIDECAR_SEED,
+};
+use crate::state::{
+    BookData, Exchange, MarketData, PriceData, RollupAccount, TokenInfo, ViewData, LAYOUT_V4,
+    MIN_SEATS, NO_SEAT, RELEASE_SEATS_PER_CALL, VIEW_SEED,
+};
 use crate::trigger_tests::{global, market_stamped, perp_params, stamped};
-use crate::v4::{put_row, RiskPageData, Root4Data, SESSIONS, WIND_DOWN};
-use crate::view::unseat;
+use crate::v4::{
+    put_row, refresh_row, with_prerequisites, RiskPageData, Root4Data, CORE4, PROFIT_WAIT,
+    SESSIONS, WIND_DOWN,
+};
+use crate::view::{record_seat, unseat};
 
 const ID: u8 = 0;
 /// When the mark was last published, a multiple of the funding interval.
@@ -43,6 +60,8 @@ const FROZEN: u64 = 1_100;
 const SETTLEMENT: u64 = 1_020;
 const LOTS: u64 = 10;
 const FUNDS: u64 = 10_000;
+/// Every group's planned gap: the long is valued at `floor(1,100 * 7,500 / 10,000) = 825`.
+const GAP: u16 = 2_500;
 const ADMIN: Pubkey = Pubkey::new_from_array([0xAD; 32]);
 const OWNER: [u8; 32] = [7; 32];
 const OTHER: [u8; 32] = [9; 32];
@@ -75,6 +94,7 @@ impl Desk {
             root.created_mask = 1;
             root.perp_mask = 1;
             root.market_ext_mask = 1;
+            root.gap_bps = [GAP; GROUPS];
         }
         let mut desk = Desk {
             exchange,
@@ -202,7 +222,9 @@ impl Desk {
     }
 
     /// `withdraw_next`'s valuation and seat debit at `now`, under `base` as the loss
-    /// bounds' hold, the risk pages and extensions named in `remaining`.
+    /// bounds' hold with each market's group and planned gap as `withdraw_loss` reads them,
+    /// the risk pages and extensions named in `remaining`. The pool is off, so the loss
+    /// bounds read neither the sidecar nor the view, and the ledger stands in for both.
     fn withdraw(
         &mut self,
         now: i64,
@@ -212,6 +234,22 @@ impl Desk {
     ) -> Result<()> {
         let root = *load::<Root4Data>(&self.root4, Scope::Global)?;
         let (prices, pages) = withdrawal_valuation(&root, remaining)?;
+        let owner = Pubkey::new_from_array(OWNER);
+        let loss = withdraw_loss(
+            &root,
+            pages,
+            &self.ledger,
+            &self.exchange,
+            &self.ledger,
+            &self.ledger,
+            &owner,
+        )?;
+        let planned = loss.hold();
+        let hold = Hold {
+            groups: planned.groups,
+            gap_bps: planned.gap_bps,
+            ..base
+        };
         let risk = perp_rows(&self.root4, pages)?;
         let env = env(&self.exchange, now, &risk.markets);
         let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger)?;
@@ -222,7 +260,7 @@ impl Desk {
             Asset::Collateral,
             amount,
             SeatPool::Off,
-            &valued_hold(base, prices.as_deref()),
+            &valued_hold(hold, prices.as_deref()),
         )
     }
 
@@ -372,11 +410,12 @@ fn with_bit_9_set_the_extensions_named_last_are_split_off_and_checked_by_the_loa
     );
 }
 
-/// The seat bought 10 at 1,000 with 10,000 and the market closed at 1,100: its profit of
-/// 1,000 counts as zero and its initial margin is 10% of 11,000, so 8,900 may leave.
+/// The seat bought 10 at 1,000 with 10,000 and the market closed at 1,100: valued at the
+/// lower edge of its group's planned gap, 825, it loses 1,750 there, its profit counts as
+/// zero and its initial margin is 10% of 11,000, so 7,150 may leave, with the sizing bit
+/// and the group caps clear.
 #[test]
-fn with_bit_9_set_a_closed_silent_position_lets_out_the_collateral_above_initial_margin_at_its_frozen_mark(
-) {
+fn with_bit_9_set_a_closed_silent_position_lets_out_what_survives_its_groups_planned_gap() {
     let mut desk = Desk::new(SESSIONS);
     let page = [desk.page.clone()];
     let last_second = CLOSE + CLOSED_VALUATION_MAX;
@@ -389,14 +428,14 @@ fn with_bit_9_set_a_closed_silent_position_lets_out_the_collateral_above_initial
     );
     desk.refused(
         LATER,
-        8_901,
+        7_151,
         &page,
         Hold::default(),
         OrderbookError::InsufficientMargin,
     );
-    desk.withdraw(last_second, 8_900, &page, Hold::default())
+    desk.withdraw(last_second, 7_150, &page, Hold::default())
         .unwrap();
-    assert_eq!(desk.collateral(), 1_100);
+    assert_eq!(desk.collateral(), 2_850);
     desk.assert_view_mirrors_seat();
     desk.refused(
         LATER,
@@ -435,6 +474,304 @@ fn with_bit_9_set_a_wound_down_position_named_by_its_extension_is_valued_at_its_
     desk.assert_view_mirrors_seat();
 }
 
+/// What each move between balances moves.
+const MOVED: u64 = 4_000;
+/// The spot token of the collateral mint.
+const SPOT: u8 = 0;
+/// What the profit wait needs, with the core switch.
+const WAITING: u32 = CORE4 | with_prerequisites(PROFIT_WAIT);
+
+impl Desk {
+    /// Turns the pool on, registers the collateral mint as spot token `SPOT`, and returns
+    /// the sidecar, writable, with the seat's principal at `FUNDS`, all it paid in.
+    fn pool_on(&mut self) -> AccountInfo<'static> {
+        load_mut::<Root4Data>(&self.root4, Scope::Global)
+            .unwrap()
+            .home_pages = HOME_PAGES_ON;
+        self.register_spot();
+        let sidecar = stamped(
+            SidecarData::TAG,
+            SIDECAR_SEED,
+            &[],
+            0,
+            sidecar_len(MIN_SEATS).unwrap(),
+        );
+        let seats = u32::try_from(MIN_SEATS).unwrap();
+        write(&sidecar, 16, &seats.to_le_bytes());
+        write(&sidecar, 20, &seats.to_le_bytes());
+        let mut data = sidecar.try_borrow_mut_data().unwrap();
+        set_principal(&mut data[SidecarData::LEN..], self.view.seat, FUNDS).unwrap();
+        drop(data);
+        sidecar
+    }
+
+    fn principal(&self, sidecar: &AccountInfo) -> u64 {
+        principal_of(&bytes_of(sidecar)[SidecarData::LEN..], self.view.seat).unwrap()
+    }
+
+    fn spot(&self) -> u64 {
+        load_next_ledger_mut(&self.exchange, &self.ledger)
+            .unwrap()
+            .seats[self.view.seat as usize]
+            .spot[usize::from(SPOT)]
+        .available
+    }
+
+    /// `transfer_next` at `now`, the risk pages and pool accounts named in `remaining`.
+    fn transfer(
+        &mut self,
+        now: i64,
+        to_collateral: bool,
+        amount: u64,
+        remaining: &[AccountInfo<'static>],
+    ) -> Result<()> {
+        transfer_next(
+            &self.exchange,
+            &self.root4,
+            &self.ledger,
+            &mut self.view,
+            &OWNER,
+            now,
+            remaining,
+            0,
+            TransferInput {
+                to_collateral,
+                spot_token: SPOT,
+                amount,
+            },
+        )
+    }
+
+    /// `transfer`, which must be refused with `error` and write no byte.
+    fn transfer_refused(
+        &mut self,
+        to_collateral: bool,
+        remaining: &[AccountInfo<'static>],
+        error: OrderbookError,
+    ) {
+        let sidecar = remaining.last().map(bytes_of);
+        let before = (bytes_of(&self.ledger), self.view);
+        let result = self.transfer(NOW, to_collateral, MOVED, remaining);
+        assert_eq!(result.map_err(ProgramError::from), refused_with(error));
+        assert_eq!(
+            bytes_of(&self.ledger),
+            before.0,
+            "a refusal wrote the ledger"
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&self.view),
+            bytemuck::bytes_of(&before.1),
+            "a refusal wrote the view"
+        );
+        assert_eq!(
+            remaining.last().map(bytes_of),
+            sidecar,
+            "a refusal wrote the sidecar"
+        );
+    }
+
+    /// Profit waits: market 0 was last seen unsettled at `NOW`.
+    fn open_the_wait(&self) {
+        self.put_row(|row| RiskRow {
+            settled_at: NOW,
+            ..row
+        });
+    }
+}
+
+pub(crate) fn read_only(account: &AccountInfo<'static>) -> AccountInfo<'static> {
+    let mut named = account.clone();
+    named.is_writable = false;
+    named
+}
+
+/// A seat that moves collateral to its spot balance, where nothing holds it, takes that
+/// much off what it has paid in, exactly as a collateral withdrawal would, so a later wait
+/// holds every atom above what is left; while profit waits the move is refused.
+#[test]
+fn a_move_from_collateral_to_spot_lowers_the_principal_the_wait_reads() {
+    let mut desk = Desk::new(WAITING);
+    let sidecar = desk.pool_on();
+    let page = desk.page.clone();
+    desk.transfer_refused(
+        false,
+        core::slice::from_ref(&page),
+        OrderbookError::PrincipalUnnamed,
+    );
+    desk.transfer_refused(
+        false,
+        &[page.clone(), read_only(&sidecar)],
+        OrderbookError::PrincipalUnnamed,
+    );
+
+    desk.transfer(NOW, false, MOVED, &[page.clone(), sidecar.clone()])
+        .unwrap();
+    assert_eq!(desk.collateral(), (FUNDS - MOVED) as i64);
+    assert_eq!(desk.spot(), MOVED);
+    assert_eq!(
+        desk.principal(&sidecar),
+        principal_after_withdrawal(FUNDS, FUNDS as i64, MOVED)
+    );
+    assert_eq!(desk.principal(&sidecar), FUNDS - MOVED);
+    desk.assert_view_mirrors_seat();
+
+    desk.open_the_wait();
+    desk.transfer_refused(
+        false,
+        &[page, sidecar.clone()],
+        OrderbookError::ProfitWaiting,
+    );
+}
+
+/// A move back into collateral is a spot withdrawal, never held, then a collateral deposit:
+/// it raises the principal as that deposit would, profit wait or not.
+#[test]
+fn a_move_from_spot_to_collateral_raises_the_principal_as_a_deposit_does() {
+    let mut desk = Desk::new(WAITING);
+    let sidecar = desk.pool_on();
+    let page = desk.page.clone();
+    desk.transfer(NOW, false, MOVED, &[page.clone(), sidecar.clone()])
+        .unwrap();
+    desk.open_the_wait();
+    desk.transfer_refused(
+        true,
+        core::slice::from_ref(&page),
+        OrderbookError::PrincipalUnnamed,
+    );
+
+    desk.transfer(NOW, true, MOVED, &[page, sidecar.clone()])
+        .unwrap();
+    assert_eq!(desk.collateral(), FUNDS as i64);
+    assert_eq!(desk.spot(), 0);
+    assert_eq!(
+        desk.principal(&sidecar),
+        principal_after_deposit(FUNDS - MOVED, (FUNDS - MOVED) as i64, MOVED)
+    );
+    assert_eq!(desk.principal(&sidecar), FUNDS);
+    desk.assert_view_mirrors_seat();
+}
+
+impl Desk {
+    /// Registers the collateral mint as spot token `SPOT`, as a move between balances needs.
+    fn register_spot(&mut self) {
+        self.exchange.tokens[usize::from(SPOT)] = TokenInfo {
+            mint: Pubkey::new_unique(),
+            custody: Pubkey::new_unique(),
+            ..TokenInfo::default()
+        };
+        self.exchange.collateral_token = SPOT;
+    }
+}
+
+/// Before the pool is on there is no principal: a move names no sidecar and writes none.
+#[test]
+fn before_the_pool_is_on_a_move_names_no_sidecar() {
+    let mut desk = Desk::new(WAITING);
+    desk.register_spot();
+    let page = [desk.page.clone()];
+    desk.transfer(NOW, false, MOVED, &page).unwrap();
+    desk.transfer(NOW, true, MOVED, &page).unwrap();
+    assert_eq!(desk.collateral(), FUNDS as i64);
+}
+
+/// A move out of collateral values no frozen mark, whatever bit 9 says: with the closed
+/// market's feed silent it is refused as stale, where a withdrawal of the same amount
+/// passes at the edge of the group's planned gap.
+#[test]
+fn with_bit_9_set_a_move_out_of_collateral_still_needs_every_mark_fresh() {
+    let mut desk = Desk::new(SESSIONS);
+    desk.register_spot();
+    let page = [desk.page.clone()];
+    let before = bytes_of(&desk.ledger);
+    assert_eq!(
+        desk.transfer(LATER, false, MOVED, &page)
+            .map_err(ProgramError::from),
+        refused_with(OrderbookError::StalePrice)
+    );
+    assert_eq!(bytes_of(&desk.ledger), before);
+    desk.withdraw(LATER, MOVED, &page, Hold::default()).unwrap();
+}
+
+impl Desk {
+    /// The seat's view as the account a withdrawal names.
+    fn view_account(&self) -> AccountInfo<'static> {
+        view_account_of(&self.view)
+    }
+}
+
+/// `view` as the account a withdrawal names, at the address its owner derives.
+fn view_account_of(view: &ViewData) -> AccountInfo<'static> {
+    let owner = Pubkey::new_from_array(view.owner);
+    let info = stamped(ViewData::TAG, VIEW_SEED, owner.as_ref(), 0, ViewData::LEN);
+    *load_mut::<ViewData>(&info, Scope::Owner(&owner)).unwrap() = *view;
+    info
+}
+
+/// A spot withdrawal that keeps its seat never reads the principal and writes nothing to
+/// the sidecar, so under the profit wait the hold is read and the principal written back
+/// with the sidecar named read only; the collateral withdrawal that lowers the principal
+/// after it still needs it writable.
+#[test]
+fn a_spot_withdrawal_under_the_profit_wait_reads_the_sidecar_read_only() {
+    let mut desk = Desk::new(WAITING);
+    let sidecar = desk.pool_on();
+    let named = read_only(&sidecar);
+    let root = *load::<Root4Data>(&desk.root4, Scope::Global).unwrap();
+    let owner = Pubkey::new_from_array(OWNER);
+    let before = bytes_of(&sidecar);
+    let loss = withdraw_loss(
+        &root,
+        &[desk.page.clone()],
+        &named,
+        &desk.exchange,
+        &desk.ledger,
+        &desk.view_account(),
+        &owner,
+    )
+    .unwrap();
+    assert!(loss.hold().profit_wait.is_some(), "the wait is read");
+    loss.after_payout(&named, &desk.ledger, &desk.exchange, SPOT_ASSET, 1)
+        .unwrap();
+    assert_eq!(
+        loss.after_payout(
+            &named,
+            &desk.ledger,
+            &desk.exchange,
+            AssetKind::Collateral,
+            1
+        )
+        .map_err(ProgramError::from),
+        refused_with(OrderbookError::PrincipalUnnamed)
+    );
+    assert_eq!(bytes_of(&sidecar), before);
+}
+
+/// Spot token `SPOT` as a withdrawal names it.
+const SPOT_ASSET: AssetKind = AssetKind::Spot { token: SPOT };
+
+/// The engine's account of `PrincipalUnnamed` says what the program's message says.
+#[test]
+fn the_engine_describes_the_unnamed_principal_as_the_program_states_it() {
+    let program = include_str!("errors.rs");
+    let engine = include_str!("../../../crates/engine/src/error.rs");
+    let described = |source: &str, before: &str| {
+        let line = source[..source.find(before).unwrap()]
+            .lines()
+            .last()
+            .unwrap();
+        let line = line.trim();
+        line.trim_start_matches("#[msg(\"")
+            .trim_start_matches("/// ")
+            .trim_end_matches("\")]")
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    assert_eq!(
+        described(engine, "    PrincipalUnnamed = 313,"),
+        described(program, "    PrincipalUnnamed = 313,")
+    );
+}
+
 /// Both instructions go through `withdraw_next`, which reads the valuation, and so checks
 /// every extension named, before it splits the risk pages from the pool accounts and
 /// before the loss bounds' hold is read.
@@ -451,4 +788,355 @@ fn both_withdrawals_read_the_valuation_before_the_pages_and_the_hold() {
     assert!(at("withdrawal_valuation(&root, remaining)") < at("split_remaining("));
     assert!(at("split_remaining(") < at("withdraw_loss("));
     assert!(at("withdraw_loss(") < at("valued_hold(loss.hold()"));
+    assert!(at("withdraw_core(") < at("loss.after_payout("));
+}
+
+/// The owner who pays in, loses everything and gives the seat back.
+const LEAVER: [u8; 32] = [5; 32];
+/// The owner the seat goes to next.
+const NEXT: [u8; 32] = [6; 32];
+/// What reaches the next owner's collateral with no payment, as a vault claim credits it.
+const CLAIMED: u64 = 3_000;
+
+impl Desk {
+    /// A seat for `LEAVER` that paid `FUNDS` into collateral, which raised its principal,
+    /// and then lost all of it.
+    fn ruined_seat(&self, sidecar: &AccountInfo<'static>) -> u32 {
+        let mut view = ViewData::zeroed();
+        view.owner = LEAVER;
+        unseat(&mut view);
+        {
+            let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+            credit_view(0, &mut view, &mut ledger.engine(), Asset::Collateral, FUNDS).unwrap();
+        }
+        write_principal(
+            sidecar,
+            &self.exchange,
+            &self.ledger,
+            view.seat,
+            FUNDS,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            principal_of(&bytes_of(sidecar)[SidecarData::LEN..], view.seat),
+            Ok(FUNDS)
+        );
+        load_next_ledger_mut(&self.exchange, &self.ledger)
+            .unwrap()
+            .seats[view.seat as usize]
+            .collateral = 0;
+        view.seat
+    }
+
+    /// `close_trader_v4`'s work on `LEAVER`'s seat, the sidecar named as `sidecar`.
+    fn close_ruined(&self, seat: u32, sidecar: &AccountInfo<'static>) -> Result<()> {
+        let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger)?;
+        close_next_seat(
+            true,
+            sidecar,
+            &mut ledger.engine(),
+            Trader {
+                seat,
+                owner: &LEAVER,
+            },
+        )
+    }
+
+    /// `release_empty_seats_v4` over the whole table, run as the instruction.
+    fn sweep(&self, sidecar: &AccountInfo<'static>) {
+        let caller = account(
+            Pubkey::new_unique(),
+            anchor_lang::system_program::ID,
+            0,
+            true,
+            true,
+        );
+        let accounts = vec![
+            caller,
+            exchange_account(self.exchange.clone()),
+            self.root4.clone(),
+            self.ledger.clone(),
+            sidecar.clone(),
+        ];
+        let data = crate::instruction::ReleaseEmptySeatsV4 {
+            start: 0,
+            count: RELEASE_SEATS_PER_CALL,
+        }
+        .data();
+        assert_eq!(run(accounts, data), Ok(()));
+    }
+
+    /// `NEXT` takes the free seat with no payment, as `set_seat_access_v4` takes one, and
+    /// `CLAIMED` reaches its collateral with no principal written, as `vault_claim_v4`
+    /// credits it. Returns its view.
+    fn next_owner_without_a_payment(&self) -> ViewData {
+        let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+        let mut seats = ledger.engine();
+        let seat = take_seat(&mut seats, &NEXT).unwrap();
+        engine_deposit(&mut seats, seat, Asset::Collateral, CLAIMED).unwrap();
+        let mut view = ViewData::zeroed();
+        view.owner = NEXT;
+        record_seat(&mut view, seat, &seats.seats[seat as usize]);
+        view
+    }
+
+    /// The next owner's collateral withdrawal of `amount` at `now`, under the hold
+    /// `withdraw_loss` reads from the sidecar and the risk page.
+    fn next_withdrawal(
+        &self,
+        view: &mut ViewData,
+        sidecar: &AccountInfo<'static>,
+        amount: u64,
+        now: i64,
+    ) -> Result<()> {
+        let root = *load::<Root4Data>(&self.root4, Scope::Global)?;
+        let pages = [self.page.clone()];
+        let loss = withdraw_loss(
+            &root,
+            &pages,
+            sidecar,
+            &self.exchange,
+            &self.ledger,
+            &view_account_of(view),
+            &Pubkey::new_from_array(NEXT),
+        )?;
+        let risk = perp_rows(&self.root4, &pages)?;
+        let env = env(&self.exchange, now, &risk.markets);
+        let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger)?;
+        debit_view_held(
+            &env,
+            view,
+            &mut ledger.engine(),
+            Asset::Collateral,
+            amount,
+            SeatPool::Off,
+            &loss.hold(),
+        )
+    }
+}
+
+/// The calls of the next layout that give a seat back, and no other does: the engine's
+/// release is reached only through `close_seat` and `release_if_empty`, and the program
+/// reaches those only from these, the withdrawal's two instructions sharing one path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GiveBack {
+    Close,
+    Sweep,
+    CollateralWithdrawal,
+    SpotWithdrawal,
+}
+
+/// What `LEAVER` keeps in the seat, and takes out of it, to give it back by a withdrawal.
+const LEFT: u64 = 1_000;
+
+impl Desk {
+    /// `LEAVER`'s ruined seat, holding `LEFT` of collateral or of spot token `SPOT` for a
+    /// withdrawal that gives it back, a spot payment writing no principal.
+    fn leaving_seat(&self, way: GiveBack, sidecar: &AccountInfo<'static>) -> u32 {
+        let seat = self.ruined_seat(sidecar);
+        let left = match way {
+            GiveBack::Close | GiveBack::Sweep => return seat,
+            GiveBack::CollateralWithdrawal => Asset::Collateral,
+            GiveBack::SpotWithdrawal => Asset::Spot(SPOT),
+        };
+        let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+        engine_deposit(&mut ledger.engine(), seat, left, LEFT).unwrap();
+        seat
+    }
+
+    /// `LEAVER`'s seat given back `way`, the sidecar named as `sidecar`.
+    fn give_back(&self, way: GiveBack, seat: u32, sidecar: &AccountInfo<'static>) -> Result<()> {
+        match way {
+            GiveBack::Close => self.close_ruined(seat, sidecar),
+            GiveBack::Sweep => {
+                self.sweep(sidecar);
+                Ok(())
+            }
+            GiveBack::CollateralWithdrawal => {
+                self.leaver_withdrawal(seat, sidecar, AssetKind::Collateral)
+            }
+            GiveBack::SpotWithdrawal => self.leaver_withdrawal(seat, sidecar, SPOT_ASSET),
+        }
+    }
+
+    /// `withdraw_next`'s work on `LEAVER`'s seat at `NOW` once the pool is on, naming no
+    /// pool page: all `LEFT` of `asset` taken out, the seat's lists read from `sidecar`,
+    /// then the principal written back as the instruction writes it.
+    fn leaver_withdrawal(
+        &self,
+        seat: u32,
+        sidecar: &AccountInfo<'static>,
+        asset: AssetKind,
+    ) -> Result<()> {
+        let mut view = ViewData::zeroed();
+        view.owner = LEAVER;
+        {
+            let ledger = load_next_ledger_mut(&self.exchange, &self.ledger)?;
+            record_seat(&mut view, seat, &ledger.seats[seat as usize]);
+        }
+        let root = *load::<Root4Data>(&self.root4, Scope::Global)?;
+        let pages = [self.page.clone()];
+        let loss = withdraw_loss(
+            &root,
+            &pages,
+            sidecar,
+            &self.exchange,
+            &self.ledger,
+            &view_account_of(&view),
+            &Pubkey::new_from_array(LEAVER),
+        )?;
+        let risk = perp_rows(&self.root4, &pages)?;
+        let env = env(&self.exchange, NOW, &risk.markets);
+        {
+            let data = read_sidecar(sidecar, MIN_SEATS)?;
+            let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger)?;
+            debit_view_held(
+                &env,
+                &mut view,
+                &mut ledger.engine(),
+                asset.resolve(&self.exchange).1,
+                LEFT,
+                SeatPool::Lists(sidecar_rows(&data)?),
+                &loss.hold(),
+            )?;
+        }
+        assert_eq!(view.seat, NO_SEAT, "the withdrawal gave the seat back");
+        loss.after_payout(sidecar, &self.ledger, &self.exchange, asset, LEFT)
+    }
+}
+
+/// A seat whose collateral a loss took to zero once kept the principal its owner paid in
+/// when given back, and an owner who took it next with no payment, credited by a call that
+/// writes no principal, could take that much out while profit waits. However the seat is
+/// given back, by `close_trader_v4`, by `release_empty_seats_v4` or by a withdrawal of
+/// either asset that empties it, it now starts from nothing: the next owner's profit waits
+/// for every atom. A call that gives a seat back with the sidecar named read only is
+/// refused.
+#[test]
+fn a_seat_given_back_leaves_its_next_owner_no_principal_to_take_while_profit_waits() {
+    for way in [
+        GiveBack::Close,
+        GiveBack::Sweep,
+        GiveBack::CollateralWithdrawal,
+        GiveBack::SpotWithdrawal,
+    ] {
+        if way != GiveBack::Sweep {
+            let mut desk = Desk::new(WAITING);
+            let sidecar = desk.pool_on();
+            let seat = desk.leaving_seat(way, &sidecar);
+            let before = (bytes_of(&desk.ledger), bytes_of(&sidecar));
+            assert_eq!(
+                desk.give_back(way, seat, &read_only(&sidecar))
+                    .map_err(ProgramError::from),
+                refused_with(OrderbookError::PrincipalUnnamed),
+                "{way:?}"
+            );
+            assert_eq!(bytes_of(&sidecar), before.1, "{way:?} wrote the sidecar");
+            if way == GiveBack::Close {
+                assert_eq!(bytes_of(&desk.ledger), before.0, "a refused close wrote");
+            }
+        }
+
+        let mut desk = Desk::new(WAITING);
+        let sidecar = desk.pool_on();
+        let seat = desk.leaving_seat(way, &sidecar);
+        desk.give_back(way, seat, &sidecar).unwrap();
+        assert_eq!(
+            principal_of(&bytes_of(&sidecar)[SidecarData::LEN..], seat),
+            Ok(0),
+            "given back: {way:?}"
+        );
+        assert_eq!(
+            desk.principal(&sidecar),
+            FUNDS,
+            "a seat kept keeps its principal"
+        );
+
+        let mut next = desk.next_owner_without_a_payment();
+        assert_eq!(next.seat, seat, "the seat given back is the next one taken");
+        desk.open_the_wait();
+        assert_eq!(
+            desk.next_withdrawal(&mut next, &sidecar, 1, NOW)
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::ProfitWaiting),
+            "given back: {way:?}"
+        );
+    }
+}
+
+/// A takeover left a debt on market 0 while it is closed, which no liquidation records
+/// before a takeover may act: `mark_debts` marks its row, and a seat whose collateral is
+/// all profit cannot take any of it out, however long the market stays closed. An open
+/// while the feed is still silent keeps the mark, since no takeover may act yet. The first
+/// fresh price clears it, and the profit waits the wait from that price, then leaves. A
+/// mark whose page is named read only is refused and writes nothing.
+#[test]
+fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fresh_mark() {
+    const WEEK_LATER: i64 = CLOSE + 8 * 24 * 3_600;
+    const FRESH: i64 = WEEK_LATER + 3_600;
+    const WAIT: i64 = MIN_PROFIT_WAIT as i64;
+    let mut desk = Desk::new(WAITING);
+    let sidecar = desk.pool_on();
+    let mut next = desk.next_owner_without_a_payment();
+    desk.next_withdrawal(&mut next, &sidecar, 1, LATER).unwrap();
+
+    let before = bytes_of(&desk.page);
+    assert_eq!(
+        mark_debts(&[read_only(&desk.page)], LATER, 1).map_err(ProgramError::from),
+        refused_with(OrderbookError::DebtMarkUnnamed)
+    );
+    assert_eq!(
+        bytes_of(&desk.page),
+        before,
+        "a refused mark wrote the page"
+    );
+    mark_debts(core::slice::from_ref(&desk.page), LATER, 1).unwrap();
+    let marked = risk_row(&bytes_of(&desk.page), ID).unwrap();
+    assert_eq!((marked.debt_waits, marked.settled_at), (1, LATER));
+    for now in [LATER, WEEK_LATER] {
+        assert_eq!(
+            desk.next_withdrawal(&mut next, &sidecar, 1, now)
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::ProfitWaiting),
+            "at {now}"
+        );
+    }
+
+    refresh_row(&desk.page, ID, WEEK_LATER, |row| {
+        Ok(RiskRow {
+            session: SESSION_OPEN,
+            session_changed_at: WEEK_LATER,
+            ..row
+        })
+    })
+    .unwrap();
+    let opened = risk_row(&bytes_of(&desk.page), ID).unwrap();
+    assert_eq!(
+        (opened.debt_waits, opened.settled_at),
+        (1, WEEK_LATER),
+        "an open with the feed silent keeps the mark"
+    );
+    assert_eq!(
+        desk.next_withdrawal(&mut next, &sidecar, 1, WEEK_LATER + WAIT)
+            .map_err(ProgramError::from),
+        refused_with(OrderbookError::ProfitWaiting)
+    );
+
+    refresh_row(&desk.page, ID, FRESH, |row| {
+        Ok(RiskRow {
+            publish_time: FRESH,
+            ..row
+        })
+    })
+    .unwrap();
+    let priced = risk_row(&bytes_of(&desk.page), ID).unwrap();
+    assert_eq!((priced.debt_waits, priced.settled_at), (0, FRESH));
+    assert_eq!(
+        desk.next_withdrawal(&mut next, &sidecar, 1, FRESH + WAIT - 1)
+            .map_err(ProgramError::from),
+        refused_with(OrderbookError::ProfitWaiting)
+    );
+    desk.next_withdrawal(&mut next, &sidecar, 1, FRESH + WAIT)
+        .unwrap();
 }

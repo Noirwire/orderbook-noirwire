@@ -18,6 +18,7 @@ use noirwire_orderbook_engine::{
     check_rate_settings, check_settings_change, has_market, house_lots, house_moved, market_bit,
     start_clock, BookHeader, FundingClock, FundingRateParams, HouseSeat, MarketParams,
     OverflowStore, PauseRecord, Price, RiskRow, Seat, StepInputs, WindDown, KIND_PERP,
+    STATUS_PAUSED,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -42,7 +43,8 @@ pub const MARKET_EXT_SEED: &[u8] = b"market-ext";
 /// A perp market's extension, `["market-ext", id]`, 256 bytes with its header: the
 /// market's asset class, the settings of its funding rate but the cap, which is the
 /// market's own `funding_cap_bps`, the funding index as of the last call that moved it,
-/// the funding clock with the session, and the record of a wind-down.
+/// the funding clock with the session, the record of a wind-down, and the rise of
+/// maintenance announced with the market's last pause change (`v4_settings`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct MarketExtData {
@@ -66,7 +68,14 @@ pub struct MarketExtData {
     /// Byte 120: the settlement price, zero while the market is not wound down, then at
     /// byte 128 the short lots not yet settled (`v4_wind_down`).
     pub wind_down: WindDown,
-    pub reserved: [u8; 120],
+    /// Byte 136: when the rise of maintenance in `margin_rise_bps` was announced, 0 when
+    /// none is.
+    pub margin_rise_at: i64,
+    /// Byte 144: when the market's status last entered or left PAUSED, 0 before the first.
+    pub pause_changed_at: i64,
+    /// Byte 152: the maintenance margin announced, in basis points, 0 when none is.
+    pub margin_rise_bps: u16,
+    pub reserved: [u8; 102],
 }
 
 impl RollupAccount for MarketExtData {
@@ -77,6 +86,9 @@ impl RollupAccount for MarketExtData {
 const _: () = assert!(MarketExtData::LEN == 256);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, clock) == 48);
 const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, wind_down) == 120);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, margin_rise_at) == 136);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, pause_changed_at) == 144);
+const _: () = assert!(HEADER_LEN + core::mem::offset_of!(MarketExtData, margin_rise_bps) == 152);
 
 impl MarketExtData {
     /// Refuses with `WindDownState` once the market is wound down, so no call moves its
@@ -158,6 +170,27 @@ pub(crate) fn named_ext<'a, 'info>(
         .filter(|account| account.is_writable)
         .ok_or(OrderbookError::MarketExtMissing)?;
     Ok(Some(account))
+}
+
+/// Records `now` in the extension of `market_id` as the market's last pause change when
+/// its status went from `status.0` to `status.1` into or out of PAUSED and the root record
+/// lists an extension for it, which the call names writable as `named_ext` requires. A
+/// rise of maintenance lands only a full day after it (`v4_settings::margin_rise`).
+pub(crate) fn record_market_pause(
+    root4: &AccountInfo,
+    market_ext: &AccountInfo,
+    market_id: u8,
+    status: (u8, u8),
+    now: i64,
+) -> Result<()> {
+    if (status.0 == STATUS_PAUSED) == (status.1 == STATUS_PAUSED) {
+        return Ok(());
+    }
+    let root = load::<Root4Data>(root4, Scope::Global)?;
+    if let Some(ext) = named_ext(&root, Some(market_ext), market_id)? {
+        load_mut::<MarketExtData>(ext, Scope::Market(market_id))?.pause_changed_at = now;
+    }
+    Ok(())
 }
 
 /// `named_ext` for a call that moves the market's mark, its source, its status or a

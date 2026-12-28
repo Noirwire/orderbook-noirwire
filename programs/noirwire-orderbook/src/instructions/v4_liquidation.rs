@@ -45,7 +45,8 @@ use noirwire_orderbook_engine::{
 /// from its own accounts. Every refusal that depends on the target is an outcome, as on
 /// the current layout. It runs while the exchange is paused and while the core switch is
 /// closed. The liquidated market's row is then rewritten from its accounts, in the same
-/// instruction, so a shortfall the takeover recorded is in the row at once.
+/// instruction, so a shortfall the takeover recorded is in the row at once, and each
+/// closed market the takeover left a debt on takes its mark (`mark_debts`).
 pub fn liquidate_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -86,7 +87,8 @@ pub fn liquidate_v4(
         market_id,
         now,
     )?;
-    record_liquidation(page, market_id, now, &loss)
+    record_liquidation(page, market_id, now, &loss)?;
+    mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
 }
 
 /// `liquidate_range` on the next layout: `liquidate_v4` tried against each seat of the
@@ -120,7 +122,8 @@ pub fn liquidate_range_v4(
         market_id,
         now,
     )?;
-    record_liquidation(page, market_id, now, &loss)
+    record_liquidation(page, market_id, now, &loss)?;
+    mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
 }
 
 /// The account-wide sweep (docs/next-layout/02-money-margin-and-liquidation.md, 10.8):
@@ -156,7 +159,35 @@ pub fn liquidate_accounts_v4(
         market_id,
         now,
     )?;
-    record_liquidation(page, market_id, now, &loss)
+    record_liquidation(page, market_id, now, &loss)?;
+    mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
+}
+
+/// Marks the row of each closed market in `markets`, on which a takeover left a debt no
+/// liquidation can record before the market opens (`LossTally::debt_waits`;
+/// `docs/next-layout/08-loss-bounds.md`, 4.5), from the risk pages in `pages`. A page of
+/// such a market named read only is `DebtMarkUnnamed`, before any mark is written.
+pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, markets: u64) -> Result<()> {
+    let marked = || {
+        (0u8..)
+            .take(MARKET_IDS)
+            .filter(|id| has_market(markets, *id))
+    };
+    for id in marked() {
+        require!(
+            page_of(pages, id)?.is_writable,
+            OrderbookError::DebtMarkUnnamed
+        );
+    }
+    for id in marked() {
+        refresh_row(page_of(pages, id)?, id, now, |row| {
+            Ok(RiskRow {
+                debt_waits: 1,
+                ..row
+            })
+        })?;
+    }
+    Ok(())
 }
 
 /// The order key's part of a liquidation's arguments.
