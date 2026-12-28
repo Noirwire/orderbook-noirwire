@@ -11,6 +11,7 @@ import {
 } from "@solana/web3.js";
 import {
   ACCOUNT_TAG,
+  ASSET_CLASS,
   COUNT_SEATS_PER_CALL,
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
@@ -20,11 +21,14 @@ import {
   MOVED_KIND,
   POOL_PAGE_NUMBERS,
   RECORD_STATE,
+  launchExtSettings,
   ledgerSeats,
   wireTransaction,
+  type CustodyToken,
   type Exchange,
   type InboxState,
   type Instructions,
+  type MigrationInstructionsV4,
   type MigrationState,
   type MovedKind,
 } from "../sdk/dist/index.js";
@@ -135,6 +139,50 @@ export type Move =
   | { step: "count_seats_v4" }
   | { step: "migrate_meter_v4" }
   | { step: "activate_layout_v4" };
+
+/** What the move's instructions need beside the step: the exchange's markets, its collateral, the census's call size, the cap. */
+export type MoveContext = {
+  created: number[];
+  perps: number[];
+  token: CustodyToken;
+  census: number;
+  cap: bigint;
+};
+
+/** The instruction the move's tool sends for `move`, signed by `admin`. */
+export function moveInstruction(
+  move: Move,
+  moves: MigrationInstructionsV4,
+  admin: PublicKey,
+  context: MoveContext,
+): TransactionInstruction {
+  switch (move.step) {
+    case "clear_triggers_v4":
+      return moves.clearTriggers(admin, move.marketId);
+    case "migrate_root_v4":
+      return moves.migrateRoot(admin, context.created);
+    case "migrate_risk_page_v4":
+      return moves.migrateRiskPage(admin, move.page);
+    case "migrate_pool_page_v4":
+      return moves.migratePoolPage(admin, move.page);
+    case "migrate_sidecar_v4":
+      return moves.migrateSidecar(admin);
+    case "migrate_heap_v4":
+      return moves.migrateHeap(admin, move.marketId);
+    case "migrate_market_ext_v4":
+      return moves.migrateMarketExt(
+        admin,
+        move.marketId,
+        launchExtSettings(ASSET_CLASS.crypto),
+      );
+    case "count_seats_v4":
+      return moves.countSeats(admin, context.census, context.perps);
+    case "migrate_meter_v4":
+      return moves.migrateMeter(admin, context.cap, context.token);
+    case "activate_layout_v4":
+      return moves.activate(admin, context.token);
+  }
+}
 
 /**
  * Every account the move's steps can have created on an exchange whose perp markets are

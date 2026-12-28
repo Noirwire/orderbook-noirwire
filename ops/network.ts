@@ -688,7 +688,7 @@ async function insuranceForMarkCheck(
   } catch (error) {
     if (!(error instanceof UnreadableInsurance)) throw error;
     console.error(
-      "CAVEAT: custody could not be read here, so the cover printed below is sized from the insurance funded, not from what the exchange holds: a resume will need INSURANCE_HELD=<whole USDC from the console>.",
+      'CAVEAT: custody could not be read here, so the cover printed below is sized from the insurance funded, not from what the exchange holds: a resume will need INSURANCE_HELD=<whole USDC>, taken as "Checking the mark before a resume" in docs/LAUNCH.md says.',
     );
     return on.insurance;
   }

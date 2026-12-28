@@ -9,8 +9,7 @@
  * written beside itself and renamed in, so a reader never sees half of it. A
  * write that fails is said once until one works again, and never stops a bot.
  */
-import { chmodSync, renameSync, writeFileSync } from "fs";
-import { at } from "./heartbeat";
+import { filePublisher } from "./heartbeat";
 
 export const HEALTH_VERSION = 1;
 
@@ -24,9 +23,20 @@ export type DutyRecord = {
 export type MarketHealth = {
   markAgeSeconds?: number | null;
   fundingAgeSeconds?: number | null;
+  /** The crank's funding updates of the market that failed in a row. */
+  fundingFailures?: number;
   session?: "open" | "closed";
   calendar?: "open" | "closed" | "unknown";
   hours?: "open" | "closed" | "reopening";
+  /** On a wound-down market, the seats of the keeper's run it has still to settle. */
+  settleSeatsLeft?: number;
+};
+
+/** What the crank last made of one price source: its outcome, its failed rounds in a row, and when a source backing off is tried again (null when it is not). */
+export type SourceHealth = {
+  outcome: string;
+  failingRounds: number;
+  retryAtMs: number | null;
 };
 
 export type HealthReport = {
@@ -36,6 +46,12 @@ export type HealthReport = {
   writtenAtMs: number;
   duties: Record<string, DutyRecord>;
   markets: Record<string, MarketHealth>;
+  /** The crank's price sources, by name. */
+  sources?: Record<string, SourceHealth>;
+  /** The keeper's signer's lamports, which pay its fees, as last read. */
+  signerLamports?: number;
+  /** How long the keeper's last pass took, in seconds. */
+  lastPassSeconds?: number;
   /** Each sizing group's recorded shortfall, in quote atoms, as a decimal string. */
   groups?: Record<string, string>;
   /** What custody books against its cap, in collateral atoms, as decimal strings, and the share used in percent. */
@@ -46,6 +62,9 @@ export type HealthReport = {
 export class Health {
   private duties = new Map<string, DutyRecord>();
   private markets = new Map<number, MarketHealth>();
+  private sources = new Map<string, SourceHealth>();
+  private vitals:
+    { signerLamports: number; lastPassSeconds: number } | undefined;
   private groups: Record<string, string> | undefined;
   private custody: HealthReport["custody"];
 
@@ -76,6 +95,16 @@ export class Health {
     });
   }
 
+  /** The keeper's signer balance and its last pass's length. */
+  keeper(vitals: { signerLamports: number; lastPassSeconds: number }): void {
+    this.vitals = vitals;
+  }
+
+  /** What the crank last made of price source `name`. */
+  source(name: string, health: SourceHealth): void {
+    this.sources.set(name, health);
+  }
+
   /** Each group's recorded shortfall, by group name. */
   shortfalls(byGroup: ReadonlyMap<string, bigint>): void {
     this.groups = Object.fromEntries(
@@ -104,6 +133,10 @@ export class Health {
       duties: Object.fromEntries(this.duties),
       markets: Object.fromEntries([...this.markets].sort(([a], [b]) => a - b)),
     };
+    if (this.sources.size > 0) {
+      report.sources = Object.fromEntries(this.sources);
+    }
+    if (this.vitals !== undefined) Object.assign(report, this.vitals);
     if (this.groups !== undefined) report.groups = this.groups;
     if (this.custody !== undefined) report.custody = this.custody;
     return report;
@@ -125,26 +158,6 @@ export function healthFile(
   name: string,
   say: (line: string) => void = console.log,
 ): (report: HealthReport) => void {
-  let failing = false;
-  return (report) => {
-    if (path === undefined || path === "") return;
-    const partial = `${path}.tmp`;
-    try {
-      writeFileSync(partial, JSON.stringify(report), { mode: 0o644 });
-      chmodSync(partial, 0o644);
-      renameSync(partial, path);
-    } catch (error) {
-      if (!failing) {
-        say(
-          `${at()} health to ${name} failed: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}. The bot goes on; check the file's directory.`,
-        );
-      }
-      failing = true;
-      return;
-    }
-    if (failing) {
-      say(`${at()} health to ${name} works again`);
-      failing = false;
-    }
-  };
+  const publish = filePublisher(path, `health to ${name}`, "The bot", say);
+  return (report) => publish(JSON.stringify(report));
 }

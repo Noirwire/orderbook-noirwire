@@ -20,6 +20,12 @@
  * when set. A round that fails is said and retried with a growing pause; only
  * a wrong setup stops it.
  *
+ * With `SESSIONS_OVERRIDE_FILE` it reads that file at its start and again
+ * whenever it changes (`ops/session-override.ts`): unscheduled closures added
+ * to a schedule, and markets the admin closed by hand, which it keeps closed
+ * until they are taken out of the file. So a closure needs no new image, and a
+ * manual close is not undone at the next scheduled open.
+ *
  * Its key is kept at the deployment's `session` key path and made there on
  * the first start; the admin names it with `set_session_authority_v4`.
  *
@@ -63,6 +69,11 @@ import {
   type MarketSessionState,
   type Standing,
 } from "./session-plan";
+import {
+  overrideReader,
+  withOverride,
+  type SessionOverride,
+} from "./session-override";
 import { send, sleep } from "./sending";
 import {
   MAX_DEADLINE_SECONDS,
@@ -87,6 +98,7 @@ type Settings = {
   deadlineSeconds: number;
   healthcheck: string | null;
   healthPath: string | undefined;
+  overridePath: string | undefined;
 };
 
 function settings(): Settings {
@@ -109,6 +121,7 @@ function settings(): Settings {
     ),
     healthcheck: heartbeatUrl(process.env.HEALTHCHECK_URL),
     healthPath: process.env.SESSIONS_HEALTH_FILE,
+    overridePath: process.env.SESSIONS_OVERRIDE_FILE,
   };
 }
 
@@ -117,6 +130,8 @@ type Memory = {
   standing: Map<number, Standing>;
   refusalSaidAt: number;
   calendarSaidAt: Map<ScheduleName, number>;
+  /** The override file as last read (`overrideReader`). */
+  override: () => SessionOverride | null;
 };
 
 const schedulesOf = (states: MarketSessionState[]): ScheduleName[] => [
@@ -162,7 +177,14 @@ async function sessionRound(
       say(line);
     }
   }
-  const plan = sessionPlan(states, CALENDAR, nowMs, (gates & SESSIONS) !== 0);
+  const override = memory.override();
+  const plan = sessionPlan(
+    states,
+    withOverride(CALENDAR, override),
+    nowMs,
+    (gates & SESSIONS) !== 0,
+    override?.held,
+  );
   for (const line of plan.lines) say(line);
   let good = true;
   const landed = new Map<number, number>();
@@ -247,7 +269,11 @@ run(async (on) => {
     standing: new Map(),
     refusalSaidAt: -Infinity,
     calendarSaidAt: new Map(),
+    override: overrideReader(rest.overridePath, (line) =>
+      console.log(`${at()} ${line}`),
+    ),
   };
+  memory.override();
   let erroredInARow = 0;
   for (;;) {
     const nowMs = Date.now();

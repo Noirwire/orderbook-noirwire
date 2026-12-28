@@ -8,8 +8,13 @@
  * charges a step once its interval has passed, and a call before then changes
  * nothing. On the current layout the crank sends no funding call, as before.
  *
+ * While the exchange or a market is paused, a market whose funding clock does
+ * not run (no extension, or `new_funding` closed) has its call refused by the
+ * program, so the crank sends it none until the pause ends (`fundingSendable`).
+ *
  * An update is started and not waited on. One that fails is logged on one line
- * and counts toward nothing, since the next one catches up.
+ * and counted in the health file (`fundingFailures`, the market's failed updates
+ * in a row), and never stops a round, since the next one catches up.
  */
 import { type PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
@@ -17,6 +22,7 @@ import {
   InstructionsV4,
   marketsWithExt,
 } from "../sdk/dist/index.js";
+import type { Health } from "./bot-health";
 import { errorLine } from "./deployment";
 import { startUntilSettled } from "./upkeep";
 
@@ -47,6 +53,36 @@ export function fundingTargets(
   }));
 }
 
+/**
+ * The targets an update can move now: with `clockOn` (`new_funding` open) a
+ * target with an extension runs its clock and is settled whatever the pause;
+ * any other is refused while the exchange is paused or its market is, so it is
+ * left out then.
+ */
+export function fundingSendable(
+  targets: FundingTarget[],
+  clockOn: boolean,
+  exchangePaused: boolean,
+  pausedMarkets: ReadonlySet<number>,
+): FundingTarget[] {
+  return targets.filter(
+    ({ marketId, withExt }) =>
+      (clockOn && withExt) || (!exchangePaused && !pausedMarkets.has(marketId)),
+  );
+}
+
+/** Records in `health` how an update of `marketId` ended: its failures in a row, kept in `failures`, zero after a success. */
+export function fundingSettled(
+  health: Health,
+  failures: Map<number, number>,
+  marketId: number,
+  failed: boolean,
+): void {
+  const count = failed ? (failures.get(marketId) ?? 0) + 1 : 0;
+  failures.set(marketId, count);
+  health.market(marketId, { fundingFailures: count });
+}
+
 /** The targets whose last update, by `sentAtMs`, was sent `FUNDING_EVERY_MS` or more before `nowMs`, or never. */
 export function fundingDue(
   targets: FundingTarget[],
@@ -66,13 +102,14 @@ export const fundingUpdate = (
 ): TransactionInstruction =>
   new InstructionsV4(programId).updateFunding(marketId, withExt);
 
-/** Starts the update of `target` through `sending` without waiting for it, under `deadlineSeconds`; a failure goes to `log`. */
+/** Starts the update of `target` through `sending` without waiting for it, under `deadlineSeconds`; a failure goes to `log`, and how it ended to `settled`. */
 export function startFundingUpdate(
   programId: PublicKey,
   target: FundingTarget,
   deadlineSeconds: number,
   sending: (update: TransactionInstruction) => Promise<unknown>,
   log: (line: string) => void,
+  settled: (failed: boolean) => void = () => {},
 ): void {
   const update = fundingUpdate(programId, target);
   startUntilSettled(
@@ -83,6 +120,6 @@ export function startFundingUpdate(
       log(
         `market ${target.marketId} funding update failed: ${errorLine(error)}`,
       ),
-    () => {},
+    settled,
   );
 }

@@ -1,20 +1,25 @@
 /**
  * Shows the next layout's eight pool pages, and grows one:
  *
- *   [PAGE=<1 to 8> [SLOTS=<1 to 80>] [APPLY=yes]]
+ *   [PAGE=<1 to 8> [SLOTS=<1 to 80> | TO_SLOTS=<capacity>] [APPLY=yes]]
  *
  * Without PAGE it prints each page's free slots above its reserve and sends
  * nothing; a page whose supply is under 30 percent of its slots says to grow
  * it. A page is sealed, so only a network whose port serves it (the local
  * one) shows its supply from the page; elsewhere it shows what the root record
- * holds as last published (`publish_pool_supply_v4`, which the keeper sends),
- * and a page with neither reads as not readable here.
+ * holds as last published (`publish_pool_supply_v4`, which the keeper sends):
+ * the page's capacity and whether it runs low, which it says until the page
+ * grows, and no count of free slots. A page with neither reads as not readable
+ * here.
  *
- * With PAGE it grows that page by SLOTS slots (80 unless given) with
- * `grow_pool_page_v4`, paid by the exchange, as the admin. The call is
- * simulated first and a refusal stops the run with the program's error, in a
- * dry run as well; it sends only with APPLY=yes, then reads the page again
- * where it can.
+ * With PAGE it grows that page by SLOTS slots (80 unless given), or up to
+ * TO_SLOTS slots 80 a call, with `grow_pool_page_v4`, paid by the exchange, as
+ * the admin. Without APPLY=yes it says what it would grow, loads no key and
+ * sends nothing. With it, before each call it publishes the pages' supply
+ * (`publish_pool_supply_v4`) and reads the page's capacity, so TO_SLOTS grows
+ * only what is left and a run stopped half way is sent again safely; each call
+ * is simulated first, a refusal stops the run with the program's error, and
+ * the capacity is read back after it.
  *
  * The Makefile is the way in (`make local-pool-pages`,
  * `make rehearsal-pool-pages`, `make mainnet-pool-pages`).
@@ -31,12 +36,13 @@ import { shown } from "./leaving";
 import { exchangeInRollup } from "./market";
 import {
   growRequest,
+  growthSteps,
   pageLine,
   pageSupply,
   publishedSupply,
 } from "./pool-supply";
 import { deployedAsBuilt } from "./program";
-import { send, simulatedError } from "./sending";
+import { send, simulatedError, until } from "./sending";
 
 /** Page `page`'s supply from the page where the network serves it, else as the root record last published it. */
 async function supplyOf(on: Target, page: number) {
@@ -58,28 +64,50 @@ run(async (on) => {
     shown("pool", pageLine(page, await supplyOf(on, page)));
   }
   if (request.page === null) return;
-
-  const admin = adminSigner(on, (await exchangeInRollup(on)).admin);
-  const connection = await sendingAs(on, admin);
-  const growing = new InstructionsV4(on.instructions.programId).growPoolPage(
-    admin.publicKey,
-    request.page,
-    request.slots,
-  );
-  const refusal = await simulatedError(connection, [growing], admin);
-  if (refusal) {
-    throw new Error(
-      `The program refuses to grow page ${request.page} by ${request.slots} slots: ${refusal}. Nothing was sent.`,
-    );
-  }
+  const page = request.page;
+  const next = new InstructionsV4(on.instructions.programId);
   shown(
     "grow",
-    `page ${request.page} by ${request.slots} slots, paid by the exchange`,
+    request.toSlots === undefined
+      ? `page ${page} by ${request.slots} slots, paid by the exchange`
+      : `page ${page} up to ${request.toSlots} slots, ${request.slots} a call, paid by the exchange; the page's capacity is read before each call, so a run stopped half way is sent again`,
   );
   if (!request.apply) {
     console.log(DRY_RUN_LINE);
     return;
   }
-  shown("signature", await send(connection, growing, admin));
-  shown("pool", pageLine(request.page, await supplyOf(on, request.page)));
+
+  const admin = adminSigner(on, (await exchangeInRollup(on)).admin);
+  const connection = await sendingAs(on, admin);
+  const capacityNow = async () => {
+    await send(connection, next.publishPoolSupply(), admin);
+    return (await supplyOf(on, page))?.capacity ?? 0;
+  };
+  const steps =
+    request.toSlots === undefined
+      ? [request.slots]
+      : growthSteps(await capacityNow(), request.toSlots);
+  if (steps.length === 0) {
+    shown("pool", `page ${page} holds ${request.toSlots} slots already`);
+  }
+  for (const slots of steps) {
+    const before = await capacityNow();
+    const growing = next.growPoolPage(admin.publicKey, page, slots);
+    const refusal = await simulatedError(connection, [growing], admin);
+    if (refusal) {
+      throw new Error(
+        `The program refuses to grow page ${page} by ${slots} slots: ${refusal}. Nothing more was sent.`,
+      );
+    }
+    shown("signature", await send(connection, growing, admin));
+    const grown = await until(
+      async () => {
+        const capacity = await capacityNow();
+        return capacity >= before + slots ? capacity : null;
+      },
+      `page ${page} to read back ${before + slots} slots`,
+    );
+    shown("read back", `page ${page}: ${grown} slots`);
+  }
+  shown("pool", pageLine(page, await supplyOf(on, page)));
 });

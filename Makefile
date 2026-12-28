@@ -105,6 +105,14 @@
 #                          the session key the admin names (set_session_authority_v4);
 #                          never a crypto or index market; SESSIONS_EVERY,
 #                          SESSIONS_ALERT_AFTER, SESSIONS_HEALTH_FILE
+#   make rehearsal-inbox-credit   on the next layout, the deposit inbox's crediting bot:
+#                          credits the records the inbox admin marked to their seats
+#                          (inbox_credit_v4), moves a record that waits on its depositor
+#                          to that depositor's claim (inbox_claim_v4) and refunds a record
+#                          marked refundable on Solana (refund_deposit); never marks,
+#                          sweeps or changes the route; INBOX_CREDIT_EVERY,
+#                          INBOX_CREDIT_ALERT_AFTER, INBOX_CREDIT_DEADLINE,
+#                          INBOX_CREDIT_HEALTH_FILE
 #   make rehearsal-drills  price incidents on purpose, each proved against RULES and
 #                          undone: guard-trip, stale-price and rebind, as the smoke's
 #                          traders; DRILLS=a,b picks some; never on mainnet
@@ -116,7 +124,8 @@
 #   make rehearsal-propose-admin   the admin names the next admin, NEW_ADMIN=<public key>,
 #                          with propose_admin; refuses a key that cannot sign, the current
 #                          admin and the upgrade authority, and says what the nominee does
-#                          next (accept_admin, signed from the admin console)
+#                          next (accept_admin, signed by the nominee's own wallet;
+#                          no make target signs it)
 #   make rehearsal-upgrade-authority   MULTISIG=<vault address>: prints the solana command
 #                          that moves the program's upgrade authority there (it sends
 #                          nothing), then reads who the upgrade authority is; run it again
@@ -190,8 +199,9 @@
 #                          funding and liveness (it watches the keeper's view for a
 #                          write: give it the keeper's KEEPER_EVERY), then says plainly
 #                          whether a resume is safe. It needs no admin key, sends nothing
-#                          and refuses nothing. INSURANCE_HELD=<whole USDC, from the
-#                          console> can only lower the insurance the cover is sized from
+#                          and refuses nothing. INSURANCE_HELD=<whole USDC, taken as
+#                          docs/LAUNCH.md "Checking the mark before a resume" says> can
+#                          only lower the insurance the cover is sized from
 #   make rehearsal-keeper-deposit   KEYFILE=<a funded wallet's key file> AMOUNT=<whole USDC>
 #                          [KEEPER=<the keeper's public key>]: deposits into the keeper's
 #                          seat from that wallet, which is not the admin's, so it works once
@@ -251,27 +261,42 @@
 #                          same check the move's run makes before it asks for the pause.
 #                          Loads no key and sends nothing; fails when the freeze would be
 #                          refused
+#   make rehearse-facts RPC=<rollup endpoint> [SOLANA_RPC=<Solana endpoint>]
+#                          [PROGRAM_ID=<id>] [OUT=<file>]   records the public facts of
+#                          that exchange the move's rehearsal is built from: layout word,
+#                          pause, seat capacity, seats in use where the endpoint serves the
+#                          sealed ledger, every market's settings and mark, the exchange's
+#                          settings, every account's size and lamports and the program's
+#                          hash, as JSON in OUT (target/rehearsal/facts.json). Loads no
+#                          key, refuses a setting that names a key file, sends nothing
+#   make rehearse-migration [FACTS=<file>] [SEED=<n>] [SEATS=<n>]   the move rehearsed on
+#                          the local network alone: a clone of the exchange FACTS describes
+#                          (tests/fixtures/rehearsal-facts.json), SEATS seats (256) in every
+#                          state SEED (1) draws, an abort part way through the move, then
+#                          the whole move, every account and every seat's money checked to
+#                          the atom; each step's calls, time and lamports in REPORT
+#                          (target/rehearsal/report.json). Refuses any other network.
+#                          Guide: docs/REHEARSAL.md
 #   make rehearsal-next-admin   the admin's steps once the next layout is active, one a
-#                          run, by ACTION: features OPEN=<feature> or CLOSE=<features>
-#                          (set_features_v4, one new bit a call, read back), update-market MARKET=<id> with OPEN_INTEREST_CAP,
-#                          POSITION_CAP or MAX_PRICE_AGE, market-status MARKET=<id>
-#                          STATUS=paused|reduce-only|active, create-market MARKET=<launch id>
-#                          OPEN_INTEREST_CAP=<lots> (created, grown and finalised),
-#                          heap MARKET=<id> (created, then a step a run), market-ext
-#                          MARKET=<launch id>, custody-cap CAP=<atoms> [STAGE=<stage>], inbox-skip
-#                          DEPOSITOR=<public key>, sizing KEEPER_STEPS=<steps> GAPS=<bp,bp,bp>
-#                          SHARES=<bp,bp,bp>, loss-settings PROFIT_WAIT=<s> DEAD_AFTER=<s>,
-#                          insurance-spent MARKET=<id>, session-authority AUTHORITY=<public
-#                          key>. Shows the instruction, loads no key and
+#                          run, by ACTION: features, update-market, market-status,
+#                          create-market, heap, market-ext, custody-cap, inbox-skip,
+#                          sizing, loss-settings, insurance-spent, session-authority,
+#                          market-access, seat-access, fund-insurance, shared-budget,
+#                          inbox-setup, inbox, inbox-mark, inbox-sweep, inbox-sweep-seen,
+#                          inbox-mode, wind-down. ACTION=help prints one line on each,
+#                          its settings and who signs it, and reads nothing. A step signed
+#                          on Solana by the inbox admin or the upgrade authority is printed
+#                          for that key to sign. Shows the instruction, loads no key and
 #                          sends nothing without APPLY=yes; with it, simulates first and a
 #                          refusal stops the run. Runbook: docs/LAUNCH.md
 #   make mainnet-setup, mainnet-status, mainnet-smoke, mainnet-crank, mainnet-keeper,
-#   make mainnet-sessions, mainnet-access, mainnet-propose-admin, mainnet-upgrade-authority,
+#   make mainnet-sessions, mainnet-inbox-credit, mainnet-access, mainnet-propose-admin,
+#   make mainnet-upgrade-authority,
 #   make mainnet-update-market, mainnet-set-price-source, mainnet-trigger-books, mainnet-layout,
 #   make mainnet-seat, mainnet-exit, mainnet-round-trip, mainnet-markcheck, mainnet-keeper-deposit,
 #   make mainnet-float-topup, mainnet-pause, mainnet-market-status, mainnet-pool-pages,
 #   make mainnet-next-layout, mainnet-next-admin,
-#   make mainnet-owner-actions   the same twenty-four on mainnet; refused
+#   make mainnet-owner-actions   the same twenty-six on mainnet; refused
 #                          unless MAINNET_PROGRAM_ID names the program they send to
 #
 # The local network is a Solana validator, a private rollup and its query
@@ -306,6 +331,9 @@ STACK_READY := MagicBlock stack is ready
 LOCAL_VALIDATOR := mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev
 TESTS := tests/orderbook.test.ts
 UNIT_TESTS := tests/instructions.test.ts tests/orderKeys.test.ts tests/client.test.ts tests/viewFeed.test.ts tests/ops.test.ts tests/mcp.test.ts tests/seats.test.ts tests/triggers.test.ts tests/layout-ops.test.ts tests/next-layout-ops.test.ts tests/local-oracle.test.ts tests/rebind-setup.test.ts tests/wireTransaction.test.ts tests/bots.test.ts
+UNIT_TESTS += tests/rehearsal.test.ts
+UNIT_TESTS += tests/inbox-bot.test.ts
+UNIT_TESTS += tests/wind-down.test.ts
 MOCHA := NODE_OPTIONS=--no-experimental-strip-types npx ts-mocha -p ./tsconfig.json
 RUN := node_modules/.bin/ts-node -P tsconfig.json
 # lsof exits non-zero when any one of the ports is free, so its output is what counts.
@@ -342,12 +370,12 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 
 .PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-migration-8192 next-layout-preflight test-wire probe-create test-v4 test-keeper-pass test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
-	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
+	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-inbox-credit rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
 	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
 	rehearsal-next-layout mainnet-next-layout rehearsal-next-admin mainnet-next-admin local-next-admin \
-	mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-access \
+	mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-inbox-credit mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
 	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages local-pool-pages
@@ -482,6 +510,24 @@ next-layout-preflight: sdk-build
 	@[ -n "$(RPC)" ] || { echo "Set RPC, the rollup endpoint. Nothing was read." >&2; exit 1; }
 	@RPC="$(RPC)" SOLANA_RPC="$(SOLANA_RPC)" PROGRAM_ID=$(PROGRAM_ID) $(RUN) ops/next-layout-preflight.ts
 
+# The public facts of the exchange of PROGRAM_ID behind RPC that the move's rehearsal
+# clones, read only: no key is loaded, a setting that names a key file is refused, and
+# nothing is sent.
+.PHONY: rehearse-facts rehearse-migration
+rehearse-facts: OUT ?= target/rehearsal/facts.json
+rehearse-facts: sdk-build
+	@[ -n "$(RPC)" ] || { echo "Set RPC, the rollup endpoint. Nothing was read." >&2; exit 1; }
+	@mkdir -p "$(dir $(OUT))"
+	@RPC="$(RPC)" SOLANA_RPC="$(SOLANA_RPC)" PROGRAM_ID=$(PROGRAM_ID) OUT="$(OUT)" $(RUN) ops/rehearse-facts.ts
+
+# The move rehearsed on a clone of the exchange FACTS describes, built and filled on a
+# fresh local network: an abort drill, then the whole move (docs/REHEARSAL.md). FACTS,
+# SEED, SEATS and REPORT reach the story from the command line; the plan is printed
+# first, and a network other than the local one is refused there, before anything runs.
+rehearse-migration: sdk-build
+	@$(RUN) ops/rehearse-clone.ts
+	STORY_EXCHANGE_FLOAT_SOL=$(V4_EXCHANGE_FLOAT_SOL) $(MAKE) test TESTS=tests/v4-rehearsal.test.ts
+
 # What one transaction can carry on the local rollup and the local base chain,
 # measured: bytes, account keys, writable accounts, loaded account data,
 # compute and heap requests. Figures that do not move are asserted; the rest
@@ -523,6 +569,42 @@ test-v4: fresh unit
 # are in docs/next-layout/README.md, 5.1.
 test-keeper-pass:
 	$(MAKE) test-v4 V4_STORY=tests/v4-keeper-pass.test.ts
+
+# The next layout's story up to the bots, then a seat with a leg on a closed market
+# and a losing leg on an open one, liquidated by the keeper's account-wide pass
+# (tests/v4-closed-leg.test.ts). Not part of any default target.
+.PHONY: test-closed-leg
+test-closed-leg:
+	$(MAKE) test-v4 V4_STORY=tests/v4-closed-leg.test.ts
+
+# The next layout's story up to the bots, then a stock market whose feed goes silent
+# wound down at one price, every seat on it settled by anyone, cross, isolated and a
+# maker with orders and an exit (tests/v4-wind-down.test.ts). Not part of any default
+# target.
+.PHONY: test-wind-down
+test-wind-down:
+	$(MAKE) test-v4 V4_STORY=tests/v4-wind-down.test.ts
+
+# The next layout's story up to the bots, then an order with eight exits on a market
+# with an extension and a house seat, its position claimed in the pool, against
+# fifteen makers (tests/v4-fifteen-makers.test.ts). Not part of any default target.
+.PHONY: test-fifteen-makers
+test-fifteen-makers:
+	$(MAKE) test-v4 V4_STORY=tests/v4-fifteen-makers.test.ts
+
+# The next layout's story up to the bots, then the trigger passes over a side of the
+# book that holds 1,024 orders, sixteen stops crossed at once
+# (tests/v4-full-side-fires.test.ts). Not part of any default target.
+.PHONY: test-full-side-fires
+test-full-side-fires:
+	$(MAKE) test-v4 V4_STORY=tests/v4-full-side-fires.test.ts
+
+# The next layout's story up to the bots, then the crediting duty over deposits from
+# the base chain, with claims for keys that hold no seat
+# (tests/v4-deposit-claims.test.ts). Not part of any default target.
+.PHONY: test-deposit-claims
+test-deposit-claims:
+	$(MAKE) test-v4 V4_STORY=tests/v4-deposit-claims.test.ts
 
 # An in-place upgrade from the build mainnet runs. The network starts with that
 # build at the program's address, the validator holding the Pyth and MagicBlock
@@ -598,6 +680,13 @@ LEAN_MARGIN = $(abspath lean/.lake/build/bin/noirwire-margin)
 LEAN_SLAB = $(abspath lean/.lake/build/bin/noirwire-slab)
 LEAN_FUNDING_RATE = $(abspath lean/.lake/build/bin/noirwire-funding-rate)
 LEAN_VAULT = $(abspath lean/.lake/build/bin/noirwire-vault)
+LEAN_FUNDING_CLOCK = $(abspath lean/.lake/build/bin/noirwire-funding-clock)
+LEAN_SHARED_FILL = $(abspath lean/.lake/build/bin/noirwire-shared-fill)
+LEAN_EXIT_ROOM = $(abspath lean/.lake/build/bin/noirwire-exit-room)
+LEAN_INBOX = $(abspath lean/.lake/build/bin/noirwire-inbox)
+LEAN_VAULT_ACCOUNT = $(abspath lean/.lake/build/bin/noirwire-vault-account)
+LEAN_MIGRATION = $(abspath lean/.lake/build/bin/noirwire-migration)
+LEAN_ISOLATED = $(abspath lean/.lake/build/bin/noirwire-isolated)
 
 lean:
 	cd lean && lake build
@@ -607,6 +696,13 @@ lean:
 	NOIRWIRE_LEAN_SLAB=$(LEAN_SLAB) cargo test --locked -p noirwire-orderbook-engine --test lean_slab -- --ignored --nocapture
 	NOIRWIRE_LEAN_FUNDING_RATE=$(LEAN_FUNDING_RATE) cargo test --locked -p noirwire-orderbook-engine --test lean_funding_rate -- --ignored --nocapture
 	NOIRWIRE_LEAN_VAULT=$(LEAN_VAULT) cargo test --locked -p noirwire-orderbook-engine --test lean_vault -- --ignored --nocapture
+	NOIRWIRE_LEAN_FUNDING_CLOCK=$(LEAN_FUNDING_CLOCK) cargo test --locked -p noirwire-orderbook-engine --test lean_funding_clock -- --ignored --nocapture
+	NOIRWIRE_LEAN_SHARED_FILL=$(LEAN_SHARED_FILL) cargo test --locked -p noirwire-orderbook-engine --test lean_shared_fill -- --ignored --nocapture
+	NOIRWIRE_LEAN_EXIT_ROOM=$(LEAN_EXIT_ROOM) cargo test --locked -p noirwire-orderbook-engine --test lean_exit_room -- --ignored --nocapture
+	NOIRWIRE_LEAN_INBOX=$(LEAN_INBOX) cargo test --locked -p noirwire-orderbook-engine --test lean_inbox -- --ignored --nocapture
+	NOIRWIRE_LEAN_VAULT_ACCOUNT=$(LEAN_VAULT_ACCOUNT) cargo test --locked -p noirwire-orderbook-engine --test lean_vault_account -- --ignored --nocapture
+	NOIRWIRE_LEAN_MIGRATION=$(LEAN_MIGRATION) cargo test --locked -p noirwire-orderbook-engine --test lean_migration -- --ignored --nocapture
+	NOIRWIRE_LEAN_ISOLATED=$(LEAN_ISOLATED) cargo test --locked -p noirwire-orderbook-engine --test lean_isolated -- --ignored --nocapture
 
 # Bounded model checking of the slot pool: every sequence of a few operations
 # over a small pool, and a claim over arbitrary bytes. Needs cargo-kani and its
@@ -629,6 +725,41 @@ mutants-pool:
 FUZZ_SECONDS ?= 60
 fuzz-pool:
 	cd crates/engine && cargo +nightly fuzz run pool -- -max_total_time=$(FUZZ_SECONDS)
+
+# Fuzzing of the account-wide liquidation pass, the loss rules, isolated margin, the
+# sizing and cutoff arithmetic, the deposit inbox and the vault's share model, on
+# nightly, one target per call: `make fuzz-loss FUZZ_SECONDS=300`. Needs cargo-fuzz.
+.PHONY: fuzz-liquidation-accounts fuzz-loss fuzz-isolated fuzz-arithmetic fuzz-inbox fuzz-vault
+fuzz-liquidation-accounts:
+	cd crates/engine && cargo +nightly fuzz run liquidation_accounts -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-loss:
+	cd crates/engine && cargo +nightly fuzz run loss -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-isolated:
+	cd crates/engine && cargo +nightly fuzz run isolated -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-arithmetic:
+	cd crates/engine && cargo +nightly fuzz run arithmetic -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-inbox:
+	cd crates/engine && cargo +nightly fuzz run inbox -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-vault:
+	cd crates/engine && cargo +nightly fuzz run vault -- -max_total_time=$(FUZZ_SECONDS)
+
+# Mutation testing of the newer engine modules, each against the tests that cover
+# it. Results land in target/mutants.out.
+.PHONY: mutants-liquidation mutants-loss mutants-isolated mutants-sizing mutants-vault mutants-inbox mutants-overflow
+mutants-liquidation:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/liquidation.rs --output target --cap-lints true -- --test liquidation_accounts --test liquidation_range --test liquidation_rows
+mutants-loss:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/loss.rs --output target --cap-lints true -- --test loss
+mutants-isolated:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/isolated.rs --output target --cap-lints true -- --test isolated
+mutants-sizing:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/sizing.rs --output target --cap-lints true -- --test sizing
+mutants-vault:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/vault.rs --file crates/engine/src/vault_account.rs --output target --cap-lints true -- --test vault --test vault_account
+mutants-inbox:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/inbox.rs --output target --cap-lints true -- --test inbox
+mutants-overflow:
+	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/overflow.rs --output target --cap-lints true -- --test overflow
 
 sdk-build:
 	npm run build --workspace sdk
@@ -743,8 +874,8 @@ local-pool-pages: $(ADMIN_KEY) sdk-build
 	@$(LOCAL) $(RUN) ops/pool-pages.ts
 
 # The admin's steps on the next layout once it is active (ops/next-admin.ts),
-# by ACTION=features|update-market|market-status|create-market|heap|market-ext|custody-cap|inbox-skip
-# and the variables ops/next-admin.ts names; a dry run unless APPLY=yes.
+# by ACTION (ACTION=help lists every action and its variables); a dry run unless
+# APPLY=yes.
 local-next-admin: $(ADMIN_KEY) sdk-build
 	@[ -n "$$($(PORTS))" ] || { echo "The local network is not running. Run 'make up'." >&2; exit 1; }
 	@$(LOCAL) $(RUN) ops/next-admin.ts
@@ -802,8 +933,9 @@ local-oracle: sdk-build
 # records an insurance send. MULTISIG_IS_A_KEY=yes lets upgrade-authority take
 # an address on the curve. EXIT_SENT=landed:<id> or lost:<id> answers an exit's
 # seat withdrawal whose outcome is unknown (exits are recorded under .keys; the
-# round trip needs about 0.03 SOL, the exit 0.01). INSURANCE_HELD (whole USDC, read from the console) can only lower the
-# insurance the resume check and the mark check size the cover from. The run
+# round trip needs about 0.03 SOL, the exit 0.01). INSURANCE_HELD (whole USDC,
+# taken as docs/LAUNCH.md "Checking the mark before a resume" says) can only lower
+# the insurance the resume check and the mark check size the cover from. The run
 # that resumes the market (RESUME_MARKET=yes, or
 # RESTORE=resume) first watches the keeper's view for a write, for as long as a
 # running keeper can go between two (KEEPER_EVERY plus a minute of backoff plus
@@ -910,6 +1042,7 @@ TOOL_smoke := $(RUN) ops/smoke.ts
 TOOL_crank := $(RUN) ops/crank.ts
 TOOL_keeper := $(RUN) ops/keeper.ts
 TOOL_sessions := $(RUN) ops/sessions.ts
+TOOL_inbox-credit := $(RUN) ops/inbox-credit.ts
 TOOL_drills := $(RUN) ops/drills.ts
 TOOL_access := $(RUN) ops/access.ts
 TOOL_fund := $(RUN) ops/fund.ts
@@ -938,7 +1071,7 @@ PROGRAM_KEY_ID = [ -f $(1) ] || { echo "$(1) is missing: its public key is the p
 	id=$$(solana-keygen pubkey $(1))
 DEPLOYED_AS = PROGRAM_ID=$$id BUILT_PROGRAM=$(CURDIR)/target/mainnet/$$id/noirwire_orderbook.so
 
-rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
+rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-inbox-credit rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
 	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
@@ -946,7 +1079,7 @@ rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keepe
 	@$(call PROGRAM_KEY_ID,$(REHEARSAL_PROGRAM_KEY)); \
 	$(REHEARSAL) $(DEPLOYED_AS) $(TOOL_$*)
 
-mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-access \
+mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-inbox-credit mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
 	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages \

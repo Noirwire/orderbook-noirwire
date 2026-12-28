@@ -32,7 +32,7 @@ export function nominationRefusal(
   return null;
 }
 
-/** What the nominee does to take the role, which is the console's job: the disk key only proposes. */
+/** What the nominee does to take the role, which only its own key can sign: the disk key only proposes. */
 export function acceptSteps(
   nominee: PublicKey,
   network: string,
@@ -44,10 +44,10 @@ export function acceptSteps(
       : `${nominee.toBase58()} is now the pending admin. The admin stays as it was until that key accepts.`,
     "Next, to take the role:",
     `  1. Check ${nominee.toBase58()} with the person who holds that wallet, through a second channel, not this terminal.`,
-    "  2. In the admin console, connect the wallet that holds it and open the admin actions.",
-    "  3. Choose Accept admin and check the decoded instruction (accept_admin on this exchange) on the device before signing.",
+    `  2. The wallet that holds it signs accept_admin with ${nominee.toBase58()}: no make target signs with a hardware wallet, so this needs a signing path of its own, rehearsed first.`,
+    "  3. Check the decoded instruction (accept_admin on this exchange) on the device before signing.",
     `  4. Run make ${network}-status and check that the admin is ${nominee.toBase58()} and no admin is pending.`,
-    "From then on the admin key on this machine can no longer send as admin: the console is the admin.",
+    `From then on the admin key on this machine can no longer send as admin: every make ${network}-* target that sends as the admin refuses it.`,
   ];
 }
 
@@ -157,12 +157,12 @@ export function upgradeAuthorityCheck(
   };
 }
 
-/** The refusal to sign as an admin the exchange no longer has, or null; after a handover the console is the admin. */
+/** The refusal to sign as an admin the exchange no longer has, or null; after a handover the key that accepted the role is the admin. */
 export function adminRefusal(
   exchangeAdmin: PublicKey,
   key: PublicKey,
   keyFile: string,
 ): string | null {
   if (exchangeAdmin.equals(key)) return null;
-  return `The exchange's admin is ${exchangeAdmin.toBase58()}, not ${key.toBase58()} (${keyFile}). If the role was handed over, the admin console is the admin now and this command cannot send as it. Nothing was sent.`;
+  return `The exchange's admin is ${exchangeAdmin.toBase58()}, not ${key.toBase58()} (${keyFile}). If the role was handed over, the key that accepted it is the admin now and this command cannot send as it. Nothing was sent.`;
 }

@@ -29,6 +29,7 @@
  *
  * Every `RELEASE_EVERY_MS` (ten minutes by default), beside the liquidation
  * sweep and never holding it up, the keeper also sends `release_empty_seats`
+ * (`release_empty_seats_v4` on the next layout, whose ledger does not grow)
  * over the table in ranges of `RELEASE_RANGE` seats, which anyone may send: it
  * gives back the empty seats so the table does not fill with dust. At the
  * same cadence, while the next layout's pool is on, it reads the eight pool
@@ -124,7 +125,8 @@
  * closed (on chain or by its calendar) and reads "stale price" is said, and
  * not counted toward `KEEPER_STALE_GIVE_UP`. `KEEPER_HEALTH_FILE`, when set,
  * takes its health (`ops/bot-health.ts`): the last good pass, each market's
- * hours, each group's recorded shortfall and custody against its cap.
+ * hours, each group's recorded shortfall and custody against its cap, its
+ * signer's lamports and how long its last pass took.
  *
  * On the next layout the liquidation step is one account-wide sweep of the
  * table (`ops/keeper-accounts.ts`). With `KEEPER_SHARD` set to `<index>/<keepers>`,
@@ -133,6 +135,14 @@
  * the covers. Each keeper runs with its own `KEYS_DIR`, so its own key and
  * seat, funded with the keeper-deposit target (`KEEPER=<its public key>`). On
  * the current layout every keeper sweeps every seat.
+ *
+ * On the next layout a market whose extension holds a settlement price is
+ * wound down (docs/next-layout/05-markets-risk-funding-and-sessions.md, 7.9):
+ * the keeper syncs it no more and, after the covers, settles its own run of
+ * the table there in ranges, one `settle_wound_down_range_v4` call a market a
+ * pass, until the run is walked (`ops/keeper-wind-down.ts`). A call that fails
+ * is sent again by a later pass and stands as an alert, never a failed pass.
+ * The health file gives each such market's seats still to settle.
  *
  * With `KEEPER_STATUS_PORT` set, the keeper also answers a service's signed
  * status request over HTTP (`ops/keeper-status.ts`).
@@ -163,11 +173,14 @@ import {
   TraderClient,
   accountsCursor,
   clockOf,
+  decodeMarketExt,
   decodeMeter,
   decodeRoot4,
   decodeView,
+  marketExtAddress,
   marketsWithExt,
   positionOn,
+  settleWoundDownRange,
   viewOverflow,
   type MeterState,
   type OrderResult,
@@ -223,6 +236,7 @@ import {
   nextReaps,
   reapTransactions,
   REAPS_PER_TRANSACTION,
+  riskPagesOf,
   type KeeperCalls,
   type KeeperSeat,
   type ReapCursor,
@@ -248,6 +262,13 @@ import {
   type AccountsLane,
   type KeeperShard,
 } from "./keeper-accounts";
+import {
+  afterSettleCall,
+  seatsLeft,
+  settleRangeOf,
+  settleWalks,
+  type SettleWalk,
+} from "./keeper-wind-down";
 import { poolAlerts, publishedSupply } from "./pool-supply";
 import { deployedAsBuilt } from "./program";
 import { send, sleep, withFullBudget } from "./sending";
@@ -941,8 +962,9 @@ async function sweptAccounts(
  * Gives back the empty seats of the table, `rangeSeats` at a time, with
  * `release_empty_seats`. It runs beside the liquidation sweep and is not part
  * of it: a call that fails is said and the next range goes on, since the
- * seats it missed are looked at again by the next release sweep. The next
- * layout has no release, so there it sends nothing.
+ * seats it missed are looked at again by the next release sweep. On the next
+ * layout it sends `release_empty_seats_v4`, which gives back the seats emptied
+ * by a liquidation, a cover or anything else but a withdrawal.
  */
 async function released(
   on: Target,
@@ -950,7 +972,7 @@ async function released(
   capacity: number,
   rangeSeats: number,
 ): Promise<void> {
-  if (!(await callsNow(on)).upkeep) return;
+  const calls = await callsNow(on);
   const began = Date.now();
   const sender = await sendingAs(on, owner);
   let failed = 0;
@@ -958,9 +980,7 @@ async function released(
   for (const { start, count } of ranges) {
     await send(
       sender,
-      withFullBudget(
-        on.instructions.releaseEmptySeats(owner.publicKey, start, count),
-      ),
+      withFullBudget(calls.release(owner.publicKey, start, count)),
       owner,
     ).catch((error: Error) => {
       failed += 1;
@@ -978,8 +998,9 @@ async function released(
  * While the pool is on, with the release sweep's cadence, has the program copy
  * the eight pool pages' supply into the root record (`publish_pool_supply_v4`,
  * since a page is sealed and only the program reads it), reads it there, and
- * says the alerts of `poolAlerts`: one for each page whose free slots above its
- * reserve run low, and one when no page's supply can be read. Resolves to
+ * says the alerts of `poolAlerts`: one for each page the root record says runs
+ * low, which it says until the page grows, and one when no page's supply can be
+ * read. Resolves to
  * whether there is any, which stands as an alert until the next read. A
  * publish that fails leaves only an older figure, which is not read.
  */
@@ -1349,6 +1370,90 @@ async function reapsSent(
 }
 
 /**
+ * On the next layout, the markets the root record lists with an extension
+ * whose extension holds a settlement price: the wound-down markets, which
+ * nothing syncs or trades again. None on the current layout.
+ */
+async function woundDownNow(on: Target): Promise<number[]> {
+  const { programId, addresses } = on.instructions;
+  const { layout, extended } = await heldPerpMarketIds(addresses, rollupWatch);
+  if (layout !== EXCHANGE_LAYOUT_NEXT) return [];
+  const exts = await Promise.all(
+    extended.map((id) => rollupWatch.get(marketExtAddress(programId, id))),
+  );
+  return extended.filter((_, at) => {
+    const ext = exts[at];
+    return ext !== null && decodeMarketExt(ext.data).windDown.price !== 0n;
+  });
+}
+
+/** The keeper's walks over its run of the table on the wound-down markets, kept between passes. */
+let settling: SettleWalk[] = [];
+
+/**
+ * One `settle_wound_down_range_v4` call for each market of `windingDown` whose
+ * walk over the keeper's run of the table is not done (`ops/keeper-wind-down.ts`),
+ * naming every perp market's risk page, and the pool's once it is on. A call
+ * that fails is said and sent again by a later pass; it stands as an alert and
+ * never fails the pass, since a keeper that stopped for it would leave nobody
+ * liquidating. Resolves to whether one failed.
+ */
+async function settledWoundDown(
+  on: Target,
+  owner: Keypair,
+  windingDown: number[],
+  run: { from: number; to: number },
+  everyMs: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  settling = settleWalks(settling, windingDown, run.from);
+  const { programId, addresses } = on.instructions;
+  const { ids, poolOn } = await heldPerpMarketIds(addresses, rollupWatch);
+  const accounts = {
+    riskPages: riskPagesOf(ids),
+    poolPages: poolOn ? POOL_PAGE_NUMBERS : undefined,
+    programId,
+  };
+  const sender = await sendingAs(on, owner);
+  let failed = false;
+  for (const [index, walk] of settling.entries()) {
+    const range = settleRangeOf(walk, run.to, Date.now());
+    if (range === null) continue;
+    signal.throwIfAborted();
+    const seats = `seats ${range.start} to ${range.start + range.count - 1}`;
+    const failure = await send(
+      sender,
+      withFullBudget(
+        settleWoundDownRange(walk.marketId, range.start, range.count, accounts),
+      ),
+      owner,
+    ).then(
+      () => null,
+      (error: Error) => {
+        failed = true;
+        console.log(
+          `${at()} market ${walk.marketId} is wound down: the settlement of ${seats} failed, ${errorLine(error)}`,
+        );
+        return error.message;
+      },
+    );
+    settling[index] = afterSettleCall(
+      walk,
+      range,
+      failure,
+      Date.now(),
+      everyMs,
+    );
+    if (failure === null) {
+      console.log(
+        `${at()} market ${walk.marketId} is wound down: ${seats} settled, ${seatsLeft(settling[index], run.to)} left`,
+      );
+    }
+  }
+  return failed;
+}
+
+/**
  * RULES 8, step 6: covers every flat seat in debt on each market that records
  * a shortfall. Resolves to whether any of it failed.
  */
@@ -1476,13 +1581,14 @@ type PassReach = {
   cursor: PassCursor;
 };
 
-/** What bounds a pass's liquidation step: its range, where it starts, how long it may take, and the keeper's share of the table. */
+/** What bounds a pass's liquidation step: its range, where it starts, how long it may take, and the keeper's share of the table; and the pause between passes, which a failed settlement's wait doubles from. */
 type PassBound = {
   rangeSeats: number;
   cursor: PassCursor;
   budgetSeconds: number;
   scanSeats: number;
   shard: KeeperShard;
+  everyMs: number;
 };
 
 /**
@@ -1569,7 +1675,14 @@ async function sweptAll(
         uncoveredShortfall: params.uncoveredShortfall,
       })),
     );
-    await refreshed(on, owner, calls, markets, signal);
+    const windingDown = await woundDownNow(on);
+    await refreshed(
+      on,
+      owner,
+      calls,
+      markets.filter(({ id }) => !windingDown.includes(id)),
+      signal,
+    );
     const accountWide = calls.meter !== null;
     const keepsTheRest = !accountWide || bound.shard.index === 0;
     const reconcileRan = keepsTheRest && passSteps(owed)[0] === "reconcile";
@@ -1681,6 +1794,18 @@ async function sweptAll(
     if (keepsTheRest && (await covered(on, owner, toCover, capacity, signal))) {
       failed = true;
     }
+    if (
+      await settledWoundDown(
+        on,
+        owner,
+        windingDown,
+        shardSeats(bound.shard, capacity),
+        bound.everyMs,
+        signal,
+      )
+    ) {
+      alert = true;
+    }
     outcome = { failed, stale, alert, markets };
     reach = { visited, outOfCompute, cursor };
   } finally {
@@ -1753,6 +1878,7 @@ async function keeper(on: Target): Promise<void> {
   const triggerSweep = { inFlight: false, failing: false };
   const sweepWindows = new Map<number, SweepWindow>();
   for (;;) {
+    const passBeganMs = Date.now();
     let failed: boolean;
     let alert = false;
     let socketFault = false;
@@ -1784,6 +1910,7 @@ async function keeper(on: Target): Promise<void> {
         budgetSeconds: passBudgetSeconds(passSeconds, passDeadline),
         scanSeats,
         shard,
+        everyMs: everySeconds * 1_000,
       };
       const sweep: SweepOutcome = await withDeadline(
         "The sweep",
@@ -1889,6 +2016,12 @@ async function keeper(on: Target): Promise<void> {
         console.log(`${at()} session read failed: ${errorLine(error)}`);
         return new Set<number>();
       });
+      const run = shardSeats(shard, capacity);
+      for (const walk of settling) {
+        health.market(walk.marketId, {
+          settleSeatsLeft: seatsLeft(walk, run.to),
+        });
+      }
       for (const id of sweep.stale.filter((each) => closed.has(each))) {
         console.log(
           `${at()} market ${id} reads "stale price" while closed: not counted toward KEEPER_STALE_GIVE_UP`,
@@ -1933,6 +2066,14 @@ async function keeper(on: Target): Promise<void> {
     }
     health.duty("pass", !failed, Date.now());
     health.duty("no alert", healthy, Date.now());
+    try {
+      health.keeper({
+        signerLamports: await on.rollup.getBalance(owner.publicKey),
+        lastPassSeconds: (Date.now() - passBeganMs) / 1_000,
+      });
+    } catch (error) {
+      console.log(`${at()} keeper balance read failed: ${errorLine(error)}`);
+    }
     writeHealth(health.report(Date.now()));
     const pause = backoffMs(everySeconds * 1_000, erroredInARow);
     if (erroredInARow > 0) {

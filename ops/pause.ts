@@ -3,11 +3,15 @@
  *
  *   PAUSED=yes|no [APPLY=yes]
  *
- * While the exchange is paused no order is placed, no funding advances and no
- * liquidation runs; cancels and withdrawals stay open. It shows the change and
- * sends nothing unless APPLY=yes. Unpausing runs the mark check first, the one
- * `make mainnet-markcheck` prints, and refuses with the reason when it says a
- * resume is not safe, in a dry run as well. On the next layout a resume names the
+ * While the exchange is paused no order is placed and no funding advances;
+ * cancels and withdrawals stay open. On the current layout no liquidation runs
+ * either; on the next layout liquidations go on while deposits are refused, so
+ * keep a pause there short. It shows the change and sends nothing unless
+ * APPLY=yes. Unpausing runs the mark check first, the one `make
+ * mainnet-markcheck` prints, and refuses with the reason when it says a resume
+ * is not safe, in a dry run as well. On the next layout it also refuses while no
+ * house seat has a shared budget, since no maker would quote when trading opens
+ * (`make mainnet-next-admin ACTION=shared-budget`). On the next layout a resume names the
  * root record and every market extension, and the program refuses it with
  * `PauseNotSettled` until every running funding clock has settled since the pause,
  * which the crank's funding update does each minute. That list grows past one
@@ -22,7 +26,7 @@
  *
  * The Makefile is the way in (`make rehearsal-pause`, `make mainnet-pause`).
  */
-import { AddressesV4 } from "../sdk/dist/index.js";
+import { AddressesV4, decodeRoot4 } from "../sdk/dist/index.js";
 import type {
   Connection,
   Keypair,
@@ -40,6 +44,7 @@ import {
 import { shown } from "./leaving";
 import { resumeRefusal } from "./markchecking";
 import { exchangeInRollup } from "./market";
+import { houseRefusal } from "./next-admin-request";
 import { rollupTransaction, unpauseRefusal } from "./next-layouting";
 import { deployedAsBuilt } from "./program";
 import { send, until } from "./sending";
@@ -111,6 +116,16 @@ run(async (on) => {
     );
   }
   if (!request.paused) {
+    const root4 = await root4InRollup(on);
+    const noHouse = houseRefusal(
+      exchange.layout,
+      root4 === null ? null : decodeRoot4(root4),
+    );
+    if (noHouse) {
+      throw new Error(
+        `The exchange is not unpaused: ${noHouse} Nothing was sent.`,
+      );
+    }
     const why = await resumeRefusal(on);
     if (why) {
       throw new Error(

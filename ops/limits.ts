@@ -101,7 +101,7 @@ export type LimitsChange = {
  * The limits to write, or a refusal. `launch` holds the launch profile's two
  * caps, the ceiling; `covered` is the lots insurance covers at the live mark,
  * or null where what insurance holds cannot be known here (custody the rollup
- * does not serve, and no figure from the console). Lowering or keeping a cap
+ * does not serve, and no `INSURANCE_HELD` given). Lowering or keeping a cap
  * is always allowed, known cover or not. Raising either needs the open
  * interest cap to stay within what insurance covers, and so needs it known.
  */
@@ -154,7 +154,7 @@ export function limitsChange(
   if (raises && covered === null) {
     refuse(
       "Raising a cap needs what insurance holds, and the rollup does not serve the custody token account, so it cannot be read here: " +
-        "read the insurance the exchange holds from the admin console and run again with INSURANCE_HELD=<whole USDC>. Lowering a cap needs no figure.",
+        'take the insurance the exchange holds as "Checking the mark before a resume" in docs/LAUNCH.md says, and run again with INSURANCE_HELD=<whole USDC>. Lowering a cap needs no figure.',
     );
   }
   if (raises && covered !== null && openInterestCap > covered) {

@@ -1004,32 +1004,12 @@ export type SyncedSource = {
   marketId: number | null;
   moved: boolean;
   passed?: boolean;
-  /** The pass that went with the sync may have left work. */
-  saturated?: boolean;
 };
 
 /**
- * The markets whose pass went with their sync this round and used every fire
- * slot it asked for, and that have no pass in flight: each gets its next passes
- * on its own, after every sync, as the round's other passes do, counted with
- * the one that went with its sync.
- */
-export function followUpsToStart(
-  sources: SyncedSource[],
-  inFlight: ReadonlySet<number>,
-): number[] {
-  const due = new Set<number>();
-  for (const { marketId, passed, saturated } of sources) {
-    if (marketId !== null && passed && saturated && !inFlight.has(marketId)) {
-      due.add(marketId);
-    }
-  }
-  return [...due];
-}
-
-/**
  * The least time between two trigger passes on a perp market whose mark did
- * not move. The book is sealed, so a pass cannot say whether it left triggers
+ * not move. The book and the heap are sealed and on the next layout no public
+ * byte says what a pass fired, so a pass cannot say whether it left triggers
  * behind (a cascade, a retry that came due, the fairness cursor's turn); a
  * pass a second drains them with no new price.
  */
@@ -1248,17 +1228,14 @@ export const mayPing = (roundGood: boolean, failing: ReadonlySet<number>) =>
 export const MAX_PASSES_PER_ROUND = 4;
 
 /**
- * What to do after a trigger pass, from a public counter read around it that
- * rises by at least `full` when the pass may have left work. The book is
- * sealed, so the counter is all a crank sees: on the next layout the passes
- * the stats account counts as saturated (`saturatedPassesOf`, `full` 1), on
- * the current one the stats account's orders (`Stats.orders`, `full` the
- * fires the pass asked for, as every order a pass places counts). Other
- * passes and orders in the same moment count too, which can only send one
- * more pass than needed: `again` while the pass may have left work and fewer
- * than `MAX_PASSES_PER_ROUND` have gone, `saturated` when the last allowed
- * pass may have left work too (more is due than a round may send, so an alert
- * is logged and the next round carries on), `done` otherwise.
+ * What to do after a current-layout trigger pass of `full` fires, from the
+ * stats account's orders read around it (`Stats.orders`), which every order a
+ * pass places counts. The book is sealed, so the counter is all a crank sees.
+ * Other passes and orders in the same moment count too, which can only send
+ * one more pass than needed: `again` while the pass may have left work and
+ * fewer than `MAX_PASSES_PER_ROUND` have gone, `saturated` when the last
+ * allowed pass may have left work too (more is due than a round may send, so
+ * an alert is logged and the next round carries on), `done` otherwise.
  */
 export function afterPass(
   countedBefore: bigint,
@@ -1272,32 +1249,32 @@ export function afterPass(
 }
 
 /**
- * One round's trigger passes on a market: `pass` sends one and resolves to the
- * fires it asked for (`maxFires` when it says nothing, as when a pass that runs
- * out of compute is sent again with fewer), `counter` reads the public counter
- * `afterPass` reads, and `full` says how far a pass of that many fires that may
- * have left work moves it (the fires themselves unless given). Sends a pass,
- * then another while `afterPass` says the last one may have left work, and
- * reports a saturated round through `alert`. `sent` passes already went this
- * round (the one with the market's sync, which may have left work), so the
- * round's passes stay within `MAX_PASSES_PER_ROUND` and its alert counts them.
+ * One round's trigger passes on a market: `pass` sends one of `maxFires`
+ * fires. With `counter`, which reads the public counter `afterPass` reads (the
+ * current layout), it sends a pass, then another while `afterPass` says the
+ * last one may have left work, and reports a saturated round through `alert`.
+ * With no counter (the next layout, where no public byte says what a pass
+ * fired) it sends the one pass, so the passes a round sends say nothing either.
  * Resolves to the passes sent in all. A send that throws ends it and the error
  * goes to the caller, so a failing pass is never sent again in a loop.
  */
 export async function firePasses(
-  pass: () => Promise<number | void>,
-  counter: () => Promise<bigint>,
+  pass: () => Promise<unknown>,
+  counter: (() => Promise<bigint>) | null,
   maxFires: number,
   alert: (passes: number) => void,
   beforeEach: () => void = () => {},
-  sent = 0,
-  full: (asked: number) => number = (asked) => asked,
 ): Promise<number> {
-  for (let passes = sent + 1; ; passes += 1) {
+  if (counter === null) {
+    beforeEach();
+    await pass();
+    return 1;
+  }
+  for (let passes = 1; ; passes += 1) {
     beforeEach();
     const before = await counter();
-    const asked = (await pass()) ?? maxFires;
-    const next = afterPass(before, await counter(), passes, full(asked));
+    await pass();
+    const next = afterPass(before, await counter(), passes, maxFires);
     if (next === "saturated") alert(passes);
     if (next !== "again") return passes;
   }

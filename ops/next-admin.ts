@@ -3,394 +3,116 @@
  *
  *   ACTION=features OPEN=<a feature> | CLOSE=<feature,feature>
  *   ACTION=update-market MARKET=<id> [OPEN_INTEREST_CAP=<lots>] [POSITION_CAP=<lots>]
- *     [MAX_PRICE_AGE=<seconds>]
- *   ACTION=market-status MARKET=<id> STATUS=paused|reduce-only|active
+ *     [MAX_PRICE_AGE=<seconds>] [IM_BPS=<bp>] [MM_BPS=<bp>] [OVERRIDE=yes]
+ *   ACTION=market-status MARKET=<id> STATUS=paused|reduce-only
+ *   ACTION=market-status MARKET=<id> STATUS=active REFERENCE=<USD of one whole base token>
  *   ACTION=create-market MARKET=<launch market id> OPEN_INTEREST_CAP=<lots>
  *   ACTION=heap MARKET=<id>
  *   ACTION=market-ext MARKET=<launch market id>
  *   ACTION=custody-cap CAP=<atoms> [STAGE=<the meter's stage, or one above>]
- *   ACTION=inbox-skip DEPOSITOR=<public key>
+ *   ACTION=inbox-skip DEPOSITOR=<public key> [SKIP_CONFIRMED=yes]
  *   ACTION=sizing KEEPER_STEPS=<steps> GAPS=<bp,bp,bp> SHARES=<bp,bp,bp>
  *   ACTION=loss-settings PROFIT_WAIT=<seconds> DEAD_AFTER=<seconds>
  *   ACTION=insurance-spent MARKET=<id>
  *   ACTION=session-authority AUTHORITY=<public key>
+ *   ACTION=market-access MARKET=<0 to 7> MAKERS=listed|open TAKERS=listed|open
+ *   ACTION=seat-access OWNER=<public key> TAKER_MARKETS=<ids,ids>|none BLOCKED=yes|no
+ *   ACTION=fund-insurance AMOUNT=<whole USDC>
+ *   ACTION=shared-budget SEAT=<the house maker's seat> SHOW_CAP=<atoms>
+ *   ACTION=inbox-setup SWEEP_TO=<token account> MIN_DEPOSIT=<atoms>
+ *   ACTION=inbox OPEN=yes|no MIN_DEPOSIT=<atoms>
+ *   ACTION=inbox-mark [TO_SEQ=<seq>]
+ *   ACTION=inbox-sweep
+ *   ACTION=inbox-sweep-seen
+ *   ACTION=inbox-mode MODE=1|0
+ *   ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>
  *   [APPLY=yes]
+ *
+ * `ACTION=help` prints one line on each step and reads nothing.
  *
  * `features` opens the feature `OPEN` names or closes those `CLOSE` names, by the
  * contract's feature names, and changes no other bit of the root record's gates
- * (`set_features_v4`: one newly set bit a call, each with its prerequisites);
- * after sending it reads the gates back and fails unless they are the word it
- * sent. `update-market` writes a market's limits
- * back with the figures given (`update_market_v4`), `market-status` restricts or
- * resumes a market (`restrict_market_v4`, `resume_market_v4`), each naming the
- * market's extension when it has one. `create-market` creates a launch market
- * with the launch's settings and the cap given (`create_market_v4`), grows its
- * book and tape and finalises it; a market a run created and did not finalise
- * is taken up where it stands, its book and tape grown and it finalised, with
- * nothing created again. `heap` creates a perp market's trigger heap
- * (`add_heap_v4`) or, once it has one, grows it by a step (`grow_heap_v4`), and
+ * (`set_features_v4`: one newly set bit a call, each with its prerequisites).
+ * `update-market` writes a market's limits back with the figures given
+ * (`update_market_v4`), refusing first a figure that makes no sense, a margin
+ * change the program refuses (on an active market, maintenance up more than 100
+ * bp, or up at all while the exchange is paused) and a cap more than doubled
+ * unless OVERRIDE=yes. `market-status` restricts or resumes a market
+ * (`restrict_market_v4`, `resume_market_v4`), each naming the market's
+ * extension when it has one; a resume needs REFERENCE, the price of one whole
+ * base token on a public exchange read just before, and is refused unless the
+ * mark is within 100 bp of it, fresh and free of a price incident.
+ * `create-market` creates a launch market with the launch's settings and the
+ * cap given (`create_market_v4`), grows its book and tape, and finalises it and
+ * restricts it to paused in one transaction, so it opens only by a resume with
+ * its outside price check; a market a run created and did not finish is taken up
+ * where it stands, with nothing created again. `heap` creates a perp market's
+ * trigger heap (`add_heap_v4`) or grows it by a step (`grow_heap_v4`), and
  * `market-ext` gives a launch market its extension with the launch's funding
- * settings for its class (`attach_market_ext_v4`). `custody-cap` sets the custody meter's cap
- * (`set_custody_cap_v4`), and `inbox-skip` passes the stuck record of the
- * deposit inbox (`inbox_skip_v4`). `sizing` writes the sizing settings
+ * settings for its class (`attach_market_ext_v4`). `custody-cap` sets the custody
+ * meter's cap (`set_custody_cap_v4`), and `inbox-skip` passes the stuck record of
+ * the deposit inbox (`inbox_skip_v4`), printing what a skip does first and
+ * sending only with `SKIP_CONFIRMED=yes`. `sizing` writes the sizing settings
  * (`set_sizing_v4`), one figure a group for the gaps and the shares: crypto,
- * stocks and index, metals; first it prints every perp market against them, the
- * margin its maintenance seat uses over the keeper's steps and what a gap of its
- * group costs at its cap and mark, and each group's loss against its share of
- * the insurance seat. While the sizing bit is set, `update-market` names the
- * ledger and every perp market's risk page, which the check reads.
- * `loss-settings` writes the profit wait and the dead-feed age
- * (`set_loss_settings_v4`), `insurance-spent` zeroes a market's insurance spend
- * (`clear_insurance_spent_v4`) and `session-authority` names the key that may
- * open and close sessions beside the admin (`set_session_authority_v4`).
+ * stocks and index, metals; first it prints every perp market against them.
+ * While the sizing bit is set, `update-market` names the ledger and every perp
+ * market's risk page, which the check reads. `loss-settings` writes the profit
+ * wait and the dead-feed age (`set_loss_settings_v4`), `insurance-spent` zeroes a
+ * market's insurance spend (`clear_insurance_spent_v4`) and `session-authority`
+ * names the key that may open and close sessions beside the admin
+ * (`set_session_authority_v4`). `market-access` switches a market's maker and
+ * taker lists (`set_market_access_v4`) and `seat-access` sets a seat's taker list
+ * and block, keeping its maker list (`set_seat_access_v4`). `fund-insurance`
+ * moves the admin's USDC into the insurance seat (`fund_insurance_v4`), moving
+ * what the admin holds on Solana into the rollup first. `shared-budget` gives the
+ * house maker's seat its shared budget and makes it the house seat
+ * (`enable_shared_budget_v4`), which the unpause checks for. `inbox-setup` and
+ * `inbox` set up and configure the deposit inbox on Solana (`init_inbox`,
+ * `configure_inbox`); `inbox-mark` marks its pending deposits (`ack_inbox`),
+ * each bound for credit only when the rollup, read at finalized commitment,
+ * shows its depositor a usable view, and refundable otherwise, printing a
+ * line a record for the signer to check; `inbox-sweep` pays the deposits bound
+ * for credit to the sweep owner (`sweep_inbox`), no further than the cursor has
+ * decided at finalized commitment. The upgrade authority signs `inbox-setup` and
+ * the inbox admin the other three, so the command prints them for it to sign in
+ * its own wallet and sends nothing. `inbox-sweep-seen` records in the rollup
+ * the sweeps the inbox shows (`acknowledge_sweep_v4`), and `inbox-mode` opens
+ * or closes the deposit route (`set_inbox_mode_v4`), refusing mode 1 while the
+ * cursor or the custody meter is not ready. `wind-down` closes a
+ * perp market whose feed has been silent for the dead-feed age at the
+ * settlement price PRICE (`start_wind_down_v4`), refusing first a market with
+ * no extension or no mark, one wound down already, and a price outside the
+ * market's move band of its last mark; it prints what users are told, and its
+ * read-back gives the price, the short lots and the seats left to settle.
  *
- * The command shows the instruction it would send, and without APPLY=yes it
+ * The command shows the instructions it would send, and without APPLY=yes it
  * loads no key and sends nothing. With it, it loads the admin key, simulates the
- * call, stops on a refusal with the program's error, and sends.
- * docs/LAUNCH.md is the runbook.
+ * call, stops on a refusal with the program's error, and sends. After sending,
+ * and on every run of a step signed on Solana, it reads back what was sent and
+ * fails unless it reads as sent. docs/LAUNCH.md is the runbook.
  *
  * The Makefile is the way in (`make local-next-admin`,
  * `make rehearsal-next-admin`, `make mainnet-next-admin`).
  */
-import {
-  ACCOUNT_LEN,
-  AddressesV4,
-  EXCHANGE_LAYOUT_NEXT,
-  GROW_KIND,
-  INSURANCE_SEAT,
-  InboxInstructionsV4,
-  InstructionsV4,
-  LAUNCH_MARKETS,
-  MeterInstructionsV4,
-  POOL_PAGE_NUMBERS,
-  RISK_ROWS_PER_PAGE,
-  SIZING,
-  SIZING_GROUPS,
-  decodeLedger,
-  decodeMarket,
-  decodeMeter,
-  decodeRiskPage,
-  decodeRoot4,
-  exposureLoss,
-  groupAllowance,
-  groupOf,
-  growToFullSize,
-  launchExtSettings,
-  launchLimits,
-  launchMarketSettings,
-  lossSettingsOf,
-  marginUsedBps,
-  marketsWithExt,
-  type Exchange,
-  type SizingSettings,
-} from "../sdk/dist/index.js";
-import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
-import { DRY_RUN_LINE, adminSigner, statusCode } from "./administering";
-import { rollupIsRunBy, run, sendingAs, type Target } from "./deployment";
-import { riskPagesOf } from "./keeper-layout";
+import { EXCHANGE_LAYOUT_NEXT } from "../sdk/dist/index.js";
+import { DRY_RUN_LINE, adminSigner } from "./administering";
+import { rollupIsRunBy, run, sendingAs } from "./deployment";
 import { shown } from "./leaving";
-import { limitsOf } from "./limits";
 import { exchangeInRollup } from "./market";
-import { gateNames, gatesAfter, nextAdminRequest } from "./next-admin-request";
-import type { NextAdminRequest } from "./next-admin-request";
+import { nextAdminRequest } from "./next-admin-request";
+import {
+  adminContext,
+  nextAdminHelp,
+  simulatedAndSent,
+  stepOf,
+} from "./next-admin-steps";
 import { instructionLines } from "./next-layouting";
 import { deployedAsBuilt } from "./program";
-import { send, simulatedError, until, withFullBudget } from "./sending";
+import { until } from "./sending";
 
-const namesOf = (gates: number) => gateNames(gates).join(", ") || "none";
-
-/** Whether market `marketId` is missing, created but not finalised, or ready. */
-async function marketStanding(
-  on: Target,
-  marketId: number,
-): Promise<"missing" | "unfinished" | "ready"> {
-  const account = await on.rollup.getAccountInfo(
-    on.instructions.addresses.market(marketId),
-  );
-  if (account === null) return "missing";
-  return decodeMarket(account.data).header.ready ? "ready" : "unfinished";
-}
-
-/** The root record's gates as the rollup serves them now. */
-async function gatesNow(on: Target): Promise<number> {
-  const root4 = new AddressesV4(on.instructions.programId).root4;
-  return decodeRoot4(await accountData(on, root4, "The root record")).gates;
-}
-
-async function accountData(on: Target, address: PublicKey, what: string) {
-  const account = await on.rollup.getAccountInfo(address);
-  if (account === null) {
-    throw new Error(`${what} is not readable here. Nothing was sent.`);
-  }
-  return account.data;
-}
-
-const collateralOf = (exchange: Exchange) => {
-  const token = exchange.tokens[exchange.collateralToken];
-  return { mint: token.mint, custodyNonce: token.custodyNonce };
-};
-
-/**
- * Every perp market of `perps` against `settings`, and each group's loss against its
- * share of the insurance seat, as label and line pairs. A ledger the rollup does not
- * serve leaves the shares unread, and says so.
- */
-async function sizingReport(
-  on: Target,
-  exchange: Exchange,
-  perps: number[],
-  settings: SizingSettings,
-): Promise<[string, string][]> {
-  const addresses = new AddressesV4(on.instructions.programId);
-  const lines: [string, string][] = [];
-  const losses: [bigint, bigint, bigint] = [0n, 0n, 0n];
-  for (const id of perps) {
-    const params = decodeMarket(
-      await accountData(
-        on,
-        on.instructions.addresses.market(id),
-        `Market ${id}`,
-      ),
-    ).params;
-    const page = decodeRiskPage(
-      await accountData(on, addresses.riskPageOf(id), `The risk page of ${id}`),
-    );
-    const row = page.rows[id % RISK_ROWS_PER_PAGE];
-    if (row === null || row === undefined) continue;
-    const group = groupOf(row.assetClass);
-    const loss = exposureLoss(
-      {
-        group,
-        mark: row.mark,
-        openInterestCap: params.openInterestCap,
-        liqPenaltyBps: params.liqPenaltyBps,
-      },
-      settings.gapBps[group],
-    );
-    losses[group] += loss;
-    const used = marginUsedBps(params, settings.keeperSteps);
-    lines.push([
-      `market ${id}`,
-      `${SIZING_GROUPS[group]}, mark ${row.mark}, cap ${params.openInterestCap} lots: a seat at maintenance uses ${used} of ${params.mmBps} bp over ${settings.keeperSteps} steps (${used < params.mmBps ? "fits" : "refused"}); a gap of ${settings.gapBps[group]} bp costs ${loss} atoms`,
-    ]);
-  }
-  const ledger = await on.rollup.getAccountInfo(
-    on.instructions.addresses.ledger,
-  );
-  const insurance =
-    ledger === null
-      ? null
-      : decodeLedger(ledger.data, exchange.layout).seats[INSURANCE_SEAT]
-          .collateral;
-  SIZING_GROUPS.forEach((name, group) => {
-    const loss = losses[group] ?? 0n;
-    lines.push([
-      name,
-      insurance === null
-        ? `loses ${loss} atoms at its gap; the ledger is not served here, so its share of insurance is not read`
-        : `loses ${loss} atoms at its gap against ${groupAllowance(settings, group, insurance > 0n ? insurance : 0n)} of insurance ${insurance}: ${loss <= groupAllowance(settings, group, insurance > 0n ? insurance : 0n) ? "fits" : "does not fit; lower its caps"}`,
-    ]);
-  });
-  return lines;
-}
-
-/** The instruction the request asks for, signed by `admin`. */
-async function built(
-  on: Target,
-  request: NextAdminRequest,
-  exchange: Exchange,
-  admin: PublicKey,
-): Promise<TransactionInstruction> {
-  const programId = on.instructions.programId;
-  const next = new InstructionsV4(programId);
-  const addresses = new AddressesV4(programId);
-  const rootData = await accountData(on, addresses.root4, "The root record");
-  const root = decodeRoot4(rootData);
-  const withExt = (marketId: number) =>
-    marketsWithExt(rootData).includes(marketId);
-  const perps = Array.from({ length: 64 }, (_, id) => id).filter(
-    (id) => (root.perpMask >> BigInt(id)) & 1n,
-  );
-  const marketParams = async (marketId: number) =>
-    decodeMarket(
-      await accountData(
-        on,
-        on.instructions.addresses.market(marketId),
-        `Market ${marketId}`,
-      ),
-    ).params;
-  switch (request.action) {
-    case "features": {
-      const gates = gatesAfter(root.gates, request);
-      if (gates === root.gates) {
-        throw new Error(
-          `The gates are ${root.gates} (${namesOf(root.gates)}) already. Nothing was sent.`,
-        );
-      }
-      shown(
-        "gates",
-        `${root.gates} (${namesOf(root.gates)}) to ${gates} (${namesOf(gates)})`,
-      );
-      return next.setFeatures(admin, gates);
-    }
-    case "update-market": {
-      const found = await marketParams(request.marketId);
-      const kept = limitsOf(found);
-      const limits = {
-        ...kept,
-        openInterestCap: request.openInterestCap ?? kept.openInterestCap,
-        positionCap: request.positionCap ?? kept.positionCap,
-        maxPriceAge: request.maxPriceAge ?? kept.maxPriceAge,
-        imBps: request.imBps ?? kept.imBps,
-        mmBps: request.mmBps ?? kept.mmBps,
-      };
-      shown(
-        "limits",
-        `market ${request.marketId}: open interest cap ${kept.openInterestCap} to ${limits.openInterestCap}, position cap ${kept.positionCap} to ${limits.positionCap}, max price age ${kept.maxPriceAge} to ${limits.maxPriceAge}, initial margin ${kept.imBps} to ${limits.imBps} bp, maintenance margin ${kept.mmBps} to ${limits.mmBps} bp (the program takes a margin change only on a market restricted first, and maintenance up 100 bp a call at most)`,
-      );
-      return next.updateMarket(
-        admin,
-        request.marketId,
-        limits,
-        withExt(request.marketId),
-        (root.gates & SIZING) === 0 ? undefined : riskPagesOf(perps),
-      );
-    }
-    case "sizing": {
-      for (const [label, line] of await sizingReport(
-        on,
-        exchange,
-        perps,
-        request.settings,
-      )) {
-        shown(label, line);
-      }
-      return next.setSizing(admin, request.settings);
-    }
-    case "market-status": {
-      const found = await marketParams(request.marketId);
-      if (found.status === statusCode(request.status)) {
-        throw new Error(
-          `Market ${request.marketId} already has the status ${request.status}. Nothing was sent.`,
-        );
-      }
-      shown("status", `market ${request.marketId} to ${request.status}`);
-      return request.status === "active"
-        ? next.resumeMarket(
-            admin,
-            request.marketId,
-            riskPagesOf([...perps, request.marketId]),
-            withExt(request.marketId),
-          )
-        : next.restrictMarket(
-            admin,
-            request.marketId,
-            statusCode(request.status),
-            withExt(request.marketId),
-          );
-    }
-    case "create-market": {
-      const standing = await marketStanding(on, request.marketId);
-      if (standing === "ready") {
-        throw new Error(
-          `Market ${request.marketId} exists already and is finalised. Nothing was sent.`,
-        );
-      }
-      if (standing === "unfinished") {
-        shown(
-          "market",
-          `market ${request.marketId} was created by a run that stopped before finalising it: its book and tape are grown to full size and it is finalised, and nothing is created again`,
-        );
-        return next.finalizeMarket(admin, request.marketId);
-      }
-      const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
-      if (!market) throw new Error("Not a launch market. Nothing was sent.");
-      const base = limitsOf(await marketParams(0));
-      shown(
-        "market",
-        `${market.symbol}-PERP at id ${market.id}, feed ${market.feedAccount}, open interest cap ${request.openInterestCap} lots; its book and tape are grown and it is finalised after`,
-      );
-      return next.createMarket(
-        admin,
-        market.id,
-        launchMarketSettings(
-          market,
-          launchLimits(market, base, request.openInterestCap),
-        ),
-        market.decimals,
-      );
-    }
-    case "heap": {
-      const heap = await on.rollup.getAccountInfo(
-        addresses.heap(request.marketId),
-      );
-      shown(
-        "heap",
-        heap === null
-          ? `market ${request.marketId} has none: creating it`
-          : `market ${request.marketId}: growing it from ${root.heapCapacities[request.marketId] ?? 0} entries`,
-      );
-      return heap === null
-        ? next.addHeap(admin, request.marketId)
-        : next.growHeap(admin, request.marketId);
-    }
-    case "market-ext": {
-      const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
-      if (!market) throw new Error("Not a launch market. Nothing was sent.");
-      if (withExt(market.id)) {
-        throw new Error(
-          `Market ${market.id} has its extension already. Nothing was sent.`,
-        );
-      }
-      shown(
-        "extension",
-        `${market.symbol}-PERP at id ${market.id} with the launch's funding settings for its class`,
-      );
-      return next.attachMarketExt(
-        admin,
-        market.id,
-        launchExtSettings(market.assetClass),
-        POOL_PAGE_NUMBERS,
-      );
-    }
-    case "custody-cap": {
-      const meters = new MeterInstructionsV4(programId);
-      const stage =
-        request.stage ??
-        decodeMeter(await accountData(on, meters.meter, "The meter")).stage;
-      shown("cap", `${request.cap} atoms at stage ${stage}`);
-      return meters.setCustodyCap(
-        admin,
-        collateralOf(exchange),
-        request.cap,
-        stage,
-      );
-    }
-    case "inbox-skip":
-      shown("skip", `the stuck record of ${request.depositor}`);
-      return new InboxInstructionsV4(programId).inboxSkip(
-        admin,
-        new PublicKey(request.depositor),
-      );
-    case "loss-settings": {
-      const before = lossSettingsOf(rootData);
-      shown(
-        "loss settings",
-        `profit wait ${before.profitWait} s to ${request.settings.profitWait} s, dead after ${before.deadAfter} s to ${request.settings.deadAfter} s`,
-      );
-      return next.setLossSettings(
-        admin,
-        request.settings.profitWait,
-        request.settings.deadAfter,
-      );
-    }
-    case "insurance-spent":
-      shown("insurance spent", `market ${request.marketId} back to zero`);
-      return next.clearInsuranceSpent(admin, request.marketId);
-    case "session-authority":
-      shown("session authority", request.authority);
-      return next.setSessionAuthority(admin, new PublicKey(request.authority));
-  }
+if (process.env.ACTION === "help") {
+  for (const line of nextAdminHelp()) console.log(line);
+  process.exit(0);
 }
 
 run(async (on) => {
@@ -404,72 +126,51 @@ run(async (on) => {
       "The next layout is not active: move the exchange first (the next-layout command). Nothing was sent.",
     );
   }
+  const step = stepOf(request);
+  const dryContext = await adminContext(on, exchange, exchange.admin);
+  if (step.signedOnSolanaBy) {
+    if (request.apply) {
+      throw new Error(
+        `This is signed on Solana by ${step.signedOnSolanaBy}, not this machine's admin key: sign the instructions shown in its own wallet, then run this again without APPLY to read it back. Nothing was sent.`,
+      );
+    }
+    const pending = await step.readBack(dryContext, request);
+    if (pending !== null) {
+      shown("read back", `${pending}: nothing is left to sign`);
+      return;
+    }
+    for (const instruction of await step.build(dryContext, request)) {
+      for (const line of instructionLines(instruction)) {
+        shown("to sign", line);
+      }
+    }
+    return;
+  }
   if (!request.apply) {
-    const instruction = await built(on, request, exchange, exchange.admin);
-    for (const line of instructionLines(instruction)) {
-      shown("would send", line);
+    for (const instruction of await step.build(dryContext, request)) {
+      for (const line of instructionLines(instruction)) {
+        shown("would send", line);
+      }
     }
     console.log(DRY_RUN_LINE);
     return;
   }
   const admin = adminSigner(on, exchange.admin);
-  const connection = await sendingAs(on, admin);
-  const resuming =
-    request.action === "create-market" &&
-    (await marketStanding(on, request.marketId)) === "unfinished";
-  const gatesBefore = request.action === "features" ? await gatesNow(on) : null;
-  const instructions = withFullBudget(
-    await built(on, request, exchange, admin.publicKey),
-  );
-  if (!resuming) {
-    const refusal = await simulatedError(connection, instructions, admin);
-    if (refusal) {
-      throw new Error(
-        `The program refuses ${request.action}: ${refusal}. Nothing was sent.`,
-      );
-    }
-    shown(request.action, await send(connection, instructions, admin));
-  }
-  if (request.action === "features" && gatesBefore !== null) {
-    const sent = gatesAfter(gatesBefore, request);
-    const read = await until(
-      async () => {
-        const gates = await gatesNow(on);
-        return gates === sent ? gates : null;
-      },
-      `the gates to read back ${sent} (${namesOf(sent)})`,
-    );
-    shown("gates", `${read} (${namesOf(read)}), read back`);
-  }
-  if (request.action === "create-market") {
-    const programId = on.instructions.programId;
-    const addresses = on.instructions.addresses;
-    const id = request.marketId;
-    await growToFullSize(
-      connection,
-      admin,
-      GROW_KIND.book,
-      id,
-      addresses.book(id),
-      ACCOUNT_LEN.book,
-      programId,
-    );
-    await growToFullSize(
-      connection,
-      admin,
-      GROW_KIND.tape,
-      id,
-      addresses.tape(id),
-      ACCOUNT_LEN.tape,
-      programId,
-    );
-    shown(
-      "finalize_market",
-      await send(
-        connection,
-        new InstructionsV4(programId).finalizeMarket(admin.publicKey, id),
+  const context = await adminContext(on, exchange, admin.publicKey);
+  const instructions = await step.build(context, request);
+  await (step.send
+    ? step.send(context, request, admin, instructions)
+    : simulatedAndSent(
+        await sendingAs(on, admin),
+        instructions,
         admin,
-      ),
-    );
-  }
+        request.action,
+      ));
+  shown(
+    "read back",
+    await until(
+      () => step.readBack(context, request),
+      `${request.action} to read back as sent`,
+    ),
+  );
 });

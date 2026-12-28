@@ -41,7 +41,6 @@
  * `make mainnet-next-layout`).
  */
 import {
-  ASSET_CLASS,
   EXCHANGE_LAYOUT,
   EXCHANGE_LAYOUT_NEXT,
   InboxInstructionsV4,
@@ -50,7 +49,6 @@ import {
   MigrationInstructionsV4,
   decodeInbox,
   decodeMigration,
-  launchExtSettings,
   migrationCalls,
   perpMarketIdsOf,
   type CustodyToken,
@@ -58,7 +56,12 @@ import {
   type MigrationState,
   type MovedKind,
 } from "../sdk/dist/index.js";
-import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import type {
+  Connection,
+  Keypair,
+  PublicKey,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import { rollupIsRunBy, run, sendingAs } from "./deployment";
 import { DRY_RUN_LINE, adminSigner } from "./administering";
 import { shown } from "./leaving";
@@ -71,6 +74,7 @@ import {
   freezeRefusals,
   idsOf,
   instructionLines,
+  moveInstruction,
   moveText,
   movedAccounts,
   nextLayoutRequest,
@@ -183,6 +187,7 @@ function capFor(request: NextLayoutRequest, state: MigrationState): bigint {
   return request.cap;
 }
 
+/** The instruction for `move`; CAP is read, and refused when unset, by the meter step alone. */
 function built(
   move: Move,
   admin: PublicKey,
@@ -192,32 +197,14 @@ function built(
   context: Context,
   census: number,
 ): TransactionInstruction {
-  switch (move.step) {
-    case "clear_triggers_v4":
-      return moves.clearTriggers(admin, move.marketId);
-    case "migrate_root_v4":
-      return moves.migrateRoot(admin, context.created);
-    case "migrate_risk_page_v4":
-      return moves.migrateRiskPage(admin, move.page);
-    case "migrate_pool_page_v4":
-      return moves.migratePoolPage(admin, move.page);
-    case "migrate_sidecar_v4":
-      return moves.migrateSidecar(admin);
-    case "migrate_heap_v4":
-      return moves.migrateHeap(admin, move.marketId);
-    case "migrate_market_ext_v4":
-      return moves.migrateMarketExt(
-        admin,
-        move.marketId,
-        launchExtSettings(ASSET_CLASS.crypto),
-      );
-    case "count_seats_v4":
-      return moves.countSeats(admin, census, idsOf(state.perps));
-    case "migrate_meter_v4":
-      return moves.migrateMeter(admin, capFor(request, state), context.token);
-    case "activate_layout_v4":
-      return moves.activate(admin, context.token);
-  }
+  return moveInstruction(move, moves, admin, {
+    ...context,
+    perps: idsOf(state.perps),
+    census,
+    get cap() {
+      return capFor(request, state);
+    },
+  });
 }
 
 /**
@@ -267,6 +254,101 @@ function wouldSend(instruction: TransactionInstruction) {
   console.log(DRY_RUN_LINE);
 }
 
+/** What one run sends with: the admin, its connection and the move's builders, with the request and what the move reads. */
+type Sending = {
+  on: Target;
+  admin: Keypair;
+  connection: Connection;
+  moves: MigrationInstructionsV4;
+  request: NextLayoutRequest;
+  context: Context;
+};
+
+/**
+ * The run on the current layout: CLOSE=yes, or the check of what the freeze
+ * checks and the freeze it would send. Resolves to whether the run ends here,
+ * which it does unless the freeze is to be sent.
+ */
+async function onCurrentLayout(
+  on: Target,
+  moves: MigrationInstructionsV4,
+  exchange: Exchange,
+  request: NextLayoutRequest,
+): Promise<boolean> {
+  if (request.close) {
+    await closeMoved(on, moves, exchange, request.apply);
+    return true;
+  }
+  if (request.abort) {
+    throw new Error(
+      "The exchange is not frozen: there is nothing to abort. Nothing was sent.",
+    );
+  }
+  if (request.activate) throw new Error(activateRefusal(false, null) ?? "");
+  await freezeWouldPass(on, exchange);
+  shown("layout", "current, paused");
+  await showInbox(on);
+  shown("next", "freeze, then every step of the move up to the switch");
+  if (request.apply) return false;
+  wouldSend(moves.freeze(exchange.admin));
+  return true;
+}
+
+/** The dry run of a frozen exchange: where the record stands and the call it would send next. */
+async function showFrozen(
+  on: Target,
+  moves: MigrationInstructionsV4,
+  exchange: Exchange,
+  request: NextLayoutRequest,
+  context: Context,
+): Promise<void> {
+  const state = await until(() => recordNow(on, moves), "the move's record");
+  shown("layout", "frozen");
+  shown("record", progressText(state));
+  if (request.abort) {
+    shown(
+      "next",
+      "abort_migration_v4: back to the current layout, still paused",
+    );
+    wouldSend(moves.abort(exchange.admin));
+    return;
+  }
+  const move = nextMove(state);
+  shown("next", moveText(move));
+  const census = censusCallSize(state.counted, request.countPerCall, 0);
+  wouldSend(
+    built(move, exchange.admin, moves, request, state, context, census),
+  );
+}
+
+/** Sends `freeze_v4` and waits for the exchange to read back the frozen layout. */
+async function frozen({ on, admin, connection, moves }: Sending) {
+  shown(
+    "freeze_v4",
+    await send(connection, moves.freeze(admin.publicKey), admin),
+  );
+  return until(async () => {
+    const now = await exchangeInRollup(on);
+    return now.layout === LAYOUT_FROZEN ? now : null;
+  }, "the exchange to read back the frozen layout");
+}
+
+/** Sends `abort_migration_v4` and waits for the exchange to read back the current layout. */
+async function aborted({ on, admin, connection, moves }: Sending) {
+  shown(
+    "abort_migration_v4",
+    await send(connection, moves.abort(admin.publicKey), admin),
+  );
+  await until(
+    async () => (await exchangeInRollup(on)).layout === EXCHANGE_LAYOUT,
+    "the exchange to read back the current layout",
+  );
+  shown(
+    "layout",
+    "current, still paused. Every account the steps created is kept; the take profits and stop losses dropped stay dropped.",
+  );
+}
+
 run(async (on) => {
   if (on.profile !== "mainnet") {
     throw new Error(
@@ -277,7 +359,7 @@ run(async (on) => {
   await deployedAsBuilt(on);
   await rollupIsRunBy(on);
   const moves = new MigrationInstructionsV4(on.instructions.programId);
-  let exchange = await exchangeInRollup(on);
+  const exchange = await exchangeInRollup(on);
   shown("network", `${on.network}, program ${on.instructions.programId}`);
 
   if (request.close && exchange.layout !== EXCHANGE_LAYOUT) {
@@ -290,24 +372,7 @@ run(async (on) => {
     return;
   }
   if (exchange.layout === EXCHANGE_LAYOUT) {
-    if (request.close) {
-      await closeMoved(on, moves, exchange, request.apply);
-      return;
-    }
-    if (request.abort) {
-      throw new Error(
-        "The exchange is not frozen: there is nothing to abort. Nothing was sent.",
-      );
-    }
-    if (request.activate) throw new Error(activateRefusal(false, null) ?? "");
-    await freezeWouldPass(on, exchange);
-    shown("layout", "current, paused");
-    await showInbox(on);
-    shown("next", "freeze, then every step of the move up to the switch");
-    if (!request.apply) {
-      wouldSend(moves.freeze(exchange.admin));
-      return;
-    }
+    if (await onCurrentLayout(on, moves, exchange, request)) return;
   } else if (exchange.layout !== LAYOUT_FROZEN) {
     throw new Error(
       `The exchange's layout is ${exchange.layout.toString(16)}, which this command does not move. Nothing was sent.`,
@@ -319,63 +384,40 @@ run(async (on) => {
     token: collateralOf(exchange),
   };
   if (exchange.layout === LAYOUT_FROZEN && !request.apply) {
-    const state = await until(() => recordNow(on, moves), "the move's record");
-    shown("layout", "frozen");
-    shown("record", progressText(state));
-    if (request.abort) {
-      shown(
-        "next",
-        "abort_migration_v4: back to the current layout, still paused",
-      );
-      wouldSend(moves.abort(exchange.admin));
-      return;
-    }
-    const move = nextMove(state);
-    shown("next", moveText(move));
-    const census = censusCallSize(state.counted, request.countPerCall, 0);
-    wouldSend(
-      built(move, exchange.admin, moves, request, state, context, census),
-    );
+    await showFrozen(on, moves, exchange, request, context);
     return;
   }
 
   const admin = adminSigner(on, exchange.admin);
   const connection = await sendingAs(on, admin);
-  if (exchange.layout === EXCHANGE_LAYOUT) {
-    shown(
-      "freeze_v4",
-      await send(connection, moves.freeze(admin.publicKey), admin),
-    );
-    exchange = await until(async () => {
-      const now = await exchangeInRollup(on);
-      return now.layout === LAYOUT_FROZEN ? now : null;
-    }, "the exchange to read back the frozen layout");
-  }
+  const sending: Sending = { on, admin, connection, moves, request, context };
+  if (exchange.layout === EXCHANGE_LAYOUT) await frozen(sending);
 
-  let state = await until(() => recordNow(on, moves), "the move's record");
+  const state = await until(() => recordNow(on, moves), "the move's record");
   shown("layout", "frozen");
   shown("record", progressText(state));
   if (request.activate) {
     const refusal = activateRefusal(true, nextMove(state));
     if (refusal) throw new Error(refusal);
   }
-
   if (request.abort) {
-    shown(
-      "abort_migration_v4",
-      await send(connection, moves.abort(admin.publicKey), admin),
-    );
-    await until(
-      async () => (await exchangeInRollup(on)).layout === EXCHANGE_LAYOUT,
-      "the exchange to read back the current layout",
-    );
-    shown(
-      "layout",
-      "current, still paused. Every account the steps created is kept; the take profits and stop losses dropped stay dropped.",
-    );
+    await aborted(sending);
     return;
   }
+  await stepsToSwitch(sending, state);
+});
 
+/**
+ * Sends every step the record says is next, up to the switch: it stops at the
+ * decide step without ACTIVATE=yes, and with it sends the switch. A census call
+ * that is refused is narrowed to one seat to name it; a switch refused for a
+ * moved cursor sends the meter step again and then the switch.
+ */
+async function stepsToSwitch(
+  { on, admin, connection, moves, request, context }: Sending,
+  first: MigrationState,
+): Promise<void> {
+  let state = first;
   const calls = migrationCalls(state.seats);
   const perps = idsOf(state.perps).length;
   const most =
@@ -473,7 +515,7 @@ run(async (on) => {
       );
       shown(
         "layout",
-        "the next layout is active, paused, every feature bit off. There is no abort from here: grow the pool pages next (make mainnet-pool-pages).",
+        "the next layout is active, paused, every feature bit off. There is no abort from here: start the bots next (docs/LAUNCH.md, step 14).",
       );
       return;
     }
@@ -487,4 +529,4 @@ run(async (on) => {
   throw new Error(
     `The move did not reach the switch in ${most} calls; run again to resume from the record.`,
   );
-});
+}

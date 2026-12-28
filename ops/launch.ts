@@ -4,7 +4,13 @@
  * again, when the smoke may run, and the whole tokens a variable names. The launch steps, the market check and the mark check are
  * the client's operator functions, re-exported here for the scripts.
  */
-import { type PublicKey } from "@solana/web3.js";
+import { type PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import {
+  EXCHANGE_LAYOUT_NEXT,
+  InstructionsV4,
+  type CustodyToken,
+  type Instructions,
+} from "../sdk/dist/index.js";
 import {
   QUOTE_DECIMALS,
   ownerKey,
@@ -121,7 +127,7 @@ export function insuranceFirstSendRefusal(
   return (
     "The rollup does not serve the custody token account, so nothing here can show whether insurance was funded already, " +
     "and no send of it is recorded with these keys or in the description. Insurance sent twice stays in the insurance seat for good. " +
-    "Look up the admin's transactions on Solana and in the admin console: if no copy of these keys has funded insurance, " +
+    "Look up the admin's transactions on Solana and in the rollup, by the admin address make <network>-status prints: if no copy of these keys has funded insurance, " +
     "run again with INSURANCE_FIRST_SEND=yes on this one run, and take it out of the line afterwards. Nothing was sent."
   );
 }
@@ -207,8 +213,8 @@ export function keeperDepositedAs(
  * never more than was funded. Custody moves only on a deposit or a withdrawal,
  * so it shows tokens that left the exchange and cannot show a deficit
  * insurance paid to another seat. `held` is null where custody is sealed.
- * `stated` is what the operator read from the console (`INSURANCE_HELD`): it
- * can only lower the figure, never raise it.
+ * `stated` is the figure the operator gave (`INSURANCE_HELD`): it can only
+ * lower the figure, never raise it.
  */
 export function insuranceAtMost(
   funded: bigint,
@@ -305,14 +311,16 @@ export function keeperFloorRefusal(seen: {
 export const CUSTODY_UNREADABLE_REFUSAL =
   "The hosted rollup does not serve the custody token account, so what the exchange holds cannot be read here, " +
   "and no resume is safe on a number nobody can read. " +
-  "Read the insurance the exchange holds from the admin console and run again with INSURANCE_HELD=<whole USDC>, " +
+  "Take the insurance the exchange holds as the insurance funded (what setup funded, as the deployment description records it, " +
+  "plus every ACTION=fund-insurance since) less every shortfall the keeper's log says it covered since, " +
+  'as "Checking the mark before a resume" in docs/LAUNCH.md says, and run again with INSURANCE_HELD=<whole USDC>, ' +
   "for example INSURANCE_HELD=3000. Nothing was sent.";
 
 /**
  * The insurance a mark's cover is sized from, with what to tell the operator
  * about it. Readable or sealed custody sizes it by `insuranceAtMost`. Where
- * custody is unreadable only the operator's figure from the console can stand
- * in: the cover is sized from the lesser of the insurance funded and that
+ * custody is unreadable only the operator's figure can stand in: the cover
+ * is sized from the lesser of the insurance funded and that
  * figure, with a caveat that custody could not be read, and without a figure
  * the sizing is refused. `stated` still can only lower the result.
  */
@@ -329,7 +337,7 @@ export function insuranceSizing(
       throw new UnreadableInsurance(CUSTODY_UNREADABLE_REFUSAL);
     const atMost = insuranceAtMost(funded, null, keeperDeposited, stated);
     notes.push(
-      `CAVEAT: custody could not be read on this rollup, so the cover is sized from INSURANCE_HELD=${whole(stated)} USDC, as the operator read it from the console, ` +
+      `CAVEAT: custody could not be read on this rollup, so the cover is sized from INSURANCE_HELD=${whole(stated)} USDC, as the operator gave it, ` +
         `and the ${funded} atoms funded, whichever is less (${atMost} atoms).`,
     );
     return { atMost, notes };
@@ -449,6 +457,63 @@ export function keeperSeatOwner(
   return owner;
 }
 
+/** What a keeper's top-up deposits: from `wallet`'s token account `from`, `atoms` to `keeper`'s seat, raising its principal once the pool is on. */
+export type KeeperDeposit = {
+  wallet: PublicKey;
+  from: PublicKey;
+  token: CustodyToken;
+  keeper: PublicKey;
+  atoms: bigint;
+  principal: boolean;
+};
+
+/** The top-up's deposit as collateral: `deposit_v4` on the next layout, where the current layout's deposit is refused, and `deposit` before. */
+export function keeperDepositInstruction(
+  on: { instructions: Instructions },
+  layout: number,
+  { wallet, from, token, keeper, atoms, principal }: KeeperDeposit,
+): TransactionInstruction {
+  return layout === EXCHANGE_LAYOUT_NEXT
+    ? new InstructionsV4(on.instructions.programId).deposit(
+        wallet,
+        from,
+        token,
+        keeper,
+        { collateral: true },
+        atoms,
+        principal,
+      )
+    : on.instructions.deposit(
+        wallet,
+        from,
+        token,
+        keeper,
+        { collateral: true },
+        atoms,
+      );
+}
+
+/**
+ * Why the top-up cannot open a further keeper's view, or null: on the next layout a
+ * keeper with no view gets one through the gate first (`open_trader_v4`, signed by the
+ * gate and by the keeper's own key on this machine), which needs `GATE_KEYFILE`; the
+ * current layout's keepers were opened at the launch.
+ */
+export function keeperViewRefusal(
+  layout: number,
+  viewExists: boolean,
+  gateKeyFile: string | undefined,
+): string | null {
+  if (viewExists) return null;
+  if (layout !== EXCHANGE_LAYOUT_NEXT) {
+    return "The keeper has no view, and on the current layout only the launch opens one. Nothing was sent.";
+  }
+  if (gateKeyFile === undefined || gateKeyFile === "") {
+    return "The keeper has no view yet: run again with GATE_KEYFILE=<the gate's key file>, which opens it through the gate before the deposit. Nothing was sent.";
+  }
+  return null;
+}
+
 /** What a failed deposit into the keeper's seat means, in the operator's terms; the error itself when the program's code is not one it knows. */
 export function keeperDepositFailure(
   message: string,
@@ -497,9 +562,10 @@ export function withKeeperTopUp(
 export type MarkcheckFound = { check: ResumeCheck } | { unreadable: string };
 
 /**
- * The plain answer of the mark check: whether a resume from the console is
- * safe by what was read just now, and if not, why. It decides nothing and
- * sends nothing; the resume stays the admin's to give.
+ * The plain answer of the mark check: whether a resume (`STATUS=active` on the
+ * market status target, or `PAUSED=no` on the pause target) is safe by what
+ * was read just now, and if not, why. It decides nothing and sends nothing;
+ * the resume stays the admin's to give.
  */
 export function markcheckSays(found: MarkcheckFound): string {
   if ("unreadable" in found) {

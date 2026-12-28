@@ -12,7 +12,10 @@
  *   `max_move_bps` dislocates, a confirming one settles and leaves the market
  *   reduce-only until the admin resumes it), alerted and not counted for the
  *   grace;
- * - open: as before, every failure and incident counts.
+ * - open: every failure counts, and so does an incident (a market's or the
+ *   USDC guard's depeg), which is alerted too: it holds the dead-man's switch
+ *   while it lasts, but like any one source's trouble it never stops the crank
+ *   (`ops/crank-sources.ts`).
  *
  * A refused or unreadable source counts whatever the hours: that is a fault
  * the hours do not explain.
@@ -27,7 +30,7 @@ import {
 
 /** What the hours explain of a source's round. */
 export type Held = {
-  kind: "quiet" | "closed incident" | "reopening gap";
+  kind: "quiet" | "closed incident" | "reopening gap" | "open incident";
   outcome: SyncOutcome;
 };
 
@@ -38,7 +41,17 @@ export type Counted = {
   held: Held | null;
 };
 
-const INCIDENTS: ReadonlySet<SyncOutcome> = new Set(["dislocated", "settling"]);
+const INCIDENTS: ReadonlySet<SyncOutcome> = new Set([
+  "dislocated",
+  "settling",
+  "depegged",
+]);
+
+const INCIDENT_BY_HOURS: Record<Hours, Held["kind"]> = {
+  closed: "closed incident",
+  reopening: "reopening gap",
+  open: "open incident",
+};
 
 export function countedByHours(outcome: SyncOutcome, hours: Hours): Counted {
   if (hours === "closed" && outcome === "silent") {
@@ -48,14 +61,11 @@ export function countedByHours(outcome: SyncOutcome, hours: Hours): Counted {
       held: { kind: "quiet", outcome },
     };
   }
-  if (hours !== "open" && INCIDENTS.has(outcome)) {
+  if (INCIDENTS.has(outcome)) {
     return {
-      counted: "unchanged",
+      counted: hours === "open" ? outcome : "unchanged",
       silent: false,
-      held: {
-        kind: hours === "closed" ? "closed incident" : "reopening gap",
-        outcome,
-      },
+      held: { kind: INCIDENT_BY_HOURS[hours], outcome },
     };
   }
   return { counted: outcome, silent: outcome === "silent", held: null };
@@ -72,6 +82,13 @@ const heldLine = (
   }
   if (kind === "closed incident") {
     return `ALERT ${source}: closed, and its price is ${outcome}${again ? ", still" : ""}. Not counted while closed; the crank keeps syncing, and once the price is healthy the admin resumes the market with resume_market_v4`;
+  }
+  if (kind === "open incident") {
+    const after =
+      outcome === "depegged"
+        ? "every perp takes only orders that reduce risk until the guard passes again"
+        : "a settled incident leaves the market reduce-only until the admin resumes it, once its price is healthy, with ACTION=market-status MARKET=<its id> STATUS=active of the admin tool (make mainnet-next-admin)";
+    return `ALERT ${source}: ${outcome}${again ? ", still" : ""}. The crank goes on syncing it and every other source; the dead-man's switch is held while it lasts; ${after}`;
   }
   return `ALERT ${source}: ${outcome} at its open${again ? ", still" : ""}: the reopening gap. Not counted for ${graceSeconds} s after the open (CRANK_REOPEN_GRACE); a settled gap leaves the market reduce-only until the admin resumes it with resume_market_v4`;
 };

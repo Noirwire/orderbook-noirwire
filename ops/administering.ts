@@ -98,6 +98,20 @@ export function resumeNamed(
   ];
 }
 
+/**
+ * Why a current-layout admin tool does not send on an exchange of `layout`, or
+ * null: once the next layout is active the program refuses its call, and the
+ * admin command's `action` does the same on the next layout.
+ */
+export function currentLayoutOnly(
+  layout: number,
+  action: string,
+): string | null {
+  return layout === EXCHANGE_LAYOUT_NEXT
+    ? `The next layout is active, where this command's call is refused: use make mainnet-next-admin ACTION=${action} instead. Nothing was sent.`
+    : null;
+}
+
 /** Why the exchange cannot be set to `wanted`, or null: it already is. */
 export function pauseRefusal(paused: boolean, wanted: boolean): string | null {
   return paused === wanted

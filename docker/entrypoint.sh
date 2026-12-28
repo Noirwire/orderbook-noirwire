@@ -5,6 +5,9 @@
 # message that says what to mount, and never as a key made on the spot: the
 # tools make a key file they cannot find.
 #
+# `inbox-credit` runs the deposit inbox's crediting bot, whose key is
+# `<network>-inbox-credit.json`.
+#
 # The settings the image can know are defaults in the Dockerfile; every one can
 # be overridden with an environment variable. Nothing is echoed that could hold
 # a secret: not the Solana RPC address, which carries a provider's API key, and
@@ -20,7 +23,8 @@ tool="${1:-}"
 case "$tool" in
   crank | keeper) role="$tool" ;;
   sessions) role="session" ;;
-  *) fail "This image runs one process, named by its command, and '${tool}' is not one of them: run it with 'crank', 'keeper' or 'sessions'." 64 ;;
+  inbox-credit) role="$tool" ;;
+  *) fail "This image runs one process, named by its command, and '${tool}' is not one of them: run it with 'crank', 'keeper', 'sessions' or 'inbox-credit'." 64 ;;
 esac
 [ "$#" -eq 1 ] || fail "The ${tool} takes no arguments: it is set by environment variables." 64
 

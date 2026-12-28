@@ -10,8 +10,9 @@
  * lowered or kept, and raised back only as far as the launch's own figures and
  * what insurance covers at the live mark, sized as the mark check sizes it
  * (the insurance funded, lowered by what public custody shows beyond the
- * keeper's deposit and by `INSURANCE_HELD`, whole USDC from the console); a
- * raise is refused where custody cannot be read and no figure is given. Every
+ * keeper's deposit and by `INSURANCE_HELD`, whole USDC taken as "Checking the
+ * mark before a resume" in docs/LAUNCH.md says); a raise is refused where
+ * custody cannot be read and no figure is given. Every
  * other limit is written back as the market has it. It stops unless the market
  * is the one the launch sets up.
  *
@@ -20,7 +21,7 @@
  * wallet this command cannot send as it.
  */
 import { clockOf, decodeMarket } from "../sdk/dist/index.js";
-import { DRY_RUN_LINE, adminSigner } from "./administering";
+import { DRY_RUN_LINE, adminSigner, currentLayoutOnly } from "./administering";
 import {
   launchMarket,
   rollupIsRunBy,
@@ -60,6 +61,9 @@ run(async (on) => {
   const request = limitsRequest(process.env);
   await deployedAsBuilt(on);
   await rollupIsRunBy(on);
+  const exchange = await exchangeInRollup(on);
+  const nextLayout = currentLayoutOnly(exchange.layout, "update-market");
+  if (nextLayout) throw new Error(nextLayout);
   const { id, symbol, settings } = launchMarket(on.insurance);
   const { params, feed } = await launchedMarket(
     on,
@@ -91,7 +95,7 @@ run(async (on) => {
   shown(
     "insurance covers",
     covered === null
-      ? "not known here: the rollup does not serve custody. Lowering a cap needs no figure; to raise one, give INSURANCE_HELD=<whole USDC from the console>"
+      ? 'not known here: the rollup does not serve custody. Lowering a cap needs no figure; to raise one, give INSURANCE_HELD=<whole USDC>, taken as "Checking the mark before a resume" in docs/LAUNCH.md says'
       : `${covered} lots at this mark`,
   );
   shown(
@@ -111,7 +115,7 @@ run(async (on) => {
     return;
   }
 
-  const admin = adminSigner(on, (await exchangeInRollup(on)).admin);
+  const admin = adminSigner(on, exchange.admin);
   shown(
     "signature",
     await send(

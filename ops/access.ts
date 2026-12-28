@@ -30,7 +30,7 @@ import {
   switchesText,
   type AccessRequest,
 } from "../sdk/dist/operator/index.js";
-import { adminSigner } from "./administering";
+import { adminSigner, currentLayoutOnly } from "./administering";
 import {
   adminKeyPath,
   rollupIsRunBy,
@@ -176,6 +176,8 @@ async function wouldLand(
 async function access(on: Target): Promise<void> {
   const reader = await readingAs(on.privateUrl, Keypair.generate());
   const exchange = await exchangeAs(on, reader);
+  const nextLayout = currentLayoutOnly(exchange.layout, "market-access");
+  if (nextLayout) throw new Error(nextLayout);
   const perpIds = perpMarketIdsOf(exchange);
   const request = accessRequest(process.env, perpIds);
   if (request.command === "show") return show(on, reader, perpIds, request);

@@ -1,0 +1,1247 @@
+/**
+ * Each step of `ops/next-admin.ts`: the instructions it shows and sends, what
+ * it prints first, and how it reads back what it sent. A step the upgrade
+ * authority or the inbox admin signs on Solana is shown and never sent from
+ * here; a step with its own `send` moves funds or grows accounts around its
+ * instructions.
+ */
+import { permissionPdaFromAccount } from "@magicblock-labs/ephemeral-rollups-sdk";
+import {
+  createAssociatedTokenAccountIdempotentInstruction,
+  getAssociatedTokenAddressSync,
+  getMint,
+} from "@solana/spl-token";
+import {
+  PublicKey,
+  type Commitment,
+  type Connection,
+  type Keypair,
+  type TransactionInstruction,
+} from "@solana/web3.js";
+import {
+  ACCOUNT_LEN,
+  AddressesV4,
+  GROW_KIND,
+  INBOX_MODE,
+  INSURANCE_SEAT,
+  InboxInstructionsV4,
+  InstructionsV4,
+  LAUNCH_MARKETS,
+  MARKET_ACCESS,
+  MARKET_STATUS,
+  MeterInstructionsV4,
+  POOL_PAGE_NUMBERS,
+  RISK_ROWS_PER_PAGE,
+  SIZING,
+  SIZING_GROUPS,
+  VaultInstructionsV4,
+  clockOf,
+  decodeCursor,
+  decodeDepositClaim,
+  decodeInbox,
+  decodeLedger,
+  decodeMarket,
+  decodeMarketExt,
+  decodeMeter,
+  decodePriceFeed,
+  decodeRiskPage,
+  decodeRoot4,
+  exposureLoss,
+  groupAllowance,
+  groupOf,
+  growToFullSize,
+  launchExtSettings,
+  launchLimits,
+  launchMarketSettings,
+  lossSettingsOf,
+  marginUsedBps,
+  marketExtAddress,
+  marketsWithExt,
+  packedMarks,
+  positionOn,
+  sessionAuthorityOf,
+  sizingOf,
+  startWindDown,
+  type CursorState,
+  type Exchange,
+  type MarketParams,
+  type MeterState,
+  type Root4,
+  type Seat,
+  type SizingSettings,
+} from "../sdk/dist/index.js";
+import { statusCode } from "./administering";
+import { depositingAs, sendingAs, type Target } from "./deployment";
+import { riskPagesOf } from "./keeper-layout";
+import { shown } from "./leaving";
+import { limitsOf } from "./limits";
+import { collateralTokenOf } from "./market";
+import {
+  INBOX_SKIP_WARNING,
+  NEXT_ADMIN_ACTIONS,
+  NEXT_ADMIN_HELP,
+  gateNames,
+  gatesAfter,
+  inboxModeRefusal,
+  inboxSkipRefusal,
+  limitsRefusal,
+  markLines,
+  markedUpTo,
+  marksOf,
+  overrideRequested,
+  readinessRefusal,
+  resumeCheckRefusal,
+  sweepSeenRefusal,
+  sweepUpTo,
+  sweptAmount,
+  viewReadOf,
+  windDownNotice,
+  windDownRefusal,
+  type NextAdminAction,
+  type NextAdminRequest,
+  type PendingRecord,
+  type ViewRead,
+} from "./next-admin-request";
+import { deployedProgram } from "./program";
+import { send, simulatedError, withFullBudget } from "./sending";
+import { heldInRollup } from "./tokens";
+
+/** What every step reads before it sends, so its read-back compares with it. */
+export type AdminContext = {
+  on: Target;
+  exchange: Exchange;
+  /** The admin; a step signed on Solana names its own signer. */
+  signer: PublicKey;
+  next: InstructionsV4;
+  addresses: AddressesV4;
+  rootData: Uint8Array;
+  root: Root4;
+  meter: MeterState | null;
+  /** The deposit inbox's cursor in the rollup, or null where there is none. */
+  cursor: CursorState | null;
+  perps: number[];
+  withExt: (marketId: number) => boolean;
+};
+
+type RequestOf<K extends NextAdminAction> = Extract<
+  NextAdminRequest,
+  { action: K }
+>;
+
+/** Sends a step's instructions as the admin, once the dry run's checks passed. */
+type Sender<R> = (
+  ctx: AdminContext,
+  request: R,
+  admin: Keypair,
+  instructions: TransactionInstruction[],
+) => Promise<void>;
+
+export type AdminStep<R> = {
+  build: (ctx: AdminContext, request: R) => Promise<TransactionInstruction[]>;
+  /** A line once what was sent reads back, or null until it does. */
+  readBack: (ctx: AdminContext, request: R) => Promise<string | null>;
+  /** Who signs it on Solana, when not the admin: it is shown and never sent from here. */
+  signedOnSolanaBy?: "the program's upgrade authority" | "the inbox admin";
+  send?: Sender<R>;
+};
+
+const namesOf = (gates: number) => gateNames(gates).join(", ") || "none";
+
+async function accountData(on: Target, address: PublicKey, what: string) {
+  const account = await on.rollup.getAccountInfo(address);
+  if (account === null) {
+    throw new Error(`${what} is not readable here. Nothing was sent.`);
+  }
+  return account.data;
+}
+
+const rootNow = async (ctx: AdminContext) =>
+  accountData(ctx.on, ctx.addresses.root4, "The root record");
+
+const paramsOf = async (
+  ctx: AdminContext,
+  marketId: number,
+): Promise<MarketParams> =>
+  decodeMarket(
+    await accountData(
+      ctx.on,
+      ctx.on.instructions.addresses.market(marketId),
+      `Market ${marketId}`,
+    ),
+  ).params;
+
+const meterNow = async (ctx: AdminContext) =>
+  decodeMeter(
+    await accountData(
+      ctx.on,
+      new MeterInstructionsV4(ctx.on.instructions.programId).meter,
+      "The meter",
+    ),
+  );
+
+/** The ledger where the rollup serves it; a sealed one is null. */
+async function ledgerSeats(ctx: AdminContext) {
+  const ledger = await ctx.on.rollup.getAccountInfo(
+    ctx.on.instructions.addresses.ledger,
+  );
+  return ledger === null
+    ? null
+    : decodeLedger(ledger.data, ctx.exchange.layout).seats;
+}
+
+/** Whether market `marketId` is missing, created but not finalised, or ready. */
+export async function marketStanding(
+  on: Target,
+  marketId: number,
+): Promise<"missing" | "unfinished" | "ready"> {
+  const account = await on.rollup.getAccountInfo(
+    on.instructions.addresses.market(marketId),
+  );
+  if (account === null) return "missing";
+  return decodeMarket(account.data).header.ready ? "ready" : "unfinished";
+}
+
+/** Finishes a created market: finalised and restricted to paused in one transaction, so it is never active before its outside price check. */
+export function finishingInstructions(
+  programId: PublicKey,
+  admin: PublicKey,
+  marketId: number,
+  withExt: boolean,
+): TransactionInstruction[] {
+  const next = new InstructionsV4(programId);
+  return [
+    next.finalizeMarket(admin, marketId),
+    next.restrictMarket(admin, marketId, MARKET_STATUS.paused, withExt),
+  ];
+}
+
+/**
+ * Every perp market of `perps` against `settings`, and each group's loss against its
+ * share of the insurance seat, as label and line pairs. A ledger the rollup does not
+ * serve leaves the shares unread, and says so.
+ */
+async function sizingReport(
+  ctx: AdminContext,
+  settings: SizingSettings,
+): Promise<[string, string][]> {
+  const lines: [string, string][] = [];
+  const losses: [bigint, bigint, bigint] = [0n, 0n, 0n];
+  for (const id of ctx.perps) {
+    const params = await paramsOf(ctx, id);
+    const page = decodeRiskPage(
+      await accountData(
+        ctx.on,
+        ctx.addresses.riskPageOf(id),
+        `The risk page of ${id}`,
+      ),
+    );
+    const row = page.rows[id % RISK_ROWS_PER_PAGE];
+    if (row === null || row === undefined) continue;
+    const group = groupOf(row.assetClass);
+    const loss = exposureLoss(
+      {
+        group,
+        mark: row.mark,
+        openInterestCap: params.openInterestCap,
+        liqPenaltyBps: params.liqPenaltyBps,
+      },
+      settings.gapBps[group],
+    );
+    losses[group] += loss;
+    const used = marginUsedBps(params, settings.keeperSteps);
+    lines.push([
+      `market ${id}`,
+      `${SIZING_GROUPS[group]}, mark ${row.mark}, cap ${params.openInterestCap} lots: a seat at maintenance uses ${used} of ${params.mmBps} bp over ${settings.keeperSteps} steps (${used < params.mmBps ? "fits" : "refused"}); a gap of ${settings.gapBps[group]} bp costs ${loss} atoms`,
+    ]);
+  }
+  const seats = await ledgerSeats(ctx);
+  const insurance = seats === null ? null : seats[INSURANCE_SEAT].collateral;
+  SIZING_GROUPS.forEach((name, group) => {
+    const loss = losses[group] ?? 0n;
+    const allowance =
+      insurance === null
+        ? 0n
+        : groupAllowance(settings, group, insurance > 0n ? insurance : 0n);
+    lines.push([
+      name,
+      insurance === null
+        ? `loses ${loss} atoms at its gap; the ledger is not served here, so its share of insurance is not read`
+        : `loses ${loss} atoms at its gap against ${allowance} of insurance ${insurance}: ${loss <= allowance ? "fits" : "does not fit; lower its caps"}`,
+    ]);
+  });
+  return lines;
+}
+
+/** The limits `update-market` writes: the market's own, with the figures given. */
+async function limitsAfter(
+  ctx: AdminContext,
+  request: RequestOf<"update-market">,
+) {
+  const found = await paramsOf(ctx, request.marketId);
+  const kept = limitsOf(found);
+  return {
+    found,
+    kept,
+    limits: {
+      ...kept,
+      openInterestCap: request.openInterestCap ?? kept.openInterestCap,
+      positionCap: request.positionCap ?? kept.positionCap,
+      maxPriceAge: request.maxPriceAge ?? kept.maxPriceAge,
+      imBps: request.imBps ?? kept.imBps,
+      mmBps: request.mmBps ?? kept.mmBps,
+    },
+  };
+}
+
+/** The USDC atoms `fund-insurance` moves: its whole USDC at the collateral's decimals. */
+async function insuranceAtoms(ctx: AdminContext, usdc: bigint) {
+  const token = collateralTokenOf(ctx.exchange);
+  const { decimals } = await getMint(ctx.on.solana, token.mint);
+  return { token, atoms: usdc * 10n ** BigInt(decimals) };
+}
+
+const inboxesOf = (ctx: AdminContext) =>
+  new InboxInstructionsV4(ctx.on.instructions.programId);
+
+/** The inbox on Solana at `commitment`, or null before it is set up. */
+async function inboxNow(ctx: AdminContext, commitment?: Commitment) {
+  const account = await ctx.on.solana.getAccountInfo(
+    inboxesOf(ctx).inbox,
+    commitment,
+  );
+  return account === null ? null : decodeInbox(account.data);
+}
+
+/** The inbox on Solana at `commitment`, refused before it is set up. */
+async function inboxSetUp(ctx: AdminContext, commitment?: Commitment) {
+  const found = await inboxNow(ctx, commitment);
+  if (found === null) {
+    throw new Error(
+      "The inbox is not set up: ACTION=inbox-setup first. Nothing was sent.",
+    );
+  }
+  return found;
+}
+
+/** The deposit cursor in the rollup at `commitment`, refused where there is none. */
+async function cursorNow(
+  ctx: AdminContext,
+  commitment?: Commitment,
+): Promise<CursorState> {
+  const account = await ctx.on.rollup.getAccountInfo(
+    inboxesOf(ctx).cursor,
+    commitment,
+  );
+  if (account === null) {
+    throw new Error(
+      `The inbox cursor is not readable here${commitment ? ` at ${commitment} commitment` : ""}. Nothing was sent.`,
+    );
+  }
+  return decodeCursor(account.data);
+}
+
+/** The cursor as a sweep is held to it: read at finalized commitment, or no sweep. */
+const cursorFinalized = (ctx: AdminContext) => cursorNow(ctx, "finalized");
+
+/** How `depositor`'s view reads in the rollup at finalized commitment, its permission read where the view is sealed from this reader. */
+async function viewRead(
+  ctx: AdminContext,
+  depositor: PublicKey,
+): Promise<ViewRead> {
+  const view = ctx.on.instructions.addresses.view(depositor);
+  const account = await ctx.on.rollup.getAccountInfo(view, "finalized");
+  const permitted =
+    account === null &&
+    (await ctx.on.rollup.getAccountInfo(
+      permissionPdaFromAccount(view),
+      "finalized",
+    )) !== null;
+  return viewReadOf(
+    account,
+    permitted,
+    depositor,
+    ctx.on.instructions.programId,
+  );
+}
+
+const features: AdminStep<RequestOf<"features">> = {
+  async build(ctx, request) {
+    const gates = gatesAfter(ctx.root.gates, request);
+    if (gates === ctx.root.gates) {
+      throw new Error(
+        `The gates are ${ctx.root.gates} (${namesOf(ctx.root.gates)}) already. Nothing was sent.`,
+      );
+    }
+    shown(
+      "gates",
+      `${ctx.root.gates} (${namesOf(ctx.root.gates)}) to ${gates} (${namesOf(gates)})`,
+    );
+    return [ctx.next.setFeatures(ctx.signer, gates)];
+  },
+  async readBack(ctx, request) {
+    const sent = gatesAfter(ctx.root.gates, request);
+    const gates = decodeRoot4(await rootNow(ctx)).gates;
+    return gates === sent ? `${gates} (${namesOf(gates)})` : null;
+  },
+};
+
+const updateMarket: AdminStep<RequestOf<"update-market">> = {
+  async build(ctx, request) {
+    const { found, kept, limits } = await limitsAfter(ctx, request);
+    const checked = (from: typeof kept) => ({
+      openInterestCap: from.openInterestCap ?? 0n,
+      positionCap: from.positionCap ?? 0n,
+      maxPriceAge: from.maxPriceAge,
+      imBps: from.imBps,
+      mmBps: from.mmBps,
+    });
+    const refusal = limitsRefusal(
+      checked(kept),
+      checked(limits),
+      {
+        active: found.status === MARKET_STATUS.active,
+        exchangePaused: ctx.exchange.paused,
+      },
+      overrideRequested(process.env),
+    );
+    if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+    shown(
+      "limits",
+      `market ${request.marketId}: open interest cap ${kept.openInterestCap} to ${limits.openInterestCap}, position cap ${kept.positionCap} to ${limits.positionCap}, max price age ${kept.maxPriceAge} to ${limits.maxPriceAge}, initial margin ${kept.imBps} to ${limits.imBps} bp, maintenance margin ${kept.mmBps} to ${limits.mmBps} bp`,
+    );
+    return [
+      ctx.next.updateMarket(
+        ctx.signer,
+        request.marketId,
+        limits,
+        ctx.withExt(request.marketId),
+        (ctx.root.gates & SIZING) === 0 ? undefined : riskPagesOf(ctx.perps),
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const { limits } = await limitsAfter(ctx, request);
+    const read = limitsOf(await paramsOf(ctx, request.marketId));
+    const same =
+      read.openInterestCap === limits.openInterestCap &&
+      read.positionCap === limits.positionCap &&
+      read.maxPriceAge === limits.maxPriceAge &&
+      read.imBps === limits.imBps &&
+      read.mmBps === limits.mmBps;
+    return same
+      ? `market ${request.marketId}: open interest cap ${read.openInterestCap}, position cap ${read.positionCap}, max price age ${read.maxPriceAge} s, margins ${read.imBps} and ${read.mmBps} bp`
+      : null;
+  },
+};
+
+/**
+ * The resume's outside price check: the mark, its age and its health against
+ * `REFERENCE`, the price the operator read from a public exchange just before.
+ */
+async function resumeChecked(
+  ctx: AdminContext,
+  request: RequestOf<"market-status">,
+  found: MarketParams,
+) {
+  if (request.reference === undefined) return;
+  const unready = readinessRefusal(
+    request.marketId,
+    ctx.withExt(request.marketId),
+    ctx.root.heapCapacities[request.marketId] ?? 0,
+  );
+  if (unready) throw new Error(`${unready} Nothing was sent.`);
+  const feed = decodePriceFeed(
+    await accountData(
+      ctx.on,
+      ctx.on.instructions.addresses.priceFeed(request.marketId),
+      `The price of market ${request.marketId}`,
+    ),
+  );
+  const clock = await clockOf(ctx.on.rollup);
+  const refusal = resumeCheckRefusal(
+    {
+      mark: feed.price,
+      ageSeconds: BigInt(clock) - feed.publishTime,
+      maxPriceAge: found.maxPriceAge,
+      oracleHealth: found.oracleHealth,
+    },
+    request.reference,
+    {
+      baseLot: found.baseLot,
+      baseDecimals: feed.binding.baseDecimals,
+      quoteDecimals: feed.binding.quoteDecimals,
+    },
+  );
+  if (refusal) {
+    throw new Error(
+      `Market ${request.marketId} is not resumed: ${refusal} Nothing was sent.`,
+    );
+  }
+  shown(
+    "outside price",
+    `market ${request.marketId}: the mark ${feed.price} is within 100 bp of ${process.env.REFERENCE} USD`,
+  );
+}
+
+const marketStatus: AdminStep<RequestOf<"market-status">> = {
+  async build(ctx, request) {
+    const found = await paramsOf(ctx, request.marketId);
+    if (found.status === statusCode(request.status)) {
+      throw new Error(
+        `Market ${request.marketId} already has the status ${request.status}. Nothing was sent.`,
+      );
+    }
+    await resumeChecked(ctx, request, found);
+    shown("status", `market ${request.marketId} to ${request.status}`);
+    return [
+      request.status === "active"
+        ? ctx.next.resumeMarket(
+            ctx.signer,
+            request.marketId,
+            riskPagesOf([...ctx.perps, request.marketId]),
+            ctx.withExt(request.marketId),
+          )
+        : ctx.next.restrictMarket(
+            ctx.signer,
+            request.marketId,
+            statusCode(request.status),
+            ctx.withExt(request.marketId),
+          ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const { status } = await paramsOf(ctx, request.marketId);
+    return status === statusCode(request.status)
+      ? `market ${request.marketId} ${request.status}`
+      : null;
+  },
+};
+
+const createMarket: AdminStep<RequestOf<"create-market">> = {
+  async build(ctx, request) {
+    const standing = await marketStanding(ctx.on, request.marketId);
+    if (standing === "ready") {
+      throw new Error(
+        `Market ${request.marketId} exists already and is finalised. Nothing was sent.`,
+      );
+    }
+    if (standing === "unfinished") {
+      shown(
+        "market",
+        `market ${request.marketId} was created by a run that stopped before finalising it: its book and tape are grown to full size, and it is finalised and restricted to paused, with nothing created again`,
+      );
+      return finishingInstructions(
+        ctx.on.instructions.programId,
+        ctx.signer,
+        request.marketId,
+        false,
+      );
+    }
+    const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
+    if (!market) throw new Error("Not a launch market. Nothing was sent.");
+    const base = limitsOf(await paramsOf(ctx, 0));
+    shown(
+      "market",
+      `${market.symbol}-PERP at id ${market.id}, feed ${market.feedAccount}, open interest cap ${request.openInterestCap} lots; its book and tape are grown after, and it is finalised and restricted to paused in one transaction, so it opens only by a resume with its outside price check`,
+    );
+    return [
+      ctx.next.createMarket(
+        ctx.signer,
+        market.id,
+        launchMarketSettings(
+          market,
+          launchLimits(market, base, request.openInterestCap),
+        ),
+        market.decimals,
+      ),
+    ];
+  },
+  async send(ctx, request, admin, instructions) {
+    const connection = await sendingWith(ctx, admin);
+    const id = request.marketId;
+    if ((await marketStanding(ctx.on, id)) === "missing") {
+      await simulatedAndSent(connection, instructions, admin, request.action);
+    }
+    const programId = ctx.on.instructions.programId;
+    const addresses = ctx.on.instructions.addresses;
+    await growToFullSize(
+      connection,
+      admin,
+      GROW_KIND.book,
+      id,
+      addresses.book(id),
+      ACCOUNT_LEN.book,
+      programId,
+    );
+    await growToFullSize(
+      connection,
+      admin,
+      GROW_KIND.tape,
+      id,
+      addresses.tape(id),
+      ACCOUNT_LEN.tape,
+      programId,
+    );
+    shown(
+      "finalize, paused",
+      await send(
+        connection,
+        finishingInstructions(programId, admin.publicKey, id, false),
+        admin,
+      ),
+    );
+  },
+  async readBack(ctx, request) {
+    const account = await ctx.on.rollup.getAccountInfo(
+      ctx.on.instructions.addresses.market(request.marketId),
+    );
+    if (account === null) return null;
+    const market = decodeMarket(account.data);
+    return market.header.ready && market.params.status === MARKET_STATUS.paused
+      ? `market ${request.marketId} finalised and paused`
+      : null;
+  },
+};
+
+const heap: AdminStep<RequestOf<"heap">> = {
+  async build(ctx, request) {
+    const found = await ctx.on.rollup.getAccountInfo(
+      ctx.addresses.heap(request.marketId),
+    );
+    shown(
+      "heap",
+      found === null
+        ? `market ${request.marketId} has none: creating it`
+        : `market ${request.marketId}: growing it from ${ctx.root.heapCapacities[request.marketId] ?? 0} entries`,
+    );
+    return [
+      found === null
+        ? ctx.next.addHeap(ctx.signer, request.marketId)
+        : ctx.next.growHeap(ctx.signer, request.marketId),
+    ];
+  },
+  async readBack(ctx, request) {
+    const before = ctx.root.heapCapacities[request.marketId] ?? 0;
+    const after =
+      decodeRoot4(await rootNow(ctx)).heapCapacities[request.marketId] ?? 0;
+    return after > before
+      ? `market ${request.marketId}: ${after} entries`
+      : null;
+  },
+};
+
+const marketExt: AdminStep<RequestOf<"market-ext">> = {
+  async build(ctx, request) {
+    const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
+    if (!market) throw new Error("Not a launch market. Nothing was sent.");
+    if (ctx.withExt(market.id)) {
+      throw new Error(
+        `Market ${market.id} has its extension already. Nothing was sent.`,
+      );
+    }
+    shown(
+      "extension",
+      `${market.symbol}-PERP at id ${market.id} with the launch's funding settings for its class`,
+    );
+    return [
+      ctx.next.attachMarketExt(
+        ctx.signer,
+        market.id,
+        launchExtSettings(market.assetClass),
+        POOL_PAGE_NUMBERS,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    return marketsWithExt(await rootNow(ctx)).includes(request.marketId)
+      ? `market ${request.marketId} has its extension`
+      : null;
+  },
+};
+
+const custodyCap: AdminStep<RequestOf<"custody-cap">> = {
+  async build(ctx, request) {
+    const meters = new MeterInstructionsV4(ctx.on.instructions.programId);
+    const stage = request.stage ?? (await meterNow(ctx)).stage;
+    shown("cap", `${request.cap} atoms at stage ${stage}`);
+    const token = ctx.exchange.tokens[ctx.exchange.collateralToken];
+    return [
+      meters.setCustodyCap(
+        ctx.signer,
+        { mint: token.mint, custodyNonce: token.custodyNonce },
+        request.cap,
+        stage,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const { cap, stage } = await meterNow(ctx);
+    return cap === request.cap ? `${cap} atoms at stage ${stage}` : null;
+  },
+};
+
+const inboxSkip: AdminStep<RequestOf<"inbox-skip">> = {
+  async build(ctx, request) {
+    for (const line of INBOX_SKIP_WARNING) shown("warning", line);
+    const refusal = inboxSkipRefusal(ctx.cursor);
+    if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+    shown(
+      "skip",
+      `the cursor at record ${ctx.cursor?.nextSeq}, the route closed: the stuck record of ${request.depositor}`,
+    );
+    return [
+      inboxesOf(ctx).inboxSkip(ctx.signer, new PublicKey(request.depositor)),
+    ];
+  },
+  async readBack(ctx, request) {
+    const before = ctx.cursor?.nextSeq ?? 0n;
+    const { nextSeq } = await cursorNow(ctx);
+    if (nextSeq <= before) return null;
+    const claim = await ctx.on.rollup.getAccountInfo(
+      inboxesOf(ctx).depositClaim(new PublicKey(request.depositor)),
+    );
+    return `the cursor moved from record ${before} to ${nextSeq}${claim === null ? "" : `; ${request.depositor}'s claim holds ${decodeDepositClaim(claim.data).amount} atoms`}`;
+  },
+};
+
+const sizing: AdminStep<RequestOf<"sizing">> = {
+  async build(ctx, request) {
+    for (const [label, line] of await sizingReport(ctx, request.settings)) {
+      shown(label, line);
+    }
+    return [ctx.next.setSizing(ctx.signer, request.settings)];
+  },
+  async readBack(ctx, request) {
+    const read = sizingOf(await rootNow(ctx));
+    return JSON.stringify(read) === JSON.stringify(request.settings)
+      ? `keeper steps ${read.keeperSteps}, gaps ${read.gapBps.join(", ")} bp, shares ${read.shareBps.join(", ")} bp`
+      : null;
+  },
+};
+
+const lossSettings: AdminStep<RequestOf<"loss-settings">> = {
+  async build(ctx, request) {
+    const before = lossSettingsOf(ctx.rootData);
+    shown(
+      "loss settings",
+      `profit wait ${before.profitWait} s to ${request.settings.profitWait} s, dead after ${before.deadAfter} s to ${request.settings.deadAfter} s`,
+    );
+    return [
+      ctx.next.setLossSettings(
+        ctx.signer,
+        request.settings.profitWait,
+        request.settings.deadAfter,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const read = lossSettingsOf(await rootNow(ctx));
+    return read.profitWait === request.settings.profitWait &&
+      read.deadAfter === request.settings.deadAfter
+      ? `profit wait ${read.profitWait} s, dead after ${read.deadAfter} s`
+      : null;
+  },
+};
+
+const insuranceSpent: AdminStep<RequestOf<"insurance-spent">> = {
+  async build(ctx, request) {
+    shown("insurance spent", `market ${request.marketId} back to zero`);
+    return [ctx.next.clearInsuranceSpent(ctx.signer, request.marketId)];
+  },
+  async readBack(ctx, request) {
+    const row = decodeRiskPage(
+      await accountData(
+        ctx.on,
+        ctx.addresses.riskPageOf(request.marketId),
+        `The risk page of ${request.marketId}`,
+      ),
+    ).rows[request.marketId % RISK_ROWS_PER_PAGE];
+    return row?.insuranceSpent === 0n ? `market ${request.marketId}: 0` : null;
+  },
+};
+
+const sessionAuthority: AdminStep<RequestOf<"session-authority">> = {
+  async build(ctx, request) {
+    shown("session authority", request.authority);
+    return [
+      ctx.next.setSessionAuthority(
+        ctx.signer,
+        new PublicKey(request.authority),
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const read = sessionAuthorityOf(await rootNow(ctx));
+    return read?.toBase58() === request.authority ? request.authority : null;
+  },
+};
+
+const marketAccess: AdminStep<RequestOf<"market-access">> = {
+  async build(ctx, request) {
+    shown(
+      "access",
+      `market ${request.marketId}: makers ${request.makersListed ? "listed" : "open"}, takers ${request.takersListed ? "listed" : "open"}`,
+    );
+    return [
+      ctx.next.setMarketAccess(ctx.signer, request.marketId, {
+        makersListed: request.makersListed,
+        takersListed: request.takersListed,
+      }),
+    ];
+  },
+  async readBack(ctx, request) {
+    const { access } = await paramsOf(ctx, request.marketId);
+    const makers = (access & MARKET_ACCESS.makersListed) !== 0;
+    const takers = (access & MARKET_ACCESS.takersListed) !== 0;
+    return makers === request.makersListed && takers === request.takersListed
+      ? `market ${request.marketId}: makers ${makers ? "listed" : "open"}, takers ${takers ? "listed" : "open"}`
+      : null;
+  },
+};
+
+const seatAccess: AdminStep<RequestOf<"seat-access">> = {
+  async build(ctx, request) {
+    shown(
+      "access",
+      `the seat of ${request.owner}: taker list ${request.takerMarkets.toString(2)}, ${request.blocked ? "blocked" : "not blocked"}; its maker list is kept, so no order is cancelled`,
+    );
+    return [
+      ctx.next.setSeatAccess(
+        ctx.signer,
+        new PublicKey(request.owner),
+        request.takerMarkets,
+        request.blocked,
+        ctx.root.homePages === 0 ? undefined : POOL_PAGE_NUMBERS,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const seats = await ledgerSeats(ctx);
+    if (seats === null) {
+      return "the ledger is sealed here, so the lists are not read back: the owner's view shows them";
+    }
+    const seat = seats.find(({ owner }) => owner.toBase58() === request.owner);
+    return seat !== undefined &&
+      seat.takerMarkets === request.takerMarkets &&
+      seat.blocked === request.blocked
+      ? `the seat of ${request.owner}: taker list ${seat.takerMarkets.toString(2)}, ${seat.blocked ? "blocked" : "not blocked"}`
+      : null;
+  },
+};
+
+const fundInsurance: AdminStep<RequestOf<"fund-insurance">> = {
+  async build(ctx, request) {
+    const { token, atoms } = await insuranceAtoms(ctx, request.usdc);
+    shown(
+      "insurance",
+      `${request.usdc} USDC (${atoms} atoms) from the admin's USDC into the insurance seat; USDC the admin holds on Solana is moved into the rollup first`,
+    );
+    return [
+      ctx.next.fundInsurance(
+        ctx.signer,
+        getAssociatedTokenAddressSync(token.mint, ctx.signer, true),
+        token,
+        atoms,
+      ),
+    ];
+  },
+  async send(ctx, request, admin, instructions) {
+    const { token, atoms } = await insuranceAtoms(ctx, request.usdc);
+    const deposits = await depositingAs(ctx.on, admin);
+    await heldInRollup(
+      ctx.on.solana,
+      deposits,
+      admin,
+      token.mint,
+      atoms,
+      ctx.on.validator,
+      token.custodyVisibility,
+    );
+    await simulatedAndSent(deposits, instructions, admin, request.action);
+  },
+  async readBack(ctx, request) {
+    const { atoms } = await insuranceAtoms(ctx, request.usdc);
+    const seats = await ledgerSeats(ctx);
+    if (seats !== null) {
+      return `the insurance seat holds ${seats[INSURANCE_SEAT].collateral} atoms`;
+    }
+    const before = ctx.meter?.inflowTotal ?? 0n;
+    const { inflowTotal } = await meterNow(ctx);
+    return inflowTotal - before >= atoms
+      ? `the meter booked ${inflowTotal - before} atoms in; the insurance seat is sealed here`
+      : null;
+  },
+};
+
+const sharedBudget: AdminStep<RequestOf<"shared-budget">> = {
+  async build(ctx, request) {
+    shown(
+      "house seat",
+      `seat ${request.seat}: a shared budget of orders of at most ${request.showCap} atoms of notional each, and the house seat the funding clocks count${ctx.root.houseSeat === null ? "" : ` (now seat ${ctx.root.houseSeat})`}`,
+    );
+    return [
+      new VaultInstructionsV4(ctx.on.instructions.programId).enableSharedBudget(
+        ctx.signer,
+        request.seat,
+        request.showCap,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const { houseSeat } = decodeRoot4(await rootNow(ctx));
+    return houseSeat === request.seat
+      ? `seat ${houseSeat} is the house seat`
+      : null;
+  },
+};
+
+/** The inbox's admin is the upgrade authority that set it up, and it signs on Solana. */
+async function upgradeAuthority(ctx: AdminContext): Promise<PublicKey> {
+  const { upgradeAuthority } = await deployedProgram(ctx.on);
+  if (upgradeAuthority === null) {
+    throw new Error(
+      "The program has no upgrade authority, so the inbox cannot be set up. Nothing was sent.",
+    );
+  }
+  return upgradeAuthority;
+}
+
+const inboxSetup: AdminStep<RequestOf<"inbox-setup">> = {
+  signedOnSolanaBy: "the program's upgrade authority",
+  async build(ctx, request) {
+    const inboxes = inboxesOf(ctx);
+    if ((await inboxNow(ctx)) !== null) {
+      throw new Error("The inbox is set up already. Nothing was sent.");
+    }
+    const authority = await upgradeAuthority(ctx);
+    const { mint } = collateralTokenOf(ctx.exchange);
+    shown(
+      "inbox",
+      `set up closed by the upgrade authority ${authority.toBase58()}, for USDC deposits of at least ${request.minDeposit} atoms, swept to ${request.sweepTo}`,
+    );
+    return [
+      createAssociatedTokenAccountIdempotentInstruction(
+        authority,
+        inboxes.depositVault(mint),
+        inboxes.depositAuthority,
+        mint,
+      ),
+      inboxes.initInbox(
+        authority,
+        mint,
+        new PublicKey(request.sweepTo),
+        request.minDeposit,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const inbox = await inboxNow(ctx);
+    return inbox !== null &&
+      inbox.ready &&
+      inbox.minDeposit === request.minDeposit
+      ? `set up ${inbox.open ? "open" : "closed"}, at least ${inbox.minDeposit} atoms, admin ${inbox.admin.toBase58()}`
+      : null;
+  },
+};
+
+const inbox: AdminStep<RequestOf<"inbox">> = {
+  signedOnSolanaBy: "the inbox admin",
+  async build(ctx, request) {
+    const found = await inboxSetUp(ctx);
+    shown(
+      "inbox",
+      `${found.open ? "open" : "closed"} to ${request.open ? "open" : "closed"}, smallest deposit ${found.minDeposit} to ${request.minDeposit} atoms, signed by its admin ${found.admin.toBase58()}`,
+    );
+    return [
+      inboxesOf(ctx).configureInbox(
+        found.admin,
+        request.open,
+        request.minDeposit,
+      ),
+    ];
+  },
+  async readBack(ctx, request) {
+    const found = await inboxNow(ctx);
+    return found !== null &&
+      found.open === request.open &&
+      found.minDeposit === request.minDeposit
+      ? `${found.open ? "open" : "closed"}, at least ${found.minDeposit} atoms`
+      : null;
+  },
+};
+
+const inboxMark: AdminStep<RequestOf<"inbox-mark">> = {
+  signedOnSolanaBy: "the inbox admin",
+  async build(ctx, request) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const upTo = markedUpTo(found, request.toSeq);
+    const records: PendingRecord[] = [];
+    for (const { seq, depositor, amount, time } of found.records) {
+      if (seq <= found.creditAck || seq > upTo) continue;
+      const view = await viewRead(ctx, depositor);
+      records.push({ seq, depositor, amount, time, view });
+    }
+    if (BigInt(records.length) !== upTo - found.creditAck) {
+      throw new Error(
+        `The inbox ring holds ${records.length} of records ${found.creditAck + 1n} to ${upTo}, and each mark goes to its record by place. Nothing was sent.`,
+      );
+    }
+    for (const [label, line] of markLines(records)) shown(label, line);
+    shown(
+      "inbox",
+      `records ${found.creditAck + 1n} to ${upTo} marked as listed, by its admin ${found.admin.toBase58()}: check every line before signing, since a mark is never changed`,
+    );
+    return [
+      inboxesOf(ctx).ackInbox(found.admin, upTo, packedMarks(marksOf(records))),
+    ];
+  },
+  async readBack(ctx, request) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const newest = found.nextSeq - 1n;
+    return found.creditAck >= (request.toSeq ?? newest)
+      ? `marked to record ${found.creditAck} of ${newest}, ${found.creditedTotal} atoms bound for credit in all`
+      : null;
+  },
+};
+
+const inboxSweep: AdminStep<RequestOf<"inbox-sweep">> = {
+  signedOnSolanaBy: "the inbox admin",
+  async build(ctx) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const cursor = await cursorFinalized(ctx);
+    const upTo = sweepUpTo(found, cursor.nextSeq);
+    if (upTo === null) {
+      throw new Error(
+        `Nothing to sweep: swept to record ${found.sweptSeq}, marked to ${found.creditAck}, and the cursor has decided to ${cursor.nextSeq - 1n}. Nothing was sent.`,
+      );
+    }
+    const to = getAssociatedTokenAddressSync(
+      found.mint,
+      found.sweepOwner,
+      true,
+    );
+    shown(
+      "sweep",
+      `records ${found.sweptSeq + 1n} to ${upTo}, ${sweptAmount(found, upTo)} atoms bound for credit, to ${to.toBase58()} of the sweep owner ${found.sweepOwner.toBase58()}, signed by the inbox's admin ${found.admin.toBase58()}; no further than the cursor's record ${cursor.nextSeq - 1n} at finalized commitment`,
+    );
+    return [
+      createAssociatedTokenAccountIdempotentInstruction(
+        found.admin,
+        to,
+        found.sweepOwner,
+        found.mint,
+      ),
+      inboxesOf(ctx).sweepInbox(found.admin, found.mint, to, upTo),
+    ];
+  },
+  async readBack(ctx) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const cursor = await cursorFinalized(ctx);
+    return sweepUpTo(found, cursor.nextSeq) === null
+      ? `swept to record ${found.sweptSeq}, ${found.sweptTotal} atoms in all; released to record ${found.released}`
+      : null;
+  },
+};
+
+const inboxSweepSeen: AdminStep<RequestOf<"inbox-sweep-seen">> = {
+  async build(ctx) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const cursor = await cursorNow(ctx);
+    const refusal = sweepSeenRefusal(found.sweptTotal, cursor);
+    if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+    const withInbox = cursor.mode === INBOX_MODE.readsInbox;
+    shown(
+      "swept",
+      `${found.sweptTotal} atoms as the inbox shows at finalized commitment, ${cursor.sweptAckedTotal} acknowledged before; acknowledge them only once they are in custody${withInbox ? "" : ", since with the route closed the figure is the admin's word and the inbox is not named"}`,
+    );
+    return [
+      inboxesOf(ctx).acknowledgeSweep(
+        ctx.signer,
+        collateralTokenOf(ctx.exchange),
+        found.sweptTotal,
+        withInbox,
+      ),
+    ];
+  },
+  async readBack(ctx) {
+    const found = await inboxSetUp(ctx, "finalized");
+    const { sweptAckedTotal, creditedTotal } = await cursorNow(ctx);
+    return sweptAckedTotal === found.sweptTotal
+      ? `${sweptAckedTotal} atoms acknowledged as swept, ${creditedTotal - sweptAckedTotal} credited and not yet swept`
+      : null;
+  },
+};
+
+const inboxMode: AdminStep<RequestOf<"inbox-mode">> = {
+  async build(ctx, request) {
+    const refusal = inboxModeRefusal(request.mode, ctx.cursor, ctx.meter);
+    if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+    shown("inbox mode", `${ctx.cursor?.mode} to ${request.mode}`);
+    return [inboxesOf(ctx).setInboxMode(ctx.signer, request.mode)];
+  },
+  async readBack(ctx, request) {
+    const { mode } = await cursorNow(ctx);
+    return mode === request.mode
+      ? `mode ${mode}, ${mode === INBOX_MODE.readsInbox ? "the rollup reads the inbox" : "closed"}`
+      : null;
+  },
+};
+
+const extOf = async (ctx: AdminContext, marketId: number) =>
+  decodeMarketExt(
+    await accountData(
+      ctx.on,
+      marketExtAddress(ctx.on.instructions.programId, marketId),
+      `The extension of market ${marketId}`,
+    ),
+  );
+
+const windDown: AdminStep<RequestOf<"wind-down">> = {
+  async build(ctx, request) {
+    const { marketId, price } = request;
+    const hasExt = ctx.withExt(marketId);
+    const feed = decodePriceFeed(
+      await accountData(
+        ctx.on,
+        ctx.on.instructions.addresses.priceFeed(marketId),
+        `The price of market ${marketId}`,
+      ),
+    );
+    const found = {
+      perp: ctx.perps.includes(marketId),
+      hasExt,
+      woundDownAt: hasExt ? (await extOf(ctx, marketId)).windDown.price : 0n,
+      mark: feed.price,
+      maxMoveBps: (await paramsOf(ctx, marketId)).maxMoveBps,
+    };
+    const refusal = windDownRefusal(marketId, price, found);
+    if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+    const launched = LAUNCH_MARKETS.find(({ id }) => id === marketId);
+    const notice = windDownNotice(
+      launched ? `${launched.symbol}-PERP` : `Market ${marketId}`,
+      price,
+      found,
+      {
+        markAt: new Date(Number(feed.publishTime) * 1_000),
+        chosenAt: new Date(),
+      },
+    );
+    for (const line of notice) shown("users are told", line);
+    return [
+      startWindDown(marketId, price, {
+        admin: ctx.signer,
+        oraclePrice: feed.binding.account,
+        programId: ctx.on.instructions.programId,
+      }),
+    ];
+  },
+  async readBack(ctx, request) {
+    const { windDown } = await extOf(ctx, request.marketId);
+    if (windDown.price !== request.price) return null;
+    const seats = await ledgerSeats(ctx);
+    const holding = (seat: Seat) => {
+      const { base, openOrders } = positionOn(seat, request.marketId);
+      return base !== 0n || openOrders !== 0;
+    };
+    const left =
+      seats === null
+        ? "the ledger is sealed here, so the seats left are not counted: the market's health stays settling until the last is settled"
+        : `${seats.filter(holding).length} seats still hold a position or an order on it`;
+    return `market ${request.marketId}: wound down at ${windDown.price}, ${windDown.shortLots} short lots to settle; ${left}`;
+  },
+};
+
+export const NEXT_ADMIN_STEPS: {
+  [K in NextAdminAction]: AdminStep<RequestOf<K>>;
+} = {
+  features,
+  "update-market": updateMarket,
+  "market-status": marketStatus,
+  "create-market": createMarket,
+  heap,
+  "market-ext": marketExt,
+  "custody-cap": custodyCap,
+  "inbox-skip": inboxSkip,
+  sizing,
+  "loss-settings": lossSettings,
+  "insurance-spent": insuranceSpent,
+  "session-authority": sessionAuthority,
+  "market-access": marketAccess,
+  "seat-access": seatAccess,
+  "fund-insurance": fundInsurance,
+  "shared-budget": sharedBudget,
+  "inbox-setup": inboxSetup,
+  inbox,
+  "inbox-mark": inboxMark,
+  "inbox-sweep": inboxSweep,
+  "inbox-sweep-seen": inboxSweepSeen,
+  "inbox-mode": inboxMode,
+  "wind-down": windDown,
+};
+
+/** The reference `ACTION=help` prints: one line on each step, and who signs it. */
+export const nextAdminHelp = (): string[] =>
+  NEXT_ADMIN_ACTIONS.map((action) => {
+    const by = NEXT_ADMIN_STEPS[action].signedOnSolanaBy;
+    return `${NEXT_ADMIN_HELP[action]}; ${by ? `printed for ${by} to sign on Solana, never sent` : "sent as the admin with APPLY=yes"}`;
+  });
+
+/** The step `request` asks for, typed by its action. */
+export const stepOf = <K extends NextAdminAction>(
+  request: RequestOf<K>,
+): AdminStep<RequestOf<K>> =>
+  NEXT_ADMIN_STEPS[request.action as K] as AdminStep<RequestOf<K>>;
+
+/** What every step reads before it sends; `signer` is who the instructions name. */
+export async function adminContext(
+  on: Target,
+  exchange: Exchange,
+  signer: PublicKey,
+): Promise<AdminContext> {
+  const programId = on.instructions.programId;
+  const addresses = new AddressesV4(programId);
+  const rootData = await accountData(on, addresses.root4, "The root record");
+  const root = decodeRoot4(rootData);
+  const meterAccount = await on.rollup.getAccountInfo(
+    new MeterInstructionsV4(programId).meter,
+  );
+  const cursorAccount = await on.rollup.getAccountInfo(
+    new InboxInstructionsV4(programId).cursor,
+  );
+  return {
+    on,
+    exchange,
+    signer,
+    next: new InstructionsV4(programId),
+    addresses,
+    rootData,
+    root,
+    meter: meterAccount === null ? null : decodeMeter(meterAccount.data),
+    cursor: cursorAccount === null ? null : decodeCursor(cursorAccount.data),
+    perps: Array.from({ length: 64 }, (_, id) => id).filter(
+      (id) => (root.perpMask >> BigInt(id)) & 1n,
+    ),
+    withExt: (marketId) => marketsWithExt(rootData).includes(marketId),
+  };
+}
+
+const sendingWith = (ctx: AdminContext, admin: Keypair) =>
+  sendingAs(ctx.on, admin);
+
+/** Simulates `instructions` behind the full compute budget, stops on a refusal with the program's error, and sends. */
+export async function simulatedAndSent(
+  connection: Connection,
+  instructions: TransactionInstruction[],
+  admin: Keypair,
+  action: string,
+): Promise<void> {
+  const [budget] = withFullBudget(instructions[0]);
+  const budgeted = [budget, ...instructions];
+  const refusal = await simulatedError(connection, budgeted, admin);
+  if (refusal) {
+    throw new Error(
+      `The program refuses ${action}: ${refusal}. Nothing was sent.`,
+    );
+  }
+  shown(action, await send(connection, budgeted, admin));
+}

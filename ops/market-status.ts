@@ -28,6 +28,7 @@ import {
 import {
   DRY_RUN_LINE,
   adminSigner,
+  currentLayoutOnly,
   statusCode,
   statusRefusal,
   statusRequest,
@@ -56,6 +57,9 @@ run(async (on) => {
   const request = statusRequest(process.env);
   await deployedAsBuilt(on, request.runningBuild ?? undefined);
   await rollupIsRunBy(on);
+  const exchange = await exchangeInRollup(on);
+  const nextLayout = currentLayoutOnly(exchange.layout, "market-status");
+  if (nextLayout) throw new Error(nextLayout);
   const { id, symbol } = MAINNET_MARKET;
   const current = await statusNow(on);
   const refusal = statusRefusal(current, request.status);

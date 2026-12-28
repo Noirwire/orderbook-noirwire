@@ -1,7 +1,8 @@
 /**
  * The mark check, on its own: it reads, prints and refuses nothing, and needs
  * no admin key, so it works after the admin role went to a hardware wallet,
- * when a resume is given from the console and setup cannot run.
+ * when setup cannot run and a resume is `make mainnet-market-status
+ * STATUS=active`.
  *
  * It prints the market's status, the mark beside the median of the public
  * exchanges' prices, the mark's age against
@@ -18,7 +19,8 @@
  * sends nothing: `ops/markchecking.ts` holds the work, and a test runs it
  * against connections that throw on every signing or sending call.
  *
- * `INSURANCE_HELD` (whole USDC, read from the console) can only lower the
+ * `INSURANCE_HELD` (whole USDC, taken as "Checking the mark before a resume"
+ * in docs/LAUNCH.md says) can only lower the
  * insurance the cover is sized from. Where the rollup does not serve the
  * custody token account (the hosted one does not) it is also required: with
  * no figure the verdict is that a resume is not safe, and says why. The keeper's key must be on this machine

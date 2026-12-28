@@ -2,8 +2,9 @@
  * Starts the admin handover (RULES 3): the admin names a new admin with
  * `propose_admin`, NEW_ADMIN=<public key>, and the exchange records it as
  * pending. The nominee takes the role with `accept_admin`, which only its own
- * key can sign, from the admin console, so the new admin's key never has to
- * touch this machine. Until it accepts, the admin is unchanged.
+ * key can sign, through a signing path of its own (no make target signs it),
+ * so the new admin's key never has to touch this machine. Until it accepts,
+ * the admin is unchanged.
  *
  * The Makefile is the way in (`make rehearsal-propose-admin`,
  * `make mainnet-propose-admin`).

@@ -91,13 +91,16 @@ const sessionName = (session: number) =>
  * `sessions` bit is clear, which the program would refuse; an open never
  * waits, since the program never gates it. A market already where its
  * schedule says is left alone, so a round sends nothing at all in steady state
- * and a restart at any moment sends only what is still due.
+ * and a restart at any moment sends only what is still due. A market in `held`
+ * (the override file's, closed by the admin by hand) is wanted closed whatever
+ * its schedule says.
  */
 export function sessionPlan(
   markets: MarketSessionState[],
   calendar: Calendar,
   nowMs: number,
   sessionsBitOpen: boolean,
+  held: ReadonlySet<number> = new Set(),
 ): SessionPlan {
   const steps: SessionStep[] = [];
   const lines: string[] = [];
@@ -105,7 +108,14 @@ export function sessionPlan(
   for (const market of markets) {
     const name = scheduleOf(market.assetClass);
     if (name === null) continue;
-    const want = sessionAt(calendar[name], nowMs);
+    const scheduled = sessionAt(calendar[name], nowMs);
+    const isHeld = held.has(market.marketId);
+    if (isHeld && scheduled === "open" && market.session === SESSION.closed) {
+      lines.push(
+        `market ${market.marketId}: held closed by the override file, though the ${name} calendar says open`,
+      );
+    }
+    const want = isHeld ? "closed" : scheduled;
     wanted.set(market.marketId, want);
     if (want === "unknown") {
       lines.push(

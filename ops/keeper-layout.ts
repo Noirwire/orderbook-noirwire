@@ -167,7 +167,7 @@ class NextLayoutKeyCalls extends Instructions {
   }
 
   override syncView(call: OrderKeyCall) {
-    return this.v4.syncView({ ...call, poolPages: this.poolPages });
+    return this.v4.syncView(this.valued(call));
   }
 
   override liquidateRange(call: OrderKeyCall, range: LiquidationRange) {
@@ -217,8 +217,14 @@ export type KeeperCalls = {
     start: number,
     count: number,
   ): TransactionInstruction;
-  /** Whether the trigger sweep and the release sweep run on this layout. */
+  /** Whether the trigger sweep runs on this layout. */
   upkeep: boolean;
+  /** The release of the empty, unpinned seats of `start..start + count`, which anyone sends: `release_empty_seats` or, on the next layout, `release_empty_seats_v4`. */
+  release(
+    caller: PublicKey,
+    start: number,
+    count: number,
+  ): TransactionInstruction;
   /**
    * The syncs sent before the liquidation sweep (`rowRefreshes`); null on the
    * current layout, which has no risk rows.
@@ -368,8 +374,8 @@ export function nextReaps(
 
 /**
  * The compute a trigger pass on the next layout asks for: the whole budget. A pass
- * of four fires whose orders each take their ten fills (`FIRED_ORDER_STEPS`) against
- * makers at twelve positions needs more than a transaction may have, so the pass is
+ * of four fires whose orders each take their six fills (the engine's `FIRED_ORDER_FILLS`)
+ * against makers at twelve positions needs more than a transaction may have, so the pass is
  * sent again with fewer fires until it fits (`passHalving`).
  */
 export const FIRE_COMPUTE_UNITS = MAX_COMPUTE_UNITS;
@@ -430,6 +436,8 @@ export function keeperCalls(
       coverShortfallRange: (marketId, start, count) =>
         current.coverShortfallRange(marketId, start, count),
       upkeep: true,
+      release: (caller, start, count) =>
+        current.releaseEmptySeats(caller, start, count),
       refreshes: null,
       repage: () => {},
       ownReaps: () => [],
@@ -469,6 +477,8 @@ export function keeperCalls(
     coverShortfallRange: (marketId, start, count) =>
       next.coverShortfallRange(marketId, start, count, poolPages),
     upkeep: false,
+    release: (caller, start, count) =>
+      next.releaseEmptySeats(caller, start, count),
     refreshes: (rows, now) => rowRefreshes(next, rows, now, client.extended),
     repage: (ids, on, listed = client.extended) =>
       client.repage(ids, on, listed),

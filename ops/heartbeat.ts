@@ -100,25 +100,47 @@ export function heartbeatFile(
   say: (line: string) => void = console.log,
   now: () => number = Date.now,
 ): () => void {
+  const publish = filePublisher(
+    path,
+    `heartbeat to ${HEARTBEAT_FILE_LABEL}`,
+    "The keeper",
+    say,
+  );
+  return () => publish(String(now()));
+}
+
+/**
+ * A function that writes its text to `path`, or does nothing with no `path`:
+ * beside the file and renamed in, so a reader never sees half of it, and
+ * readable by every user, since what is published carries no secret. It is
+ * not synced to disk. A write that fails is said once, as `what` failed, until
+ * a write works again, and never stops `process`.
+ */
+export function filePublisher(
+  path: string | undefined,
+  what: string,
+  process: string,
+  say: (line: string) => void,
+): (text: string) => void {
   let failing = false;
-  return () => {
+  return (text) => {
     if (path === undefined || path === "") return;
     const partial = `${path}.tmp`;
     try {
-      writeFileSync(partial, String(now()), { mode: 0o644 });
+      writeFileSync(partial, text, { mode: 0o644 });
       chmodSync(partial, 0o644);
       renameSync(partial, path);
     } catch (error) {
       if (!failing) {
         say(
-          `${at()} heartbeat to ${HEARTBEAT_FILE_LABEL} failed: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}. The keeper goes on; check the file's directory.`,
+          `${at()} ${what} failed: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}. ${process} goes on; check the file's directory.`,
         );
       }
       failing = true;
       return;
     }
     if (failing) {
-      say(`${at()} heartbeat to ${HEARTBEAT_FILE_LABEL} works again`);
+      say(`${at()} ${what} works again`);
       failing = false;
     }
   };

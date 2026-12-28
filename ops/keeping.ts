@@ -189,12 +189,13 @@ export async function keeperDepositKnown(on: Target): Promise<bigint> {
  * The most the insurance seat can hold now, which is what a mark's cover is
  * sized from: the insurance funded, or less where public custody shows less
  * than that beyond the keeper's seat (`insuranceAtMost`), or less where the
- * operator read less from the console (`INSURANCE_HELD`, whole USDC, which
- * can only lower it). Where custody is sealed nothing shows it, and the seat
- * is sealed too: after an incident that paid deficits, only the console's own
- * figure shows what is left. Where custody is public but the rollup does not
- * serve its token account (the hosted rollup does not), the figure from the
- * console is the only thing left to size from, and without it this refuses.
+ * operator gave less (`INSURANCE_HELD`, whole USDC, which can only lower it).
+ * Where custody is sealed nothing shows it, and the seat is sealed too: after
+ * an incident that paid deficits, only the operator's figure, the insurance
+ * funded less every shortfall the keeper's log says it covered, shows what is
+ * left. Where custody is public but the rollup does not serve its token
+ * account (the hosted rollup does not), the operator's figure is the only
+ * thing left to size from, and without it this refuses.
  */
 export async function insuranceNow(
   on: Target,

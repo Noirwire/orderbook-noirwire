@@ -2,6 +2,14 @@
  * Tops up the liquidation keeper's seat:
  *
  *   KEYFILE=<the funded wallet's key file> AMOUNT=<whole USDC> [KEEPER=<the keeper's public key>]
+ *     [GATE_KEYFILE=<the gate's key file>]
+ *
+ * On the next layout it deposits with `deposit_v4`, raising the seat's
+ * principal once the pool is on, and reads the meter back for the
+ * deposit. A further keeper, run with its own `KEYS_DIR`, has no view at
+ * first: with GATE_KEYFILE the command opens it through the gate before the
+ * deposit (`open_trader_v4`, signed by the gate and by that keeper's key in
+ * `KEYS_DIR`), and without it the command stops and says so.
  *
  * The wallet that owns KEYFILE moves that much USDC from its token account on
  * Solana into the rollup and deposits it as collateral to the keeper's seat.
@@ -25,6 +33,16 @@
  */
 import { existsSync, writeFileSync } from "fs";
 import { getMint } from "@solana/spl-token";
+import type { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import {
+  EXCHANGE_LAYOUT_NEXT,
+  InstructionsV4,
+  MeterInstructionsV4,
+  OrderKeyManager,
+  decodeMeter,
+  decodeRoot4,
+  type TokenInfo,
+} from "../sdk/dist/index.js";
 import {
   depositingAs,
   existingKey,
@@ -32,19 +50,109 @@ import {
   readDeployment,
   rollupIsRunBy,
   run,
+  sendingAs,
+  type Target,
 } from "./deployment";
 import { fundingAtoms } from "./funding";
+import { keyAt } from "./keys";
 import {
   keeperDepositFailure,
+  keeperDepositInstruction,
   keeperSeatOwner,
   keeperTopUpRequest,
+  keeperViewRefusal,
   withKeeperTopUp,
 } from "./launch";
 import { ownerAt, shown } from "./leaving";
 import { collateralTokenOf, exchangeInRollup } from "./market";
 import { deployedAsBuilt } from "./program";
 import { quoteRefusal } from "./seating";
-import { depositedAsCollateral } from "./tokens";
+import { send, until } from "./sending";
+import { depositedAsCollateral, heldInRollup } from "./tokens";
+
+/**
+ * The top-up on the next layout: a further keeper with no view gets one through
+ * the gate first (`open_trader_v4`, signed by the gate and the keeper's own
+ * key), then `deposit_v4`, raising the seat's principal once the pool is on,
+ * and the meter is read back for the deposit's inflow.
+ */
+async function depositedOnNextLayout(
+  on: Target,
+  deposits: Connection,
+  wallet: Keypair,
+  keeper: PublicKey,
+  token: TokenInfo,
+  atoms: bigint,
+): Promise<string> {
+  const next = new InstructionsV4(on.instructions.programId);
+  const viewExists =
+    (await on.rollup.getAccountInfo(on.instructions.addresses.view(keeper))) !==
+    null;
+  const gateKeyFile = process.env.GATE_KEYFILE;
+  const refusal = keeperViewRefusal(
+    EXCHANGE_LAYOUT_NEXT,
+    viewExists,
+    gateKeyFile,
+  );
+  if (refusal) throw new Error(refusal);
+  if (!viewExists && gateKeyFile) {
+    const gate = keyAt(gateKeyFile);
+    const keeperKey = existingKey(on, "keeper");
+    const keys = OrderKeyManager.fresh(keeperKey.secretKey.subarray(0, 32));
+    shown(
+      "keeper's view",
+      `opened through the gate ${gate.publicKey.toBase58()}`,
+    );
+    shown(
+      "signature",
+      await send(
+        await sendingAs(on, gate),
+        next.openTrader(gate.publicKey, keeper, keys.publicKeys),
+        gate,
+        [keeperKey],
+      ),
+    );
+  }
+  const root = await on.rollup.getAccountInfo(next.next.root4);
+  const principal = root !== null && decodeRoot4(root.data).homePages !== 0;
+  const meter = new MeterInstructionsV4(on.instructions.programId).meter;
+  const inflowBefore = async () => {
+    const account = await on.rollup.getAccountInfo(meter);
+    return account === null ? null : decodeMeter(account.data).inflowTotal;
+  };
+  const before = await inflowBefore();
+  const from = await heldInRollup(
+    on.solana,
+    deposits,
+    wallet,
+    token.mint,
+    atoms,
+    on.validator,
+    token.custodyVisibility,
+  );
+  const signature = await send(
+    deposits,
+    keeperDepositInstruction(on, EXCHANGE_LAYOUT_NEXT, {
+      wallet: wallet.publicKey,
+      from,
+      token,
+      keeper,
+      atoms,
+      principal,
+    }),
+    wallet,
+  ).catch((error: Error) => {
+    throw keeperDepositFailure(error.message, keeper);
+  });
+  if (before !== null) {
+    const booked = await until(async () => {
+      const after = await inflowBefore();
+      return after !== null && after - before >= atoms ? after - before : null;
+    }, "the meter to read back the deposit");
+    shown("read back", `the meter booked ${booked} atoms in`);
+  }
+  return signature;
+}
 
 run(async (on) => {
   if (on.profile !== "mainnet") {
@@ -73,15 +181,18 @@ run(async (on) => {
   shown("keeper", keeper.toBase58());
   shown("from", wallet.publicKey.toBase58());
   const deposits = await depositingAs(on, wallet);
-  const signature = await depositedAsCollateral(
-    on,
-    deposits,
-    wallet,
-    keeper,
-    token,
-    atoms,
-    (message) => keeperDepositFailure(message, keeper),
-  );
+  const signature =
+    exchange.layout === EXCHANGE_LAYOUT_NEXT
+      ? await depositedOnNextLayout(on, deposits, wallet, keeper, token, atoms)
+      : await depositedAsCollateral(
+          on,
+          deposits,
+          wallet,
+          keeper,
+          token,
+          atoms,
+          (message) => keeperDepositFailure(message, keeper),
+        );
   shown("deposited", `${request.tokens} USDC (${atoms} atoms) as collateral`);
   shown("signature", signature);
 
@@ -99,7 +210,7 @@ run(async (on) => {
   } else {
     shown(
       "recorded",
-      `nothing: ${on.deploymentPath} records no keeper deposit for this program, so give INSURANCE_HELD (whole USDC, from the console) to the mark check`,
+      `nothing: ${on.deploymentPath} records no keeper deposit for this program, so give INSURANCE_HELD (whole USDC, taken as "Checking the mark before a resume" in docs/LAUNCH.md says) to the mark check`,
     );
   }
   shown(
