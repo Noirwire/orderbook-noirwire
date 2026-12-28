@@ -38,21 +38,62 @@ Five limits, stated plainly:
    depth behind it, not its owner, and nothing beyond the band, where a best price
    reads only as "further than the band". The public order counter and the signature
    list show that someone is sending orders, not what they learned.
-5. **Signature lists show the market, not the instruction.** Anyone can list the
-   signatures of a public account: the list holds every transaction that names it,
-   writable or read-only. Every instruction an order key signs (`place_order`,
-   `cancel_order`, `cancel_all`, `sync_view`, `liquidate`,
-   `transfer_between_balances`) names the same accounts with the same flags: the
-   exchange, the ledger, the signer's view, one market with its book, price feed and
-   tape, the `Stats` account, and the market, book and price feed of every other perp
-   market. None names the compute budget program (section 8). So from the lists a
-   stranger can tell that an order-key transaction named a market, when, and whether
-   it failed, and not which of these instructions it was. The client's
-   `transfer_between_balances` names the lowest perp market. What the public accounts
-   hold can still tell: every `place_order` moves the order counter in `Stats`, a fill
-   prints on the tape, and a liquidation can move open interest (`SECURITY.md`), so a
-   stranger who watches them at a quiet moment can tell an order from a cancel by its
-   effects.
+5. **Signature lists show the market, not the instruction; what the public accounts
+   hold shows some of it.** Anyone can list the signatures of a public account: the
+   list holds every transaction that names it, writable or read-only.
+   - On the current layout every instruction an order key signs (`place_order`,
+     `cancel_order`, `cancel_all`, `sync_view`, `liquidate`,
+     `transfer_between_balances`) names the same accounts with the same flags: the
+     exchange, the ledger, the signer's view, one market with its book, price feed and
+     tape, the `Stats` account, and the market, book and price feed of every other perp
+     market. The client's `transfer_between_balances` names the lowest perp market.
+   - On the next layout `place_order_v4`, `cancel_order_v4`, `cancel_all_v4`,
+     `sync_view_v4`, the liquidations and the five exit calls (`set_trigger_v4`,
+     `cancel_trigger_v4`, `replace_trigger_v4`, `list_exits_v4`, `cancel_exits_v4`)
+     name the same public accounts with the same flags: the exchange, the root
+     record, the market with its price feed, tape and extension, `Stats4`, and the risk
+     pages of the market and of every perp market. The ledger, book, heap, sidecar and
+     pool pages they also name are sealed. `transfer_between_balances_v4` and the
+     withdrawals name no market, so their lists set them apart.
+   - The compute budget program's list is public too. The client asks it for nothing
+     by default (section 8). With the client's `computeUnits` option every order-key
+     call asks for the same units, so that list sets no call apart either. A client
+     that asks for compute in some calls and not in others marks those calls.
+
+   So from the lists a stranger can tell that an order-key transaction named a market,
+   when, and whether it failed, and not which of these instructions it was. What the
+   public accounts hold can still tell. Every order that reaches its match moves the
+   order counter, a fill prints on the tape, and a liquidation can move open interest
+   (`SECURITY.md`). So a stranger who watches them at a quiet moment can tell an order
+   that ran from the other calls. On the next layout the other calls write no public
+   account, so it cannot tell a cancel, a sync, an exit set, cancelled, replaced,
+   listed or taken back, or an order refused before its match, from one another.
+   Neither the fill count of a call nor the step bound it stops at depends on whether
+   any order carries exits, nor on the taker's class:
+   - **One step bound for every order.** One call takes at most `min(max_steps, 15 -
+     given up)` steps, and every order gives up the same: one step on a market with an
+     extension, which is the market's and public, and two for every order, the most
+     any class needs (`Exchange::place_steps`). So every order on a market stops at 13
+     steps, 12 with an extension, whether it is plain, carries exits or is
+     reduce-only, and a sweep that stops there says nothing about its class.
+   - **One charge for every fill.** Every fill of such a call costs a step and a half,
+     whether or not its maker's order carries exits, so the call can pay for crediting
+     a maker's exits without charging those makers alone
+     (`docs/next-layout/07-orders-seats-and-trader-calls.md`, 3.6). A call fills at
+     most 8 makers and a fired exit's order at most 6, the same against a book whose
+     orders carry exits as against the same book without them, so a trader who rests
+     its own orders behind another's and sweeps to the step limit learns nothing of
+     that order from its fill count, nor does the tape after a fired exit.
+   - **A crossed exit that cannot fill.** An exit whose close meets no resting order
+     places nothing and goes to the retry region as a chore of the pass, writing no
+     public byte, so neither its existence nor how many there are shows. Up to a
+     pass's 12 chores, such exits take none of the fires an exit behind them needs.
+
+   One more thing shows on the next layout:
+   - **A fired exit.** Its close is a `fire_triggers_v4` transaction, which the keeper
+     signs and which names the instructions sysvar, and its fills print on the tape.
+     So a stranger learns that an exit fired, at what price and size, and not whose it
+     was. Until it fires, nothing public says that it exists.
 
 ## 2. Accounts
 
@@ -362,7 +403,13 @@ and names no account, and asks the compute budget program for nothing. Two
 instructions get 400,000 units between them. A compute budget request would name
 that program, and its signature list would then set these two apart from every other
 order-key transaction (section 1); it would also not fit a `liquidate` at 8 perp
-markets, below. The order key stays the only signer.
+markets, below. The order key stays the only signer. A client may still ask for
+compute with its `computeUnits` option (sdk README): then every call it signs with an
+order key, whatever the call, carries the same request with the same number and none
+carries `extend_compute`, so the compute budget program's list holds all of that
+client's calls alike. On the next layout an order at its step limit comes close to the
+1.4 million ceiling (`docs/next-layout/07-orders-seats-and-trader-calls.md`, 3.6), so a
+client there sets the option to cover its costliest call.
 
 `fire_triggers` is bounded by the fills it can make: 4 triggers a pass, and at most 16
 fills for each. Measured on the local rollup with 32 triggers a pass, each crossing 8
