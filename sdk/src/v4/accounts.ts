@@ -61,6 +61,8 @@ export const POOL_TAIL_LEN = 64;
 /** The most slots `addPoolPage` creates a page with, and the most one `growPoolPage` adds. */
 export const POOL_CREATE_SLOTS = 79;
 export const POOL_GROW_SLOTS = 80;
+/** A page runs low while fewer than this percent of its slots are free above its reserve. */
+export const POOL_LOW_PERCENT = 30;
 export const MAX_POSITIONS = 12;
 /** `Root4.homePages` once the pool is on. */
 export const HOME_PAGES_ON = POOL_PAGES;
@@ -232,7 +234,7 @@ export type Root4 = {
   houseSeat: number | null;
   /**
    * Each pool page's supply as of the last `publishPoolSupply`, page `p` at index
-   * `p - 1`: its capacity and its free slots above its reserve. All zero until the first.
+   * `p - 1`: its capacity and whether it runs low. All zero until the first.
    */
   poolSupply: PoolPageSupply[];
   /**
@@ -250,8 +252,12 @@ export type Root4 = {
 const heapCapacityOf = (steps: number) =>
   steps === 0 ? 0 : HEAP_CREATE_ENTRIES + HEAP_GROW_ENTRIES * (steps - 1);
 
-/** One pool page's supply, public in the root record. */
-export type PoolPageSupply = { capacity: number; open: number };
+/**
+ * One pool page's supply, public in the root record: its capacity, and `low` once fewer
+ * than `POOL_LOW_PERCENT` of its slots were free above its reserve at a publish, which
+ * stays set until the page grows. No count of free slots is public.
+ */
+export type PoolPageSupply = { capacity: number; low: boolean };
 
 function checked(
   data: Uint8Array,
@@ -295,10 +301,12 @@ export function decodeRoot4(data: Uint8Array): Root4 {
   const homePages = reader.seek(ROOT4_HOME_PAGES_AT).u8();
   const housePlusOne = reader.seek(ROOT4_HOUSE_SEAT_AT).u32();
   reader.seek(ROOT4_POOL_SUPPLY_AT);
-  const poolSupply = POOL_PAGE_NUMBERS.map(() => ({
-    capacity: reader.u32(),
-    open: reader.u32(),
-  }));
+  const poolSupply = POOL_PAGE_NUMBERS.map(() => {
+    const capacity = reader.u32();
+    const low = reader.u8() === 1;
+    reader.bytes(3);
+    return { capacity, low };
+  });
   const ninth = reader.seek(ROOT4_HEAP_STEPS_HIGH_AT).u64();
   reader.seek(ROOT4_HEAP_STEPS_AT);
   const heapCapacities = Array.from({ length: MARKET_IDS }, (_, id) =>

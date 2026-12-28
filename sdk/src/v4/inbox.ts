@@ -424,9 +424,8 @@ export class InboxInstructionsV4 {
    * `["view", depositor]` of each record bound for credit, which is credited, and for
    * each refundable record (`refundable[i]` true) an account that is not read, named
    * read-only. It stops at the first record bound for credit it cannot credit now,
-   * which waits. With `principal`, which an exchange whose root record sets
-   * `PROFIT_WAIT` needs, the sidecar comes first, writable, and each credit raises its
-   * seat's principal.
+   * which waits. With `principal`, which an exchange whose pool is on needs, the sidecar
+   * comes first, writable, and each credit raises its seat's principal.
    */
   inboxCredit(
     depositors: PublicKey[],
@@ -552,19 +551,21 @@ export class InboxInstructionsV4 {
 
   /**
    * The depositor only, behind `INBOX_CREDIT` and refused while paused: credits its
-   * whole claim to its seat, taking one first when its view has none. With `principal`,
-   * which an exchange whose root record sets `PROFIT_WAIT` needs, the sidecar follows,
-   * writable, and the credit raises the seat's principal.
+   * whole claim to its seat, taking one first when its view has none, then closes the
+   * claim, its rent back to the exchange. With `principal`, which an exchange whose pool
+   * is on needs, the sidecar follows, writable, and the credit raises the seat's principal.
    */
   creditClaim(owner: PublicKey, principal = false) {
     return this.instruction(
       [
         signer(owner),
-        readonly(this.addresses.exchange),
+        writable(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         writable(this.addresses.view(owner)),
         writable(this.depositClaim(owner)),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
         ...(principal ? [writable(this.next.sidecar)] : []),
       ],
       instructionData("credit_claim_v4").build(),
@@ -573,13 +574,14 @@ export class InboxInstructionsV4 {
 
   /**
    * The depositor only, behind no gate bit and run while paused: pays its whole claim
-   * out of collateral custody to `to`, a token account of the collateral mint it holds.
+   * out of collateral custody to `to`, a token account of the collateral mint it holds,
+   * then closes the claim, its rent back to the exchange.
    */
   refundClaim(owner: PublicKey, to: PublicKey, token: CustodyToken) {
     return this.instruction(
       [
         signer(owner),
-        readonly(this.addresses.exchange),
+        writable(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.depositClaim(owner)),
         readonly(this.addresses.custodyAuthority(token.custodyNonce)),
@@ -588,6 +590,8 @@ export class InboxInstructionsV4 {
         readonly(TOKEN_PROGRAM_ID),
         writable(this.meters.meter),
         readonly(this.cursor),
+        writable(EPHEMERAL_VAULT_ID),
+        readonly(MAGIC_PROGRAM_ID),
       ],
       instructionData("refund_claim_v4").build(),
     );

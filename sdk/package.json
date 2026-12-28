@@ -1,6 +1,6 @@
 {
   "name": "@noirwire/orderbook",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "The client for NoirWire's private order book: addresses, instructions, account decoders, reusable order keys and receipts.",
   "license": "UNLICENSED",
   "keywords": [

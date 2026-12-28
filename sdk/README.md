@@ -75,9 +75,163 @@ client.close();
 
 `placeOrder` returns `placed` once the result shows in the trader's view, `expired` when the order can no longer run, or `unknown` while it could still run; `settled` then resolves to one of the first two. A call the program refuses throws `TransactionFailed`; an order the client can see is invalid from the market's public settings throws `OrderInvalid`, before anything is signed. `cancelOrder`, `cancelAll` and `syncView` return the result, or throw `OutcomeUnknown`, whose `settled` resolves to it.
 
-Every call reads the exchange's perp markets, at most every 30 seconds, and names all of them whatever market it is for, so that the public accounts a call names do not tell what kind of call it is. No call asks the compute budget program for compute: `cancelAll` and `liquidate` are sent with the program's `extend_compute` instead, for 400,000 units.
+Every call reads the exchange's perp markets, at most every 30 seconds, and names all of them whatever market it is for, so that the public accounts a call names do not tell what kind of call it is. By default no call asks the compute budget program for compute: `cancelAll`, `liquidate`, `liquidateRange` and `liquidateAccounts` are sent with the program's `extend_compute` instead, for 400,000 units. A request for compute is public, so a client that asks for it on one kind of call marks that call. The `computeUnits` option closes this: when it is set, every call the client signs with an order key (an order with or without exits, a cancel, a sync, an exit set, replaced, listed or cancelled, a liquidation, a transfer, a withdrawal) asks for that same number of units, and none is sent with `extend_compute`. Pick one number that covers the costliest call the client sends; a number outside 1 to `MAX_COMPUTE_UNITS` throws when the client is made.
+
+```ts
+const client = new TraderClient(
+  connection,
+  connection,
+  owner.publicKey,
+  keys,
+  PROGRAM_ID,
+  {
+    computeUnits: 1_400_000,
+  },
+);
+```
+
+On the next layout, `listExits(marketId)` returns the live exits of the position on that market, each an `ExitLine` with its `handle`: `list_exits_v4` writes them into the trader's own view, which only the owner reads, and the client reads the view back and decodes it with `exitsOfView(data)`; a view another call wrote over before the read throws, and the list is sent again. No public account and no log line holds an exit. `replaceExit(marketId, handle, spec)` swaps one exit for a new one of the same kind in one call; the result's `orderSeq` is the new handle, and a refusal is a result whose `code` says why. `cancelExits(marketId)` takes back every exit of the position, without handles; the result's `cancelled` says how many went. The client builds these three itself, with `InstructionsV4`'s `listExits`, `replaceTrigger` and `cancelExits`, and not through its `instructions` option: before each call it reads the root record and names the risk pages of the market and of every perp market it holds, the market's extension when it has one, and, once the pool is on, every pool page. Where the exchange has no root record (the current layout), each throws before anything is signed. The three builders name the accounts of `setTrigger`, those of `placeOrder` with the market's extension and heap, and a list or a cancel of every exit takes the same arguments whatever the position holds, so the public accounts of a list, a replace or a cancel of every exit do not say which it was or how many exits the position holds. Their results are of kind `EXIT_RESULT_KIND` (`listExits` 13, `replaceTrigger` 14, `cancelExits` 15).
 
 Save `keys.checkpoint` after every call and pass it to `OrderKeyManager.restore` to start a later session without searching the derivation from the start.
+
+## The next layout
+
+The next account layout (eleven markets, a pool of positions, a sidecar account) is served by the `_v4` instructions, which `InstructionsV4` and the classes beside it build; everything below is exported from the main entry point. A client sends the next layout's calls only to an exchange that is on it, and reads which one from the exchange's layout word:
+
+```ts
+import { EXCHANGE_LAYOUT_NEXT, decodeExchange } from "@noirwire/orderbook";
+
+const exchange = decodeExchange(account.data); // the data of Addresses.exchange
+const onNext = exchange.layout === EXCHANGE_LAYOUT_NEXT; // "NWX4"
+```
+
+`exchange.layout` is `EXCHANGE_LAYOUT_NEXT` on the next layout and `EXCHANGE_LAYOUT` on the current one (`layoutState` reads `"live"`); the next layout's seats are the current layout's, so `seatCapacity` is set on both. Whether the pool is on is in the root record: `decodeRoot4(data).homePages` is `HOME_PAGES_ON` once it is, and `Root4.gates` holds the feature bits (`ISOLATED_MARGIN`, `INBOX_CREDIT`, `SIZING`, `PROFIT_WAIT` and the others).
+
+The calls that value a seat name risk pages and, once the pool is on, pool pages (`PoolPart`: `poolPages` is `POOL_PAGE_NUMBERS`, or at least `homePageOf(seat)` for a call on the caller's own seat that holds a position in the pool). The examples below take `call` as a `PlaceOrderV4Call`: an order key's usual fields plus `riskPages` and, where it applies, `poolPages`.
+
+### Deposits and withdrawals
+
+`deposit` and `withdraw` take a final `principal` argument, `false` by default. An exchange whose pool is on (`homePages` is `HOME_PAGES_ON`) tracks each seat's principal in the sidecar account, whatever `PROFIT_WAIT` says, so every call that moves collateral names the sidecar writable: pass `true` there, and leave it `false` otherwise (`PrincipalUnnamed` when it is missing).
+
+```ts
+const next = new InstructionsV4();
+
+next.deposit(depositor, from, token, owner, asset, 1_000_000n, true);
+next.withdraw(owner, to, token, asset, 500_000n, riskPages, poolPages, true);
+```
+
+`withdrawByKey(orderKey, owner, replacement, expiresAt, to, token, asset, amount, riskPages, poolPages?, principal?)` is the same withdrawal signed by an order key. A seat's principal is `principalOf(sidecarData, seat)`.
+
+### The deposit inbox and claims
+
+A depositor pays on Solana with `baseDeposit(depositor, mint, amount)` of `InboxInstructionsV4`; the rollup then decides each record in order with `inboxCredit(depositors, refundable?, principal?)`. A record that cannot be credited because of its depositor (no usable view, or no seat free) leaves the queue for a claim with `inboxClaim(depositor)`. The depositor then ends the claim in one of two ways, and each closes the claim and gives its rent back to the exchange:
+
+```ts
+const inbox = new InboxInstructionsV4();
+
+inbox.creditClaim(owner, true); // credit the whole claim to the seat
+inbox.refundClaim(owner, to, token); // or pay it back out of custody to `to`
+```
+
+`depositClaim(depositor)` is the claim's address and `decodeDepositClaim(data)` reads it. `decodeInbox` and `decodeCursor` read the inbox and the rollup's cursor, and `dispositionOf(cursor, seq)` says what became of one record.
+
+### Isolated margin calls
+
+With the `ISOLATED_MARGIN` gate on, a seat holds a market in isolated margin: its own bucket of cash, so the market's loss cannot reach the rest of the seat. `MarginInstructionsV4` builds the two calls, with the order key's usual fields and the pool pages.
+
+```ts
+const margin = new MarginInstructionsV4();
+
+margin.setMarginMode({ ...call, poolPages }, true); // isolated; false returns to cross
+margin.moveIsolated({ ...call, poolPages, riskPages }, 250_000n); // into the bucket; negative takes out
+```
+
+`setMarginMode` is refused while the seat holds a position, an order or an exit on the market. `maxRemovable`, `bucketEquity`, `isBucketLiquidatable` and `isolatedLiquidationPrice` value a bucket for a screen, `sidecarBuckets(data, seat)` reads the buckets and `bucketCashOfResult(view)` the cash a `moveIsolated` result reports.
+
+### Exits sent with an order
+
+`InstructionsV4.placeOrder(call, order, exits)` takes the take profits and stop losses the order carries, each an `ExitSpec` (`kind` from `EXIT_KIND`, `flags` with `EXIT_WHOLE` to close the whole position, or `shareBps` of what the order opens, and a `trigger` price and `secret`). The market's heap is named last when there are any, and a call carries at most `EXIT_LIMIT` (8).
+
+```ts
+next.placeOrder(call, order, [
+  { kind: EXIT_KIND.stopLoss, flags: EXIT_WHOLE, trigger: 90_000n, secret },
+  { kind: EXIT_KIND.takeProfit, flags: EXIT_WHOLE, trigger: 120_000n, secret },
+]);
+```
+
+`orderWithExits(next, call, order, exits)` returns the transactions that send an order with more exits than fit one transaction: the order carries as many as fit and the rest follow as sets on the position the order opened.
+
+### Account-wide liquidation
+
+`liquidateAccounts(call, sweep)` builds `liquidate_accounts_v4`: each seat from `sweep.start` is valued once for all its markets, and a seat under maintenance is taken over on `call.marketId` when that is the lowest market it is due on. `AccountsSweep` is a `LiquidationRange` (`start`, `count`, `size`, `worstPrice`, `maxTakeovers`) with `fromMarket`, the first market still to try for the seat at `start`. Send it with the whole compute budget. The result's `orderSeq` carries the cursor, which `accountsCursor` reads:
+
+```ts
+const result = await client.liquidateAccounts(marketId, {
+  start: 0,
+  count: 64,
+  size: 10n,
+  worstPrice: 90_000n,
+  maxTakeovers: 4,
+  fromMarket: 0,
+});
+const { nextStart, nextMarket, named } = accountsCursor(result.orderSeq);
+// the next call starts at seat `nextStart` and market `nextMarket`;
+// when `named` is true the seat is due a takeover on `nextMarket`, which that call must act on.
+```
+
+### Sizing reads and loss settings
+
+`sizingOf(root4)` reads the admin's sizing settings (`SizingSettings`: `keeperSteps`, and a gap and an insurance share for each of three groups). The pure helpers check a market against them as the program does while `SIZING` is on: `marginDeficit` and `marginUsedBps` for the margin rule, `groupLosses`, `groupAllowance` and `largestCap` for the group rule, `groupOf(assetClass)` for a market's group.
+
+`lossSettingsOf(root4)` reads `{ profitWait, deadAfter }`, and `lossSettingsInBounds` checks a pair before `setLossSettings(admin, profitWait, deadAfter)` sends it. With `PROFIT_WAIT` on, a withdrawal above a seat's principal waits after an incident for `profitWait` seconds, never less than `MIN_PROFIT_WAIT` (3,600) and never more than `MAX_PROFIT_WAIT` (seven days), so a setting of 0 waits `MIN_PROFIT_WAIT`. `deadAfter` is 0 or at least `MIN_DEAD_AFTER`. `groupRoom(shareBps, insurance, spentByGroup, group)` is what a group may still spend.
+
+```ts
+const { profitWait, deadAfter } = lossSettingsOf(root4Data);
+const wait = Math.max(profitWait, MIN_PROFIT_WAIT);
+```
+
+### The vault
+
+`VaultInstructionsV4` builds the vault's calls and `decodeVault(data)` reads it. A holder asks with `requestDeposit(owner, seat, amount, valued)` or `requestWithdraw(owner, shares)` (`cancelDeposit(owner)` takes a pending deposit back), anyone prices the epoch with `closeEpoch(payer, valued)`, and the holder moves what it is owed to its own seat with `claim(owner, seat)`. `valued` is a `ValuedCall`: `riskPages`, and `poolPages` once the pool is on. `valueOfShares(vault, shares)` is what shares were worth at the last close, `doorAdmits(vault, owner)` says whether the door lets an owner request a deposit, and `decodeVaultClose` and `decodeVaultOrderResult` read the return data of a close and of `vaultPlace` and `vaultCancel`.
+
+```ts
+const vault = new VaultInstructionsV4();
+
+vault.requestDeposit(owner, seat, 1_000_000n, { riskPages, poolPages });
+vault.closeEpoch(payer, { riskPages, poolPages });
+vault.claim(owner, seat);
+```
+
+### Sessions
+
+A stock or metal market has a session, `SESSION.open` or `SESSION.closed`, while the `SESSIONS` gate is on. `setSession(authority, marketId, session)` sets it, signed by the admin or by the key `sessionAuthorityOf(root4)` names (null for none). `decodeMarketExt(data)` reads the market's extension, `marketsWithExt(root4)` lists the markets that have one, and a call on such a market passes `withExt: true`.
+
+```ts
+next.setSession(authority, marketId, SESSION.closed);
+```
+
+### Winding down a market with a dead feed
+
+With the `WIND_DOWN` gate on, the admin closes a perp market whose feed has been silent for `deadAfter` seconds at one settlement price, and anyone then settles every seat's position on it at that price, with no fee and no reward. `startWindDown(marketId, price, { admin, oraclePrice })` starts it, naming as `oraclePrice` the oracle account the market's feed is bound to (`decodePriceFeed(data).binding.account`): the program reads that account's newest observation too, so a feed that still publishes is never wound down, and any other account is refused with `WrongPriceAccount`. The start runs while the exchange is paused, and the market is paused for good. `windDownBand(mark, params)` gives the prices it takes, within the market's `maxMoveBps` of its last mark, and is null for a market with no mark. `settleWoundDown(marketId, seat, accounts)` settles one seat and `settleWoundDownRange(marketId, start, count, accounts)` every seat of a range; `accounts` names the risk pages (the market's own, or every perp market's while `GROUP_CAPS` is on) and, once the pool is on, `poolPages`. A seat that holds nothing there is a success that changes nothing, and a settlement is refused while the exchange is paused. `decodeMarketExt(data).windDown` reads the record: `price`, 0 on a market that is not wound down, and the `shortLots` not yet settled.
+
+```ts
+const band = windDownBand(feed.price, market.params);
+startWindDown(marketId, price, { admin, oraclePrice: feed.binding.account });
+settleWoundDownRange(marketId, 0, 64, { riskPages, poolPages });
+```
+
+## 0.13.0
+
+The next layout's client surface is documented above and brought up to date with the program: the account-wide liquidation builder and its cursor reader, deposits and withdrawals with `principal`, the claims that close when credited or refunded, isolated margin, exits sent with an order, listed, replaced and cancelled, the compute request, sizing reads, loss settings, the wind-down and the vault.
+
+- `InstructionsV4.liquidateAccounts`, `TraderClient.liquidateAccounts` and `accountsCursor` send and read the account-wide sweep.
+- `deposit`, `withdraw`, `withdrawByKey`, `inboxCredit` and `creditClaim` take `principal`, which names the sidecar writable so the seat's principal follows the money. Pass it once the pool is on, whatever `PROFIT_WAIT` says. `InstructionsV4.withdraw` and `withdrawByKey` also take `woundDown`, the ids of the wound-down markets the seat holds a position on, whose extensions they name read only and last, so that while `sessions` is open each is valued at its settlement price.
+- `InstructionsV4.listExits`, `replaceTrigger` and `cancelExits` build `list_exits_v4`, `replace_trigger_v4` and `cancel_exits_v4`, with the accounts of `setTrigger`; `exitsOfView` decodes the list a view holds, and `EXIT_RESULT_KIND` gives their result kinds. `TraderClient.listExits`, `replaceExit` and `cancelExits` send all three, valued from the root record; they need no `instructions` option.
+- `TraderClient`'s `computeUnits` option asks for the same compute on every call it signs with an order key, exits included, and drops `extend_compute`; it throws when the client is made for a number outside 1 to `MAX_COMPUTE_UNITS`.
+- `startWindDown`, `settleWoundDown`, `settleWoundDownRange`, `windDownBand` and `WIND_DOWN` build and check the dead-feed wind-down, and `decodeMarketExt(data).windDown` reads its record. `startWindDown` names the oracle account the feed is bound to.
+- On the next layout every order fills at most 8 resting orders and cancels what it has left, and an order a fired exit places fills at most 6, the rest tried again at a later pass: every fill costs a step and a half of `NEXT_LAYOUT_MAX_STEPS` (15), whatever the order carries. A large order is split by the caller.
+- `creditClaim` and `refundClaim` close the claim and give its rent back to the exchange, so they name the exchange writable and the rollup's rent vault and magic program.
+- `PoolPageSupply` is `{ capacity, low }`: a page is `low` once fewer than `POOL_LOW_PERCENT` of its slots were free above its reserve at the last publish. No count of free slots is public.
 
 ## 0.12.1
 

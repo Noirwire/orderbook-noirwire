@@ -30,6 +30,7 @@ const ROOT4_MARKET_EXT_MASK_AT = 64;
 const ROOT4_SESSION_AUTHORITY_AT = 96;
 const CLOCK_AT = 48;
 const CLOCK_RUNNING = 1;
+const WIND_DOWN_AT = 120;
 
 /** The largest multiplier `m` an extension takes, in parts per million: one. */
 export const MULT_PPM_MAX = 1_000_000;
@@ -73,6 +74,11 @@ export type MarketExt = {
   session: number;
   /** Whether the exchange was paused at the last call that settled the clock. */
   exchangePaused: boolean;
+  /**
+   * The wind-down record: the settlement price, 0 while the market is not wound down,
+   * and the short lots not yet settled.
+   */
+  windDown: { price: bigint; shortLots: bigint };
 };
 
 /** `settings` after `writer`, as `attach_market_ext_v4` and `update_market_ext_v4` read them. */
@@ -128,6 +134,8 @@ export function decodeMarketExt(data: Uint8Array): MarketExt {
   const running = reader.u8() === CLOCK_RUNNING;
   const session = reader.u8();
   const exchangePaused = reader.u8() === 1;
+  reader.seek(WIND_DOWN_AT);
+  const windDown = { price: reader.u64(), shortLots: reader.u64() };
   return {
     header,
     settings: {
@@ -146,6 +154,7 @@ export function decodeMarketExt(data: Uint8Array): MarketExt {
     running,
     session,
     exchangePaused,
+    windDown,
   };
 }
 

@@ -15,6 +15,8 @@ export const HOUSE_FIRST = 1 << 13;
 
 /** The longest profit wait, in seconds. */
 export const MAX_PROFIT_WAIT = 7 * 24 * 3_600;
+/** The shortest profit wait that applies, in seconds: a setting below it, zero by default, waits this long. */
+export const MIN_PROFIT_WAIT = 3_600;
 /** The shortest stale span a dead feed limit may name, in seconds, when one is set. */
 export const MIN_DEAD_AFTER = 3_600;
 

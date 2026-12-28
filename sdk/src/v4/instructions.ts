@@ -89,8 +89,16 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> &
     withExt?: boolean;
   };
 
-/** What `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4` take: an order key's usual call, with no risk markets. */
-export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets"> & PoolPart;
+/**
+ * What `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4` take: an order key's usual
+ * call, and the risk pages and extension flag an order on the market takes, which the call
+ * names with an order's flags and never reads, so no public account's signature list tells
+ * it from an order. Left out, `riskPages` is the page of the market's own row, which is all
+ * an order names while every perp market's row is on that page.
+ */
+export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets"> &
+  PoolPart &
+  Partial<Pick<PlaceOrderV4Call, "riskPages" | "withExt">>;
 
 /**
  * What `transfer_between_balances_v4` takes: an order key's usual call with no market,
@@ -134,19 +142,21 @@ const exitSpecs = (
   specs: ExitSpec[],
 ) => {
   data.u32(specs.length);
-  for (const spec of specs) {
-    data
-      .u8(spec.kind)
-      .u8(spec.flags)
-      .u16(spec.shareBps ?? 0)
-      .u32(spec.size ?? 0)
-      .u64(spec.trigger)
-      .u64(spec.worst ?? 0n)
-      .i64(spec.expiry ?? 0n)
-      .fixed(spec.secret, SECRET_LEN);
-  }
+  for (const spec of specs) exitSpec(data, spec);
   return data;
 };
+
+/** One spec's 48 bytes after `data`. */
+const exitSpec = (data: ReturnType<typeof instructionData>, spec: ExitSpec) =>
+  data
+    .u8(spec.kind)
+    .u8(spec.flags)
+    .u16(spec.shareBps ?? 0)
+    .u32(spec.size ?? 0)
+    .u64(spec.trigger)
+    .u64(spec.worst ?? 0n)
+    .i64(spec.expiry ?? 0n)
+    .fixed(spec.secret, SECRET_LEN);
 
 /** The data of an instruction that opens with the four order keys. */
 const withOrderKeys = (name: string, orderKeys: PublicKey[]) => {
@@ -711,7 +721,10 @@ export class InstructionsV4 {
       | "liquidate_range_v4"
       | "liquidate_accounts_v4"
       | "set_trigger_v4"
-      | "cancel_trigger_v4",
+      | "cancel_trigger_v4"
+      | "replace_trigger_v4"
+      | "list_exits_v4"
+      | "cancel_exits_v4",
     call: PlaceOrderV4Call,
   ) {
     return instructionData(name)
@@ -747,10 +760,15 @@ export class InstructionsV4 {
     ];
   }
 
-  /** The accounts of an exit call: those of `place_order_v4` with the market's heap after its fixed accounts. */
+  /**
+   * The accounts of an exit call: those of `place_order_v4`, the market's extension with
+   * the same flag (`withExt`), then the market's heap, so no public account's signature
+   * list tells an exit call from an order.
+   */
   private exitMetas(call: PlaceOrderV4Call): Meta[] {
     return [
       ...this.orderAccounts(call),
+      this.clockMeta(call.marketId, call.withExt),
       writable(this.next.heap(call.marketId)),
       ...this.riskPageMetas(call.riskPages, call.marketId),
       ...this.poolMetas(call.poolPages),
@@ -782,6 +800,45 @@ export class InstructionsV4 {
     return this.instruction(
       this.exitMetas(call),
       this.keyedData("cancel_trigger_v4", call).u64(handle).build(),
+    );
+  }
+
+  /**
+   * Replaces the caller's exit on `call.marketId` that `handle` names with `spec`, of the
+   * same kind, in one call, with the accounts of `setTrigger`: the new exit keeps the old
+   * one's place and room, and its handle is the result's `orderSeq`; the old handle names
+   * nothing from then on. A refusal (`ExitNotFound`, `ExitInvalid`, `ExitLimit`) is a
+   * result in the view and changes nothing.
+   */
+  replaceTrigger(call: PlaceOrderV4Call, handle: bigint, spec: ExitSpec) {
+    return this.instruction(
+      this.exitMetas(call),
+      exitSpec(
+        this.keyedData("replace_trigger_v4", call).u64(handle),
+        spec,
+      ).build(),
+    );
+  }
+
+  /**
+   * Writes the caller's live exits on `call.marketId` into its own view, with the accounts
+   * of `setTrigger`: read them with `exitsOfView`. Nothing else is written.
+   */
+  listExits(call: PlaceOrderV4Call) {
+    return this.instruction(
+      this.exitMetas(call),
+      this.keyedData("list_exits_v4", call).build(),
+    );
+  }
+
+  /**
+   * Takes back every exit of the caller's position on `call.marketId`, without handles,
+   * with the accounts of `setTrigger`; the result's `cancelled` says how many went.
+   */
+  cancelExits(call: PlaceOrderV4Call) {
+    return this.instruction(
+      this.exitMetas(call),
+      this.keyedData("cancel_exits_v4", call).build(),
     );
   }
 
@@ -1307,17 +1364,14 @@ export class InstructionsV4 {
     );
   }
 
+  /** The accounts of the cancels and the sync: an order's (`orderMetas`). */
   private cancelMetas(call: CancelV4Call): Meta[] {
-    return [
-      signer(call.orderKey),
-      writable(this.addresses.view(call.owner)),
-      readonly(this.addresses.exchange),
-      writable(this.addresses.ledger),
-      writable(this.addresses.market(call.marketId)),
-      writable(this.addresses.book(call.marketId)),
-      readonly(this.addresses.priceFeed(call.marketId)),
-      ...this.poolMetas(call.poolPages),
-    ];
+    return this.orderMetas({
+      ...call,
+      riskPages: call.riskPages ?? [
+        Math.floor(call.marketId / RISK_ROWS_PER_PAGE),
+      ],
+    });
   }
 
   /** `cancelOrder` on the next layout. */
@@ -1346,8 +1400,10 @@ export class InstructionsV4 {
    * seat that holds a position in the pool needs `poolPages`. The sidecar is always
    * named, read only without `poolPages`, so once the pool is on a withdrawal that
    * empties a seat that lists no exit gives the seat back; with `principal`, which an
-   * exchange whose root record sets `PROFIT_WAIT` needs, it is writable either way and
-   * the withdrawal lowers the seat's principal.
+   * exchange whose pool is on needs, it is writable either way and the withdrawal lowers
+   * the seat's principal. `woundDown` names, read only and last, the extensions of the
+   * wound-down markets the seat holds a position on, so that while `sessions` is open
+   * each is valued at its settlement price.
    */
   withdraw(
     owner: PublicKey,
@@ -1358,6 +1414,7 @@ export class InstructionsV4 {
     riskPages: number[],
     poolPages?: number[],
     principal = false,
+    woundDown: number[] = [],
   ) {
     return this.instruction(
       this.withdrawMetas(
@@ -1368,6 +1425,7 @@ export class InstructionsV4 {
         riskPages,
         poolPages,
         principal,
+        woundDown,
       ),
       assetKind(instructionData("withdraw_v4"), asset).u64(amount).build(),
     );
@@ -1382,6 +1440,7 @@ export class InstructionsV4 {
     riskPages: number[],
     poolPages: number[] | undefined,
     principal: boolean,
+    woundDown: number[],
   ): Meta[] {
     return [
       signer(signedBy),
@@ -1396,6 +1455,7 @@ export class InstructionsV4 {
       ...this.outflowMetas(),
       ...this.riskPageMetas(riskPages),
       ...(poolPages ?? []).map((page) => writable(this.next.poolPage(page))),
+      ...woundDown.map((id) => readonly(marketExtAddress(this.programId, id))),
     ];
   }
 
@@ -1455,8 +1515,8 @@ export class InstructionsV4 {
    * `deposit` on the next layout: credits the seat of `owner` out of the depositor's token
    * account `from`, by the same rules. Refused while the core switch is closed or the
    * exchange is paused. With `principal`, which a collateral deposit needs on an exchange
-   * whose root record sets `PROFIT_WAIT`, the sidecar follows, writable, and the deposit
-   * raises the seat's principal.
+   * whose pool is on, the sidecar follows, writable, and the deposit raises the seat's
+   * principal.
    */
   deposit(
     depositor: PublicKey,
@@ -1574,7 +1634,7 @@ export class InstructionsV4 {
     );
   }
 
-  /** `withdrawByKey` on the next layout, with the risk pages, pool pages and `principal` `withdraw` takes. */
+  /** `withdrawByKey` on the next layout, with the risk pages, pool pages, `principal` and wound-down markets `withdraw` takes. */
   withdrawByKey(
     orderKey: PublicKey,
     owner: PublicKey,
@@ -1587,6 +1647,7 @@ export class InstructionsV4 {
     riskPages: number[],
     poolPages?: number[],
     principal = false,
+    woundDown: number[] = [],
   ) {
     return this.instruction(
       this.withdrawMetas(
@@ -1597,6 +1658,7 @@ export class InstructionsV4 {
         riskPages,
         poolPages,
         principal,
+        woundDown,
       ),
       assetKind(
         instructionData("withdraw_by_key_v4")

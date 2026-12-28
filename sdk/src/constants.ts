@@ -47,9 +47,9 @@ export const TOKENS = 4;
 export const MAX_OPEN_ORDERS = 32;
 export const MAX_FILLS = 32;
 /**
- * The most fills one call makes on the next layout, whatever the exchange's `max_steps`
- * allows: fifteen makers at twelve positions each fit in one transaction's compute and
- * sixteen do not.
+ * The most steps one call takes on the next layout, whatever the exchange's `max_steps`
+ * allows. Every order gives up two of them, and one more on a market with an extension,
+ * and a fill takes a step and a half, so an order fills at most eight makers.
  */
 export const NEXT_LAYOUT_MAX_STEPS = 15;
 /**
@@ -58,11 +58,12 @@ export const NEXT_LAYOUT_MAX_STEPS = 15;
  */
 export const MAX_SKIPS = 96;
 /**
- * On the next layout, the most fills and removals an order a fired exit places
- * takes, below an order's own limit, so the costliest single fire fits one
- * transaction. Under a stop such an order walks past nothing: a resting order
- * whose maker a fill could only grow is removed, as a step. A fire that stops
- * on this budget is a partial fill, and its exit is tried again.
+ * On the next layout, the steps an order a fired exit places may take, below an
+ * order's own limit, so the costliest single fire fits one transaction. A fill
+ * takes a step and a half, so such an order fills at most six. Under a stop, of
+ * the resting orders whose maker a fill could only grow, it removes at most ten,
+ * a quarter of a step each, and skips the rest as an ordinary order does. A fire
+ * that stops on this budget is a partial fill, and its exit is tried again.
  */
 export const FIRED_ORDER_STEPS = 10;
 export const TAPE_FILLS = 512;

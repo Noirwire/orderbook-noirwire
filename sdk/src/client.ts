@@ -1,4 +1,5 @@
 import {
+  ComputeBudgetProgram,
   Connection,
   PublicKey,
   type TransactionInstruction,
@@ -39,6 +40,7 @@ import {
   BLOCKHASH_REFRESH_MS,
   BlockhashCache,
 } from "./internal/blockhashes.js";
+import { MAX_COMPUTE_UNITS } from "./internal/computeBudget.js";
 import { KeyedTransaction } from "./internal/keyedTransaction.js";
 import { refusalOnPublicSettings } from "./internal/marketRules.js";
 import { PROGRAM_ERROR } from "./internal/programErrors.js";
@@ -65,6 +67,19 @@ import {
   inBackground,
   type SocketFactory,
 } from "./viewFeed.js";
+import {
+  MARKET_IDS,
+  POOL_PAGE_NUMBERS,
+  RISK_ROWS_PER_PAGE,
+  decodeRoot4,
+} from "./v4/accounts.js";
+import { EXIT_RESULT_KIND, exitsOfView, type ExitLine } from "./v4/exits.js";
+import { marketsWithExt } from "./v4/funding.js";
+import {
+  InstructionsV4,
+  type ExitSpec,
+  type PlaceOrderV4Call,
+} from "./v4/instructions.js";
 
 export type PlaceOrderOptions = {
   /** Seconds the order stays sendable for. The program refuses more than 60. */
@@ -103,9 +118,22 @@ export type TraderClientOptions = {
   /**
    * What the client builds its instructions with. `new Instructions(programId)`
    * by default; a caller on the next layout passes builders that make the
-   * `_v4` forms of the calls it sends.
+   * `_v4` forms of the calls it sends. The exit calls (`listExits`,
+   * `replaceExit`, `cancelExits`) run on the next layout only and do not use
+   * them: the client builds those itself from the root record.
    */
   instructions?: Instructions;
+  /**
+   * When set, every call this client signs with an order key, whatever it is
+   * (an order with or without exits, a cancel, a sync, a liquidation, a
+   * transfer, a withdrawal, an exit set, cancelled, replaced or listed, every
+   * exit taken back), asks the compute budget program for this many units, 1
+   * to `MAX_COMPUTE_UNITS`, the same request every time, and none is sent
+   * with `extend_compute`. Pick
+   * a number that covers the costliest call the client sends. Unset by
+   * default: no call asks for compute.
+   */
+  computeUnits?: number;
 };
 
 /** What `confirmSeat` found: the view as `sync_view` left it, and whether it holds a seat. */
@@ -152,6 +180,19 @@ const refusedForItsExpiry = (error: unknown) =>
   error instanceof TransactionFailed &&
   error.code !== null &&
   EXPIRY_REFUSALS.includes(error.code);
+
+/** The one compute request every order-key call carries when `units` is set. */
+function computeRequestOf(
+  units: number | undefined,
+): TransactionInstruction | undefined {
+  if (units === undefined) return undefined;
+  if (!Number.isInteger(units) || units < 1 || units > MAX_COMPUTE_UNITS) {
+    throw new Error(
+      `computeUnits must be a whole number from 1 to ${MAX_COMPUTE_UNITS}: ${units}`,
+    );
+  }
+  return ComputeBudgetProgram.setComputeUnitLimit({ units });
+}
 
 type BuildInstructions = (
   use: OrderKeyUse,
@@ -278,6 +319,7 @@ function unsettled(
 export class TraderClient {
   readonly instructions: Instructions;
   readonly addresses: Addresses;
+  private readonly exitCalls: InstructionsV4;
   reader: Connection;
   private readonly feed?: ViewFeed;
   private readonly blockhashes: BlockhashCache;
@@ -289,6 +331,7 @@ export class TraderClient {
   >();
   private perpMarketsRead?: { readAt: number; ids: number[] };
   private upkeep?: ReturnType<typeof setInterval>;
+  private readonly computeRequest?: TransactionInstruction;
 
   constructor(
     readonly connection: Connection,
@@ -301,6 +344,8 @@ export class TraderClient {
     this.reader = reader;
     this.instructions = options.instructions ?? new Instructions(programId);
     this.addresses = this.instructions.addresses;
+    this.exitCalls = new InstructionsV4(this.instructions.programId);
+    this.computeRequest = computeRequestOf(options.computeUnits);
     this.blockhashes = new BlockhashCache(connection);
     this.clock = new RollupClock(connection);
     const socket = options.socket ?? globalSocket();
@@ -671,6 +716,111 @@ export class TraderClient {
   }
 
   /**
+   * The next layout's live exits of the position on `marketId`, each with the
+   * handle `replaceExit` and a cancel take: `list_exits_v4` writes them into
+   * the view, which only the owner reads, and the client reads them back. A
+   * view another call wrote over before the read throws; list again.
+   */
+  async listExits(
+    marketId: number,
+    expirySeconds?: number,
+  ): Promise<OrderResult & Timing & { exits: ExitLine[] }> {
+    const valued = await this.exitCallOn(marketId);
+    const result = await this.keyed(
+      EXIT_RESULT_KIND.listExits,
+      marketId,
+      (call) => this.exitCalls.listExits(valued(call)),
+      false,
+      expirySeconds,
+    );
+    const account = await this.reader.getAccountInfo(
+      this.addresses.view(this.owner),
+    );
+    const listed = account && exitsOfView(account.data);
+    if (!listed || listed.marketId !== marketId) {
+      throw new Error(
+        `the view no longer holds the exits listed on market ${marketId}: list again`,
+      );
+    }
+    return { ...result, exits: listed.exits };
+  }
+
+  /**
+   * Replaces the next layout's exit on `marketId` that `handle` names with
+   * `spec`, of the same kind, in one call: the result's `orderSeq` is the new
+   * exit's handle, and a refusal is a result whose `code` says why.
+   */
+  async replaceExit(
+    marketId: number,
+    handle: bigint,
+    spec: ExitSpec,
+    expirySeconds?: number,
+  ): Promise<OrderResult & Timing> {
+    const valued = await this.exitCallOn(marketId);
+    return this.keyed(
+      EXIT_RESULT_KIND.replaceTrigger,
+      marketId,
+      (call) => this.exitCalls.replaceTrigger(valued(call), handle, spec),
+      false,
+      expirySeconds,
+    );
+  }
+
+  /**
+   * Takes back every exit of the next layout's position on `marketId`, without
+   * handles, in one call: the result's `cancelled` says how many went.
+   */
+  async cancelExits(
+    marketId: number,
+    expirySeconds?: number,
+  ): Promise<OrderResult & Timing> {
+    const valued = await this.exitCallOn(marketId);
+    return this.keyed(
+      EXIT_RESULT_KIND.cancelExits,
+      marketId,
+      (call) => this.exitCalls.cancelExits(valued(call)),
+      false,
+      expirySeconds,
+    );
+  }
+
+  /**
+   * An order-key call on `marketId` as the next layout's exit calls take it,
+   * from the root record read now: the risk pages of the market and of every
+   * perp market the root record holds, the market's extension when it has
+   * one, and every pool page once the pool is on.
+   */
+  private async exitCallOn(
+    marketId: number,
+  ): Promise<(call: OrderKeyCall) => PlaceOrderV4Call> {
+    const account = await this.connection.getAccountInfo(
+      this.exitCalls.next.root4,
+    );
+    if (!account) {
+      throw new Error(
+        `exits run on the next layout only, and its root record does not exist: market ${marketId}`,
+      );
+    }
+    const root = decodeRoot4(account.data);
+    const perps = Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
+      (id) => (root.perpMask >> BigInt(id)) & 1n,
+    );
+    const riskPages = [
+      ...new Set(
+        [marketId, ...perps].map((id) => Math.floor(id / RISK_ROWS_PER_PAGE)),
+      ),
+    ].sort((a, b) => a - b);
+    const withExt = marketsWithExt(account.data).includes(marketId);
+    const poolPages = root.homePages === 0 ? undefined : POOL_PAGE_NUMBERS;
+    return ({ riskMarkets: _, ...call }) => ({
+      ...call,
+      riskPages,
+      withExt,
+      poolPages,
+    });
+  }
+
+  /**
    * Whether the view holds a seat right now. A view records a seat index, but
    * the release sweep may have given the seat back without touching the view,
    * so the record alone proves nothing. This sends `sync_view`, which repairs
@@ -734,7 +884,9 @@ export class TraderClient {
       kind,
       (use, clientOrderId, expiresAt) => [
         build(this.keyCall(use, market, clientOrderId, expiresAt, perp)),
-        ...(extend ? [this.instructions.extendCompute()] : []),
+        ...(extend && !this.computeRequest
+          ? [this.instructions.extendCompute()]
+          : []),
       ],
       expirySeconds,
     );
@@ -774,9 +926,10 @@ export class TraderClient {
       const before = await this.watermark();
       const expiresAt = clock() + within;
       const watched = this.begin(before, kind, expiresAt);
-      const confirmation = await this.confirmed(watched, clock, waits, () =>
-        build(watched.use, watched.clientOrderId, BigInt(expiresAt)),
-      );
+      const confirmation = await this.confirmed(watched, clock, waits, () => [
+        ...(this.computeRequest ? [this.computeRequest] : []),
+        ...build(watched.use, watched.clientOrderId, BigInt(expiresAt)),
+      ]);
       return { watched, confirmation };
     });
   }

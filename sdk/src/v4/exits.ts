@@ -44,22 +44,100 @@ export function exitParentOf(slot: PoolSlot): ExitParent | null {
   return orderSeq === 0n && filled === 0 ? null : { orderSeq, filled };
 }
 
+/** `OrderResult.kind` of the next layout's exit calls beyond a set and a cancel (`TRIGGER_RESULT_KIND`). */
+export const EXIT_RESULT_KIND = {
+  listExits: 13,
+  replaceTrigger: 14,
+  cancelExits: 15,
+} as const;
+
+/** Bytes of one line of a view's list of exits. */
+export const EXIT_VIEW_LEN = 64;
+/** The byte after a view snapshot's layout once `list_exits_v4` wrote it; the next byte is the count. */
+export const EXITS_LISTED = 1;
+/** `ExitLine.state`. */
+export const EXIT_VIEW_STATE = { waiting: 1, armed: 2, retry: 3 } as const;
+/** `ExitLine.flags` bits. */
+export const EXIT_VIEW_FLAG = {
+  whole: 1,
+  firesBelow: 2,
+  parentDone: 4,
+  unfillable: 8,
+  blocked: 16,
+} as const;
+
+const VIEW_SNAPSHOT_MARKET_AT = 1672;
+const VIEW_EXITS_LISTED_AT = 1674;
+const VIEW_EXITS_AT = 1680;
+
+/** One live exit as `list_exits_v4` wrote it into its owner's view. */
+export type ExitLine = {
+  /** `EXIT_KIND`. */
+  kind: number;
+  /** `EXIT_VIEW_STATE`. */
+  state: number;
+  /** `EXIT_VIEW_FLAG` bits. */
+  flags: number;
+  /** The share of its order's fills an exit an order carries covers; 0 for one set on its own. */
+  shareBps: number;
+  trigger: bigint;
+  worst: bigint;
+  expiry: bigint;
+  /** The order an exit an order carries rides on; 0n for one set on its own. */
+  parentSeq: bigint;
+  /** The fixed size of an exit on part of the position; 0 otherwise. */
+  lots: number;
+  executed: number;
+  /** The lots it would close if it fired now. */
+  armed: number;
+  /** The opening fills of its order an exit an order carries has seen. */
+  cum: number;
+  /** What `cancelTrigger` and `replaceTrigger` take. */
+  handle: bigint;
+};
+
+/**
+ * The exits a view's last `list_exits_v4` wrote, with the market they are of, or null
+ * when its snapshot holds orders instead (a sync, or a write of the seat alone, since).
+ */
+export function exitsOfView(
+  data: Uint8Array,
+): { marketId: number; exits: ExitLine[] } | null {
+  const reader = new Reader(data);
+  if (reader.seek(VIEW_EXITS_LISTED_AT).u8() !== EXITS_LISTED) return null;
+  const count = reader.u8();
+  const marketId = reader.seek(VIEW_SNAPSHOT_MARKET_AT).u8();
+  const exits = Array.from({ length: count }, (_, at) => {
+    reader.seek(VIEW_EXITS_AT + at * EXIT_VIEW_LEN);
+    const kind = reader.u8();
+    const state = reader.u8();
+    const flags = reader.u8();
+    reader.skip(1);
+    const shareBps = reader.u16();
+    reader.skip(2);
+    return {
+      kind,
+      state,
+      flags,
+      shareBps,
+      trigger: reader.u64(),
+      worst: reader.u64(),
+      expiry: reader.i64(),
+      parentSeq: reader.u64(),
+      lots: reader.u32(),
+      executed: reader.u32(),
+      armed: reader.u32(),
+      cum: reader.u32(),
+      handle: reader.u64(),
+    };
+  });
+  return { marketId, exits };
+}
+
 /** The best-effort records a heap's bytes count (bytes 12 to 16): those that hold neither of a position's two places. */
 export function heapBestEffortOf(data: Uint8Array): number {
   return new Reader(data).seek(HEAP_BEST_EFFORT_AT).u32();
 }
-
-/**
- * The passes of `fire_triggers_v4` on every market that may have left work, as the Stats4
- * account's bytes count them (header bytes 12 to 16, wrapping at 2^32). A pass that moved
- * it took every step it was given or ran out of room to judge the records due, so the
- * caller should send another.
- */
-export function saturatedPassesOf(stats4: Uint8Array): number {
-  return new Reader(stats4).seek(STATS4_SATURATED_AT).u32();
-}
-
-const STATS4_SATURATED_AT = 12;
 
 /**
  * Admin only, read only: checks `count` positions, 1 to `AUDIT_RANGE_MAX`, of heap
