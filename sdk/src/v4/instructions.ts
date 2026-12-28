@@ -94,7 +94,9 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> &
  * call, and the risk pages and extension flag an order on the market takes, which the call
  * names with an order's flags and never reads, so no public account's signature list tells
  * it from an order. Left out, `riskPages` is the page of the market's own row, which is all
- * an order names while every perp market's row is on that page.
+ * an order names only while every perp market's row is on that page: a caller names the
+ * pages an order names, as `TraderClient` does from the root record
+ * (`NextLayoutValuation`).
  */
 export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets"> &
   PoolPart &
@@ -103,7 +105,9 @@ export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets"> &
 /**
  * What `transfer_between_balances_v4` takes: an order key's usual call with no market,
  * and exactly the risk pages, by number and in rising order, that hold the row of every
- * perp market the exchange has.
+ * perp market the exchange has. Once the pool is on the call names the sidecar, writable,
+ * which `poolPages` brings: pass `poolPages`, `[]` when the seat holds nothing in the
+ * pool, or the call is refused with `PrincipalUnnamed`.
  */
 export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> &
   PoolPart & {
@@ -761,6 +765,20 @@ export class InstructionsV4 {
   }
 
   /**
+   * The accounts of the liquidations: those of `place_order_v4` with every risk page
+   * writable, since a takeover may mark a closed market's row on any of them
+   * (`docs/next-layout/08-loss-bounds.md`, 4.5).
+   */
+  private liquidationMetas(call: PlaceOrderV4Call): Meta[] {
+    const pages = call.riskPages.map((page) => this.next.riskPage(page));
+    return this.orderMetas(call).map((meta) =>
+      pages.some((page) => page.equals(meta.pubkey))
+        ? writable(meta.pubkey)
+        : meta,
+    );
+  }
+
+  /**
    * The accounts of an exit call: those of `place_order_v4`, the market's extension with
    * the same flag (`withExt`), then the market's heap, so no public account's signature
    * list tells an exit call from an order.
@@ -964,9 +982,11 @@ export class InstructionsV4 {
   }
 
   /**
-   * `liquidate` on the next layout, with the accounts of `placeOrder`: every perp market
-   * is valued from the risk pages in `call.riskPages`, and the market's own page is
-   * rewritten. It runs while the exchange is paused and while the core switch is closed.
+   * `liquidate` on the next layout, with the accounts of `placeOrder` and every risk page
+   * writable: every perp market is valued from the risk pages in `call.riskPages`, the
+   * market's own page is rewritten, and a closed market's row may take the mark of a
+   * debt the takeover left there. It runs while the exchange is paused and while the
+   * core switch is closed.
    */
   liquidate(
     call: PlaceOrderV4Call,
@@ -975,7 +995,7 @@ export class InstructionsV4 {
     worstPrice: bigint,
   ) {
     return this.instruction(
-      this.orderMetas(call),
+      this.liquidationMetas(call),
       this.keyedData("liquidate_v4", call)
         .u32(target)
         .u64(size)
@@ -990,7 +1010,7 @@ export class InstructionsV4 {
    */
   liquidateRange(call: PlaceOrderV4Call, range: LiquidationRange) {
     return this.instruction(
-      this.orderMetas(call),
+      this.liquidationMetas(call),
       this.keyedData("liquidate_range_v4", call)
         .u32(range.start)
         .u16(range.count)
@@ -1009,7 +1029,7 @@ export class InstructionsV4 {
    */
   liquidateAccounts(call: PlaceOrderV4Call, sweep: AccountsSweep) {
     return this.instruction(
-      this.orderMetas(call),
+      this.liquidationMetas(call),
       this.keyedData("liquidate_accounts_v4", call)
         .u32(sweep.start)
         .u16(sweep.count)
@@ -1398,10 +1418,16 @@ export class InstructionsV4 {
    * `withdraw` on the next layout. `riskPages` are the pages, by number, that hold the
    * row of every perp market the exchange has; a withdrawal without one is refused. A
    * seat that holds a position in the pool needs `poolPages`. The sidecar is always
-   * named, read only without `poolPages`, so once the pool is on a withdrawal that
-   * empties a seat that lists no exit gives the seat back; with `principal`, which an
-   * exchange whose pool is on needs, it is writable either way and the withdrawal lowers
-   * the seat's principal. `woundDown` names, read only and last, the extensions of the
+   * named: writable with `principal` or with `poolPages`, read only otherwise. Once the
+   * pool is on, two kinds of withdrawal write the seat's principal and so need the
+   * sidecar writable, or are refused with `PrincipalUnnamed` and change nothing: every
+   * collateral withdrawal, which lowers the principal, and a spot withdrawal that empties
+   * a seat that lists no exit, which gives the seat back and sets its principal to zero.
+   * Pass `principal` (or `poolPages`) for both. Any other spot withdrawal reads no
+   * principal and needs neither, the profit wait on or off; so a caller that cannot tell
+   * whether a spot withdrawal empties its seat passes `principal`, which is never
+   * refused once the pool is on. Before the pool is on, none needs it. `principal` is
+   * `false` unless given. `woundDown` names, read only and last, the extensions of the
    * wound-down markets the seat holds a position on, so that while `sessions` is open
    * each is valued at its settlement price.
    */
@@ -1579,7 +1605,9 @@ export class InstructionsV4 {
 
   /**
    * `transferBetweenBalances` on the next layout: names no market, and values the debit
-   * against the risk pages in `call.riskPages`, as `withdraw` does.
+   * against the risk pages in `call.riskPages` with every position at a fresh mark. Once
+   * the pool is on, `call.poolPages` must be given (`[]` names the sidecar alone), and the
+   * move lowers the seat's principal out of collateral or raises it into collateral.
    */
   transferBetweenBalances(
     call: TransferV4Call,
@@ -1608,13 +1636,18 @@ export class InstructionsV4 {
     );
   }
 
-  /** `closeTrader` on the next layout: its accounts, then the root record and the sidecar. */
-  closeTrader(owner: PublicKey) {
+  /**
+   * `closeTrader` on the next layout: its accounts, then the root record and the sidecar.
+   * With `principal`, which closing a seat needs once the pool is on, the sidecar is
+   * writable and the seat given back has its principal set to zero; without it the
+   * sidecar is read only, as before the pool is on, when it need not exist.
+   */
+  closeTrader(owner: PublicKey, principal = false) {
     return this.instruction(
       [
         ...this.current.closeTrader(owner).keys,
         readonly(this.next.root4),
-        readonly(this.next.sidecar),
+        principal ? writable(this.next.sidecar) : readonly(this.next.sidecar),
       ],
       instructionData("close_trader_v4").build(),
     );

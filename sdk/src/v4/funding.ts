@@ -79,6 +79,16 @@ export type MarketExt = {
    * and the short lots not yet settled.
    */
   windDown: { price: bigint; shortLots: bigint };
+  /** The rollup time the rise of maintenance `marginRiseBps` was announced; 0 when none is. */
+  marginRiseAt: bigint;
+  /** The rollup time the market's status last entered or left paused; 0 before the first. */
+  pauseChangedAt: bigint;
+  /**
+   * The maintenance margin announced, in basis points, which the same update sent again
+   * a full day in which neither the exchange nor the market was paused applies; 0 when
+   * none is announced.
+   */
+  marginRiseBps: number;
 };
 
 /** `settings` after `writer`, as `attach_market_ext_v4` and `update_market_ext_v4` read them. */
@@ -136,6 +146,9 @@ export function decodeMarketExt(data: Uint8Array): MarketExt {
   const exchangePaused = reader.u8() === 1;
   reader.seek(WIND_DOWN_AT);
   const windDown = { price: reader.u64(), shortLots: reader.u64() };
+  const marginRiseAt = reader.i64();
+  const pauseChangedAt = reader.i64();
+  const marginRiseBps = reader.u16();
   return {
     header,
     settings: {
@@ -155,6 +168,9 @@ export function decodeMarketExt(data: Uint8Array): MarketExt {
     session,
     exchangePaused,
     windDown,
+    marginRiseAt,
+    pauseChangedAt,
+    marginRiseBps,
   };
 }
 

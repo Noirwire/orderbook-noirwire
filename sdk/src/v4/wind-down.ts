@@ -10,11 +10,11 @@ import type { MarketParams } from "../accounts.js";
 import { Addresses } from "../addresses.js";
 import { instructionData } from "../bytes.js";
 import { PROGRAM_ID } from "../constants.js";
-import { AddressesV4, RISK_ROWS_PER_PAGE } from "./accounts.js";
+import { AddressesV4 } from "./accounts.js";
 import { marketExtAddress } from "./funding.js";
 import type { PoolPart } from "./instructions.js";
 
-/** Bit 14 of the root record's `gates`, `wind_down`: the admin may wind a market with a dead feed down. It needs no other bit. */
+/** Bit 14 of the root record's `gates`, `wind_down`: the admin may wind a market with a dead feed down. It needs no other bit, and gates only the start: a market already wound down settles whatever it says. */
 export const WIND_DOWN = 1 << 14;
 
 /** The program's `MAX_PRICE`, the highest price it takes, in quote atoms a lot. */
@@ -53,8 +53,10 @@ export type StartWindDownAccounts = {
 
 /**
  * What a settlement names besides the market: the risk pages by rising page number, the
- * market's own writable, which is all it needs while `GROUP_CAPS` is off and every perp
- * market's page while it is on; and, once the pool is on, all eight pool pages.
+ * market's own alone while `GROUP_CAPS` is off and every perp market's page while it is
+ * on; and, once the pool is on, all eight pool pages. Every risk page is named writable,
+ * since under `PROFIT_WAIT` a settlement may mark a closed market's row on any of them
+ * (`docs/next-layout/08-loss-bounds.md`, 4.5), as a liquidation's are.
  */
 export type SettleWoundDownAccounts = PoolPart & {
   riskPages: number[];
@@ -66,8 +68,10 @@ export type SettleWoundDownAccounts = PoolPart & {
  * feed has been silent for `dead_after` seconds. Refused, changing nothing, with
  * `WindDownState` on a market that is not a perp or is wound down already,
  * `WindDownEarly` while the feed is not silent, `WindDownPrice` for a price outside
- * `windDownBand`, and `WrongPriceAccount` unless `oraclePrice` is the account the feed
- * is bound to. The market becomes paused for good. It runs while the exchange is paused.
+ * `windDownBand`, `WrongPriceAccount` unless `oraclePrice` is the account the feed
+ * is bound to, and the read's own error (`WrongPriceAccountOwner` to
+ * `WrongPriceExponent`) when that account holds no observation that can be read. The
+ * market becomes paused for good. It runs while the exchange is paused.
  */
 export function startWindDown(
   marketId: number,
@@ -102,7 +106,6 @@ function settleKeys(
   const programId = accounts.programId ?? PROGRAM_ID;
   const addresses = new Addresses(programId);
   const next = new AddressesV4(programId);
-  const own = Math.floor(marketId / RISK_ROWS_PER_PAGE);
   const pool =
     accounts.poolPages === undefined
       ? []
@@ -120,11 +123,7 @@ function settleKeys(
       writable(addresses.book(marketId)),
       readonly(addresses.priceFeed(marketId)),
       writable(marketExtAddress(programId, marketId)),
-      ...accounts.riskPages.map((page) =>
-        page === own
-          ? writable(next.riskPage(page))
-          : readonly(next.riskPage(page)),
-      ),
+      ...accounts.riskPages.map((page) => writable(next.riskPage(page))),
       ...pool,
     ],
   };
@@ -135,8 +134,9 @@ function settleKeys(
  * price. Its resting orders there are released, its position is closed at the price
  * with its funding as the index stood, and a debt the close leaves is paid as a
  * liquidation's is. No fee and no reward. A seat that holds nothing there is a success
- * that changes nothing. Refused with `WindDownState` on a market not wound down and with
- * `ExchangePaused` while the exchange is paused.
+ * that changes nothing. Refused with `WindDownState` on a market not wound down. The
+ * market's own record admits it, not `WIND_DOWN`, and it runs while the exchange is
+ * paused, as a liquidation does.
  */
 export function settleWoundDown(
   marketId: number,
@@ -152,7 +152,11 @@ export function settleWoundDown(
   });
 }
 
-/** `settleWoundDown` for every seat from `start`, `count` of them, in one call. */
+/**
+ * `settleWoundDown` for every seat from `start`, `count` of them, in one call. A seat
+ * the program refuses alone, which it leaves as it was, is passed over and the rest are
+ * settled; `decodePassedOver` reads the seats passed over from the call's return data.
+ */
 export function settleWoundDownRange(
   marketId: number,
   start: number,
@@ -167,6 +171,35 @@ export function settleWoundDownRange(
       .u16(count)
       .build(),
   });
+}
+
+/** The most seats a range's return data names, four bytes each. */
+export const PASSED_OVER_REPORTED = 256;
+
+/**
+ * The seats a `settleWoundDownRange` call passed over, from its return data: the first
+ * `PASSED_OVER_REPORTED` of them, each a u32 little endian; none when the call returned
+ * no data. The call's log names every one, with the refusal.
+ */
+export function decodePassedOver(returnData: Uint8Array): number[] {
+  if (
+    returnData.length % 4 !== 0 ||
+    returnData.length > 4 * PASSED_OVER_REPORTED
+  ) {
+    throw new Error(
+      `expected up to ${PASSED_OVER_REPORTED} seats of four bytes, got ${returnData.length} bytes`,
+    );
+  }
+  const view = new DataView(
+    returnData.buffer,
+    returnData.byteOffset,
+    returnData.byteLength,
+  );
+  const seats: number[] = [];
+  for (let at = 0; at < returnData.length; at += 4) {
+    seats.push(view.getUint32(at, true));
+  }
+  return seats;
 }
 
 /**

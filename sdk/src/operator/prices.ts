@@ -1,7 +1,7 @@
 /**
  * Prices as the operator reads them, with no key: a MagicBlock price
  * account's observation byte by byte, a price in quote atoms per lot, and the
- * reference a first mark is checked against (the median of free exchange
+ * reference a first mark is checked against (the median of free public
  * prices). Importing it touches nothing, and nothing here reads the
  * environment: the caller passes every URL.
  */
@@ -222,6 +222,13 @@ export function atomsPerLot(
 /** How long each reference source has to answer before it is skipped. */
 export const SOURCE_TIMEOUT_MS = 10_000;
 
+/**
+ * The oldest a source's price may be, by the stamp the source gives it, for
+ * the reference to take it: a closed market's last trade is hours or days old
+ * and is dropped, never taken as the price now.
+ */
+export const MAX_QUOTE_AGE_S = 120;
+
 /** The widest gap, in basis points of the lower, between the two prices a median of two sources rests on. */
 export const SOURCES_AGREE_BPS = 100n;
 
@@ -254,18 +261,72 @@ export function decimalPrice(text: unknown): DecimalPrice {
   return { price, expo: -fraction.length };
 }
 
+/** A price a source gave as a JSON number. Anything else, and zero, is an error. */
+function numberPrice(value: unknown): DecimalPrice {
+  if (typeof value !== "number") {
+    throw new Error(`the price is not a number: ${JSON.stringify(value)}`);
+  }
+  return decimalPrice(String(value));
+}
+
+/** The mid of a bid and an ask, exactly: their sum, halved one decimal further down. */
+function midPrice(bid: DecimalPrice, ask: DecimalPrice): DecimalPrice {
+  const expo = Math.min(bid.expo, ask.expo);
+  const scaled = (side: DecimalPrice) =>
+    side.price * 10n ** BigInt(side.expo - expo);
+  return { price: (scaled(bid) + scaled(ask)) * 5n, expo: expo - 1 };
+}
+
+/** A price and the time its source stamps it with, in seconds; no time where the source stamps none. */
+export type Priced = DecimalPrice & { time?: number };
+
+/** A time a source gave as an ISO 8601 date, in seconds. */
+function isoTime(text: unknown): number {
+  const ms = typeof text === "string" ? Date.parse(text) : NaN;
+  if (Number.isNaN(ms)) {
+    throw new Error(`the time is not a date: ${JSON.stringify(text)}`);
+  }
+  return Math.floor(ms / 1000);
+}
+
+const SECONDS = /^\d{1,12}$/;
+
+/** A time a source gave as a string of whole seconds. */
+function secondsTime(text: unknown): number {
+  if (typeof text !== "string" || !SECONDS.test(text)) {
+    throw new Error(
+      `the time is not a count of seconds: ${JSON.stringify(text)}`,
+    );
+  }
+  return Number(text);
+}
+
+/** A time a source gave as a number of milliseconds, in seconds. */
+function millisTime(value: unknown): number {
+  const ms = typeof value === "number" ? new Date(value).getTime() : NaN;
+  if (Number.isNaN(ms)) {
+    throw new Error(
+      `the time is not a count of milliseconds: ${JSON.stringify(value)}`,
+    );
+  }
+  return Math.floor(ms / 1000);
+}
+
 function member(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)[key]
     : undefined;
 }
 
-/** Coinbase Exchange's `ticker` answer: the last trade, `price`. */
-export function coinbasePrice(answer: unknown): DecimalPrice {
-  return decimalPrice(member(answer, "price"));
+/** Coinbase Exchange's `ticker` answer: the last trade, `price`, at `time`. */
+export function coinbasePrice(answer: unknown): Priced {
+  return {
+    ...decimalPrice(member(answer, "price")),
+    time: isoTime(member(answer, "time")),
+  };
 }
 
-/** Kraken's `Ticker` answer: `c[0]`, the last trade, of the one pair in `result`; a non-empty `error` is a refusal. */
+/** Kraken's `Ticker` answer: `c[0]`, the last trade, of the one pair in `result`; a non-empty `error` is a refusal. Kraken stamps no time. */
 export function krakenPrice(answer: unknown): DecimalPrice {
   const errors = member(answer, "error");
   if (Array.isArray(errors) && errors.length > 0) {
@@ -281,33 +342,189 @@ export function krakenPrice(answer: unknown): DecimalPrice {
   return decimalPrice(Array.isArray(closed) ? closed[0] : undefined);
 }
 
-/** Bitstamp's `ticker` answer: the last trade, `last`. */
-export function bitstampPrice(answer: unknown): DecimalPrice {
-  return decimalPrice(member(answer, "last"));
+/** Bitstamp's `ticker` answer: the last trade, `last`, at `timestamp`, in seconds. */
+export function bitstampPrice(answer: unknown): Priced {
+  return {
+    ...decimalPrice(member(answer, "last")),
+    time: secondsTime(member(answer, "timestamp")),
+  };
 }
 
-/** The free public exchanges the reference is taken from. Fixed: no key, and no other host on any network. */
-export const EXCHANGES: {
+/** Gate's spot `tickers` answer for one pair: the last trade, `last`. Gate stamps no time. */
+export function gatePrice(answer: unknown): DecimalPrice {
+  if (!Array.isArray(answer)) throw new Error("Gate gave no ticker list");
+  if (answer.length !== 1) {
+    throw new Error(`Gate gave ${answer.length} tickers, not one`);
+  }
+  return decimalPrice(member(answer[0], "last"));
+}
+
+/** Robinhood's `quotes` answer: the regular session's last trade, `last_trade_price`, at `venue_last_trade_time`. */
+export function robinhoodPrice(answer: unknown): Priced {
+  return {
+    ...decimalPrice(member(answer, "last_trade_price")),
+    time: isoTime(member(answer, "venue_last_trade_time")),
+  };
+}
+
+/** Webull's `getQuote` answer: the session's last trade, `close`, at `mkTradeTime`. */
+export function webullPrice(answer: unknown): Priced {
+  return {
+    ...decimalPrice(member(answer, "close")),
+    time: isoTime(member(answer, "mkTradeTime")),
+  };
+}
+
+/** Stock Analysis's quote answer: the regular session's last price, `data.p`, at `data.ts`, in milliseconds. */
+export function stockAnalysisPrice(answer: unknown): Priced {
+  const data = member(answer, "data");
+  return {
+    ...numberPrice(member(data, "p")),
+    time: millisTime(member(data, "ts")),
+  };
+}
+
+/** Gold API's answer: the spot price of one troy ounce, `price`, at `updatedAt`. */
+export function goldApiPrice(answer: unknown): Priced {
+  return {
+    ...numberPrice(member(answer, "price")),
+    time: isoTime(member(answer, "updatedAt")),
+  };
+}
+
+/** Swissquote's `bboquotes` answer: the mid of the first quote's bid and ask for one troy ounce, at its `ts`, in milliseconds. */
+export function swissquotePrice(answer: unknown): Priced {
+  const first = Array.isArray(answer) ? answer[0] : undefined;
+  const spreads = member(first, "spreadProfilePrices");
+  const quote = Array.isArray(spreads) ? spreads[0] : undefined;
+  return {
+    ...midPrice(
+      numberPrice(member(quote, "bid")),
+      numberPrice(member(quote, "ask")),
+    ),
+    time: millisTime(member(first, "ts")),
+  };
+}
+
+type Venue = {
   name: string;
-  url: string;
-  parse: (answer: unknown) => DecimalPrice;
-}[] = [
-  {
+  /** The address of the answer for one market, by the source's own symbol for it. */
+  url: (symbol: string) => string;
+  parse: (answer: unknown) => Priced;
+  /** Printed beside the source's price. */
+  note?: string;
+};
+
+/** The free public sources the reference is taken from. Fixed: no key, and no other host on any network. */
+const VENUES = {
+  coinbase: {
     name: "Coinbase",
-    url: "https://api.exchange.coinbase.com/products/SOL-USD/ticker",
+    url: (pair) => `https://api.exchange.coinbase.com/products/${pair}/ticker`,
     parse: coinbasePrice,
   },
-  {
+  kraken: {
     name: "Kraken",
-    url: "https://api.kraken.com/0/public/Ticker?pair=SOLUSD",
+    url: (pair) => `https://api.kraken.com/0/public/Ticker?pair=${pair}`,
     parse: krakenPrice,
   },
-  {
+  krakenTokenized: {
+    name: "Kraken",
+    url: (pair) =>
+      `https://api.kraken.com/0/public/Ticker?pair=${pair}&asset_class=tokenized_asset`,
+    parse: krakenPrice,
+  },
+  bitstamp: {
     name: "Bitstamp",
-    url: "https://www.bitstamp.net/api/v2/ticker/solusd/",
+    url: (pair) => `https://www.bitstamp.net/api/v2/ticker/${pair}/`,
     parse: bitstampPrice,
   },
-];
+  gate: {
+    name: "Gate",
+    url: (pair) =>
+      `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${pair}`,
+    parse: gatePrice,
+    note: "priced in USDT",
+  },
+  robinhood: {
+    name: "Robinhood",
+    url: (ticker) => `https://api.robinhood.com/quotes/${ticker}/`,
+    parse: robinhoodPrice,
+  },
+  webull: {
+    name: "Webull",
+    url: (id) =>
+      `https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=${id}`,
+    parse: webullPrice,
+  },
+  stockAnalysis: {
+    name: "Stock Analysis",
+    url: (ticker) => `https://stockanalysis.com/api/quotes/s/${ticker}`,
+    parse: stockAnalysisPrice,
+  },
+  goldApi: {
+    name: "Gold API",
+    url: (metal) => `https://api.gold-api.com/price/${metal}`,
+    parse: goldApiPrice,
+  },
+  swissquote: {
+    name: "Swissquote",
+    url: (metal) =>
+      `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${metal}/USD`,
+    parse: swissquotePrice,
+  },
+} satisfies Record<string, Venue>;
+
+type VenueId = keyof typeof VENUES;
+
+/**
+ * What each source calls each launch market, by the market's symbol: a crypto
+ * market's USD pair on three exchanges; a US stock's ticker at three quote
+ * services (Webull's own id for it), each stamping the regular session's last
+ * trade, so a closed market reads stale; the S&P token on the two exchanges
+ * that list it, which trade it all day (Gate against USDT), and its fund, SPY,
+ * at the stock services; gold's and silver's spot price per troy ounce. A
+ * source that stamps no time (Kraken, Gate) is named only for a market that
+ * trades all day.
+ */
+const REFERENCE_SYMBOLS: Record<string, Partial<Record<VenueId, string>>> = {
+  SOL: { coinbase: "SOL-USD", kraken: "SOLUSD", bitstamp: "solusd" },
+  BTC: { coinbase: "BTC-USD", kraken: "XBTUSD", bitstamp: "btcusd" },
+  ETH: { coinbase: "ETH-USD", kraken: "ETHUSD", bitstamp: "ethusd" },
+  HYPE: { coinbase: "HYPE-USD", kraken: "HYPEUSD", bitstamp: "hypeusd" },
+  NVDA: { robinhood: "NVDA", webull: "913257561", stockAnalysis: "nvda" },
+  TSLA: { robinhood: "TSLA", webull: "913255598", stockAnalysis: "tsla" },
+  AAPL: { robinhood: "AAPL", webull: "913256135", stockAnalysis: "aapl" },
+  GME: { robinhood: "GME", webull: "913255341", stockAnalysis: "gme" },
+  SPYx: {
+    krakenTokenized: "SPYxUSD",
+    gate: "SPYX_USDT",
+    robinhood: "SPY",
+    webull: "913243251",
+    stockAnalysis: "spy",
+  },
+  XAU: { goldApi: "XAU", swissquote: "XAU", webull: "913420437" },
+  XAG: { goldApi: "XAG", swissquote: "XAG", webull: "925281086" },
+};
+
+/**
+ * Refuses a price its source stamped more than `MAX_QUOTE_AGE_S` before `now`,
+ * as a closed market's last trade is, or as far after it, which no honest
+ * stamp is. Both in seconds.
+ */
+function refuseStale(name: string, time: number, now: number): void {
+  const age = Math.floor(now - time);
+  const stamped = new Date(time * 1000).toISOString();
+  if (age > MAX_QUOTE_AGE_S) {
+    throw new Error(
+      `${name}'s price is stamped ${stamped}, ${age} s old, past the ${MAX_QUOTE_AGE_S} s a reference takes: its market may be closed`,
+    );
+  }
+  if (-age > MAX_QUOTE_AGE_S) {
+    throw new Error(
+      `${name}'s price is stamped ${stamped}, ${-age} s ahead of this machine's clock`,
+    );
+  }
+}
 
 /** One reference source: what it is called and how to ask it for a price in quote atoms per lot. */
 export type ReferenceSource = {
@@ -375,19 +592,35 @@ export function referenceOf(quotes: Pick<Quote, "atoms">[]): bigint {
   return (low + high) / 2n;
 }
 
-/** The sources of the reference: the free public exchanges. */
+/**
+ * The sources of the reference for `market`, a launch market's symbol (the
+ * mainnet profile's SOL unless given), in quote atoms per `lot`: every source
+ * the table names for it, and none for a market it does not name. A price
+ * stamped more than `MAX_QUOTE_AGE_S` from `now`, in seconds, is refused.
+ */
 export function referenceSources(
   lot: Lot,
   fetcher: typeof fetch = fetch,
+  market = "SOL",
+  now: () => number = () => Date.now() / 1000,
 ): ReferenceSource[] {
-  return EXCHANGES.map(({ name, url, parse }) => ({
-    name,
-    async read() {
-      const answer = await fetcher(url, {
-        signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
-      });
-      if (!answer.ok) throw new Error(`${name} answered ${answer.status}`);
-      return { atoms: atomsPerLot(parse(await answer.json()), lot) };
-    },
-  }));
+  const named = Object.entries(REFERENCE_SYMBOLS[market] ?? {}) as [
+    VenueId,
+    string,
+  ][];
+  return named.map(([id, symbol]) => {
+    const { name, url, parse, note }: Venue = VENUES[id];
+    return {
+      name,
+      async read() {
+        const answer = await fetcher(url(symbol), {
+          signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+        });
+        if (!answer.ok) throw new Error(`${name} answered ${answer.status}`);
+        const { time, ...price } = parse(await answer.json());
+        if (time !== undefined) refuseStale(name, time, now());
+        return { atoms: atomsPerLot(price, lot), note };
+      },
+    };
+  });
 }

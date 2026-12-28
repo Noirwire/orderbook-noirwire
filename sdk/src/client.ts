@@ -118,9 +118,12 @@ export type TraderClientOptions = {
   /**
    * What the client builds its instructions with. `new Instructions(programId)`
    * by default; a caller on the next layout passes builders that make the
-   * `_v4` forms of the calls it sends. The exit calls (`listExits`,
-   * `replaceExit`, `cancelExits`) run on the next layout only and do not use
-   * them: the client builds those itself from the root record.
+   * `_v4` forms of the calls it sends. Once the exchange has a root record,
+   * every call an order, a cancel or a sync builds from also carries the
+   * record's valuation of its market (`NextLayoutValuation`), which those
+   * builders name as it is. The exit calls (`listExits`, `replaceExit`,
+   * `cancelExits`) run on the next layout only and do not use them: the
+   * client builds those itself from the root record.
    */
   instructions?: Instructions;
   /**
@@ -138,6 +141,20 @@ export type TraderClientOptions = {
 
 /** What `confirmSeat` found: the view as `sync_view` left it, and whether it holds a seat. */
 export type SeatConfirmation = { seated: boolean; view: View };
+
+/**
+ * How the next layout values an order-key call on a market, read from the
+ * root record: the risk pages of the market and of every perp market, by
+ * rising number, whether the market has an extension, and every pool page
+ * once the pool is on.
+ */
+export type NextLayoutValuation = Pick<
+  PlaceOrderV4Call,
+  "riskPages" | "withExt" | "poolPages"
+>;
+
+/** An order-key call as the client hands it to its builders: with the root record's valuation once there is one. */
+export type ValuedKeyCall = OrderKeyCall & Partial<NextLayoutValuation>;
 
 const DEFAULT_EXPIRY_SECONDS = 5;
 
@@ -437,6 +454,7 @@ export class TraderClient {
     const secret = options.secret ?? order.secret ?? randomSecret();
     await this.checkAgainstMarket(marketId, order);
     const riskMarkets = await this.perpMarkets();
+    const valued = await this.nextLayoutValuation(marketId);
     const { watched, confirmation } = await this.keyedCall(
       RESULT_KIND.place,
       options.expirySeconds ?? DEFAULT_EXPIRY_SECONDS,
@@ -448,7 +466,16 @@ export class TraderClient {
       },
       (use, clientOrderId, expiresAt) => [
         this.instructions.placeOrder(
-          this.keyCall(use, marketId, clientOrderId, expiresAt, riskMarkets),
+          {
+            ...this.keyCall(
+              use,
+              marketId,
+              clientOrderId,
+              expiresAt,
+              riskMarkets,
+            ),
+            ...valued,
+          },
           { ...order, secret, expiry: order.expiry ?? 0n },
         ),
       ],
@@ -786,21 +813,35 @@ export class TraderClient {
 
   /**
    * An order-key call on `marketId` as the next layout's exit calls take it,
-   * from the root record read now: the risk pages of the market and of every
-   * perp market the root record holds, the market's extension when it has
-   * one, and every pool page once the pool is on.
+   * valued from the root record read now (`nextLayoutValuation`).
    */
   private async exitCallOn(
     marketId: number,
   ): Promise<(call: OrderKeyCall) => PlaceOrderV4Call> {
-    const account = await this.connection.getAccountInfo(
-      this.exitCalls.next.root4,
-    );
-    if (!account) {
+    const valued = await this.nextLayoutValuation(marketId);
+    if (!valued) {
       throw new Error(
         `exits run on the next layout only, and its root record does not exist: market ${marketId}`,
       );
     }
+    return ({ riskMarkets: _, ...call }) => ({ ...call, ...valued });
+  }
+
+  /**
+   * How the next layout values a call on `marketId`, from the root record
+   * read now: the risk pages of the market and of every perp market the root
+   * record holds, the market's extension when it has one, and every pool page
+   * once the pool is on. Every call an order key signs names the same, so no
+   * public account's signature list tells an order from a cancel, a sync or
+   * an exit call. None while the exchange has no root record.
+   */
+  private async nextLayoutValuation(
+    marketId: number,
+  ): Promise<NextLayoutValuation | undefined> {
+    const account = await this.connection.getAccountInfo(
+      this.exitCalls.next.root4,
+    );
+    if (!account) return undefined;
     const root = decodeRoot4(account.data);
     const perps = Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
       (id) => (root.perpMask >> BigInt(id)) & 1n,
@@ -812,12 +853,7 @@ export class TraderClient {
     ].sort((a, b) => a - b);
     const withExt = marketsWithExt(account.data).includes(marketId);
     const poolPages = root.homePages === 0 ? undefined : POOL_PAGE_NUMBERS;
-    return ({ riskMarkets: _, ...call }) => ({
-      ...call,
-      riskPages,
-      withExt,
-      poolPages,
-    });
+    return { riskPages, withExt, poolPages };
   }
 
   /**
@@ -874,16 +910,20 @@ export class TraderClient {
   private async keyed(
     kind: number,
     marketId: number | ((perp: number[]) => number),
-    build: (call: OrderKeyCall) => TransactionInstruction,
+    build: (call: ValuedKeyCall) => TransactionInstruction,
     extend: boolean,
     expirySeconds?: number,
   ): Promise<OrderResult & Timing> {
     const perp = await this.perpMarkets();
     const market = typeof marketId === "function" ? marketId(perp) : marketId;
+    const valued = await this.nextLayoutValuation(market);
     return this.sendKeyed(
       kind,
       (use, clientOrderId, expiresAt) => [
-        build(this.keyCall(use, market, clientOrderId, expiresAt, perp)),
+        build({
+          ...this.keyCall(use, market, clientOrderId, expiresAt, perp),
+          ...valued,
+        }),
         ...(extend && !this.computeRequest
           ? [this.instructions.extendCompute()]
           : []),
