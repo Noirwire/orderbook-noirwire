@@ -322,8 +322,12 @@ async function signedReplacement(
 const viewBytes = async (trader: Trader) =>
   (await rollup.getAccountInfo(addresses.view(trader.owner.publicKey)))!.data;
 
-const closing = (trader: Trader) =>
-  send(rollup, next.closeTrader(trader.owner.publicKey), trader.owner);
+const closing = async (trader: Trader) =>
+  send(
+    rollup,
+    next.closeTrader(trader.owner.publicKey, await poolOn()),
+    trader.owner,
+  );
 
 /** `close_trader_v4` is refused with `SeatNotEmpty` while the seat holds `holding`, and changes neither the seat nor the view. */
 async function closeRefused(trader: Trader, holding: string): Promise<void> {

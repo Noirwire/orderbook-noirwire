@@ -478,19 +478,20 @@ describe("market settings on the next layout", () => {
       "MarginRiseWhilePaused",
     );
     expect((await exchangeOnChain()).paused).to.equal(false);
-    await updating(PERP, { mmBps: MM + MM_RISE });
-    expect((await riskRowOnChain(PERP)).mmBps, "a rise of 100").to.equal(
-      MM + MM_RISE,
+    /*
+     * A rise of maintenance is announced in the market's extension and lands only when
+     * sent again a full day later in which neither the exchange nor the market was
+     * paused (the funding story announces one on a market with an extension), so
+     * `PERP`, which has no extension, takes none.
+     */
+    await unchanged(
+      updating(PERP, { mmBps: MM + MM_RISE }),
+      "MarginRiseNeedsExt",
     );
     await unchanged(
       updating(PERP, { mmBps: MM + 2 * MM_RISE }),
       "LeverageChangeUnsafe",
     );
-    await updating(PERP, { mmBps: MM });
-    expect(
-      (await riskRowOnChain(PERP)).mmBps,
-      "a fall is not limited",
-    ).to.equal(MM);
     await unchanged(updating(PERP, { imBps: MM }), "InvalidMarketParams");
     await unchanged(
       updating(PERP, { imBps: Number(BPS) + 1 }),
@@ -510,10 +511,9 @@ describe("market settings on the next layout", () => {
     ]);
 
     /*
-     * A restriction takes one rise of maintenance, however many updates it holds and
-     * however short it is: one transaction that restricts, raises it by 100 twice and
-     * resumes is refused whole, so maintenance rises by at most 100 bps between two
-     * resumes.
+     * No transaction raises maintenance at once, however many updates it holds and
+     * however short its restriction is: one that restricts, raises it by 100 twice and
+     * resumes is refused whole at its first rise, which `PERP` cannot record.
      */
     const limits = limitsOf(perp);
     await unchanged(
@@ -533,7 +533,7 @@ describe("market settings on the next layout", () => {
         ],
         admin,
       ),
-      "LeverageChangeUnsafe",
+      "MarginRiseNeedsExt",
     );
   });
 

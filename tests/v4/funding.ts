@@ -9,7 +9,9 @@
  * open the clock charges nothing while S is closed and nothing for the closed span once
  * it opens again. Anyone may settle funding at any time, as often as they like, and a
  * call on a market with an extension that does not name it is refused. A pause and its
- * resume settle the clock, and no paused second is charged. Only the admin changes the
+ * resume settle the clock, and no paused second is charged. A rise of maintenance sent
+ * with a pause is only announced in the extension, and is refused until a full day has
+ * passed in which neither the exchange nor the market was paused. Only the admin changes the
  * settings, within the market's cap. The clock counts the house seat's whole position,
  * whatever order moved it. Runs after the vault story.
  */
@@ -34,6 +36,7 @@ import {
   type OrderInput,
 } from "../../sdk/dist/index.js";
 import { riskPagesOf } from "../../ops/keeper-layout";
+import { limitsOf } from "../../ops/limits";
 import {
   PROGRAM_ID,
   admin,
@@ -59,6 +62,7 @@ import {
   exchangePausing,
   gatesOnChain,
   keyedCall,
+  marketOf,
   next,
   nextAddresses,
   resultOf,
@@ -378,6 +382,65 @@ describe("funding and market sessions on the next layout", () => {
       await resumed(withExt);
     }
     expect((await exchangeOnChain()).paused).to.equal(false);
+  });
+
+  it("only announces a rise of maintenance sent with a pause in one transaction, refuses it until a full day has passed with neither the exchange nor the market paused, and records the market's pause changes in its extension", async () => {
+    const withExt = marketsWithExt(await throughThePort(nextAddresses.root4));
+    const held = await marketOf(S);
+    const risen = held.mmBps + 100;
+    const raising = next.updateMarket(
+      admin.publicKey,
+      S,
+      { ...limitsOf(held), mmBps: risen },
+      true,
+    );
+    const rise = async () => {
+      const ext = Buffer.from(
+        await throughThePort(marketExtAddress(PROGRAM_ID, S)),
+      );
+      return {
+        at: ext.readBigInt64LE(136),
+        pauseChangedAt: ext.readBigInt64LE(144),
+        bps: ext.readUInt16LE(152),
+      };
+    };
+    await refuses(
+      send(rollup, raising, admin),
+      "LeverageChangeUnsafe",
+      "an active market's margins do not change",
+    );
+    await restricting(MARKET_STATUS.reduceOnly);
+    await send(rollup, [raising, await exchangePausing(true)], admin);
+    const announced = await rise();
+    try {
+      expect(
+        [announced.bps, (await marketOf(S)).mmBps],
+        "announced, not applied",
+      ).to.deep.equal([risen, held.mmBps]);
+      await refuses(send(rollup, raising, admin), "MarginRiseWhilePaused");
+    } finally {
+      for (const marketId of withExt) {
+        await settled(marketId);
+      }
+      await send(rollup, await exchangePausing(false), admin);
+    }
+    await refuses(
+      send(rollup, raising, admin),
+      "MarginRiseNotDue",
+      "no day has passed since the unpause",
+    );
+    await restricting(MARKET_STATUS.paused);
+    await refuses(send(rollup, raising, admin), "MarketPaused");
+    await restricting(MARKET_STATUS.reduceOnly);
+    const recorded = await rise();
+    expect(
+      [recorded.bps, recorded.at, recorded.pauseChangedAt >= announced.at],
+      "the announcement stands, and the market's pause is recorded after it",
+    ).to.deep.equal([risen, announced.at, true]);
+    await refuses(send(rollup, raising, admin), "MarginRiseNotDue");
+    expect((await marketOf(S)).mmBps).to.equal(held.mmBps);
+    await resuming();
+    expect((await riskRowOnChain(S)).status).to.equal(MARKET_STATUS.active);
   });
 
   it("lets only the admin change an extension's settings, within the market's cap, and never to a class that may not close while the market is closed", async () => {

@@ -1155,7 +1155,8 @@ describe("take profits and stop losses on the next layout", () => {
       "the seat stays taken",
     ).to.deep.equal([0n, SEAT_OPEN, 1]);
 
-    const closing = () => send(rollup, next.closeTrader(owner), leaver.owner);
+    const closing = () =>
+      send(rollup, next.closeTrader(owner, true), leaver.owner);
     await refuses(closing(), "SeatNotEmpty", "a stop and nothing else");
     expect(await rollup.getAccountInfo(addresses.view(owner))).to.not.equal(
       null,
@@ -2640,6 +2641,20 @@ describe("take profits and stop losses on the next layout", () => {
       [full.shape, full.dataLength],
       "a list of eight names what a list of none names, with the same data",
     ).to.deep.equal([none.shape, none.dataLength]);
+    const open = await gatesOnChain();
+    await send(
+      rollup,
+      next.setFeatures(admin.publicKey, open & ~ATTACHED_EXITS),
+      admin,
+    );
+    try {
+      expect(
+        [...(await listedNow())].sort(byHandle),
+        "the same list with the attached exits switch closed",
+      ).to.deep.equal(expected);
+    } finally {
+      await send(rollup, next.setFeatures(admin.publicKey, open), admin);
+    }
 
     const dropped = listed[listed.length - 1];
     const cancelled = await measured(
@@ -2817,7 +2832,7 @@ describe("take profits and stop losses on the next layout", () => {
         const label =
           attempt === 1
             ? `fire_triggers_v4 of one stop on a reduce-only market, its order walking past ${wall} bids of ${WALL_SEATS} flat seats and removing ${FIRED_ORDER_REMOVALS} of them, filling nothing`
-            : `fire_triggers_v4 of one stop on a reduce-only market, its order walking past ${passedAtTheFill} bids of flat seats, removing ${FIRED_ORDER_REMOVALS} and filling the bid behind them`;
+            : `fire_triggers_v4 of one stop on a reduce-only market, its order walking past ${passedAtTheFill} bids of flat seats and filling the bid behind them, leaving them`;
         if (attempt === 1 || attempt === stopped + 1) {
           await reportedUnits(label, signature);
         }
@@ -2842,8 +2857,8 @@ describe("take profits and stop losses on the next layout", () => {
       ).to.deep.equal([LOTS - 1n, 0n]);
       expect(
         await wallBids(),
-        "the ten held back before that fill went with it",
-      ).to.equal(BigInt(passedAtTheFill - FIRED_ORDER_REMOVALS));
+        "the bids it passed before that fill stay",
+      ).to.equal(BigInt(passedAtTheFill));
       for (const seat of walls) {
         expect((await held(seat)).base, "no flat seat was opened").to.equal(0n);
       }

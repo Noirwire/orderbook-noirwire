@@ -9,7 +9,9 @@
  * 3,660 seconds old, a price outside 250 bp of it is refused, and 102,000 is taken:
  * W is paused, settling, and records the price and its 10 short lots, and refuses every
  * order and every price change. Anyone settles the cross seat (10 * 2,000 = 20,000
- * gained), then every seat of the ledger in ranges as the keeper walks it: the isolated
+ * gained) while the exchange is paused and bit 14 is clear, since the market's record,
+ * not the bit, admits a settlement, then every seat of the ledger in ranges as the
+ * keeper walks it: the isolated
  * seat loses 4 * 2,000 = 8,000 from its bucket, which returns the rest, 192,000, to
  * collateral, and the maker loses 6 * 2,000 = 12,000 and its orders. Every figure is
  * exact, no reserve moves, and the money held is the same before and after, with the
@@ -90,6 +92,7 @@ import {
 import { heap, ledgerSeats, perpsOnChain } from "./protection-support";
 import { seatedWith } from "./seats";
 import {
+  exchangePausing,
   gatesOnChain,
   keyedCall,
   marketOf,
@@ -170,7 +173,7 @@ const settling = () => ({
   programId: PROGRAM_ID,
 });
 
-/** The oracle account W's feed is bound to: none on the test network, so a start reads no observation there. */
+/** The oracle account W's feed is bound to: none on the test network, so a start reads no account there and counts silence from the mark and the last incident. */
 const boundAccount = async () =>
   decodePriceFeed(await throughThePort(addresses.priceFeed(W))).binding.account;
 
@@ -505,13 +508,19 @@ describe("a market whose feed died, wound down at one price", () => {
     expect(await everything()).to.deep.equal(before);
   });
 
-  it("settles the cross long at the price for anyone, the lots still held valued at the price", async () => {
+  it("settles the cross long at the price for anyone, with the exchange paused and bit 14 clear, the lots still held valued at the price", async () => {
     const generation = positionOn(await seatOf(story.long), W).generation;
+    const gates = await gatesOnChain();
+    await featuring(gates & ~WIND_DOWN);
+    await send(rollup, await exchangePausing(true), admin);
     await send(
       rollup,
       settleWoundDown(W, story.long.seat, settling()),
       stranger,
     );
+    await send(rollup, await exchangePausing(false), admin);
+    await featuring(gates);
+    expect(await gatesOnChain()).to.equal(gates);
     expect(await holdings(story.long.seat, [W, O])).to.deep.equal({
       collateral: LONG_AFTER,
       legs: [leg(0n, 0n), leg(0n, 0n)],

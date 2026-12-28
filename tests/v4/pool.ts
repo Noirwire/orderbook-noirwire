@@ -349,6 +349,11 @@ const WALL_MIN_NOTIONAL = 100_000n;
 /** Bids walked past before the whole budget, so one skip is priced twice. */
 const CALIBRATION_SKIPS = 16;
 /**
+ * The bids a reduce-only order under a stop holds back and removes once its budget ends
+ * on them, whatever placed it (the engine's `FIRED_ORDER_REMOVALS`).
+ */
+const HELD_BACK_REMOVALS = 10n;
+/**
  * The markets where one fire is measured: one the crowd holds in a seat's slots and one
  * it holds in the pool. The first holder buys to `HOLDER_LOTS`, more than a fired order
  * fills, and the second to `STOPPED_HOLDER_LOTS`, more than its two fired orders fill,
@@ -364,9 +369,9 @@ const STOPPED_HOLDER_LOTS = 3n * MEASURED_LOTS;
 const DEALER_PRICE = PRICE + 1_500n;
 const BLOCKING_BID = PRICE + 1_000n;
 const FILLED_BID = PRICE + 500n;
-/** A bid a fired order holds back to remove costs a quarter of one of its steps (the engine's `HOLDS_PER_STEP`). */
+/** A bid a reduce-only order under a stop holds back to remove costs a quarter of one of its steps (the engine's `HOLDS_PER_STEP`). */
 const HOLDS_PER_STEP = 4;
-/** The long seats whose bids a fired order on a reduce-only market removes, four each: two steps of its budget. */
+/** The long seats whose bids a fired order on a reduce-only market passes, four each: two steps of its budget. */
 const BLOCKING_MAKERS = 2;
 const BIDS_PER_BLOCKING_MAKER = 4;
 const WALL_BIDS = BLOCKING_MAKERS * BIDS_PER_BLOCKING_MAKER;
@@ -378,9 +383,9 @@ const STEPS_A_FILL = 1.5;
 /** The fills of a fired order's steps: 6. */
 const FIRED_ORDER_FILLS = Math.floor(FIRED_ORDER_STEPS / STEPS_A_FILL);
 /**
- * The bids behind the wall a fired order on a reduce-only market fills in the attempt
- * that removes the wall, what the rest of its step budget buys: 5. It removes a bid it
- * could only grow only when that same attempt fills behind it.
+ * The bids behind the wall a fired order on a reduce-only market fills at each attempt,
+ * what the rest of its step budget buys beside the wall: 5. Once it fills behind the
+ * bids it could only grow, it leaves them, as any reduce-only order does.
  */
 const FILLED_BEHIND_THE_WALL = Math.floor(
   (FIRED_ORDER_STEPS - WALL_BIDS / HOLDS_PER_STEP) / STEPS_A_FILL,
@@ -1647,7 +1652,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     expect((await seatOf(trader)).collateral).to.equal(0n);
 
     const owner = trader.owner.publicKey;
-    const closing = () => send(rollup, next.closeTrader(owner), trader.owner);
+    const closing = () =>
+      send(rollup, next.closeTrader(owner, true), trader.owner);
     const seatBefore = await seatOf(trader);
     await refuses(
       closing(),
@@ -2222,7 +2228,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     }
   });
 
-  it("measures a reduce-only sale under a pause that walks past the whole walk budget of bids from makers at twelve positions and fills behind them, and stops one bid further with the walk limit", async function () {
+  it("measures a reduce-only sale under a pause that walks past the whole walk budget of bids from makers at twelve positions and fills behind them, leaving them, and stops one bid further with the walk limit, removing the first ten it held back as a fired close would", async function () {
     this.timeout(1_800_000);
     const { dealer, crowd } = story;
     const atTwelve: Trader[] = [];
@@ -2255,8 +2261,14 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         }
       });
     };
+    /** The lots the makers count as resting bids on the walked market. */
+    const wallBids = async () => {
+      let lots = 0n;
+      for (const maker of makers) lots += await openBidsOn(maker, WALKED);
+      return lots;
+    };
     /** The dealer bids for 7 lots at `DEALER_BID`; then, paused, `taker` sells 7 down to it, reduce-only. */
-    const soldUnderPause = async (taker: Trader) => {
+    const soldUnderPause = async (taker: Trader, removed = 0n) => {
       expect(
         (await ordered(dealer, WALKED, restingBid(DEALER_BID, MEASURED_LOTS)))
           .status,
@@ -2268,7 +2280,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
           taker,
           ordering(taker, WALKED, sell(DEALER_BID, MEASURED_LOTS)),
         );
-        const label = `place_order_v4, reduce-only under a pause, ${walled} bids of makers at twelve positions walked past, a taker at twelve`;
+        const label = `place_order_v4, reduce-only under a pause, ${walled} bids of makers at twelve positions walked past${removed > 0n ? ` and the first ${removed} removed` : ""}, a taker at twelve`;
         await reportedUnits(label, sold.signature);
         return { ...sold.result, units: await computeUnits(sold.signature) };
       } finally {
@@ -2282,6 +2294,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     ];
 
     await updating(WALKED, { minNotional: WALL_MIN_NOTIONAL });
+    const restingBefore = await wallBids();
     const none = await soldUnderPause(bare);
     expect([none.status, none.filled, none.filledNotional]).to.deep.equal(
       filledAtTheDealer,
@@ -2291,18 +2304,26 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     expect([some.status, some.filled, some.filledNotional]).to.deep.equal(
       filledAtTheDealer,
     );
+    expect(
+      (await wallBids()) - restingBefore,
+      "a sale that fills behind the bids it held back leaves them",
+    ).to.equal(BigInt(CALIBRATION_SKIPS));
     await walledBy(MAX_SKIPS - CALIBRATION_SKIPS);
     const all = await soldUnderPause(whole);
     expect(
       [all.status, all.filled, all.filledNotional],
       "the whole budget walked and the dealer filled behind it",
     ).to.deep.equal(filledAtTheDealer);
+    expect(
+      (await wallBids()) - restingBefore,
+      "every bid of the wall still rests",
+    ).to.equal(BigInt(MAX_SKIPS));
     console.log(
       `      CU | one skip of a maker at twelve positions: ${(some.units - none.units) / CALIBRATION_SKIPS} over ${CALIBRATION_SKIPS}, ${(all.units - none.units) / MAX_SKIPS} over ${MAX_SKIPS}`,
     );
 
     await walledBy(1);
-    const stopped = await soldUnderPause(beyond);
+    const stopped = await soldUnderPause(beyond, HELD_BACK_REMOVALS);
     expect(
       [stopped.status, stopped.filled, stopped.cancelled],
       "one bid past the budget",
@@ -2311,10 +2332,14 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       0n,
       MEASURED_LOTS,
     ]);
+    expect(
+      (await wallBids()) - restingBefore,
+      "its walk ended on the wall, so the first ten it held back went with their makers' lots, as a fired close's would",
+    ).to.equal(BigInt(MAX_SKIPS + 1) - HELD_BACK_REMOVALS);
     await updating(WALKED, { minNotional: limits().minNotional });
   });
 
-  it("measures a pass of one fire whose order takes its own fill budget from makers at twelve positions and, on a reduce-only market, spends it removing the bids it cannot fill only in the attempt that fills behind them and fills the rest at its retry, on an inline position and one in the pool, the stop retried with the rest", async function () {
+  it("measures a pass of one fire whose order takes its own fill budget from makers at twelve positions and, on a reduce-only market, passes the bids it cannot fill, leaving them, and fills behind them at each attempt, on an inline position and one in the pool, the stop retried with the rest", async function () {
     this.timeout(1_800_000);
     const { dealer, crowd } = story;
     const atTwelve: Trader[] = [];
@@ -2489,11 +2514,14 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       expect(await openBidsOf(blocking)).to.deep.equal(
         blocking.map(() => BigInt(BIDS_PER_BLOCKING_MAKER)),
       );
-      const topUp = filling.slice(0, FILLED_BEHIND_THE_WALL);
+      const topUp = filling.slice(
+        0,
+        2 * FILLED_BEHIND_THE_WALL - FIRED_ORDER_FILLS,
+      );
       for (const maker of topUp) {
         expect(
           (await ordered(maker, marketId, restingBid(FILLED_BID, ONE))).status,
-          `seat ${maker.seat}'s third bid, so the retry meets a whole budget of bids`,
+          `seat ${maker.seat}'s third bid, so the retry meets as many bids behind the wall as it can fill`,
         ).to.equal(RESULT_STATUS.rested);
       }
       await movedTo(marketId, STOPPED_FALL);
@@ -2508,18 +2536,18 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       );
       try {
         await firedOnce(
-          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order removing ${WALL_BIDS} one-lot bids of makers at twelve positions it could only grow and filling ${FILLED_BEHIND_THE_WALL} behind them`,
+          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order passing ${WALL_BIDS} one-lot bids of makers at twelve positions it could only grow, leaving them, and filling ${FILLED_BEHIND_THE_WALL} behind them`,
         );
         expect(
           await lotsOn(stoppedHolder, marketId),
-          "the step budget spent on the removals and the fills behind them",
+          "the step budget spent on the passes and the fills behind them",
         ).to.equal(STOPPED_HOLDER_LOTS - BigInt(FILLED_BEHIND_THE_WALL));
         expect(
           [await lotsOf(blocking), await openBidsOf(blocking)],
-          "the long seats keep their lots and their bids are gone",
+          "the long seats keep their lots and their bids",
         ).to.deep.equal([
           blocking.map(() => MEASURED_LOTS),
-          blocking.map(() => 0n),
+          blocking.map(() => BigInt(BIDS_PER_BLOCKING_MAKER)),
         ]);
         expect(
           (await lotsOf(filling)).filter(
@@ -2530,7 +2558,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         await refuses(
           ordered(blocking[0], marketId, restingBid(BLOCKING_BID, ONE)),
           "MarketReduceOnly",
-          "a removed bid cannot be posted again while the market is reduce-only",
+          "the wall cannot grow while the market is reduce-only",
         );
         expect(await heapOn(marketId), "the stop retried").to.deep.equal({
           records: 1,
@@ -2544,7 +2572,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         );
         await movedTo(marketId, STOPPED_FALL);
         await firedOnce(
-          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order filling ${FIRED_ORDER_FILLS} one-lot bids of makers at twelve positions at its retry`,
+          `fire_triggers_v4 of one stop on ${where} of a reduce-only market, the holder at twelve positions, its order passing the same ${WALL_BIDS} bids and filling ${FILLED_BEHIND_THE_WALL} behind them again at its retry`,
         );
       } finally {
         await send(
@@ -2555,11 +2583,8 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       }
       expect(
         await lotsOn(stoppedHolder, marketId),
-        "the whole fill budget at the next attempt",
-      ).to.equal(
-        STOPPED_HOLDER_LOTS -
-          BigInt(FILLED_BEHIND_THE_WALL + FIRED_ORDER_FILLS),
-      );
+        "as many fills behind the wall at the next attempt",
+      ).to.equal(STOPPED_HOLDER_LOTS - BigInt(2 * FILLED_BEHIND_THE_WALL));
       expect(
         await lotsOf(filling),
         "every bid of each short seat",
@@ -2574,6 +2599,24 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       });
       await cancelled(stoppedHolder);
       expect((await heapOn(marketId)).records).to.equal(0);
+      expect(
+        await openBidsOf(blocking),
+        "the wall still rests after both attempts",
+      ).to.deep.equal(blocking.map(() => BigInt(BIDS_PER_BLOCKING_MAKER)));
+      await inBatches(blocking, async (maker) => {
+        const cancel = await resultOf(maker, (use, clientOrderId, expiresAt) =>
+          next.cancelAll(
+            {
+              ...keyedCall(maker, use, marketId, clientOrderId, expiresAt),
+              poolPages: [homePageOf(maker.seat)],
+            },
+            BIDS_PER_BLOCKING_MAKER,
+          ),
+        );
+        expect(cancel.cancelled, `seat ${maker.seat}'s wall bids`).to.equal(
+          BigInt(BIDS_PER_BLOCKING_MAKER),
+        );
+      });
       await updating(marketId, { minNotional: limits().minNotional });
     }
     await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);

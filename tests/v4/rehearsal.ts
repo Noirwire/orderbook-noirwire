@@ -3,13 +3,15 @@
  * (`make rehearse-migration`, docs/REHEARSAL.md). The live seat ledger and books are
  * sealed, so the clone is built from the public facts `make rehearse-facts` records
  * (`FACTS`, the sample `tests/fixtures/rehearsal-facts.json` by default): the
- * exchange on the current layout at their seat capacity, their perp market at their
- * settings and mark, then `SEATS` seats `SEED` draws (`ops/rehearse-clone.ts`) in
- * every state the current layout allows: flat, long, short, resting orders on both
- * sides at many prices, take profits and stop losses armed, a balance of a second
- * token, pending funding, below maintenance and below zero after the mark falls,
- * keys replaced over an armed stop loss, beside the fee, insurance and keeper seats
- * and the counterparty every position was taken from.
+ * exchange on the current layout at their seat capacity, every perp market of
+ * theirs at its settings and mark (three in the sample), then `SEATS` seats `SEED`
+ * draws (`ops/rehearse-clone.ts`) on the first in every state the current layout
+ * allows: flat, long, short, resting orders on both sides at many prices, take
+ * profits and stop losses armed, a balance of a second token, pending funding,
+ * below maintenance and below zero after the mark falls, keys replaced over an
+ * armed stop loss; a long and a short on each other perp market, on seats of
+ * their own; beside the fee, insurance and keeper seats and the counterparty
+ * every position was taken from.
  *
  * Then the drill. A snapshot of every account's bytes and lamports and every seat's
  * money. An abort part way through the move: every account as the snapshot holds it
@@ -21,9 +23,10 @@
  * atom, the census's booked sum equal to the one computed here, every new feature
  * off, the old instructions refused; then the keeper's pass liquidates the seats
  * below maintenance, a position closes, and every seat withdraws its free
- * collateral. The move is driven by its tool's own decisions (`nextMove` and its
- * neighbours in `ops/next-layouting.ts`); the calls, seconds and lamports of each
- * step and the longest time no seat could withdraw are written to `REPORT`.
+ * collateral. The move is driven by its tool's own step loop (`stepsToSwitch` in
+ * `ops/next-layout-steps.ts`, the one `make mainnet-next-layout` runs), its calls
+ * sent through the local network; the calls, seconds and lamports of each step
+ * and the longest time no seat could withdraw are written to `REPORT`.
  */
 import { mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
@@ -41,6 +44,7 @@ import {
   EXCHANGE_LAYOUT_NEXT,
   FEE_SEAT,
   INSURANCE_SEAT,
+  InboxInstructionsV4,
   InstructionsV4,
   LAYOUT_FROZEN,
   MARKET_IDS,
@@ -53,6 +57,7 @@ import {
   SIDE,
   TRIGGER_KIND,
   decodeExchange,
+  decodeInbox,
   decodeLedger,
   decodeMarket,
   decodeMeter,
@@ -64,6 +69,7 @@ import {
   extendLedgerTo,
   marketsWithExt,
   migrationCalls,
+  perpMarketIdsOf,
   positionOn,
   randomSecret,
   setupLedger,
@@ -81,14 +87,12 @@ import {
   type AccountsLane,
 } from "../../ops/keeper-accounts";
 import { riskPagesOf } from "../../ops/keeper-layout";
+import { shown } from "../../ops/leaving";
+import { stepsToSwitch, type StepsIo } from "../../ops/next-layout-steps";
 import {
-  censusCallSize,
-  idsOf,
-  moveInstruction,
+  cursorStartText,
   movedAccounts,
   nextMove,
-  recordShows,
-  type Move,
 } from "../../ops/next-layouting";
 import {
   COUNTERPARTY_TICKS,
@@ -105,9 +109,12 @@ import {
   parseFacts,
   population,
   rehearsalSettings,
+  sidePlans,
+  type ClonedMarket,
   type Held,
   type PlannedSeat,
   type SeatMoney,
+  type SidePlan,
   type StepCost,
 } from "../../ops/rehearse-clone";
 import { namedAccounts } from "../../ops/rehearse-facts";
@@ -163,8 +170,9 @@ import {
 const story = rehearsalSettings(process.env);
 const clone = cloneOf(parseFacts(readFileSync(story.facts, "utf8")));
 const planned = population(story.seed, story.seats, clone.market, clone.mark);
+const SIDES = sidePlans(story.seed, clone.sides);
 const ID = clone.marketId;
-const PERPS = [ID];
+const PERPS = [ID, ...clone.sides.map(({ marketId }) => marketId)];
 const PAGES = riskPagesOf(PERPS);
 const { tick } = clone.market;
 const BPS = 10_000n;
@@ -187,7 +195,11 @@ const SOL: AssetKind = { spot: NSOL };
 const PARALLEL = 8;
 const FRESH_EVERY_MS = 3_000;
 const TRIGGER_TICKS = 50n;
-const TRIGGER_BOOK = `trigger book ${ID}`;
+/** Every perp market's trigger book: the clearing step may rewrite each. */
+const CLEARED: [string, ("bytes" | "lamports")[]][] = PERPS.map((id) => [
+  `trigger book ${id}`,
+  ["bytes"],
+]);
 
 const moves = new MigrationInstructionsV4(PROGRAM_ID);
 const next = new InstructionsV4(PROGRAM_ID);
@@ -209,6 +221,7 @@ const FEWEST_CALLS =
   1;
 
 type Member = { trader: Trader; plan: PlannedSeat };
+type SideMember = { trader: Trader; plan: SidePlan };
 const cast = {} as {
   dealer: Trader;
   keeper: Trader;
@@ -216,6 +229,13 @@ const cast = {} as {
   from: PublicKey;
   solFrom: PublicKey;
   members: Member[];
+  sides: SideMember[];
+};
+
+const sideMarket = (marketId: number): ClonedMarket => {
+  const found = clone.sides.find((side) => side.marketId === marketId);
+  if (found === undefined) throw new Error(`no market ${marketId}`);
+  return found;
 };
 
 const report = {
@@ -243,35 +263,42 @@ async function inParallel<T>(
   await Promise.all(Array.from({ length: PARALLEL }, worker));
 }
 
-const feedNow = async () =>
-  decodePriceFeed(await throughThePort(addresses.priceFeed(ID)));
+const feedNow = async (marketId: number) =>
+  decodePriceFeed(await throughThePort(addresses.priceFeed(marketId)));
 
-/** The mark published again as it stands through the next layout, so it is younger than the market's price age. */
+/** Every perp market's mark published again as it stands through the next layout, so each is younger than its market's price age. */
 async function freshOnNext(): Promise<void> {
-  const { price, acceptedAt } = await feedNow();
-  await until(
-    async () => (await rollupNow()) > Number(acceptedAt),
-    "the rollup clock to pass the last accepted price",
-    30_000,
-    50,
-  );
-  await send(
-    rollup,
-    next.publishPrice(
-      oracle.publicKey,
-      ID,
-      price,
-      BigInt(await rollupNow()),
-      true,
-    ),
-    oracle,
-  );
+  for (const marketId of PERPS) {
+    const { price, acceptedAt } = await feedNow(marketId);
+    await until(
+      async () => (await rollupNow()) > Number(acceptedAt),
+      "the rollup clock to pass the last accepted price",
+      30_000,
+      50,
+    );
+    await send(
+      rollup,
+      next.publishPrice(
+        oracle.publicKey,
+        marketId,
+        price,
+        BigInt(await rollupNow()),
+        true,
+      ),
+      oracle,
+    );
+  }
 }
 
-/** Keeps the mark younger than the market's price age while `work` runs, publishing it again every few seconds. */
+/** Every perp market's mark published again as it stands on the current layout. */
+async function freshOnCurrent(): Promise<void> {
+  for (const marketId of PERPS) await freshMark(marketId);
+}
+
+/** Keeps every mark younger than its market's price age while `work` runs, publishing each again every few seconds. */
 async function keptFresh<T>(
   work: () => Promise<T>,
-  refresh: () => Promise<unknown> = () => freshMark(ID),
+  refresh: () => Promise<unknown> = freshOnCurrent,
 ): Promise<T> {
   let running = true;
   const publishing = (async () => {
@@ -356,25 +383,43 @@ async function resulting(trader: Trader, build: Keyed) {
 }
 
 const onCurrent =
-  (trader: Trader, sample: OrderInput): Keyed =>
+  (trader: Trader, sample: OrderInput, marketId = ID): Keyed =>
   (use, clientOrderId, expiresAt) =>
     instructions.placeOrder(
-      call(trader, use, ID, clientOrderId, expiresAt, PERPS),
+      call(trader, use, marketId, clientOrderId, expiresAt, PERPS),
       sample,
     );
 
-/** An order of the current layout by `trader` on the market, landed with `status`. */
-async function ordered(trader: Trader, sample: OrderInput, status: number) {
-  const result = await resulting(trader, onCurrent(trader, sample));
-  expect(result.status, `seat ${trader.seat}, error ${result.code}`).to.equal(
-    status,
-  );
+/** An order of the current layout by `trader` on `marketId`, the first perp market unless named, landed with `status`. */
+async function ordered(
+  trader: Trader,
+  sample: OrderInput,
+  status: number,
+  marketId = ID,
+) {
+  const result = await resulting(trader, onCurrent(trader, sample, marketId));
+  expect(
+    result.status,
+    `seat ${trader.seat}, market ${marketId}, error ${result.code}`,
+  ).to.equal(status);
 }
 
-const priced = (side: number, ticks: bigint) =>
-  side === SIDE.bid ? MARK - ticks * tick : MARK + ticks * tick;
-const takerPrice = (side: number) =>
-  priced(side === SIDE.bid ? SIDE.ask : SIDE.bid, BigInt(COUNTERPARTY_TICKS));
+/** The price `ticks` ticks from `market`'s mark on `side`'s side of the book. */
+const pricedOn = (
+  { mark, market }: ClonedMarket,
+  side: number,
+  ticks: bigint,
+) =>
+  side === SIDE.bid ? mark - ticks * market.tick : mark + ticks * market.tick;
+const priced = (side: number, ticks: bigint) => pricedOn(clone, side, ticks);
+/** A taker's limit on `market`, past every level the counterparty rests. */
+const takerPriceOn = (market: ClonedMarket, side: number) =>
+  pricedOn(
+    market,
+    side === SIDE.bid ? SIDE.ask : SIDE.bid,
+    BigInt(COUNTERPARTY_TICKS),
+  );
+const takerPrice = (side: number) => takerPriceOn(clone, side);
 
 /** A view opened by the gate and seated by the funder's deposit of `collateral`. */
 async function seatedMember(collateral: bigint): Promise<Trader> {
@@ -475,6 +520,24 @@ async function placed(plan: PlannedSeat): Promise<Member> {
   return { trader, plan };
 }
 
+/** Puts `plan` on a new seat: its collateral, then its position on its market, taken from the counterparty. */
+async function placedSide(plan: SidePlan): Promise<SideMember> {
+  const trader = await seatedMember(plan.collateral);
+  const side = plan.side === "long" ? SIDE.bid : SIDE.ask;
+  await ordered(
+    trader,
+    order(
+      side,
+      ORDER_TYPE.limit,
+      takerPriceOn(sideMarket(plan.marketId), side),
+      plan.lots,
+    ),
+    RESULT_STATUS.filled,
+    plan.marketId,
+  );
+  return { trader, plan };
+}
+
 const members = (role: PlannedSeat["role"]) =>
   cast.members.filter(({ plan }) => plan.role === role);
 const richFlat = () =>
@@ -489,7 +552,8 @@ const ledgerNow = async () =>
 type Snapshot = {
   held: Map<string, Held>;
   money: SeatMoney[];
-  fundingIndex: bigint;
+  /** Every perp market's funding index, by market id. */
+  fundingIndex: Map<number, bigint>;
 };
 
 /** Every account the story knows by name as the port serves it now, each trader's view among them. */
@@ -499,6 +563,7 @@ async function heldNow(): Promise<Map<string, Held | null>> {
     cast.dealer,
     cast.keeper,
     ...cast.members.map(({ trader }) => trader),
+    ...cast.sides.map(({ trader }) => trader),
   ];
   const named: [string, PublicKey][] = [
     ...namedAccounts(instructions, exchange),
@@ -529,10 +594,14 @@ async function snapshot(): Promise<Snapshot> {
   for (const [name, account] of await heldNow()) {
     if (account !== null) held.set(name, account);
   }
+  const fundingIndex = new Map<number, bigint>();
+  for (const marketId of PERPS) {
+    fundingIndex.set(marketId, (await fundingThroughThePort(marketId)).index);
+  }
   return {
     held,
     money: moneyOf((await ledgerNow()).seats),
-    fundingIndex: (await fundingThroughThePort(ID)).index,
+    fundingIndex,
   };
 }
 
@@ -578,39 +647,71 @@ async function timed(
   });
 }
 
-const capFor = (state: MigrationState) => 2n * state.booked + 1n;
+/** The meter step's cap: twice what the census books for `taken`, and one atom. */
+const capOf = (taken: Snapshot) =>
+  2n * bookedSum(taken.money, taken.fundingIndex, NUSD) + 1n;
 
-/** The instruction the move's tool sends for `move` on the record `state`. */
-const nextInstruction = (state: MigrationState, move: Move) =>
-  moveInstruction(move, moves, admin.publicKey, {
-    created: PERPS,
-    perps: idsOf(state.perps),
-    token: token(),
-    census: censusCallSize(state.counted, COUNT, 0),
-    cap: capFor(state),
-  });
+/** How a run of the move is cut short: before the call after `afterCalls` calls, or once the first call of `afterStep` has landed. */
+type Stop = { afterCalls?: number; afterStep?: string };
 
 /**
- * Runs the move from its record as the tool does, each call read back before the
- * next, at most `most` calls; stops before the switch, or before a step
- * `stopBefore` names. Returns the calls sent.
+ * One run of the move tool's own step loop (`stepsToSwitch`) from the record,
+ * every call sent as the admin through the local network and timed into
+ * `costs`, the meter step given `cap`; with `activate` it sends the switch.
+ * A `stop` cuts the run short as a stopped run is: what has landed stays, and
+ * the next run resumes from the record. Resolves to the calls sent.
  */
-async function driven(
+async function moved(
   costs: StepCost[],
-  most = Number.MAX_SAFE_INTEGER,
-  stopBefore: (move: Move) => boolean = () => false,
+  cap: bigint,
+  { activate = false, stop = {} }: { activate?: boolean; stop?: Stop } = {},
 ): Promise<number> {
-  for (let sent = 0; sent < most; sent += 1) {
-    const state = await record();
-    const move = nextMove(state);
-    if (move.step === "activate_layout_v4" || stopBefore(move)) return sent;
-    await timed(move.step, nextInstruction(state, move), costs);
-    await until(async () => {
-      const now = await record();
-      return recordShows(move, state, now) ? now : null;
-    }, "the record to read back the step");
+  let sent = 0;
+  let stopped = false;
+  const stopping = (why: string) => {
+    stopped = true;
+    return new Error(`the run stopped ${why}`);
+  };
+  const io: StepsIo = {
+    send: async (move, built) => {
+      if (sent >= (stop.afterCalls ?? Number.MAX_SAFE_INTEGER)) {
+        throw stopping(`after ${sent} calls`);
+      }
+      await timed(move.step, built, costs);
+      sent += 1;
+      if (move.step === stop.afterStep && !stopped) {
+        throw stopping(`once its ${move.step} call landed`);
+      }
+      return `call ${sent}`;
+    },
+    record,
+    switched: async () => (await layout()) === EXCHANGE_LAYOUT_NEXT,
+    showInbox: async () => {
+      const inbox = await solana.getAccountInfo(
+        new InboxInstructionsV4(PROGRAM_ID).inbox,
+      );
+      shown(
+        "inbox",
+        cursorStartText(inbox === null ? null : decodeInbox(inbox.data)),
+      );
+    },
+    custodyNow: async () => `${await custodyHolds()} atoms, read now`,
+  };
+  try {
+    await stepsToSwitch(
+      {
+        admin: admin.publicKey,
+        moves,
+        request: { activate, cap, countPerCall: COUNT },
+        context: { created: PERPS, token: token() },
+        io,
+      },
+      await record(),
+    );
+  } catch (error) {
+    if (!stopped) throw error;
   }
-  return most;
+  return sent;
 }
 
 const pause = (paused: boolean) =>
@@ -785,29 +886,38 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
         feeInsuranceShareBps: FEE_SEAT_SHARE_BPS,
       },
     });
+    for (const side of clone.sides) {
+      await setupMarket(rollup, admin, side.marketId, side.market);
+    }
+    for (const { marketId, mark } of [clone, ...clone.sides]) {
+      await send(
+        rollup,
+        [
+          instructions.resetPrice(
+            admin.publicKey,
+            marketId,
+            mark,
+            BigInt(await rollupNow()),
+          ),
+          instructions.resumeMarket(admin.publicKey, marketId, PERPS),
+        ],
+        admin,
+      );
+    }
     await send(
       rollup,
-      [
-        instructions.resetPrice(
-          admin.publicKey,
-          ID,
-          MARK,
-          BigInt(await rollupNow()),
-        ),
-        instructions.resumeMarket(admin.publicKey, ID, PERPS),
-      ],
-      admin,
-    );
-    await send(
-      rollup,
-      exchangeSettings(Math.max(SEATS_PER_DAY, 2 * planned.length), 0n),
+      exchangeSettings(
+        Math.max(SEATS_PER_DAY, 2 * (planned.length + SIDES.length)),
+        0n,
+      ),
       admin,
     );
     const exchange = decodeExchange(await throughThePort(addresses.exchange));
-    expect([exchange.layout, exchange.seatCapacity]).to.deep.equal([
-      EXCHANGE_LAYOUT,
-      clone.seatCapacity,
-    ]);
+    expect([
+      exchange.layout,
+      exchange.seatCapacity,
+      perpMarketIdsOf(exchange),
+    ]).to.deep.equal([EXCHANGE_LAYOUT, clone.seatCapacity, PERPS]);
   });
 
   it("fills it with the seeded population in every state the current layout allows, beside the fee, insurance and keeper seats and the counterparty", async function () {
@@ -822,11 +932,27 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       lotsOf("long") + DEPTH,
       lotsOf("short") + DEPTH,
     ];
+    const sideLots = (marketId: number, side: SidePlan["side"]) =>
+      SIDES.filter(
+        (plan) => plan.marketId === marketId && plan.side === side,
+      ).reduce((sum, { lots }) => sum + lots, 0n);
+    const sideNotional = clone.sides.reduce(
+      (sum, { marketId, mark, market }) =>
+        sum +
+        (sideLots(marketId, "long") +
+          sideLots(marketId, "short") +
+          2n * leastLotsAt(market, mark)) *
+          mark,
+      0n,
+    );
     cast.funder = Keypair.generate();
     cast.from = await funded(
       cast.funder,
       mints.nUSD,
-      planned.reduce((sum, { collateral }) => sum + collateral, 0n) + USD,
+      [...planned, ...SIDES].reduce(
+        (sum, { collateral }) => sum + collateral,
+        0n,
+      ) + USD,
     );
     cast.solFrom = await funded(
       cast.funder,
@@ -846,9 +972,10 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
     );
     cast.keeper = await fundedTrader(KEEPER_COLLATERAL);
     cast.dealer = await fundedTrader(
-      ((askLots + bidLots) * MARK) / 2n + 1_000n * USD,
+      ((askLots + bidLots) * MARK) / 2n + sideNotional + 1_000n * USD,
     );
     cast.members = [];
+    cast.sides = [];
     const levels = BigInt(COUNTERPARTY_TICKS);
     await keptFresh(async () => {
       for (let ticks = 1n; ticks <= levels; ticks += 1n) {
@@ -871,8 +998,26 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       await inParallel(planned, async (plan) => {
         cast.members.push(await placed(plan));
       });
+      for (const market of clone.sides) {
+        const least = leastLotsAt(market.market, market.mark);
+        for (const [side, lots] of [
+          [SIDE.ask, sideLots(market.marketId, "long") + least],
+          [SIDE.bid, sideLots(market.marketId, "short") + least],
+        ] as const) {
+          await ordered(
+            cast.dealer,
+            order(side, ORDER_TYPE.postOnly, pricedOn(market, side, 1n), lots),
+            RESULT_STATUS.rested,
+            market.marketId,
+          );
+        }
+      }
+      await inParallel(SIDES, async (plan) => {
+        cast.sides.push(await placedSide(plan));
+      });
     });
     expect(cast.members).to.have.length(planned.length);
+    expect(cast.sides).to.have.length(SIDES.length);
 
     const { lastTime } = await fundingThroughThePort(ID);
     const interval = clone.market.limits.fundingInterval;
@@ -954,6 +1099,22 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
         expect(equity < 0n, `${what}: equity ${equity}`).to.equal(true);
       }
     }
+    for (const { trader, plan } of cast.sides) {
+      expect(
+        positionOn(seats[trader.seat], plan.marketId).base,
+        `seat ${trader.seat}, ${plan.side} on market ${plan.marketId}`,
+      ).to.equal(plan.side === "long" ? plan.lots : -plan.lots);
+    }
+    for (const marketId of PERPS) {
+      expect(
+        seats.some((seat) => positionOn(seat, marketId).base !== 0n),
+        `positions on market ${marketId}`,
+      ).to.equal(true);
+    }
+    expect(
+      seats.some((seat) => seat.spot[NSOL].available > 0n),
+      "a seat holds a spot balance",
+    ).to.equal(true);
     expect(
       seats.some((seat) => seat.status !== 1),
       "empty seats",
@@ -978,9 +1139,11 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
     await timed("freeze_v4", moves.freeze(admin.publicKey), report.abortCosts);
     expect(await layout()).to.equal(LAYOUT_FROZEN);
     report.abortedAfter = abortAfter(story.seed, FEWEST_CALLS);
-    expect(await driven(report.abortCosts, report.abortedAfter)).to.equal(
-      report.abortedAfter,
-    );
+    expect(
+      await moved(report.abortCosts, capOf(s0), {
+        stop: { afterCalls: report.abortedAfter },
+      }),
+    ).to.equal(report.abortedAfter);
     await timed(
       "abort_migration_v4",
       moves.abort(admin.publicKey),
@@ -1018,13 +1181,12 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       heldDifferences(
         s0.held,
         now,
-        new Map([
-          ["exchange", ["lamports"]],
-          [TRIGGER_BOOK, ["bytes"]],
-        ]),
+        new Map([["exchange", ["lamports"]], ...CLEARED]),
       ),
     ).to.deep.equal([]);
-    triggersASubset(bytesOf(s0.held, TRIGGER_BOOK), bytesOf(now, TRIGGER_BOOK));
+    for (const [book] of CLEARED) {
+      triggersASubset(bytesOf(s0.held, book), bytesOf(now, book));
+    }
     expect(
       moneyDifferences(s0.money, moneyOf((await ledgerNow()).seats)),
     ).to.deep.equal([]);
@@ -1046,6 +1208,12 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
           ).to.equal(null);
         }
       });
+      for (const { trader, plan } of cast.sides) {
+        expect(
+          await withdrawalRefusal(trader, 1n),
+          `seat ${trader.seat}, ${plan.side} on market ${plan.marketId}, withdraws`,
+        ).to.equal(null);
+      }
       const { trader } = richFlat();
       const before = await balanceOf(cast.from);
       await send(
@@ -1080,16 +1248,15 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       await throughThePort(addresses.exchange),
     );
     await timed("freeze_v4", moves.freeze(admin.publicKey), report.moveCosts);
-    await driven(
-      report.moveCosts,
-      undefined,
-      (move) => move.step === "migrate_heap_v4",
-    );
-    const stopped = await record();
-    const heap = nextMove(stopped);
-    expect(heap.step).to.equal("migrate_heap_v4");
-    await timed(heap.step, nextInstruction(stopped, heap), report.moveCosts);
-    await driven(report.moveCosts);
+    const cap = capOf(s1);
+    await moved(report.moveCosts, cap, {
+      stop: { afterStep: "migrate_heap_v4" },
+    });
+    expect(
+      nextMove(await record()).step,
+      "the run stopped with the books still growing",
+    ).to.equal("migrate_heap_v4");
+    await moved(report.moveCosts, cap);
     report.heapCallsAcrossTheStop = report.moveCosts.filter(
       ({ step }) => step === "migrate_heap_v4",
     ).length;
@@ -1103,7 +1270,7 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
     const meter = Buffer.from(await throughThePort(moves.meter));
     await timed(
       "migrate_meter_v4",
-      moves.migrateMeter(admin.publicKey, capFor(state), token()),
+      moves.migrateMeter(admin.publicKey, cap, token()),
       report.moveCosts,
     );
     expect(
@@ -1112,7 +1279,7 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
     ).to.deep.equal(meter);
     expect(await record()).to.deep.equal(state);
 
-    const booked = bookedSum(s1.money, new Map([[ID, s1.fundingIndex]]), NUSD);
+    const booked = bookedSum(s1.money, s1.fundingIndex, NUSD);
     expect(state.booked, "the census books the sum computed here").to.equal(
       booked,
     );
@@ -1122,11 +1289,10 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       "custody holds what the census booked",
     ).to.equal(true);
 
-    await timed(
-      "activate_layout_v4",
-      moves.activate(admin.publicKey, token()),
-      report.moveCosts,
-    );
+    expect(
+      await moved(report.moveCosts, cap, { activate: true }),
+      "the switch, the run's one call",
+    ).to.equal(1);
     expect(await layout()).to.equal(EXCHANGE_LAYOUT_NEXT);
 
     const now = await heldNow();
@@ -1134,10 +1300,7 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       heldDifferences(
         s1.held,
         now,
-        new Map([
-          ["exchange", ["bytes", "lamports"]],
-          [TRIGGER_BOOK, ["bytes"]],
-        ]),
+        new Map([["exchange", ["bytes", "lamports"]], ...CLEARED]),
       ),
     ).to.deep.equal([]);
     const withoutLayout = (data: Buffer) =>
@@ -1149,12 +1312,14 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       withoutLayout(bytesOf(now, "exchange")),
       "the exchange changed in its layout word alone",
     ).to.deep.equal(withoutLayout(pausedExchange));
-    expect(
-      decodeTriggerBook(bytesOf(now, TRIGGER_BOOK)).slots.filter(
-        (slot) => slot.takeProfit.active || slot.stopLoss.active,
-      ),
-      "every take profit and stop loss dropped",
-    ).to.deep.equal([]);
+    for (const [book] of CLEARED) {
+      expect(
+        decodeTriggerBook(bytesOf(now, book)).slots.filter(
+          (slot) => slot.takeProfit.active || slot.stopLoss.active,
+        ),
+        `every take profit and stop loss dropped, ${book}`,
+      ).to.deep.equal([]);
+    }
     expect(
       moneyDifferences(s1.money, moneyOf((await ledgerNow()).seats)),
     ).to.deep.equal([]);
@@ -1291,15 +1456,29 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
       const custody = await custodyHolds();
       const held = (await ledgerNow()).seats;
       const paid = new Map<number, bigint>();
-      await inParallel(cast.members, async ({ trader, plan }) => {
+      const payees = [
+        ...cast.members.map(({ trader, plan }) => ({
+          trader,
+          what: plan.role,
+          spot: plan.spot,
+        })),
+        ...cast.sides.map(({ trader, plan }) => ({
+          trader,
+          what: `${plan.side} on market ${plan.marketId}`,
+          spot: 0n,
+        })),
+      ];
+      await inParallel(payees, async ({ trader, what, spot }) => {
         const seat = held[trader.seat];
-        const position = positionOn(seat, ID);
-        const flat = position.base === 0n && position.openOrders === 0;
-        if (plan.spot > 0n) {
+        const flat = PERPS.every((marketId) => {
+          const position = positionOn(seat, marketId);
+          return position.base === 0n && position.openOrders === 0;
+        });
+        if (spot > 0n) {
           expect(
-            await withdrawnOnNext(trader, SOL, plan.spot),
+            await withdrawnOnNext(trader, SOL, spot),
             `seat ${trader.seat}, its second token`,
-          ).to.equal(plan.spot);
+          ).to.equal(spot);
         }
         const free = flat
           ? seat.collateral
@@ -1307,7 +1486,7 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
         if (free > 0n) {
           expect(
             await withdrawnOnNext(trader, COLLATERAL, free),
-            `seat ${trader.seat}, ${plan.role}`,
+            `seat ${trader.seat}, ${what}`,
           ).to.equal(free);
         }
         paid.set(trader.seat, free);
@@ -1318,15 +1497,15 @@ describe(`the move rehearsed on a clone of ${story.facts}, ${story.seats} seats 
               [withdrawOnNext(trader, COLLATERAL, 1n, cast.from)],
               trader.owner,
             ),
-            `seat ${trader.seat}, ${plan.role}: nothing more is free`,
+            `seat ${trader.seat}, ${what}: nothing more is free`,
           ).to.not.equal(null);
         }
       });
       const after = (await ledgerNow()).seats;
-      for (const { trader, plan } of cast.members) {
+      for (const { trader, what } of payees) {
         expect(
           after[trader.seat].collateral,
-          `seat ${trader.seat}, ${plan.role}`,
+          `seat ${trader.seat}, ${what}`,
         ).to.equal(
           held[trader.seat].collateral - (paid.get(trader.seat) ?? 0n),
         );
