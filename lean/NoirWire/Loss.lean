@@ -93,6 +93,12 @@ sizing checks, and any refusal of a session change, a price, a health change, a 
 resume that the program makes on its own: here each is refused only on a wound-down market,
 and a trade only on a paused one. The counterparty of every trade result and position is
 outside the model. The pool is on and the profit wait applies.
+
+The rules the state machine leaves out that need no state are stated on their own at the end
+of this file (`The loss bounds`): the sizing checks, the insurance and fee seats' payment of
+a shortfall, its cover and reconcile, the house's take, the capped penalty on any mark the
+takeover acts on, a wind-down's settlement at its own price, and the edge value of a leg no
+live mark confirms. Where those read seats, a seat holds any number of legs.
 -/
 
 namespace NoirWire.Loss
@@ -665,5 +671,285 @@ inductive Steps : State → State → Prop where
 def runOps (st : State) : List Op → Option State
   | [] => some st
   | op :: ops => (step st op).bind (fun st' => runOps st' ops)
+
+/-! ## The loss bounds
+
+Rules of `docs/next-layout/08-loss-bounds.md` that need no state, beside the state machine
+above and read by none of its operations: the margin rule (`margin_deficit`,
+`check_margin_change` in `crates/engine/src/sizing.rs`), the group rule (`Exposure::loss`,
+`group_losses`, `SizingSettings::allowance`, `check_group_change`), the group cap on the
+insurance seat's spend (`group_room` in `crates/engine/src/loss.rs`), the order of payment of
+a shortfall (`pay_shortfall`, `settle_shortfall` in `crates/engine/src/liquidation.rs`), its
+cover (`cover_shortfall` in `crates/engine/src/seats.rs`) and what a reconcile sweep cuts
+(`reconcile_shortfall`), the house's bankruptcy price and take (`bankruptcy_price`,
+`house_first`), the capped penalty of a takeover (`penalty`), a wind-down's settlement at its
+own price (`settle_wound_down` in `crates/engine/src/wind_down.rs`) and the value of a leg no
+live mark confirms (`WithdrawalPrice::valued_at` in `crates/engine/src/margin.rs`). Where a
+bound reads seats, a seat may hold any number of legs.
+-/
+
+/-! ## The margin rule -/
+
+/-- Basis points in one. -/
+def BPS : Nat := 10000
+
+/-- `FUNDING_PERIOD`, the seconds funding caps are quoted over. -/
+def FUNDING_PERIOD : Nat := 28800
+
+/-- What the margin rule reads of a perp market's settings. -/
+structure MarginSettings where
+  maxMove : Nat
+  fundingCap : Nat
+  interval : Nat
+  publishGap : Nat
+  mmBps : Nat
+  penaltyBps : Nat
+  deriving Repr
+
+/-- The funding steps a window of `k` prints at the fastest cadence can reach. -/
+def MarginSettings.fundingSteps (p : MarginSettings) (k : Nat) : Nat :=
+  k * p.publishGap / p.interval + 1
+
+/-- `worst` of the margin rule: the loss of `k` moves, the funding they can charge and the
+penalty, all on the grown notional, scaled by `FUNDING_PERIOD * BPS ^ (k + 1)`. -/
+def MarginSettings.worst (p : MarginSettings) (k : Nat) : Nat :=
+  FUNDING_PERIOD * BPS * ((BPS + p.maxMove) ^ k - BPS ^ k) +
+    p.fundingSteps k * (p.fundingCap * p.interval) * (BPS + p.maxMove) ^ k +
+    p.penaltyBps * FUNDING_PERIOD * (BPS + p.maxMove) ^ k
+
+/-- `room` of the margin rule: maintenance on the starting notional, same scale. -/
+def MarginSettings.room (p : MarginSettings) (k : Nat) : Nat :=
+  p.mmBps * FUNDING_PERIOD * BPS ^ k
+
+/-- `margin_deficit`: `worst + 1 - room`, zero when the market fits; `none` when the
+funding interval is zero (`InvalidMarketParams`). -/
+def marginDeficit (p : MarginSettings) (k : Nat) : Option Nat :=
+  if p.interval = 0 then none else some (p.worst k + 1 - p.room k)
+
+/-- `check_margin_change`: `some true` when the change from `before` (none at creation) to
+`after` passes, `some false` for `SizingMarginUnfit`, `none` for `InvalidMarketParams`. -/
+def marginChangeOk (before : Option MarginSettings) (after : MarginSettings) (k : Nat) :
+    Option Bool := do
+  let deficit ← marginDeficit after k
+  let previous ← match before with
+    | some b => marginDeficit b k
+    | none => some 0
+  pure (decide (deficit = 0 ∨ deficit ≤ previous))
+
+/-- The sum of `f` over `xs`. -/
+def sumOf {α : Type} (f : α → Nat) : List α → Nat
+  | [] => 0
+  | x :: xs => f x + sumOf f xs
+
+/-! ## The group rule -/
+
+/-- The sum of `f` over the first `n` naturals. -/
+def sumZ (n : Nat) (f : Nat → Int) : Int :=
+  match n with
+  | 0 => 0
+  | n + 1 => sumZ n f + f n
+
+/-- What the group rule reads of one perp market (`Exposure`): its group, its mark in quote
+atoms per lot (zero while it has none), its open interest cap in lots and its penalty. -/
+structure Exposure where
+  group : Nat
+  mark : Nat
+  cap : Nat
+  penaltyBps : Nat
+  deriving Repr
+
+/-- `Exposure::loss`: what the market can cost the fund when its group gaps `gap` basis
+points at once, `ceil(cap * mark * (gap - penalty) / BPS)`, zero when the gap is not above
+the penalty. -/
+def Exposure.loss (e : Exposure) (gap : Nat) : Nat :=
+  (e.cap * e.mark * (gap - e.penaltyBps) + (BPS - 1)) / BPS
+
+/-- `group_losses` of group `g` over the first `k` markets of `ex`, each group gapping
+`gaps` of its own. -/
+def groupLoss (gaps : Nat → Nat) (ex : Nat → Exposure) (k g : Nat) : Nat :=
+  ((sumZ k (fun i => if (ex i).group = g then ((ex i).loss (gaps g) : Int) else 0)).toNat)
+
+/-- `SizingSettings::allowance`: what a group may lose, its share of the insurance seat's
+collateral, rounded down. -/
+def allowance (share insurance : Nat) : Nat := insurance * share / BPS
+
+/-- `UNPLACED_CAP`: the largest cap the group rule cannot place. -/
+def UNPLACED_CAP : Nat := 1
+
+/-- What `check_group_change` answers. -/
+inductive GroupVerdict where
+  | ok
+  | unplaced
+  | unfit
+  deriving DecidableEq, Repr
+
+/-- The first `k` markets of `others`, then `e`. -/
+def withMarket (others : Nat → Exposure) (k : Nat) (e : Exposure) : Nat → Exposure :=
+  fun i => if i < k then others i else e
+
+/-- `check_group_change`: the market `before` becomes `after`, every other perp market is
+one of the first `k` of `others`, the insurance seat holds `insurance`. Refused as
+`unplaced` when `after` has no mark and a cap above one lot, or moves to another group with
+a cap above one lot; as `unfit` when a group's loss after it is above that group's
+allowance and above its loss before it. -/
+def groupChange (gaps shares : Nat → Nat) (others : Nat → Exposure) (k : Nat)
+    (before after : Exposure) (insurance : Nat) : GroupVerdict :=
+  if (after.mark = 0 ∧ UNPLACED_CAP < after.cap) ∨
+      (before.group ≠ after.group ∧ UNPLACED_CAP < after.cap) then .unplaced
+  else if (List.range 3).any (fun g =>
+      decide (groupLoss gaps (withMarket others k before) (k + 1) g <
+          groupLoss gaps (withMarket others k after) (k + 1) g ∧
+        allowance (shares g) insurance < groupLoss gaps (withMarket others k after) (k + 1) g))
+  then .unfit
+  else .ok
+
+/-! ## The group cap on the insurance seat's spend -/
+
+/-- The fund a group's share is taken of: the insurance seat's collateral, nothing when
+negative, plus what every group has spent since the last clear. -/
+def fundBase (insurance : Int) (spent : Nat → Nat) : Nat :=
+  insurance.toNat + spent 0 + spent 1 + spent 2
+
+/-- `group_room`: what the insurance seat may still pay toward a shortfall of group `g`,
+its share of the fund as it stood before any spend, less what the group has spent, never
+below zero. -/
+def groupRoom (share : Nat) (insurance : Int) (spent : Nat → Nat) (g : Nat) : Nat :=
+  fundBase insurance spent * share / BPS - spent g
+
+/-- What moves the insurance seat between two clears of the spend: a payment of `x`
+toward a shortfall of group `g`, or money paid in. -/
+inductive Spend where
+  | pay (g x : Nat)
+  | income (a : Nat)
+
+/-- One event: a payment within the group's room and the seat's collateral (`hide` sets
+the rest aside), or an income. -/
+def spendStep (share : Nat → Nat) (st : Int × (Nat → Nat)) :
+    Spend → Option (Int × (Nat → Nat))
+  | .pay g x =>
+    if g < 3 ∧ x ≤ groupRoom (share g) st.1 st.2 g ∧ (x : Int) ≤ st.1 then
+      some (st.1 - x, fun h => if h = g then st.2 h + x else st.2 h)
+    else none
+  | .income a => some (st.1 + a, st.2)
+
+/-- The events in order; `none` at the first refused one. -/
+def spendRun (share : Nat → Nat) (st : Int × (Nat → Nat)) :
+    List Spend → Option (Int × (Nat → Nat))
+  | [] => some st
+  | e :: es => (spendStep share st e).bind (fun st' => spendRun share st' es)
+
+/-! ## Shortfalls: payment, cover and reconcile -/
+
+/-- `pay_shortfall`: toward a debt of `owed`, the insurance seat pays up to `insurable`
+from its collateral above zero, then the fee seat from its own; the rest is left
+uncovered. The three parts, in that order. -/
+def payShortfall (owed insurable : Nat) (insurance fee : Int) : Nat × Nat × Nat :=
+  let i := min (min owed insurable) insurance.toNat
+  let f := min (owed - i) fee.toNat
+  (i, f, owed - i - f)
+
+/-- `settle_shortfall` of a flat cross account whose collateral was `before` when the call
+began and is `after` now: nothing unless it is below zero; then the insurance seat pays
+at most the group's `room` (none uncapped) and of it only what this call lost. -/
+def settleShortfall (before after : Int) (room : Option Nat) (insurance fee : Int) :
+    Nat × Nat × Nat :=
+  if 0 ≤ after then (0, 0, 0)
+  else
+    let owed := (-after).toNat
+    let insurable := match room with
+      | none => owed
+      | some r => min r (before - after).toNat
+    payShortfall owed insurable insurance fee
+
+/-- `cover_shortfall` (`cover_shortfall_with` under a room) of a flat seat `debt` below
+zero on a market recording `record`: the insurance seat pays what it can of the smaller of
+the two, never above `room`, then the fee seat. -/
+def coverShortfall (debt record : Nat) (room : Option Nat) (insurance fee : Int) : Nat × Nat :=
+  let owed := min debt record
+  let usable := match room with
+    | none => insurance.toNat
+    | some r => min insurance.toNat r
+  let i := min owed usable
+  (i, min (owed - i) fee.toNat)
+
+/-- `reconcile_in`: the records, in order, each cut by what is left of `t`. -/
+def cutRecords : Nat → List Nat → List Nat
+  | _, [] => []
+  | t, r :: rs => (r - min r t) :: cutRecords (t - min r t) rs
+
+/-- A sweep that read every seat lowers the records by what they hold above `owed`, what
+every seat with no position owes. -/
+def reconcile (owed : Nat) (records : List Nat) : List Nat :=
+  cutRecords (sumOf id records - owed) records
+
+/-! ## The house first -/
+
+/-- `bankruptcy_price`: closing `lots` lots of a target whose equity is `deficit` below zero
+at `mark` at this price leaves it at zero or fewer than `lots` atoms below: the mark moved
+against the house by the deficit per lot, rounded down. `none` for a short target whose
+price would not stay above zero. -/
+def bankruptcyPrice (mark deficit lots : Nat) (long : Bool) : Option Nat :=
+  if long then some (mark + deficit / lots)
+  else if deficit / lots < mark then some (mark - deficit / lots) else none
+
+/-- What the house takes (`house_first`): the smaller position, cut to what keeps it at or
+above maintenance. `room` is the house's equity less its maintenance, both times
+`BPS`; `perLot` what one lot taken costs that room, `BPS * |price - mark| - mark * mm`. -/
+def houseTake (lots houseLots : Nat) (room perLot : Int) : Nat :=
+  if room < 0 then 0
+  else if 0 < perLot then min (min lots houseLots) (room / perLot).toNat
+  else min lots houseLots
+
+/-! ## The penalty and the takeover -/
+
+/-- `bps_ceil`: `x * bps / BPS`, rounded up. -/
+def bpsCeil (x bps : Nat) : Nat := (x * bps + (BPS - 1)) / BPS
+
+/-- RULES 8.3 `penalty`: the full penalty per lot, capped by the target's counted equity
+shared over its whole `position` and rounded down, nothing when that equity is not
+positive; when the cap binds, the atoms the rounding leaves go to the insurance seat. The
+mark is whichever the takeover acts on, a settling one included. -/
+def penaltyOf (mark penBps : Nat) (equity : Int) (position : Nat) : Nat × Nat :=
+  let full := bpsCeil mark penBps
+  let shared := equity.toNat / position
+  if full ≤ shared then (full, 0) else (shared, equity.toNat - shared * position)
+
+/-! ## The wind-down's settlement -/
+
+/-- What a wind-down's settlement reads of a seat on the wound-down market: whether it is
+open, its collateral, its lots and the quote of the position. -/
+structure Holding where
+  isOpen : Bool
+  collateral : Int
+  lots : Int
+  quote : Int
+  deriving DecidableEq, Repr
+
+/-- The position closed at the settlement price `price` into collateral (`apply_trade`),
+nothing divided; a seat that is not open or holds nothing is left as it was. -/
+def Holding.settled (x : Holding) (price : Nat) : Holding :=
+  if x.isOpen = true ∧ x.lots ≠ 0 then
+    { x with collateral := x.collateral + x.quote + x.lots * price, lots := 0, quote := 0 }
+  else x
+
+/-- What a holding is worth at the settlement price, collateral and position. -/
+def Holding.worth (x : Holding) (price : Nat) : Int := x.collateral + x.quote + x.lots * price
+
+/-- Settle the seat at `i`. -/
+def settleAt (price : Nat) (hs : Nat → Holding) (i : Nat) : Nat → Holding :=
+  fun j => if j = i then (hs j).settled price else hs j
+
+/-! ## A leg no live mark confirms -/
+
+/-- `WithdrawalPrice::valued_at` of an unconfirmed price `p`, a frozen or stored mark, across
+`gap`: moved against the position, down and rounded down for a long, up and rounded up for a
+short. -/
+def edgePrice (p gap : Nat) (lots : Int) : Nat :=
+  if 0 < lots then p - bpsCeil p gap else p + bpsCeil p gap
+
+/-- What such a leg adds to equity (`withdrawal_value`, `counted_equity`): its value at the
+edge price, the loss in full and the profit as zero. -/
+def edgeValue (p gap : Nat) (lots quote : Int) : Int :=
+  min 0 (lots * (edgePrice p gap lots : Int) + quote)
 
 end NoirWire.Loss

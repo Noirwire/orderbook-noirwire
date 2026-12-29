@@ -43,13 +43,33 @@
 //! seat as it stands and returns the markets it marks or arms, and those are sent, so an
 //! arming of a seat that is not below zero names no market.
 //!
-//! The test is ignored so a plain `cargo test` needs no Lean; `make lean` builds the model
-//! and runs it with `NOIRWIRE_LEAN_LOSS` set to the executable.
+//! The loss bounds the state machine leaves out go to the model as one-line `bound`
+//! queries, each answered with one line and no state. The engine side: the margin rule is
+//! `margin_deficit` and `check_margin_change`; the group rule is `Exposure::loss` and
+//! `check_group_change`, and the insurance room `group_room`. The rest are read off real
+//! calls on a world: a takeover through `liquidate_with`, its penalty per lot from the
+//! price against the mark (settling or not) and what reached the insurance seat beyond its
+//! share, and, when the target ends flat, the shortfall payment read at the moment it was
+//! made; the house's take from the same call's tally, with the target's equity and the
+//! house's room above maintenance as they stood before it; a cover through
+//! `cover_shortfall_with`, then the reconcile sweep; a wind-down's settlement through
+//! `start_wind_down` and `settle_wound_down`, the seats named in any order and any number
+//! of times, against what each held before.
+//!
+//! The tests are ignored so a plain `cargo test` needs no Lean; `make lean` builds the
+//! model and runs them with `NOIRWIRE_LEAN_LOSS` set to the executable.
 
 mod common;
 
 use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
+use common::{buy_from, free_perp, funded, margins, perp_world, MARK};
 use common::{ledger, sha, World, START};
+use noirwire_orderbook_engine::{
+    check_group_change, check_margin_change, cover_shortfall_with, group_room, liquidate_with,
+    margin_deficit, settle_wound_down, start_wind_down, DeadFeed, EngineError, Exposure, Journal,
+    LiquidationOutcome, LiquidationRequest, LiquidationStatus, LossTally, MarketParams,
+    SizingSettings, Starter, WindDown, FEE_SEAT, INSURANCE_SEAT, MAX_KEEPER_STEPS,
+};
 use noirwire_orderbook_engine::{
     close_seat_pooled, deposit, group_of, init_risk_page, principal_after_deposit,
     principal_after_withdrawal, principal_of, risk_page_header, set_principal, set_wait_bits,
@@ -1948,6 +1968,835 @@ fn the_principal_and_profit_wait_agree_with_the_lean_model() {
                     case.operations
                 ))
             })
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+const BOUND_REGRESSIONS_FILE: &str = "proptest-regressions/lean_loss_bounds.txt";
+const BOUND_CASES: u32 = 300;
+/// What every seat but a target holds, so it never runs short of margin.
+const DEEP: u64 = 1_000_000;
+/// The silence a wind-down's start reads.
+const DEAD_AFTER: u32 = 3_600;
+
+/// One `bound` line and the engine's answer to it.
+type Asked = (String, String);
+
+/// What the margin rule reads of a perp market.
+#[derive(Clone, Copy, Debug)]
+struct MarginFields {
+    max_move: u16,
+    funding_cap: u16,
+    interval: i64,
+    publish_gap: u16,
+    mm: u16,
+    penalty: u16,
+}
+
+impl MarginFields {
+    fn params(&self) -> MarketParams {
+        MarketParams {
+            max_move_bps: self.max_move,
+            funding_cap_bps: self.funding_cap,
+            funding_interval: self.interval,
+            min_publish_gap: self.publish_gap,
+            mm_bps: self.mm,
+            liq_penalty_bps: self.penalty,
+            ..free_perp()
+        }
+    }
+
+    fn word(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.max_move, self.funding_cap, self.interval, self.publish_gap, self.mm, self.penalty
+        )
+    }
+}
+
+/// A target with one position of `lots` taken over after the mark moves `crash_bps`
+/// against it, under `room` and on a settling mark or not.
+#[derive(Clone, Copy, Debug)]
+struct Takeover {
+    long: bool,
+    lots: u64,
+    spare: u64,
+    crash_bps: u64,
+    penalty: u16,
+    share: u16,
+    insurance: u64,
+    fee: u64,
+    room: Option<u64>,
+    settling: bool,
+}
+
+/// A target with one position and the house against it, holding `extra` lots more
+/// against a third seat.
+#[derive(Clone, Copy, Debug)]
+struct HouseCase {
+    long: bool,
+    lots: u64,
+    extra: u64,
+    spare: u64,
+    house_spare: u64,
+    crash_bps: u64,
+}
+
+/// A long target left in debt by a takeover, then repaying `repaid_percent` of it before a
+/// cover under `room` and a reconcile sweep.
+#[derive(Clone, Copy, Debug)]
+struct CoverCase {
+    lots: u64,
+    spare: u64,
+    crash_bps: u64,
+    insurance: u64,
+    fee: u64,
+    repaid_percent: u64,
+    room: Option<u64>,
+}
+
+/// Seats that trade, then a wind-down at `MARK` moved by `offset`, then the settlement of
+/// the seats in `order`, named any number of times.
+#[derive(Clone, Debug)]
+struct SettleCase {
+    traders: usize,
+    trades: Vec<(usize, usize, u64, u64)>,
+    offset: u64,
+    above: bool,
+    order: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum BoundCase {
+    Margin(u8, Option<MarginFields>, MarginFields),
+    Group(
+        [u16; GROUPS],
+        [u16; GROUPS],
+        u64,
+        Vec<Exposure>,
+        Exposure,
+        Exposure,
+    ),
+    Room([u16; GROUPS], i64, [u64; GROUPS], usize),
+    Takeover(Takeover),
+    House(HouseCase),
+    Cover(CoverCase),
+    Settle(SettleCase),
+}
+
+impl BoundCase {
+    fn asked(&self) -> Vec<Asked> {
+        match self {
+            BoundCase::Margin(keeper, before, after) => margin_asked(*keeper, *before, *after),
+            BoundCase::Group(gaps, shares, insurance, others, before, after) => {
+                group_asked(*gaps, *shares, *insurance, others, *before, *after)
+            }
+            BoundCase::Room(shares, insurance, spent, group) => {
+                room_asked(*shares, *insurance, *spent, *group)
+            }
+            BoundCase::Takeover(case) => takeover_asked(case),
+            BoundCase::House(case) => house_asked(case),
+            BoundCase::Cover(case) => cover_asked(case),
+            BoundCase::Settle(case) => settle_asked(case),
+        }
+    }
+}
+
+fn joined<T: ToString>(values: &[T], separator: &str) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn room_word(room: Option<u64>) -> String {
+    room.map_or("-".to_string(), |room| room.to_string())
+}
+
+fn exposure_word(exposure: &Exposure) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        exposure.group, exposure.mark, exposure.open_interest_cap, exposure.liq_penalty_bps
+    )
+}
+
+fn signed(amount: u64) -> i64 {
+    i64::try_from(amount).unwrap()
+}
+
+/// `margin_deficit` and `check_margin_change`.
+fn margin_asked(keeper: u8, before: Option<MarginFields>, after: MarginFields) -> Vec<Asked> {
+    let deficit = match margin_deficit(&after.params(), keeper) {
+        Ok(deficit) => format!("deficit {deficit}"),
+        Err(EngineError::InvalidMarketParams) => "deficit none".to_string(),
+        Err(error) => panic!("margin_deficit: {error:?}"),
+    };
+    let before_params = before.map(|fields| fields.params());
+    let change = match check_margin_change(before_params.as_ref(), &after.params(), keeper) {
+        Ok(()) => "ok",
+        Err(EngineError::SizingMarginUnfit) => "unfit",
+        Err(EngineError::InvalidMarketParams) => "none",
+        Err(error) => panic!("check_margin_change: {error:?}"),
+    };
+    let before_word = before.map_or("-".to_string(), |fields| fields.word());
+    vec![
+        (format!("bound margin {keeper} {}", after.word()), deficit),
+        (
+            format!("bound marginchange {keeper} {before_word} {}", after.word()),
+            change.to_string(),
+        ),
+    ]
+}
+
+/// `check_group_change` of `before` into `after` beside `others`, and `Exposure::loss` of
+/// each market at its group's gap.
+fn group_asked(
+    gaps: [u16; GROUPS],
+    shares: [u16; GROUPS],
+    insurance: u64,
+    others: &[Exposure],
+    before: Exposure,
+    after: Exposure,
+) -> Vec<Asked> {
+    let settings = SizingSettings {
+        keeper_steps: 1,
+        gap_bps: gaps,
+        share_bps: shares,
+    };
+    let verdict = match check_group_change(&settings, others, before, after, insurance) {
+        Ok(()) => "ok",
+        Err(EngineError::SizingCapUnplaced) => "unplaced",
+        Err(EngineError::SizingGroupUnfit) => "unfit",
+        Err(error) => panic!("check_group_change: {error:?}"),
+    };
+    let listed = if others.is_empty() {
+        "-".to_string()
+    } else {
+        joined(&others.iter().map(exposure_word).collect::<Vec<_>>(), ",")
+    };
+    let mut asked = vec![(
+        format!(
+            "bound group {} {} {insurance} {} {} {listed}",
+            joined(&gaps, ":"),
+            joined(&shares, ":"),
+            exposure_word(&before),
+            exposure_word(&after)
+        ),
+        verdict.to_string(),
+    )];
+    for exposure in others.iter().chain([&before, &after]) {
+        let gap = gaps[exposure.group];
+        let loss = exposure.loss(gap).unwrap();
+        asked.push((
+            format!("bound loss {} {gap}", exposure_word(exposure)),
+            format!("loss {loss}"),
+        ));
+    }
+    asked
+}
+
+/// `group_room`.
+fn room_asked(
+    shares: [u16; GROUPS],
+    insurance: i64,
+    spent: [u64; GROUPS],
+    group: usize,
+) -> Vec<Asked> {
+    let settings = SizingSettings {
+        keeper_steps: 1,
+        gap_bps: [MIN_GAP_BPS; GROUPS],
+        share_bps: shares,
+    };
+    let room = group_room(&settings, group, insurance, &spent).unwrap();
+    vec![(
+        format!(
+            "bound room {} {insurance} {} {group}",
+            joined(&shares, ":"),
+            joined(&spent, ":")
+        ),
+        format!("room {room}"),
+    )]
+}
+
+fn deposit_if(w: &mut World, seat: u32, amount: u64) {
+    if amount > 0 {
+        w.deposit(seat, Asset::Collateral, amount).unwrap();
+    }
+}
+
+/// `MARK` moved `crash_bps` against a long, or for a short.
+fn crashed(crash_bps: u64, long: bool) -> u64 {
+    let moved = MARK * crash_bps / 10_000;
+    if long {
+        MARK - moved
+    } else {
+        MARK + moved
+    }
+}
+
+/// The engine's `liquidate_with`, the keeper taking all it may of `target` on `m`.
+fn liquidate_by(
+    w: &mut World,
+    m: usize,
+    keeper: u32,
+    target: u32,
+    rules: &LossRules,
+) -> (LiquidationOutcome, LossTally) {
+    let risks = w.risks();
+    let env = env(w.now, &risks);
+    let key = w.key(keeper);
+    let long = w.slot(target, m).base > 0;
+    let request = LiquidationRequest {
+        target,
+        size: u64::MAX,
+        worst_price: if long { u64::MAX } else { 0 },
+    };
+    let state = &mut w.markets[m];
+    let mut view = state.as_mut();
+    let mut ledger = ledger(&mut w.header, &mut w.seats);
+    let mut journal = Journal::new(&mut w.journal);
+    let trader = Trader {
+        seat: keeper,
+        owner: &key,
+    };
+    liquidate_with(
+        &mut ledger,
+        &mut view,
+        &mut journal,
+        None,
+        &env,
+        trader,
+        &request,
+        rules,
+    )
+    .unwrap()
+}
+
+fn rules(room: Option<u64>, house: Option<u32>, settling: bool) -> LossRules {
+    LossRules {
+        insurance_room: room,
+        house,
+        settling,
+        paused: 0,
+        debt_marks: None,
+    }
+}
+
+/// The penalty a takeover charges, read from its price and what the insurance seat got,
+/// and, when it leaves the target flat, the payment of its debt, read at the moment of the
+/// payment: the target's collateral then, and the payers' before they paid.
+fn takeover_asked(case: &Takeover) -> Vec<Asked> {
+    let params = MarketParams {
+        liq_penalty_bps: case.penalty,
+        liq_insurance_share_bps: case.share,
+        ..free_perp()
+    };
+    let (mut w, m) = perp_world(params);
+    let target = funded(&mut w, case.lots * 100 + case.spare);
+    let other = funded(&mut w, DEEP);
+    let keeper = funded(&mut w, DEEP);
+    if case.long {
+        buy_from(&mut w, m, target, other, MARK, case.lots);
+    } else {
+        buy_from(&mut w, m, other, target, MARK, case.lots);
+    }
+    deposit_if(&mut w, INSURANCE_SEAT, case.insurance);
+    deposit_if(&mut w, FEE_SEAT, case.fee);
+    let mark = crashed(case.crash_bps, case.long);
+    w.set_price(m, mark);
+    if case.settling {
+        w.markets[m].params.oracle_health = ORACLE_SETTLING;
+    }
+    let equity = margins(w.seat(target), &w.risks()).0;
+    let before = w.seat(target).collateral;
+    let rules = rules(case.room, None, case.settling);
+    let (outcome, _) = liquidate_by(&mut w, m, keeper, target, &rules);
+    if outcome.status != LiquidationStatus::Liquidated {
+        return Vec::new();
+    }
+    let per_lot = mark.abs_diff(outcome.price);
+    let penalty = u128::from(per_lot) * u128::from(outcome.liquidated);
+    let share = u64::try_from((penalty * u128::from(case.share)).div_ceil(10_000)).unwrap();
+    let left_over = outcome.penalty_to_insurance.checked_sub(share).unwrap();
+    let mut asked = vec![(
+        format!(
+            "bound penalty {mark} {} {equity} {}",
+            case.penalty, case.lots
+        ),
+        format!("penalty {per_lot} {left_over}"),
+    )];
+    if w.slot(target, m).base == 0 {
+        let paid = signed(outcome.insurance_paid) + signed(outcome.fee_seat_paid);
+        let at_payment = w.seat(target).collateral - paid;
+        let insurance = w.seat(INSURANCE_SEAT).collateral + signed(outcome.insurance_paid);
+        let fee = w.seat(FEE_SEAT).collateral + signed(outcome.fee_seat_paid);
+        asked.push((
+            format!(
+                "bound shortfall {before} {at_payment} {} {insurance} {fee}",
+                room_word(case.room)
+            ),
+            format!(
+                "paid {} {} {}",
+                outcome.insurance_paid, outcome.fee_seat_paid, outcome.uncovered
+            ),
+        ));
+    }
+    asked
+}
+
+/// What the house takes of a target, and at what price, beside the target's equity and the
+/// house's equity less its maintenance as they stand before the call.
+fn house_asked(case: &HouseCase) -> Vec<Asked> {
+    let (mut w, m) = perp_world(free_perp());
+    let target = funded(&mut w, case.lots * 100 + case.spare);
+    let house = funded(&mut w, (case.lots + case.extra) * 100 + case.house_spare);
+    let other = funded(&mut w, DEEP);
+    let keeper = funded(&mut w, DEEP);
+    if case.long {
+        buy_from(&mut w, m, target, house, MARK, case.lots);
+        if case.extra > 0 {
+            buy_from(&mut w, m, other, house, MARK, case.extra);
+        }
+    } else {
+        buy_from(&mut w, m, house, target, MARK, case.lots);
+        if case.extra > 0 {
+            buy_from(&mut w, m, house, other, MARK, case.extra);
+        }
+    }
+    let mark = crashed(case.crash_bps, case.long);
+    w.set_price(m, mark);
+    let risks = w.risks();
+    let equity = margins(w.seat(target), &risks).0;
+    let (house_equity, _, house_maintenance) = margins(w.seat(house), &risks);
+    let room = house_equity * 10_000 - house_maintenance;
+    let house_lots = w.slot(house, m).base.unsigned_abs();
+    let mm = w.markets[m].params.mm_bps;
+    let (_, tally) = liquidate_by(&mut w, m, keeper, target, &rules(None, Some(house), false));
+    let taken = if tally.house_lots == 0 {
+        "take 0 0".to_string()
+    } else {
+        format!("take {} {}", tally.house_lots, tally.house_price)
+    };
+    vec![(
+        format!(
+            "bound house {mark} {mm} {equity} {} {} {house_lots} {room}",
+            case.lots,
+            flag(case.long)
+        ),
+        taken,
+    )]
+}
+
+/// A cover of a flat seat's debt, then a sweep of the whole table.
+fn cover_asked(case: &CoverCase) -> Vec<Asked> {
+    let (mut w, m) = perp_world(free_perp());
+    let target = funded(&mut w, case.lots * 100 + case.spare);
+    let other = funded(&mut w, DEEP);
+    let keeper = funded(&mut w, DEEP);
+    buy_from(&mut w, m, target, other, MARK, case.lots);
+    w.set_price(m, crashed(case.crash_bps, true));
+    liquidate_by(&mut w, m, keeper, target, &rules(None, None, false));
+    let record = w.markets[m].params.uncovered_shortfall;
+    let collateral = w.seat(target).collateral;
+    if collateral >= 0 || record == 0 || w.slot(target, m).base != 0 {
+        return Vec::new();
+    }
+    deposit_if(
+        &mut w,
+        target,
+        collateral.unsigned_abs() * case.repaid_percent / 100,
+    );
+    deposit_if(&mut w, INSURANCE_SEAT, case.insurance);
+    deposit_if(&mut w, FEE_SEAT, case.fee);
+    let debt = w.seat(target).collateral.unsigned_abs();
+    let insurance = w.seat(INSURANCE_SEAT).collateral;
+    let fee = w.seat(FEE_SEAT).collateral;
+    let tally = {
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        let params = &mut w.markets[m].params;
+        cover_shortfall_with(&mut ledger, params, None, target, case.room).unwrap()
+    };
+    let mut asked = vec![(
+        format!(
+            "bound cover {debt} {record} {} {insurance} {fee}",
+            room_word(case.room)
+        ),
+        format!(
+            "paid {} {}",
+            tally.insurance_spent,
+            tally.paid - tally.insurance_spent
+        ),
+    )];
+    let owed = w.flat_debt();
+    let recorded = w.markets[m].params.uncovered_shortfall;
+    w.reconcile();
+    asked.push((
+        format!("bound reconcile {owed} {recorded}"),
+        format!("records {}", w.markets[m].params.uncovered_shortfall),
+    ));
+    asked
+}
+
+/// A wind-down's settlement of the seats named, in order, against what each seat held.
+fn settle_asked(case: &SettleCase) -> Vec<Asked> {
+    let (mut w, m) = perp_world(free_perp());
+    let traders: Vec<u32> = (0..case.traders).map(|_| funded(&mut w, DEEP)).collect();
+    let pick = |index: usize| traders[index % traders.len()];
+    for &(buyer, seller, step, size) in &case.trades {
+        let (buyer, seller) = (pick(buyer), pick(seller));
+        if buyer != seller {
+            buy_from(&mut w, m, buyer, seller, 960 + 10 * step, size);
+        }
+    }
+    let published = w.markets[m].price.publish_time;
+    let feed = DeadFeed {
+        now: published + i64::from(DEAD_AFTER),
+        dead_after: DEAD_AFTER,
+        source_publish_time: published,
+        observed_publish_time: Some(published),
+        incident_since: 0,
+        session: SESSION_OPEN,
+        session_changed_at: 0,
+    };
+    let price = if case.above {
+        MARK + case.offset
+    } else {
+        MARK - case.offset
+    };
+    let mut wind_down = WindDown::default();
+    let mut view = w.markets[m].as_mut();
+    start_wind_down(&mut view, &mut wind_down, &feed, price, Starter::Admin).unwrap();
+    let holdings: Vec<String> = traders
+        .iter()
+        .map(|&seat| {
+            let slot = w.slot(seat, m);
+            format!("1:{}:{}:{}", w.seat(seat).collateral, slot.base, slot.quote)
+        })
+        .collect();
+    let order: Vec<usize> = case
+        .order
+        .iter()
+        .map(|index| index % traders.len())
+        .collect();
+    for &index in &order {
+        let mut view = w.markets[m].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        let mut journal = Journal::new(&mut w.journal);
+        settle_wound_down(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            None,
+            &mut wind_down,
+            traders[index],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let settled: Vec<String> = traders
+        .iter()
+        .map(|&seat| format!("{}:{}", w.seat(seat).collateral, w.slot(seat, m).base))
+        .collect();
+    let named = if order.is_empty() {
+        "-".to_string()
+    } else {
+        joined(&order, ",")
+    };
+    vec![(
+        format!("bound settle {price} {named} {}", holdings.join(" ")),
+        format!("settled {}", settled.join(" ")),
+    )]
+}
+
+fn margin_fields() -> impl Strategy<Value = MarginFields> {
+    (
+        0u16..=2_000,
+        0u16..=500,
+        prop_oneof![Just(0i64), 1i64..=28_800],
+        0u16..=600,
+        1u16..=10_000,
+        0u16..=1_000,
+    )
+        .prop_map(
+            |(max_move, funding_cap, interval, publish_gap, mm, penalty)| MarginFields {
+                max_move,
+                funding_cap,
+                interval,
+                publish_gap,
+                mm,
+                penalty,
+            },
+        )
+}
+
+fn exposure() -> impl Strategy<Value = Exposure> {
+    (0..GROUPS, 0u64..=3_000, 0u64..=60, 0u16..=800).prop_map(
+        |(group, mark, open_interest_cap, liq_penalty_bps)| Exposure {
+            group,
+            mark,
+            open_interest_cap,
+            liq_penalty_bps,
+        },
+    )
+}
+
+fn group_case() -> impl Strategy<Value = BoundCase> {
+    (
+        proptest::array::uniform3(MIN_GAP_BPS..=10_000u16),
+        proptest::array::uniform3(0u16..=5_000),
+        0u64..=300_000,
+        proptest::collection::vec(exposure(), 0..4),
+        exposure(),
+        0u8..3,
+        0u64..=60,
+        0u64..=3_000,
+    )
+        .prop_map(
+            |(gaps, shares, insurance, others, before, change, cap, mark)| {
+                let after = match change {
+                    0 => Exposure {
+                        open_interest_cap: cap,
+                        ..before
+                    },
+                    1 => Exposure {
+                        open_interest_cap: cap,
+                        mark,
+                        ..before
+                    },
+                    _ => Exposure {
+                        group: (before.group + 1) % GROUPS,
+                        open_interest_cap: cap,
+                        ..before
+                    },
+                };
+                BoundCase::Group(gaps, shares, insurance, others, before, after)
+            },
+        )
+}
+
+fn takeover_case() -> impl Strategy<Value = BoundCase> {
+    (
+        any::<bool>(),
+        1u64..=60,
+        0u64..=6_000,
+        0u64..=3_000,
+        1u16..=150,
+        0u16..=10_000,
+        0u64..=5_000,
+        0u64..=5_000,
+        proptest::option::of(0u64..=5_000),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(long, lots, spare, crash_bps, penalty, share, insurance, fee, room, settling)| {
+                BoundCase::Takeover(Takeover {
+                    long,
+                    lots,
+                    spare,
+                    crash_bps,
+                    penalty,
+                    share,
+                    insurance,
+                    fee,
+                    room,
+                    settling,
+                })
+            },
+        )
+}
+
+fn house_case() -> impl Strategy<Value = BoundCase> {
+    (
+        any::<bool>(),
+        1u64..=60,
+        0u64..=60,
+        0u64..=6_000,
+        0u64..=6_000,
+        0u64..=4_000,
+    )
+        .prop_map(|(long, lots, extra, spare, house_spare, crash_bps)| {
+            BoundCase::House(HouseCase {
+                long,
+                lots,
+                extra,
+                spare,
+                house_spare,
+                crash_bps,
+            })
+        })
+}
+
+fn cover_case() -> impl Strategy<Value = BoundCase> {
+    (
+        1u64..=60,
+        0u64..=3_000,
+        1_600u64..=3_000,
+        0u64..=5_000,
+        0u64..=5_000,
+        0u64..=99,
+        proptest::option::of(0u64..=5_000),
+    )
+        .prop_map(
+            |(lots, spare, crash_bps, insurance, fee, repaid_percent, room)| {
+                BoundCase::Cover(CoverCase {
+                    lots,
+                    spare,
+                    crash_bps,
+                    insurance,
+                    fee,
+                    repaid_percent,
+                    room,
+                })
+            },
+        )
+}
+
+fn settle_case() -> impl Strategy<Value = BoundCase> {
+    (
+        2usize..=4,
+        proptest::collection::vec((0usize..4, 0usize..4, 0u64..=8, 1u64..=20), 0..8),
+        0u64..=30,
+        any::<bool>(),
+        proptest::collection::vec(0usize..4, 0..10),
+    )
+        .prop_map(|(traders, trades, offset, above, order)| {
+            BoundCase::Settle(SettleCase {
+                traders,
+                trades,
+                offset,
+                above,
+                order,
+            })
+        })
+}
+
+fn bound_case() -> impl Strategy<Value = BoundCase> {
+    prop_oneof![
+        (
+            1u8..=MAX_KEEPER_STEPS,
+            proptest::option::of(margin_fields()),
+            margin_fields()
+        )
+            .prop_map(|(keeper, before, after)| BoundCase::Margin(keeper, before, after)),
+        group_case(),
+        (
+            proptest::array::uniform3(0u16..=10_000),
+            -1_000_000i64..=1_000_000_000,
+            proptest::array::uniform3(0u64..=1_000_000_000),
+            0..GROUPS,
+        )
+            .prop_map(|(shares, insurance, spent, group)| {
+                BoundCase::Room(shares, insurance, spent, group)
+            }),
+        takeover_case(),
+        house_case(),
+        cover_case(),
+        settle_case(),
+    ]
+}
+
+fn compare_bounds(binary: &str, case: &BoundCase) -> Result<(), String> {
+    let mut model = LeanProcess::start(binary)?;
+    for (line, ours) in case.asked() {
+        model.send_line(&line)?;
+        let theirs = model.read_line()?;
+        if theirs != ours {
+            return Err(format!("{line}: engine {ours:?}, model {theirs:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The generated bound cases reach every query, and the answers that make a comparison
+/// worth having: a margin rule that fits and one that misses, each verdict of the group
+/// rule, a takeover that leaves a debt, a house that takes, a cover that pays.
+#[test]
+fn every_kind_of_bound_is_asked() {
+    let mut runner = TestRunner::deterministic();
+    let mut answers: Vec<String> = Vec::new();
+    let mut settling_takeovers = 0;
+    for _ in 0..BOUND_CASES {
+        let case = bound_case().new_tree(&mut runner).unwrap().current();
+        let asked = case.asked();
+        if matches!(&case, BoundCase::Takeover(takeover) if takeover.settling) && !asked.is_empty()
+        {
+            settling_takeovers += 1;
+        }
+        for (line, answer) in asked {
+            let kind = line.split(' ').nth(1).unwrap().to_string();
+            answers.push(format!("{kind} {answer}"));
+        }
+    }
+    assert!(
+        settling_takeovers > 0,
+        "no takeover acts on a settling mark"
+    );
+    let seen = |prefix: &str| answers.iter().any(|answer| answer.starts_with(prefix));
+    let reached = [
+        "margin deficit 0",
+        "marginchange ok",
+        "marginchange unfit",
+        "loss ",
+        "group ok",
+        "group unplaced",
+        "group unfit",
+        "room ",
+        "penalty ",
+        "shortfall paid",
+        "house take 0",
+        "cover paid",
+        "reconcile records",
+        "settle settled",
+    ];
+    for prefix in reached {
+        assert!(seen(prefix), "no case answers {prefix:?}");
+    }
+    let numbers = |answer: &str| -> Vec<u64> {
+        answer
+            .split(' ')
+            .filter_map(|word| word.parse().ok())
+            .collect()
+    };
+    let positive_at = |prefix: &str, position: usize| {
+        answers.iter().any(|answer| {
+            answer.starts_with(prefix)
+                && numbers(answer)
+                    .get(position)
+                    .is_some_and(|&value| value > 0)
+        })
+    };
+    let positive = [
+        ("margin deficit", 0),
+        ("house take", 0),
+        ("penalty", 1),
+        ("shortfall paid", 0),
+        ("shortfall paid", 1),
+        ("shortfall paid", 2),
+        ("cover paid", 0),
+        ("cover paid", 1),
+    ];
+    for (prefix, position) in positive {
+        assert!(
+            positive_at(prefix, position),
+            "no {prefix:?} answer has number {position} above zero"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the Lean model; run `make lean`"]
+fn the_loss_bounds_agree_with_the_lean_model() {
+    let binary = model_binary(VARIABLE, "loss");
+    let config = Config {
+        cases: BOUND_CASES,
+        ..lean_config(BOUND_REGRESSIONS_FILE)
+    };
+    TestRunner::new(config)
+        .run(&bound_case(), |case| {
+            compare_bounds(&binary, &case)
+                .map_err(|why| TestCaseError::fail(format!("{why}\n{case:?}")))
         })
         .unwrap_or_else(|failure| panic!("{failure}"));
 }

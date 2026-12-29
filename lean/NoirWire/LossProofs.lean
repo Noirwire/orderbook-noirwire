@@ -73,7 +73,7 @@ to it. From it:
   never survives a run in which its market keeps acting for that long with a price written
   (`owing_not_forever`).
 
-Six concrete runs, checked by `decide`, show why the rules are written as they are: a
+Seven concrete runs, checked by `decide`, show why the rules are written as they are: a
 seat bound only to the group of the market it trades lets out a profit a stock incident
 backs (`market_group_binding_lets_out`); a mask of trailing waits alone, read at the trade,
 does the same when the incident's last row write is older than the wait
@@ -84,7 +84,46 @@ to no group with no row written (`stopped_feed_holds_unbound_seat`); a price wri
 row that carries an owing mark after the second of its arming does not stamp the page, which
 would hold every seat past today's wait (`owing_write_ends_with_todays_wait`); and a pause
 past the lapse holds a record only before the stamp, so the stamp is read on the stamped row
-(`lapsing_pause_does_not_stamp`).
+(`lapsing_pause_does_not_stamp`); and with the wait removed, a seat that realizes a profit
+while every seat waits would take out more than it paid in plus what was released to it
+(`no_wait_breaks_paid_and_released`).
+
+The loss bounds, rules that need no state (sections 13 to 15):
+
+- the margin rule: a market `margin_deficit` passes keeps a seat that starts at maintenance
+  holding at least the penalty at the mark after the keeper lags `k` prints of the largest
+  accepted move either way, with every funding charge those prints reach
+  (`margin_rule_keeps_the_penalty`; the fall is never worse than the rise, `fall_le_rise`);
+- the group rule: a move of every market of a group within its planned gap, every seat
+  holding the penalty on each of its legs and each side of a market within its open
+  interest cap, costs the seats past their equity no more than the group's loss as the sizing
+  check counts it (`gap_costs_at_most_group_loss`), so no more than the allowance of a group
+  the check accepted (`gap_costs_at_most_allowance`); a change is refused as unfit only when a
+  group gets worse past its allowance (`groupChange_unfit_only_worse`);
+- the group cap: payments within the room and any money paid in keep every group's spend
+  within its share of the fund since the last clear (`spend_never_above_share`);
+- a shortfall's payment sums to the debt, the insurance seat paying no more than it may and
+  has, the fee seat only once the insurance seat has paid all it may, and the debt left only
+  once both have (`payShortfall_order`, `settleShortfall_sums`); under a room the insurance
+  seat pays only this call's own loss (`settleShortfall_own_loss`); a cover pays no more
+  than the seat owes and the market records, and no more than the room
+  (`cover_within_record`); a sweep only lowers records, to the smaller of what they hold and
+  what flat seats owe (`reconcile_to_owed`);
+- the house: a full close at the bankruptcy price leaves the target at zero or fewer atoms
+  below than it held lots (`bankruptcy_long`, `bankruptcy_short`), so the house pays no more
+  than the deficit (`house_pays_at_most_deficit`), and its take keeps it at or above
+  maintenance (`houseTake_keeps_maintenance`);
+- the penalty, on any mark the takeover acts on, a settling one included: what the target pays
+  is within its equity above zero and no lot pays more than the full penalty
+  (`penalty_within_equity`), and the rest of a position finds the same penalty a lot, so no
+  slicing pays a liquidator more (`penalty_same_for_the_rest`);
+- a wind-down's settlement moves each seat's position into its collateral at the price
+  (`settled_keeps_worth`), once however often and in whatever order seats are named
+  (`settled_idem`, `settle_run`), and its credits sum to zero over a book whose lots and
+  quotes do (`settle_zero_sum`);
+- a leg no live mark confirms, valued at its edge, counts no more than at any price within
+  its gap and never above zero, summed over any number of legs (`edgeValue_le`,
+  `edge_equity_le`).
 -/
 
 namespace NoirWire.Loss
@@ -4508,11 +4547,11 @@ theorem stamp_settles_row {st : State} (h : Inv st) {m : Nat} {f : Row → Row}
   rw [writeRow_eq, ite_eq_right hne, written_settledAt]
   exact stampsWide_settled (h.rows m).settled hf hst
 
-/-! ## 12. Six runs that show why the rules are written as they are
+/-! ## 12. Seven runs that show why the rules are written as they are
 
-The first three: two seats, two markets, market 0 in group 0 and market 1 in group 1, at
-time 10,000 with the shortest wait (3,600). The last three: one seat, and market 1 a stock
-market whose mark may be 5,000 seconds old. -/
+The first three and the seventh: two seats, two markets, market 0 in group 0 and market 1 in
+group 1, at time 10,000 with the shortest wait (3,600). The fourth to the sixth: one seat,
+and market 1 a stock market whose mark may be 5,000 seconds old. -/
 
 def twoGroups : Nat → MarketConfig := fun m =>
   { maxAge := 100, imBps := 1000, mark := 10, group := m }
@@ -4637,5 +4676,932 @@ theorem lapsing_pause_does_not_stamp :
           decide (withdrawOk { st' with wide := upd st'.wide (page 1) st'.now } 0 1010)))) =
       some ((true, false), (false, 10000, 10000), (false, false, true, false)) := by
   decide
+
+/-- Bit 15 closed, seat 0 pays in 1,000; market 1 dislocates, and seat 0 realizes 10 while
+every seat waits. -/
+def runF : List Op := [.deposit 0 1000, .health 1 .dislocated, .gain 0 10]
+
+/-- With the wait, seat 0 may take out its principal of 1,000 but not the 1,010 it holds.
+Without the wait the seat's own checks pass the 1,010, and the seat would have taken out
+1,010 against 1,000 paid in and nothing released, past the bound
+`withdrawn_le_paid_and_released` keeps. -/
+theorem no_wait_breaks_paid_and_released :
+    (runOps exampleStart runF).map (fun st =>
+      ((seatWaits st 0, decide (withdrawOk st 0 1010), decide (withdrawOk st 0 1000),
+        decide ((st.seat 0).isOpen = true ∧ valued st (st.seat 0) = true ∧
+          marginOk st (st.seat 0) 1010)),
+        (((st.seat 0).took 1010).withdrawn, (st.seat 0).paidIn, (st.seat 0).released))) =
+      some ((true, false, true, true), (1010, 1000, 0)) := by
+  decide
+
+/-! ## 13. The margin rule -/
+
+theorem pow_pos_bps (k : Nat) : 0 < BPS ^ k := Nat.pow_pos (by decide)
+
+/-- A path that rises by at most `m` basis points a step stays under `(BPS + m) ^ t`. -/
+theorem path_up (price : Nat → Nat) (m k : Nat)
+    (hup : ∀ t, t < k → price (t + 1) * BPS ≤ price t * (BPS + m)) :
+    ∀ t, t ≤ k → price t * BPS ^ t ≤ price 0 * (BPS + m) ^ t := by
+  intro t
+  induction t with
+  | zero => intro _; simp
+  | succ t ih =>
+    intro ht
+    have h1 := ih (by omega)
+    have h2 := hup t (by omega)
+    calc price (t + 1) * BPS ^ (t + 1) = (price (t + 1) * BPS) * BPS ^ t := by
+          rw [Nat.pow_succ]; ac_rfl
+      _ ≤ (price t * (BPS + m)) * BPS ^ t := Nat.mul_le_mul_right _ h2
+      _ = (price t * BPS ^ t) * (BPS + m) := by ac_rfl
+      _ ≤ (price 0 * (BPS + m) ^ t) * (BPS + m) := Nat.mul_le_mul_right _ h1
+      _ = price 0 * (BPS + m) ^ (t + 1) := by rw [Nat.pow_succ]; ac_rfl
+
+/-- Every price of the path, at the scale of the last step. -/
+theorem path_up_at (price : Nat → Nat) (m k : Nat)
+    (hup : ∀ t, t < k → price (t + 1) * BPS ≤ price t * (BPS + m)) :
+    ∀ t, t ≤ k → price t * BPS ^ k ≤ price 0 * (BPS + m) ^ k := by
+  intro t ht
+  have h1 := path_up price m k hup t ht
+  have hsplit : ∀ x : Nat, x ^ k = x ^ t * x ^ (k - t) := by
+    intro x; rw [← Nat.pow_add]; congr 1; omega
+  have hle : BPS ^ (k - t) ≤ (BPS + m) ^ (k - t) := Nat.pow_le_pow_left (by omega) _
+  calc price t * BPS ^ k = (price t * BPS ^ t) * BPS ^ (k - t) := by rw [hsplit]; ac_rfl
+    _ ≤ (price 0 * (BPS + m) ^ t) * (BPS + m) ^ (k - t) := Nat.mul_le_mul h1 hle
+    _ = price 0 * (BPS + m) ^ k := by rw [hsplit (BPS + m)]; ac_rfl
+
+/-- A path that falls by at most `m` basis points a step stays over `(BPS - m) ^ t`. -/
+theorem path_down (price : Nat → Nat) (m k : Nat)
+    (hdown : ∀ t, t < k → price t * (BPS - m) ≤ price (t + 1) * BPS) :
+    ∀ t, t ≤ k → price 0 * (BPS - m) ^ t ≤ price t * BPS ^ t := by
+  intro t
+  induction t with
+  | zero => intro _; simp
+  | succ t ih =>
+    intro ht
+    have h1 := ih (by omega)
+    have h2 := hdown t (by omega)
+    calc price 0 * (BPS - m) ^ (t + 1) = (price 0 * (BPS - m) ^ t) * (BPS - m) := by
+          rw [Nat.pow_succ]; ac_rfl
+      _ ≤ (price t * BPS ^ t) * (BPS - m) := Nat.mul_le_mul_right _ h1
+      _ = (price t * (BPS - m)) * BPS ^ t := by ac_rfl
+      _ ≤ (price (t + 1) * BPS) * BPS ^ t := Nat.mul_le_mul_right _ h2
+      _ = price (t + 1) * BPS ^ (t + 1) := by rw [Nat.pow_succ]; ac_rfl
+
+/-- A fall of `k` steps costs no more than a rise: `BPS^k - (BPS - m)^k <= (BPS + m)^k -
+BPS^k`, which is why the short is the worse side. -/
+theorem fall_le_rise (m k : Nat) (hm : m ≤ BPS) :
+    2 * BPS ^ k ≤ (BPS + m) ^ k + (BPS - m) ^ k := by
+  induction k with
+  | zero => simp
+  | succ k ih =>
+    have hac : (BPS - m) ^ k ≤ (BPS + m) ^ k := Nat.pow_le_pow_left (by omega) _
+    have hm1 : m * (BPS - m) ^ k ≤ m * (BPS + m) ^ k := Nat.mul_le_mul_left _ hac
+    have e1 : (BPS + m) ^ (k + 1) = BPS * (BPS + m) ^ k + m * (BPS + m) ^ k := by
+      rw [Nat.pow_succ, Nat.mul_comm, Nat.add_mul]
+    have e2 : (BPS - m) ^ (k + 1) + m * (BPS - m) ^ k = BPS * (BPS - m) ^ k := by
+      rw [Nat.pow_succ, Nat.mul_comm, ← Nat.add_mul]; congr 1; omega
+    have e3 : 2 * BPS ^ (k + 1) = BPS * (2 * BPS ^ k) := by rw [Nat.pow_succ]; ac_rfl
+    have e4 : BPS * ((BPS + m) ^ k + (BPS - m) ^ k) =
+        BPS * (BPS + m) ^ k + BPS * (BPS - m) ^ k := Nat.mul_add _ _ _
+    have h5 : BPS * (2 * BPS ^ k) ≤ BPS * ((BPS + m) ^ k + (BPS - m) ^ k) :=
+      Nat.mul_le_mul_left _ ih
+    omega
+
+theorem sumOf_le {α : Type} (f : α → Nat) (b : Nat) :
+    ∀ xs : List α, (∀ x ∈ xs, f x ≤ b) → sumOf f xs ≤ xs.length * b
+  | [], _ => by simp [sumOf]
+  | x :: xs, h => by
+    have h1 := h x (by simp)
+    have h2 := sumOf_le f b xs (fun y hy => h y (by simp [hy]))
+    simp only [sumOf, List.length_cons, Nat.succ_mul]
+    omega
+
+theorem sumOf_mul {α : Type} (f : α → Nat) (c : Nat) :
+    ∀ xs : List α, sumOf f xs * c = sumOf (fun x => f x * c) xs
+  | [] => by simp [sumOf]
+  | x :: xs => by simp only [sumOf, Nat.add_mul, sumOf_mul f c xs]
+
+/-- The arithmetic of the margin rule, every product an opaque number: a seat at
+maintenance (`h4`) whose move loss (`h1`), funding (`h2`) and penalty (`h3`) are bounded at
+the scale `P * BK` by a market that fits (`h5`) still holds its penalty. -/
+theorem margin_rule_arith (pen NK N0 e0 loss C B P BK G L n f mm : Int)
+    (h1 : loss * BK ≤ N0 * L) (h2 : C * (B * P * BK) ≤ n * (f * N0 * G))
+    (h3 : NK * BK ≤ N0 * G) (h4 : mm * N0 ≤ e0 * B)
+    (h5 : P * B * L + n * f * G + pen * P * G + 1 ≤ mm * P * BK)
+    (hpos : 0 < P * BK) (hN0 : 0 ≤ N0) (hpen : 0 ≤ pen) (hB : 0 ≤ B) (hP : 0 ≤ P) :
+    pen * NK ≤ (e0 - loss - C) * B := by
+  have a1 := Int.mul_le_mul_of_nonneg_right h4 (Int.le_of_lt hpos)
+  have a2 := Int.mul_le_mul_of_nonneg_left h5 hN0
+  have a3 := Int.mul_le_mul_of_nonneg_right h1 (Int.mul_nonneg hB hP)
+  have a4 := Int.mul_le_mul_of_nonneg_left h3 (Int.mul_nonneg hpen hP)
+  apply Int.le_of_mul_le_mul_right _ hpos
+  simp only [Int.mul_add, Int.mul_sub, Int.mul_one, Int.mul_comm, Int.mul_left_comm] at *
+  omega
+
+/-- The move a position loses over the path, at the scale of the last print: never more
+than the rise of `k` maximal moves on its starting notional, long or short. -/
+theorem move_loss_le (price : Nat → Nat) (m k : Nat) (hm : m ≤ BPS)
+    (hup : ∀ t, t < k → price (t + 1) * BPS ≤ price t * (BPS + m))
+    (hdown : ∀ t, t < k → price t * (BPS - m) ≤ price (t + 1) * BPS) (z : Int) :
+    -(z * ((price k : Int) - price 0)) * ((BPS ^ k : Nat) : Int) ≤
+      ((z.natAbs * price 0 : Nat) : Int) * (((BPS + m) ^ k - BPS ^ k : Nat) : Int) := by
+  have hGB : BPS ^ k ≤ (BPS + m) ^ k := Nat.pow_le_pow_left (by omega) _
+  have hTop := Int.ofNat_le.mpr (path_up_at price m k hup k (Nat.le_refl _))
+  have hBot := Int.ofNat_le.mpr (path_down price m k hdown k (Nat.le_refl _))
+  have hConv := Int.ofNat_le.mpr (fall_le_rise m k hm)
+  rw [Int.natCast_sub hGB]
+  push_cast at hTop hBot hConv ⊢
+  have hp0 : (0 : Int) ≤ (price 0 : Int) := Int.natCast_nonneg _
+  generalize (BPS : Int) ^ k = BK at *
+  generalize ((BPS : Int) + (m : Int)) ^ k = G at *
+  generalize ((BPS - m : Nat) : Int) ^ k = D at *
+  generalize (price k : Int) = pk at *
+  generalize (price 0 : Int) = p0 at *
+  rcases Int.le_total 0 z with hz | hz
+  · rw [Int.natAbs_of_nonneg hz]
+    rw [Int.two_mul] at hConv
+    have a1 := Int.mul_le_mul_of_nonneg_left hBot hz
+    have a2 := Int.mul_le_mul_of_nonneg_left hConv (Int.mul_nonneg hz hp0)
+    simp only [Int.mul_add, Int.mul_sub, Int.neg_sub, Int.mul_comm, Int.mul_left_comm] at *
+    omega
+  · have ha : (z.natAbs : Int) = -z := by
+      have := Int.natAbs_of_nonneg (Int.neg_nonneg_of_nonpos hz)
+      rw [Int.natAbs_neg] at this; exact this
+    rw [ha]
+    have a1 := Int.mul_le_mul_of_nonneg_left hTop (Int.neg_nonneg_of_nonpos hz)
+    simp only [Int.mul_sub, Int.mul_neg, Int.neg_sub, Int.mul_comm, Int.mul_left_comm] at *
+    omega
+
+/-- The margin rule (`margin_deficit`): a market that fits keeps every seat that starts
+at maintenance holding at least its liquidation penalty after the keeper lags `k` prints of
+the largest accepted move in either direction (`further_than`), with every funding charge
+of the steps the window can reach (each at most `fundingCap * interval` of the notional at
+its moment, over `FUNDING_PERIOD`), and the penalty charged on the notional at the last
+print. `z` is the seat's signed position in lots, `e0` its equity at the first print,
+`charges` the funding it pays, each with the print it is charged at. -/
+theorem margin_rule_keeps_the_penalty (p : MarginSettings) (k : Nat)
+    (hfit : marginDeficit p k = some 0) (hm : p.maxMove ≤ BPS)
+    (price : Nat → Nat)
+    (hup : ∀ t, t < k → price (t + 1) * BPS ≤ price t * (BPS + p.maxMove))
+    (hdown : ∀ t, t < k → price t * (BPS - p.maxMove) ≤ price (t + 1) * BPS)
+    (z e0 : Int) (hmaint : ((p.mmBps * (z.natAbs * price 0) : Nat) : Int) ≤ e0 * BPS)
+    (charges : List (Nat × Nat)) (hn : charges.length ≤ p.fundingSteps k)
+    (hc : ∀ c ∈ charges, c.1 ≤ k ∧
+      c.2 * (BPS * FUNDING_PERIOD) ≤ p.fundingCap * p.interval * (z.natAbs * price c.1)) :
+    ((p.penaltyBps * (z.natAbs * price k) : Nat) : Int) ≤
+      (e0 + z * ((price k : Int) - price 0) - (sumOf Prod.snd charges : Nat)) * BPS := by
+  unfold marginDeficit at hfit
+  split at hfit
+  · exact absurd hfit (by simp)
+  have hfit' : p.worst k + 1 ≤ p.room k := by
+    have := Option.some.inj hfit; omega
+  unfold MarginSettings.worst MarginSettings.room at hfit'
+  have hTop : price k * BPS ^ k ≤ price 0 * (BPS + p.maxMove) ^ k :=
+    path_up_at price p.maxMove k hup k (Nat.le_refl _)
+  have hEach : ∀ c ∈ charges, c.2 * (BPS * FUNDING_PERIOD * BPS ^ k) ≤
+      p.fundingCap * p.interval * (z.natAbs * price 0) * (BPS + p.maxMove) ^ k := by
+    intro c hc'
+    obtain ⟨ht, hcap⟩ := hc c hc'
+    have h1 := Nat.mul_le_mul_right (BPS ^ k) hcap
+    have h2 := Nat.mul_le_mul_left (p.fundingCap * p.interval * z.natAbs)
+      (path_up_at price p.maxMove k hup c.1 ht)
+    calc c.2 * (BPS * FUNDING_PERIOD * BPS ^ k)
+        = c.2 * (BPS * FUNDING_PERIOD) * BPS ^ k := by ac_rfl
+      _ ≤ p.fundingCap * p.interval * (z.natAbs * price c.1) * BPS ^ k := h1
+      _ = p.fundingCap * p.interval * z.natAbs * (price c.1 * BPS ^ k) := by ac_rfl
+      _ ≤ p.fundingCap * p.interval * z.natAbs * (price 0 * (BPS + p.maxMove) ^ k) := h2
+      _ = p.fundingCap * p.interval * (z.natAbs * price 0) * (BPS + p.maxMove) ^ k := by ac_rfl
+  have hFund : sumOf Prod.snd charges * (BPS * FUNDING_PERIOD * BPS ^ k) ≤
+      p.fundingSteps k * (p.fundingCap * p.interval * (z.natAbs * price 0) *
+        (BPS + p.maxMove) ^ k) := by
+    rw [sumOf_mul]
+    exact Nat.le_trans (sumOf_le _ _ charges hEach) (Nat.mul_le_mul_right _ hn)
+  have hPen : z.natAbs * price k * BPS ^ k ≤ z.natAbs * price 0 * (BPS + p.maxMove) ^ k := by
+    have := Nat.mul_le_mul_left z.natAbs hTop
+    calc z.natAbs * price k * BPS ^ k = z.natAbs * (price k * BPS ^ k) := by ac_rfl
+      _ ≤ z.natAbs * (price 0 * (BPS + p.maxMove) ^ k) := this
+      _ = z.natAbs * price 0 * (BPS + p.maxMove) ^ k := by ac_rfl
+  have hMove := move_loss_le price p.maxMove k hm hup hdown z
+  have hpos : 0 < FUNDING_PERIOD * BPS ^ k := Nat.mul_pos (by decide) (pow_pos_bps k)
+  have hFund' := Int.ofNat_le.mpr hFund
+  have hFit' := Int.ofNat_le.mpr hfit'
+  have hPen' := Int.ofNat_le.mpr hPen
+  have hpos' := Int.ofNat_lt.mpr hpos
+  generalize hL : (BPS + p.maxMove) ^ k - BPS ^ k = L at *
+  generalize (BPS + p.maxMove) ^ k = G at *
+  generalize BPS ^ k = BK at *
+  generalize z.natAbs * price 0 = N0 at *
+  generalize z.natAbs * price k = NK at *
+  generalize sumOf Prod.snd charges = C at *
+  generalize p.fundingSteps k = n at *
+  generalize p.fundingCap * p.interval = f at *
+  push_cast at hFund' hFit' hPen' hpos' hmaint hMove ⊢
+  have key := margin_rule_arith (p.penaltyBps : Int) (NK : Int) (N0 : Int) e0
+    (-(z * ((price k : Int) - price 0))) (C : Int) (BPS : Int) (FUNDING_PERIOD : Int)
+    (BK : Int) (G : Int) (L : Int) (n : Int) (f : Int) (p.mmBps : Int)
+    hMove hFund' hPen' hmaint hFit' (by simpa [Int.mul_comm] using hpos')
+    (Int.natCast_nonneg _) (Int.natCast_nonneg _) (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+  have heq : e0 + z * ((price k : Int) - price 0) - (C : Int) =
+      e0 - -(z * ((price k : Int) - price 0)) - (C : Int) := by omega
+  rw [heq]
+  exact key
+
+/-! ## 14. The group rule -/
+
+theorem sumZ_succ (n : Nat) (f : Nat → Int) : sumZ (n + 1) f = sumZ n f + f n := rfl
+
+theorem sumZ_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i ≤ g i) :
+    sumZ n f ≤ sumZ n g := by
+  induction n with
+  | zero => simp [sumZ]
+  | succ n ih =>
+    have h1 := ih (fun i hi => h i (by omega))
+    have h2 := h n (by omega)
+    simp only [sumZ_succ]; omega
+
+theorem sumZ_zero (n : Nat) : sumZ n (fun _ => (0 : Int)) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [sumZ_succ, ih]
+
+theorem sumZ_nonneg (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) :
+    0 ≤ sumZ n f := by
+  have := sumZ_le n (fun _ => 0) f h
+  rw [sumZ_zero] at this
+  exact this
+
+theorem sumZ_neg_mul (n : Nat) (c : Int) (f : Nat → Int) :
+    sumZ n (fun i => -(f i) * c) = -(sumZ n f) * c := by
+  induction n with
+  | zero => simp [sumZ]
+  | succ n ih => simp only [sumZ_succ, ih, Int.neg_add, Int.add_mul]
+
+theorem sumZ_add (n : Nat) (f g : Nat → Int) :
+    sumZ n (fun i => f i + g i) = sumZ n f + sumZ n g := by
+  induction n with
+  | zero => simp [sumZ]
+  | succ n ih => simp only [sumZ_succ, ih]; omega
+
+theorem sumZ_sub (n : Nat) (f g : Nat → Int) :
+    sumZ n (fun i => f i - g i) = sumZ n f - sumZ n g := by
+  induction n with
+  | zero => simp [sumZ]
+  | succ n ih => simp only [sumZ_succ, ih]; omega
+
+theorem sumZ_mul (n : Nat) (c : Int) (f : Nat → Int) :
+    sumZ n (fun i => c * f i) = c * sumZ n f := by
+  induction n with
+  | zero => simp [sumZ]
+  | succ n ih => simp only [sumZ_succ, ih, Int.mul_add]
+
+theorem sumZ_swap (S k : Nat) (f : Nat → Nat → Int) :
+    sumZ S (fun s => sumZ k (fun i => f s i)) = sumZ k (fun i => sumZ S (fun s => f s i)) := by
+  induction S with
+  | zero =>
+    simp only [sumZ]
+    induction k with
+    | zero => rfl
+    | succ k ih => simp [sumZ_succ, ← ih]
+  | succ S ih =>
+    simp only [sumZ_succ, ih]
+    rw [← sumZ_add]
+
+/-- A ceiling division times its divisor covers the dividend. -/
+theorem le_ceil_mul (x : Nat) : x ≤ (x + (BPS - 1)) / BPS * BPS := by
+  have := Nat.lt_div_mul_add (a := x + (BPS - 1)) (b := BPS) (by decide)
+  have h : BPS = 10000 := rfl
+  omega
+
+/-- The losing side's lots of a position `l` under a move `d`: all of them when the move is
+against it, none otherwise. -/
+def losing (l d : Int) : Nat := if l * d < 0 then l.natAbs else 0
+
+/-- One leg of one seat: what a move of at most `gap` (at the scale `BPS`) beyond the
+penalty the seat holds on that leg can cost, against the leg's share of the seat's
+equity. -/
+theorem leg_cost_le (l d : Int) (mark pen gap : Nat)
+    (hmove : d.natAbs * BPS ≤ mark * gap) :
+    -(l * d) * BPS - (pen * l.natAbs * mark : Nat) ≤
+      ((losing l d * mark * (gap - pen) : Nat) : Int) := by
+  unfold losing
+  split
+  · rename_i hneg
+    have hlt : l * d = -((l.natAbs * d.natAbs : Nat) : Int) := by
+      rw [Int.natCast_mul]
+      rcases Int.le_total 0 l with hl | hl <;> rcases Int.le_total 0 d with hd | hd
+      · have := Int.mul_nonneg hl hd; omega
+      · rw [Int.natAbs_of_nonneg hl]
+        have : (d.natAbs : Int) = -d := by
+          have := Int.natAbs_of_nonneg (Int.neg_nonneg_of_nonpos hd)
+          rwa [Int.natAbs_neg] at this
+        rw [this, Int.mul_neg, Int.neg_neg]
+      · rw [Int.natAbs_of_nonneg hd]
+        have : (l.natAbs : Int) = -l := by
+          have := Int.natAbs_of_nonneg (Int.neg_nonneg_of_nonpos hl)
+          rwa [Int.natAbs_neg] at this
+        rw [this, Int.neg_mul, Int.neg_neg]
+      · have := Int.mul_nonneg (Int.neg_nonneg_of_nonpos hl) (Int.neg_nonneg_of_nonpos hd)
+        rw [Int.neg_mul_neg] at this; omega
+    rw [hlt, Int.neg_neg]
+    have h1 : l.natAbs * d.natAbs * BPS ≤ l.natAbs * (mark * gap) := by
+      rw [Nat.mul_assoc]; exact Nat.mul_le_mul_left _ hmove
+    have h2 :
+        l.natAbs * (mark * gap) ≤ l.natAbs * mark * (gap - pen) + pen * l.natAbs * mark := by
+      have e : l.natAbs * (mark * gap) = l.natAbs * mark * gap := by ac_rfl
+      have e2 : pen * l.natAbs * mark = l.natAbs * mark * pen := by ac_rfl
+      rw [e, e2, ← Nat.mul_add]
+      exact Nat.mul_le_mul_left _ (by omega)
+    have h3 := Int.ofNat_le.mpr (Nat.le_trans h1 h2)
+    push_cast at h3 ⊢
+    omega
+  · rename_i hnn
+    have : (0 : Int) ≤ l * d := by omega
+    have h0 : (0 : Int) ≤ ((pen * l.natAbs * mark : Nat) : Int) := Int.natCast_nonneg _
+    have h1 : -(l * d) * BPS ≤ 0 := by
+      have := Int.mul_nonneg this (Int.natCast_nonneg BPS)
+      rw [Int.neg_mul]; omega
+    simp only [Nat.zero_mul, Int.natCast_zero]
+    omega
+
+/-- One seat: its deficit after the move, at the scale `BPS`, is at most what its losing
+legs of the group lose beyond their penalties. A market outside the group does not move. -/
+theorem seat_cost_le (k g gap : Nat) (ex : Nat → Exposure) (d : Nat → Int) (l : Nat → Int)
+    (e : Int)
+    (hmove : ∀ i, i < k → (ex i).group = g → (d i).natAbs * BPS ≤ (ex i).mark * gap)
+    (hstill : ∀ i, i < k → (ex i).group ≠ g → d i = 0)
+    (hmargin :
+      sumZ k (fun i => ((ex i).penaltyBps * (l i).natAbs * (ex i).mark : Nat)) ≤ e * BPS) :
+    ((-(e + sumZ k (fun i => l i * d i))).toNat : Int) * BPS ≤
+      sumZ k (fun i => if (ex i).group = g then
+        ((losing (l i) (d i) * (ex i).mark * (gap - (ex i).penaltyBps) : Nat) : Int) else 0) := by
+  have hleg : ∀ i, i < k →
+      -(l i * d i) * BPS - ((ex i).penaltyBps * (l i).natAbs * (ex i).mark : Nat) ≤
+      (if (ex i).group = g then
+        ((losing (l i) (d i) * (ex i).mark * (gap - (ex i).penaltyBps) : Nat) : Int) else 0) := by
+    intro i hi
+    split
+    · rename_i hg; exact leg_cost_le (l i) (d i) _ _ _ (hmove i hi hg)
+    · rename_i hg
+      rw [hstill i hi hg]
+      have := Int.natCast_nonneg ((ex i).penaltyBps * (l i).natAbs * (ex i).mark)
+      simp only [Int.mul_zero, Int.neg_zero, Int.zero_mul]
+      omega
+  have hsum := sumZ_le k _ _ hleg
+  rw [sumZ_sub] at hsum
+  have hmul := sumZ_neg_mul k (BPS : Int) (fun i => l i * d i)
+  rw [hmul] at hsum
+  have hrhs : 0 ≤ sumZ k (fun i => if (ex i).group = g then
+      ((losing (l i) (d i) * (ex i).mark * (gap - (ex i).penaltyBps) : Nat) : Int) else 0) := by
+    apply sumZ_nonneg
+    intro i _
+    split
+    · exact Int.natCast_nonneg _
+    · exact Int.le_refl 0
+  generalize sumZ k (fun i => l i * d i) = T at *
+  generalize sumZ k (fun i => if (ex i).group = g then
+      ((losing (l i) (d i) * (ex i).mark * (gap - (ex i).penaltyBps) : Nat) : Int) else 0) = R at *
+  generalize sumZ k (fun i => ((ex i).penaltyBps * (l i).natAbs * (ex i).mark : Nat)) = M at *
+  rcases Int.le_total 0 (-(e + T)) with h | h
+  · rw [Int.toNat_of_nonneg h]
+    simp only [Int.neg_add, Int.add_mul, Int.neg_mul] at *
+    omega
+  · have : (-(e + T)).toNat = 0 := Int.toNat_of_nonpos h
+    rw [this]; simp only [Int.natCast_zero, Int.zero_mul]; exact hrhs
+
+theorem losing_up (l d : Int) (hd : 0 < d) : (losing l d : Int) ≤ ((-l).toNat : Int) := by
+  unfold losing
+  split
+  · rename_i h
+    have hl : l < 0 := by
+      rcases Int.le_total 0 l with hl | hl
+      · have := Int.mul_nonneg hl (Int.le_of_lt hd); omega
+      · rcases Int.lt_or_eq_of_le hl with hl | hl
+        · exact hl
+        · subst hl; simp at h
+    have h1 : (l.natAbs : Int) = -l := by
+      have := Int.natAbs_of_nonneg (Int.neg_nonneg_of_nonpos (Int.le_of_lt hl))
+      rwa [Int.natAbs_neg] at this
+    rw [h1, Int.toNat_of_nonneg (by omega)]
+    exact Int.le_refl _
+  · simp only [Int.natCast_zero]; exact Int.natCast_nonneg _
+
+theorem losing_down (l d : Int) (hd : d < 0) : (losing l d : Int) ≤ (l.toNat : Int) := by
+  unfold losing
+  split
+  · rename_i h
+    have hl : 0 < l := by
+      rcases Int.le_total l 0 with hl | hl
+      · have := Int.mul_nonneg (Int.neg_nonneg_of_nonpos hl)
+          (Int.neg_nonneg_of_nonpos (Int.le_of_lt hd))
+        rw [Int.neg_mul_neg] at this; omega
+      · rcases Int.lt_or_eq_of_le hl with hl | hl
+        · exact hl
+        · subst hl; simp at h
+    rw [Int.natAbs_of_nonneg (Int.le_of_lt hl), Int.toNat_of_nonneg (Int.le_of_lt hl)]
+    exact Int.le_refl _
+  · simp only [Int.natCast_zero]; exact Int.natCast_nonneg _
+
+theorem losing_still (l : Int) : losing l 0 = 0 := by simp [losing]
+
+/-- What the seats lose on one market of the group: never more than the cap's lots, each
+losing at most the move beyond its penalty. -/
+theorem market_cost_le (S : Nat) (l : Nat → Int) (d : Int) (cap M : Nat)
+    (hlong : sumZ S (fun s => ((l s).toNat : Int)) ≤ cap)
+    (hshort : sumZ S (fun s => ((-(l s)).toNat : Int)) ≤ cap) :
+    sumZ S (fun s => ((losing (l s) d * M : Nat) : Int)) ≤ ((cap * M : Nat) : Int) := by
+  have hm : sumZ S (fun s => ((losing (l s) d * M : Nat) : Int)) =
+      (M : Int) * sumZ S (fun s => (losing (l s) d : Int)) := by
+    rw [← sumZ_mul]; congr 1; funext s; push_cast; exact Int.mul_comm _ _
+  rw [hm]
+  have hside : sumZ S (fun s => (losing (l s) d : Int)) ≤ cap := by
+    rcases Int.lt_trichotomy d 0 with hd | hd | hd
+    · exact Int.le_trans (sumZ_le S _ _ (fun s _ => losing_down (l s) d hd)) hlong
+    · subst hd
+      simp only [losing_still, Int.natCast_zero, sumZ_zero]
+      exact Int.natCast_nonneg _
+    · exact Int.le_trans (sumZ_le S _ _ (fun s _ => losing_up (l s) d hd)) hshort
+  have := Int.mul_le_mul_of_nonneg_left hside (Int.natCast_nonneg M)
+  push_cast
+  rw [Int.mul_comm (cap : Int)]
+  exact this
+
+/-- The group rule (`group_losses`): when a group's markets move at most its planned
+gap each (`d`, at the scale `BPS` of the mark) and every other market stands still, every
+seat holds at least the penalty on each of its legs at the mark (what the margin rule
+leaves it after the keeper's lag), and no side of a market holds more lots than its open
+interest cap, the seats' deficits after the move sum to no more than the group's loss as
+the sizing check counts it. `l s i` is seat `s`'s lots on market `i`, `e s` its equity. -/
+theorem gap_costs_at_most_group_loss (k S g gap : Nat) (ex : Nat → Exposure)
+    (d : Nat → Int) (l : Nat → Nat → Int) (e : Nat → Int)
+    (hmove : ∀ i, i < k → (ex i).group = g → (d i).natAbs * BPS ≤ (ex i).mark * gap)
+    (hstill : ∀ i, i < k → (ex i).group ≠ g → d i = 0)
+    (hmargin : ∀ s, s < S →
+      sumZ k (fun i => ((ex i).penaltyBps * (l s i).natAbs * (ex i).mark : Nat)) ≤ e s * BPS)
+    (hlong : ∀ i, i < k → sumZ S (fun s => ((l s i).toNat : Int)) ≤ (ex i).cap)
+    (hshort : ∀ i, i < k → sumZ S (fun s => ((-(l s i)).toNat : Int)) ≤ (ex i).cap) :
+    sumZ S (fun s => ((-(e s + sumZ k (fun i => l s i * d i))).toNat : Int)) ≤
+      groupLoss (fun _ => gap) ex k g := by
+  have hseat : ∀ s, s < S →
+      ((-(e s + sumZ k (fun i => l s i * d i))).toNat : Int) * BPS ≤
+        sumZ k (fun i => if (ex i).group = g then
+          ((losing (l s i) (d i) * ((ex i).mark * (gap - (ex i).penaltyBps)) : Nat) : Int)
+          else 0) := by
+    intro s hs
+    have := seat_cost_le k g gap ex d (l s) (e s) hmove hstill (hmargin s hs)
+    simp only [Nat.mul_assoc] at this
+    exact this
+  have hsum := sumZ_le S _ _ hseat
+  rw [sumZ_swap] at hsum
+  have hmkt : ∀ i, i < k →
+      sumZ S (fun s => if (ex i).group = g then
+        ((losing (l s i) (d i) * ((ex i).mark * (gap - (ex i).penaltyBps)) : Nat) : Int) else 0) ≤
+      (BPS : Int) * (if (ex i).group = g then (((ex i).loss gap : Nat) : Int) else 0) := by
+    intro i hi
+    split
+    · have h1 := market_cost_le S (fun s => l s i) (d i) (ex i).cap
+        ((ex i).mark * (gap - (ex i).penaltyBps)) (hlong i hi) (hshort i hi)
+      have h2 := le_ceil_mul ((ex i).cap * ((ex i).mark * (gap - (ex i).penaltyBps)))
+      have h3 := Int.ofNat_le.mpr h2
+      unfold Exposure.loss
+      have e1 : (ex i).cap * ((ex i).mark * (gap - (ex i).penaltyBps)) =
+          (ex i).cap * (ex i).mark * (gap - (ex i).penaltyBps) := by ac_rfl
+      rw [e1] at h1 h3
+      push_cast at h1 h3 ⊢
+      rw [Int.mul_comm (BPS : Int)]
+      exact Int.le_trans h1 h3
+    · rw [sumZ_zero, Int.mul_zero]; exact Int.le_refl 0
+  have hall := sumZ_le k _ _ hmkt
+  rw [sumZ_mul] at hall
+  have hmulS : sumZ S (fun s => ((-(e s + sumZ k (fun i => l s i * d i))).toNat : Int) * BPS) =
+      (BPS : Int) * sumZ S (fun s => ((-(e s + sumZ k (fun i => l s i * d i))).toNat : Int)) := by
+    rw [← sumZ_mul]; congr 1; funext s; exact Int.mul_comm _ _
+  rw [hmulS] at hsum
+  have hnn :
+      0 ≤ sumZ k (fun i => if (ex i).group = g then (((ex i).loss gap : Nat) : Int) else 0) :=
+    sumZ_nonneg k _ (fun i _ => by split <;> simp)
+  unfold groupLoss
+  rw [Int.toNat_of_nonneg hnn]
+  have hB : (0 : Int) < BPS := by decide
+  exact Int.le_of_mul_le_mul_left (Int.le_trans hsum hall) hB
+
+/-- So a group whose loss fits its allowance (`check_group_change`'s rule) costs the fund
+no more than its share of insurance on a move within its gap. -/
+theorem gap_costs_at_most_allowance (k S g gap share insurance : Nat) (ex : Nat → Exposure)
+    (d : Nat → Int) (l : Nat → Nat → Int) (e : Nat → Int)
+    (hfits : groupLoss (fun _ => gap) ex k g ≤ allowance share insurance)
+    (hmove : ∀ i, i < k → (ex i).group = g → (d i).natAbs * BPS ≤ (ex i).mark * gap)
+    (hstill : ∀ i, i < k → (ex i).group ≠ g → d i = 0)
+    (hmargin : ∀ s, s < S →
+      sumZ k (fun i => ((ex i).penaltyBps * (l s i).natAbs * (ex i).mark : Nat)) ≤ e s * BPS)
+    (hlong : ∀ i, i < k → sumZ S (fun s => ((l s i).toNat : Int)) ≤ (ex i).cap)
+    (hshort : ∀ i, i < k → sumZ S (fun s => ((-(l s i)).toNat : Int)) ≤ (ex i).cap) :
+    sumZ S (fun s => ((-(e s + sumZ k (fun i => l s i * d i))).toNat : Int)) ≤
+      allowance share insurance :=
+  Int.le_trans
+    (gap_costs_at_most_group_loss k S g gap ex d l e hmove hstill hmargin hlong hshort)
+    (Int.ofNat_le.mpr hfits)
+
+/-- `check_group_change` refuses with `unfit` only a change after which some group's loss
+is above both its allowance and its loss before, so lowering a cap is never refused for
+the group rule. -/
+theorem groupChange_unfit_only_worse (gaps shares : Nat → Nat) (others : Nat → Exposure)
+    (k : Nat) (before after : Exposure) (insurance : Nat)
+    (h : groupChange gaps shares others k before after insurance = .unfit) :
+    ∃ g, g < 3 ∧
+      groupLoss gaps (withMarket others k before) (k + 1) g <
+        groupLoss gaps (withMarket others k after) (k + 1) g ∧
+      allowance (shares g) insurance < groupLoss gaps (withMarket others k after) (k + 1) g := by
+  unfold groupChange at h
+  split at h
+  · exact absurd h (by decide)
+  split at h
+  · rename_i hany
+    rw [List.any_eq_true] at hany
+    obtain ⟨g, hg, hd⟩ := hany
+    exact ⟨g, List.mem_range.mp hg, of_decide_eq_true hd⟩
+  · exact absurd h (by decide)
+
+/-! ## 15. The group cap, shortfalls, the house, the penalty, the wind-down and the edge -/
+
+/-- No group has spent more than its share of the fund. -/
+def WithinShare (share : Nat → Nat) (st : Int × (Nat → Nat)) : Prop :=
+  ∀ g, g < 3 → st.2 g ≤ fundBase st.1 st.2 * share g / BPS
+
+theorem spendStep_within (share : Nat → Nat) (st st' : Int × (Nat → Nat)) (e : Spend)
+    (hinv : WithinShare share st) (h : spendStep share st e = some st') :
+    WithinShare share st' := by
+  obtain ⟨I, spent⟩ := st
+  cases e with
+  | pay g x =>
+    simp only [spendStep] at h
+    split at h
+    · rename_i hc
+      obtain ⟨hg, hroom, hI⟩ := hc
+      cases h
+      simp only [WithinShare] at hinv ⊢
+      have hbase : fundBase (I - x) (fun h => if h = g then spent h + x else spent h) =
+          fundBase I spent := by
+        unfold fundBase
+        have h1 : (I - x).toNat = I.toNat - x := by omega
+        rw [h1]
+        rcases (by omega : g = 0 ∨ g = 1 ∨ g = 2) with rfl | rfl | rfl <;> simp <;> omega
+      intro g' hg'
+      simp only [hbase]
+      by_cases hgg : g' = g
+      · subst hgg
+        rw [ite_eq_left rfl]
+        have := hinv g' hg'
+        unfold groupRoom at hroom
+        omega
+      · rw [ite_eq_right hgg]; exact hinv g' hg'
+    · exact absurd h (by simp)
+  | income a =>
+    simp only [spendStep, Option.some.injEq] at h
+    subst h
+    intro g hg
+    have h1 := hinv g hg
+    have hmono : fundBase I spent ≤ fundBase (I + a) spent := by unfold fundBase; omega
+    exact Nat.le_trans h1 (Nat.div_le_div_right (Nat.mul_le_mul_right _ hmono))
+
+/-- The group cap (08, 3.1): from a state where no group has spent above its share, every
+run of payments within the room and incomes keeps every group's spend within its share of
+the fund as it stood before any spend. -/
+theorem spend_never_above_share (share : Nat → Nat) :
+    ∀ (es : List Spend) (st st' : Int × (Nat → Nat)), WithinShare share st →
+      spendRun share st es = some st' → WithinShare share st'
+  | [], st, st', hinv, h => by
+    simp only [spendRun, Option.some.injEq] at h; subst h; exact hinv
+  | e :: es, st, st', hinv, h => by
+    simp only [spendRun] at h
+    cases hs : spendStep share st e with
+    | none => rw [hs] at h; exact absurd h (by simp)
+    | some mid =>
+      rw [hs] at h
+      exact spend_never_above_share share es mid st' (spendStep_within share st mid e hinv hs) h
+
+/-- RULES 8.5's order of payment (`pay_shortfall`): the parts sum to the debt, the insurance
+seat pays no more than it may and has, the fee seat no more than it has and only once the
+insurance seat has paid all it may, and a debt is left uncovered only once both have. -/
+theorem payShortfall_order (owed insurable : Nat) (insurance fee : Int) :
+    let p := payShortfall owed insurable insurance fee
+    p.1 + p.2.1 + p.2.2 = owed ∧ p.1 ≤ insurable ∧ p.1 ≤ insurance.toNat ∧
+      p.2.1 ≤ fee.toNat ∧ (0 < p.2.1 → p.1 = min insurable insurance.toNat) ∧
+      (0 < p.2.2 → p.2.1 = fee.toNat ∧ p.1 = min insurable insurance.toNat) := by
+  simp only [payShortfall]
+  generalize insurance.toNat = I
+  generalize fee.toNat = F
+  omega
+
+/-- Under a room (08, 3.1) the insurance seat pays a flat account's debt only up to the
+room and up to what the account lost in this call, so no group's room pays a loss made on
+another group's market in an earlier call. -/
+theorem settleShortfall_own_loss (before after : Int) (r : Nat) (insurance fee : Int) :
+    (settleShortfall before after (some r) insurance fee).1 ≤ min r (before - after).toNat := by
+  unfold settleShortfall
+  split
+  · simp
+  · simp only [payShortfall]
+    omega
+
+/-- A takeover's shortfall payment moves the debt, never makes it: what the payers give
+and what is left uncovered is the account's debt. -/
+theorem settleShortfall_sums (before after : Int) (room : Option Nat) (insurance fee : Int)
+    (h : after < 0) :
+    let p := settleShortfall before after room insurance fee
+    p.1 + p.2.1 + p.2.2 = (-after).toNat := by
+  unfold settleShortfall
+  rw [ite_eq_right (by omega)]
+  exact (payShortfall_order _ _ _ _).1
+
+/-- RULES 8.6 `cover_shortfall`: a cover pays no more than the seat owes and the market
+records, the insurance seat no more than its room, the fee seat only what the insurance
+seat could not; under a room of zero, the record a group cap left is paid by the fee seat
+alone. -/
+theorem cover_within_record (debt record : Nat) (room : Option Nat) (insurance fee : Int) :
+    let c := coverShortfall debt record room insurance fee
+    c.1 + c.2 ≤ min debt record ∧ c.2 ≤ fee.toNat ∧
+      (∀ r, room = some r → c.1 ≤ r) ∧ (room = some 0 → c.1 = 0) := by
+  simp only [coverShortfall]
+  cases room with
+  | none => simp only [reduceCtorEq, false_implies, implies_true, and_true]; omega
+  | some r =>
+    simp only [Option.some.injEq]
+    refine ⟨by omega, by omega, fun r' h => by subst h; omega, fun h => by subst h; omega⟩
+
+theorem cutRecords_total : ∀ (t : Nat) (rs : List Nat),
+    sumOf id (cutRecords t rs) = sumOf id rs - t
+  | _, [] => by simp [cutRecords, sumOf]
+  | t, r :: rs => by
+    simp only [cutRecords, sumOf, id, cutRecords_total (t - min r t) rs]
+    omega
+
+theorem cutRecords_le : ∀ (t : Nat) (rs : List Nat) (i : Nat),
+    (cutRecords t rs).getD i 0 ≤ rs.getD i 0
+  | _, [], i => by simp [cutRecords]
+  | t, r :: rs, 0 => by simp [cutRecords]
+  | t, r :: rs, i + 1 => by
+    simp only [cutRecords, List.getD_cons_succ]
+    exact cutRecords_le _ rs i
+
+/-- RULES 8.6 `reconcile_shortfall`: a sweep that read every seat lowers each record, never
+raises one, and leaves them summing to the smaller of what they held and what the seats with
+no position owe, so a record is never lowered below a debt still owed. -/
+theorem reconcile_to_owed (owed : Nat) (rs : List Nat) :
+    sumOf id (reconcile owed rs) = min (sumOf id rs) owed ∧
+      ∀ i, (reconcile owed rs).getD i 0 ≤ rs.getD i 0 := by
+  unfold reconcile
+  refine ⟨?_, cutRecords_le _ rs⟩
+  rw [cutRecords_total]
+  omega
+
+/-- 08 5.1, the house first: at the bankruptcy price a full close leaves a long target at
+zero or fewer than its lots below zero, and the house pays at the mark no more than the
+deficit. -/
+theorem bankruptcy_long (mark deficit lots p : Nat) (hl : 0 < lots)
+    (h : bankruptcyPrice mark deficit lots true = some p) :
+    lots * (p - mark) ≤ deficit ∧ deficit - lots * (p - mark) < lots := by
+  simp only [bankruptcyPrice, ite_eq_left, Option.some.injEq] at h
+  subst h
+  rw [Nat.add_sub_cancel_left]
+  have h1 := Nat.div_add_mod deficit lots
+  have h2 := Nat.mod_lt deficit hl
+  generalize deficit / lots = q at *
+  generalize deficit % lots = r at *
+  omega
+
+/-- The same for a short target, whose price stays above zero. -/
+theorem bankruptcy_short (mark deficit lots p : Nat) (hl : 0 < lots)
+    (h : bankruptcyPrice mark deficit lots false = some p) :
+    lots * (mark - p) ≤ deficit ∧ deficit - lots * (mark - p) < lots ∧ 0 < p := by
+  simp only [bankruptcyPrice, Bool.false_eq_true, ite_false] at h
+  split at h
+  · rename_i hlt
+    simp only [Option.some.injEq] at h
+    subst h
+    rw [Nat.sub_sub_self (Nat.le_of_lt hlt)]
+    have h1 := Nat.div_add_mod deficit lots
+    have h2 := Nat.mod_lt deficit hl
+    generalize deficit / lots = q at *
+    generalize deficit % lots = r at *
+    omega
+  · exact absurd h (by simp)
+
+/-- A part of the position taken at the bankruptcy price costs the house no more than the
+deficit, so it never pays the target more than it owes. -/
+theorem house_pays_at_most_deficit (deficit lots q : Nat) (hq : q ≤ lots) :
+    q * (deficit / lots) ≤ deficit :=
+  Nat.le_trans (Nat.mul_le_mul_right _ hq) (Nat.mul_div_le deficit lots)
+
+/-- 08 5.1: the take never leaves the house below maintenance. Taking `q` lots costs the
+house `q * perLot` of its equity above maintenance (times `BPS`): the loss at the mark less
+the maintenance the closed lots free. -/
+theorem houseTake_keeps_maintenance (lots houseLots : Nat) (room perLot : Int) :
+    houseTake lots houseLots room perLot ≤ lots ∧
+      houseTake lots houseLots room perLot ≤ houseLots ∧
+      (0 < houseTake lots houseLots room perLot →
+        0 ≤ room - (houseTake lots houseLots room perLot : Int) * perLot) := by
+  unfold houseTake
+  split
+  · simp
+  · rename_i hr
+    split
+    · rename_i hp
+      have hdiv : (room / perLot).toNat * perLot ≤ room := by
+        rw [Int.toNat_of_nonneg (Int.ediv_nonneg (by omega) (Int.le_of_lt hp))]
+        exact Int.ediv_mul_le room (by omega)
+      refine ⟨by omega, by omega, fun _ => ?_⟩
+      have hle : ((min (min lots houseLots) (room / perLot).toNat : Nat) : Int) ≤
+          ((room / perLot).toNat : Int) := Int.ofNat_le.mpr (Nat.min_le_right _ _)
+      have := Int.mul_le_mul_of_nonneg_right hle (Int.le_of_lt hp)
+      omega
+    · rename_i _hp
+      refine ⟨by omega, by omega, fun _ => ?_⟩
+      have : ((min lots houseLots : Nat) : Int) * perLot ≤ 0 :=
+        Int.mul_nonpos_of_nonneg_of_nonpos (Int.natCast_nonneg _) (by omega)
+      omega
+
+/-- RULES 8.3 on any mark the takeover acts on, a settling one included: the target never
+pays more penalty, with what the rounding leaves to the insurance seat, than its equity
+above zero, so the insurance seat pays no part of a liquidator's bonus; and no lot pays more
+than the full penalty. -/
+theorem penalty_within_equity (mark penBps position : Nat) (equity : Int) :
+    let c := penaltyOf mark penBps equity position
+    c.1 * position + c.2 ≤ equity.toNat ∧ c.1 ≤ bpsCeil mark penBps := by
+  simp only [penaltyOf]
+  generalize bpsCeil mark penBps = full
+  generalize equity.toNat = E
+  have h1 := Nat.div_mul_le_self E position
+  split
+  · rename_i hf
+    dsimp only
+    have := Nat.mul_le_mul_right position hf
+    generalize E / position = q at *
+    omega
+  · dsimp only
+    generalize E / position = q at *
+    omega
+
+/-- A takeover of part of the position leaves the rest with the same penalty per lot and
+nothing left over, so no slicing of a position into calls pays a liquidator more. -/
+theorem penalty_same_for_the_rest (mark penBps position size : Nat) (equity : Int)
+    (hsp : size < position) :
+    let c := penaltyOf mark penBps equity position
+    penaltyOf mark penBps (equity - (c.1 * size : Nat) - (c.2 : Nat)) (position - size) =
+      (c.1, 0) := by
+  intro c
+  have hrest : 0 < position - size := by omega
+  have hsub : size ≤ position := Nat.le_of_lt hsp
+  by_cases hf : bpsCeil mark penBps ≤ equity.toNat / position
+  · have hc : c = (bpsCeil mark penBps, 0) := by
+      simp only [c, penaltyOf]; exact ite_eq_left hf
+    rw [hc]
+    dsimp only
+    have hge : bpsCeil mark penBps * position ≤ equity.toNat := by
+      have := Nat.mul_le_mul_right position hf
+      exact Nat.le_trans this (Nat.div_mul_le_self _ _)
+    have hm : bpsCeil mark penBps * size ≤ bpsCeil mark penBps * position :=
+      Nat.mul_le_mul_left _ hsub
+    have hs' : bpsCeil mark penBps * (position - size) =
+        bpsCeil mark penBps * position - bpsCeil mark penBps * size := Nat.mul_sub _ _ _
+    have hle : bpsCeil mark penBps * (position - size) ≤
+        (equity - ((bpsCeil mark penBps * size : Nat) : Int) - ((0 : Nat) : Int)).toNat := by
+      generalize bpsCeil mark penBps * (position - size) = a at *
+      generalize bpsCeil mark penBps * position = b at *
+      generalize bpsCeil mark penBps * size = d at *
+      omega
+    have hdiv : bpsCeil mark penBps ≤
+        (equity - ((bpsCeil mark penBps * size : Nat) : Int) - ((0 : Nat) : Int)).toNat /
+          (position - size) :=
+      (Nat.le_div_iff_mul_le hrest).mpr hle
+    simp only [penaltyOf]
+    exact ite_eq_left hdiv
+  · have hc :
+        c = (equity.toNat / position, equity.toNat - equity.toNat / position * position) := by
+      simp only [c, penaltyOf]; exact ite_eq_right hf
+    rw [hc]
+    dsimp only
+    have hq := Nat.div_mul_le_self equity.toNat position
+    have hm : equity.toNat / position * size ≤ equity.toNat / position * position :=
+      Nat.mul_le_mul_left _ hsub
+    have hs' : equity.toNat / position * (position - size) =
+        equity.toNat / position * position - equity.toNat / position * size := Nat.mul_sub _ _ _
+    have heq : (equity - ((equity.toNat / position * size : Nat) : Int) -
+        ((equity.toNat - equity.toNat / position * position : Nat) : Int)).toNat =
+        equity.toNat / position * (position - size) := by
+      generalize equity.toNat / position * (position - size) = a at *
+      generalize equity.toNat / position * position = b at *
+      generalize equity.toNat / position * size = d at *
+      omega
+    simp only [penaltyOf]
+    rw [heq, Nat.mul_div_cancel _ hrest, Nat.sub_self]
+    exact ite_eq_right hf
+
+/-- A wind-down's settlement (05 7.9) moves each seat's position into its collateral at the
+settlement price, nothing divided: what the seat is worth at that price does not change. -/
+theorem settled_keeps_worth (x : Holding) (price : Nat) :
+    (x.settled price).worth price = x.worth price := by
+  unfold Holding.settled Holding.worth
+  split <;> simp only [Int.add_zero] <;> omega
+
+/-- Settling a seat twice is settling it once. -/
+theorem settled_idem (x : Holding) (price : Nat) :
+    (x.settled price).settled price = x.settled price := by
+  unfold Holding.settled
+  split
+  · simp
+  · rfl
+
+/-- Any run of settlements, in any order and naming a seat any number of times, leaves
+every seat it names settled once and every other seat as it was. -/
+theorem settle_run (price : Nat) :
+    ∀ (ns : List Nat) (hs : Nat → Holding),
+      ns.foldl (settleAt price) hs = fun j => if j ∈ ns then (hs j).settled price else hs j
+  | [], hs => by funext j; simp
+  | n :: ns, hs => by
+    simp only [List.foldl_cons]
+    rw [settle_run price ns]
+    funext j
+    simp only [settleAt, List.mem_cons]
+    by_cases hj : j = n
+    · subst hj; simp [settled_idem]
+    · simp [hj]
+
+/-- What the settlement credits a seat's collateral. -/
+def Holding.credit (x : Holding) (price : Nat) : Int := (x.settled price).collateral - x.collateral
+
+/-- The sum of `f` over a list of holdings. -/
+def sumH (f : Holding → Int) : List Holding → Int
+  | [] => 0
+  | x :: xs => f x + sumH f xs
+
+/-- The settlement is zero-sum: over every seat of the book, where the lots and the quotes
+of the positions each sum to zero and a seat with no lots or that is not open carries no
+quote, the settlement credits sum to zero, whatever the price. -/
+theorem settle_zero_sum (price : Nat) (xs : List Holding)
+    (hlots : sumH Holding.lots xs = 0) (hquote : sumH Holding.quote xs = 0)
+    (hflat : ∀ x ∈ xs, (x.isOpen = false ∨ x.lots = 0) → x.lots = 0 ∧ x.quote = 0) :
+    sumH (fun x => x.credit price) xs = 0 := by
+  have key : ∀ ys : List Holding,
+      (∀ x ∈ ys, (x.isOpen = false ∨ x.lots = 0) → x.lots = 0 ∧ x.quote = 0) →
+      sumH (fun x => x.credit price) ys = sumH Holding.quote ys + sumH Holding.lots ys * price := by
+    intro ys
+    induction ys with
+    | nil => intro _; simp [sumH]
+    | cons y ys ih =>
+      intro hy
+      have hrest := ih (fun x hx => hy x (by simp [hx]))
+      have hcredit : y.credit price = y.quote + y.lots * price := by
+        unfold Holding.credit Holding.settled
+        split
+        · simp only; omega
+        · rename_i hc
+          have := hy y (by simp) (by
+            by_cases ho : y.isOpen = true
+            · right
+              by_cases hl : y.lots = 0
+              · exact hl
+              · exact absurd ⟨ho, hl⟩ hc
+            · left; simpa using ho)
+          rw [this.1, this.2]; simp
+      simp only [sumH, hcredit, hrest, Int.add_mul]
+      omega
+  rw [key xs hflat, hlots, hquote]
+  simp
+
+theorem le_bpsCeil (a p gap : Nat) (h : a * BPS ≤ p * gap) : a ≤ bpsCeil p gap := by
+  unfold bpsCeil
+  exact (Nat.le_div_iff_mul_le (by decide)).mpr (by omega)
+
+/-- A leg valued at its edge counts no more than its value at any price within the gap of
+the unconfirmed one, and never more than zero: a frozen leg never shields a seat. -/
+theorem edgeValue_le (p gap q : Nat) (lots quote : Int)
+    (hq : ((q : Int) - p).natAbs * BPS ≤ p * gap) :
+    edgeValue p gap lots quote ≤ lots * q + quote ∧ edgeValue p gap lots quote ≤ 0 := by
+  unfold edgeValue
+  refine ⟨?_, Int.min_le_left _ _⟩
+  have hmul : lots * (edgePrice p gap lots : Int) ≤ lots * q := by
+    unfold edgePrice
+    by_cases hl : 0 < lots
+    · rw [ite_eq_left hl]
+      have hc := le_bpsCeil (p - q) p gap (by
+        have : p - q ≤ ((q : Int) - p).natAbs := by omega
+        exact Nat.le_trans (Nat.mul_le_mul_right _ this) hq)
+      have : ((p - bpsCeil p gap : Nat) : Int) ≤ q := by omega
+      exact Int.mul_le_mul_of_nonneg_left this (by omega)
+    · rw [ite_eq_right hl]
+      have hc := le_bpsCeil (q - p) p gap (by
+        have : q - p ≤ ((q : Int) - p).natAbs := by omega
+        exact Nat.le_trans (Nat.mul_le_mul_right _ this) hq)
+      have : (q : Int) ≤ ((p + bpsCeil p gap : Nat) : Int) := by omega
+      exact Int.mul_le_mul_of_nonpos_left (by omega) this
+  exact Int.le_trans (Int.min_le_right _ _) (by omega)
+
+/-- Over every leg of a seat: the equity its unconfirmed legs count at their edges is no more
+than its equity at any prices within their gaps. -/
+theorem edge_equity_le (k : Nat) (p gap q : Nat → Nat) (lots quote : Nat → Int)
+    (hq : ∀ i, i < k → ((q i : Int) - p i).natAbs * BPS ≤ p i * gap i) :
+    sumZ k (fun i => edgeValue (p i) (gap i) (lots i) (quote i)) ≤
+      sumZ k (fun i => lots i * q i + quote i) :=
+  sumZ_le k _ _ (fun i hi => (edgeValue_le (p i) (gap i) (q i) (lots i) (quote i) (hq i hi)).1)
 
 end NoirWire.Loss
