@@ -41,6 +41,8 @@ import {
   SIZING,
   GROUP_WAIT,
   SIZING_GROUPS,
+  VAULT,
+  VAULT_MODE,
   VaultInstructionsV4,
   claimOf,
   clockOf,
@@ -55,6 +57,7 @@ import {
   decodePriceFeed,
   decodeRiskPage,
   decodeRoot4,
+  decodeVault,
   exposureLoss,
   freeSeats,
   groupAllowance,
@@ -1224,6 +1227,107 @@ const sharedBudget: AdminStep<RequestOf<"shared-budget">> = {
   },
 };
 
+const vaultsOf = (ctx: AdminContext) =>
+  new VaultInstructionsV4(ctx.on.instructions.programId);
+
+/** The vault in the rollup, or null before it is created. */
+async function vaultNow(ctx: AdminContext) {
+  const account = await ctx.on.rollup.getAccountInfo(vaultsOf(ctx).vault);
+  return account === null ? null : decodeVault(account.data);
+}
+
+async function vaultCreated(ctx: AdminContext) {
+  const found = await vaultNow(ctx);
+  if (found === null) {
+    throw new Error(
+      "There is no vault: ACTION=vault-init first. Nothing was sent.",
+    );
+  }
+  return found;
+}
+
+const doorName = (mode: number) =>
+  mode === VAULT_MODE.allowlist ? "allowlist" : "closed";
+
+const botName = (key: PublicKey) =>
+  key.equals(PublicKey.default) ? "no bot key" : `bot key ${key.toBase58()}`;
+
+const vaultInit: AdminStep<RequestOf<"vault-init">> = {
+  async build(ctx, request) {
+    if ((ctx.root.gates & VAULT) === 0) {
+      throw new Error(
+        "The vault gate is closed: ACTION=features OPEN=vault first. Nothing was sent.",
+      );
+    }
+    if (ctx.exchange.paused) {
+      throw new Error(
+        "The exchange is paused, and no vault is created then: unpause first. Nothing was sent.",
+      );
+    }
+    if ((await vaultNow(ctx)) !== null) {
+      throw new Error("The vault exists already. Nothing was sent.");
+    }
+    const { limits } = request;
+    shown(
+      "vault",
+      `created closed: total cap ${limits.capTotal}, holder cap ${limits.capHolder}, smallest deposit ${limits.minDeposit}, floor ${limits.floor} atoms, epoch ${limits.epochSeconds} s, impairment grace ${limits.impairGrace} s, mark age ${limits.markAge} s`,
+    );
+    return [vaultsOf(ctx).init(ctx.signer, limits)];
+  },
+  async readBack(ctx, request) {
+    const found = await vaultNow(ctx);
+    if (found === null || !found.ready) return null;
+    const written = (
+      Object.keys(request.limits) as (keyof typeof request.limits)[]
+    ).every((limit) => found[limit] === request.limits[limit]);
+    return written
+      ? `the vault is created, its door ${doorName(found.mode)}, with the limits sent`
+      : null;
+  },
+};
+
+const vaultMode: AdminStep<RequestOf<"vault-mode">> = {
+  async build(ctx, request) {
+    const { mode } = await vaultCreated(ctx);
+    if (mode === request.mode) {
+      throw new Error(
+        `The vault's door is ${doorName(mode)} already. Nothing was sent.`,
+      );
+    }
+    shown("vault door", `${doorName(mode)} to ${doorName(request.mode)}`);
+    return [vaultsOf(ctx).setMode(ctx.signer, request.mode)];
+  },
+  async readBack(ctx, request) {
+    const found = await vaultNow(ctx);
+    return found?.mode === request.mode
+      ? `the vault's door is ${doorName(found.mode)}`
+      : null;
+  },
+};
+
+const botKeyOf = (key: string | null) =>
+  key === null ? PublicKey.default : new PublicKey(key);
+
+const vaultBot: AdminStep<RequestOf<"vault-bot">> = {
+  async build(ctx, request) {
+    const { botKey } = await vaultCreated(ctx);
+    const key = botKeyOf(request.key);
+    if (botKey.equals(key)) {
+      throw new Error(
+        `The vault has ${botName(botKey)} already. Nothing was sent.`,
+      );
+    }
+    shown("vault bot", `${botName(botKey)} to ${botName(key)}`);
+    return [vaultsOf(ctx).setBot(ctx.signer, key)];
+  },
+  async readBack(ctx, request) {
+    const found = await vaultNow(ctx);
+    return found?.botKey.equals(botKeyOf(request.key))
+      ? `the vault has ${botName(found.botKey)}`
+      : null;
+  },
+};
+
 /** The inbox's admin is the upgrade authority that set it up, and it signs on Solana. */
 async function upgradeAuthority(ctx: AdminContext): Promise<PublicKey> {
   const { upgradeAuthority } = await deployedProgram(ctx.on);
@@ -1741,6 +1845,9 @@ export const NEXT_ADMIN_STEPS: {
   "seat-access": seatAccess,
   "fund-insurance": fundInsurance,
   "shared-budget": sharedBudget,
+  "vault-init": vaultInit,
+  "vault-mode": vaultMode,
+  "vault-bot": vaultBot,
   "inbox-setup": inboxSetup,
   inbox,
   "inbox-mark": inboxMark,

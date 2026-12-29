@@ -32,6 +32,7 @@ import {
   SHARED_BUDGET,
   SIZING,
   VAULT,
+  VAULT_MODE,
   WIND_DOWN,
   decodeView,
   lossSettingsInBounds,
@@ -46,6 +47,7 @@ import {
   type Root4,
   type Seat,
   type SizingSettings,
+  type VaultLimits,
 } from "../sdk/dist/index.js";
 import {
   decimalPrice,
@@ -84,6 +86,9 @@ export const NEXT_ADMIN_ACTIONS = [
   "seat-access",
   "fund-insurance",
   "shared-budget",
+  "vault-init",
+  "vault-mode",
+  "vault-bot",
   "inbox-setup",
   "inbox",
   "inbox-mark",
@@ -108,6 +113,11 @@ const MAX_PRICE_AGE_SECONDS = 86_400n;
 const MAX_MM_RISE_BPS = 100;
 /** A seat's access lists name perp markets of ids 0 to 7 alone. */
 const LISTED_MARKET_IDS = 8;
+/** The program's bounds on a vault's limits (docs/next-layout/04-vault.md, R18). */
+const VAULT_CAP_MAX = 1n << 40n;
+const VAULT_EPOCH_MIN = 3_600n;
+const VAULT_WINDOW_MAX = 604_800n;
+const VAULT_MARK_AGE_MAX = 120n;
 
 export type NextAdminRequest = { apply: boolean } & (
   | { action: "features"; open: number; close: number }
@@ -154,6 +164,11 @@ export type NextAdminRequest = { apply: boolean } & (
     }
   | { action: "fund-insurance"; usdc: bigint }
   | { action: "shared-budget"; seat: number; showCap: bigint }
+  | { action: "vault-init"; limits: VaultLimits }
+  /** `mode`: `VAULT_MODE`, the door closed or an allowlist. */
+  | { action: "vault-mode"; mode: number }
+  /** `key`: the bot key, or null to revoke it. */
+  | { action: "vault-bot"; key: string | null }
   | { action: "inbox-setup"; sweepTo: string; minDeposit: bigint }
   | { action: "inbox"; open: boolean; minDeposit: bigint }
   /** `toSeq`: the last record marked, or null for the newest. */
@@ -203,6 +218,12 @@ export const NEXT_ADMIN_HELP: { [K in NextAdminAction]: string } = {
     "ACTION=fund-insurance AMOUNT=<whole USDC>: moves the admin's USDC into the insurance seat (fund_insurance_v4)",
   "shared-budget":
     "ACTION=shared-budget SEAT=<the house maker's seat> SHOW_CAP=<atoms>: gives that seat a shared budget and makes it the house seat (enable_shared_budget_v4)",
+  "vault-init":
+    "ACTION=vault-init CAP_TOTAL=<atoms> CAP_HOLDER=<atoms> MIN_DEPOSIT=<atoms> FLOOR=<atoms> EPOCH_SECONDS=<seconds> IMPAIR_GRACE=<seconds> MARK_AGE=<seconds>: creates the vault closed, with the vault gate open (vault_init_v4)",
+  "vault-mode":
+    "ACTION=vault-mode MODE=closed|allowlist: sets the vault's door (vault_set_mode_v4)",
+  "vault-bot":
+    "ACTION=vault-bot BOT=<public key>|none: names the one key that may trade the vault seat, or revokes it (vault_set_bot_v4)",
   "inbox-setup":
     "ACTION=inbox-setup SWEEP_TO=<token account> MIN_DEPOSIT=<atoms>: sets up the deposit inbox on Solana, closed (init_inbox)",
   inbox:
@@ -631,6 +652,38 @@ function aboveZero(name: string, value: string | undefined, most: bigint) {
     );
   }
   return found;
+}
+
+/** The vault limits the settings ask for, every one given, refused unless within the program's bounds. */
+function vaultLimitsOf(settings: Settings): VaultLimits {
+  const given = (name: string, most = U64_MAX) =>
+    wholeNumber(name, settings[name], most);
+  const limits: VaultLimits = {
+    capTotal: given("CAP_TOTAL"),
+    capHolder: given("CAP_HOLDER"),
+    minDeposit: given("MIN_DEPOSIT"),
+    floor: given("FLOOR"),
+    epochSeconds: given("EPOCH_SECONDS", I64_MAX),
+    impairGrace: given("IMPAIR_GRACE", I64_MAX),
+    markAge: given("MARK_AGE", I64_MAX),
+  };
+  const within =
+    limits.minDeposit >= 1n &&
+    limits.floor >= 1n &&
+    limits.capTotal <= VAULT_CAP_MAX &&
+    limits.capHolder <= VAULT_CAP_MAX &&
+    limits.epochSeconds >= VAULT_EPOCH_MIN &&
+    limits.epochSeconds <= VAULT_WINDOW_MAX &&
+    limits.markAge >= 1n &&
+    limits.markAge <= VAULT_MARK_AGE_MAX &&
+    limits.impairGrace >= 2n * limits.markAge &&
+    limits.impairGrace <= VAULT_WINDOW_MAX;
+  if (!within) {
+    throw new Error(
+      `The vault limits are outside the program's bounds: MIN_DEPOSIT and FLOOR at least 1, CAP_TOTAL and CAP_HOLDER at most ${VAULT_CAP_MAX}, EPOCH_SECONDS ${VAULT_EPOCH_MIN} to ${VAULT_WINDOW_MAX}, MARK_AGE 1 to ${VAULT_MARK_AGE_MAX}, IMPAIR_GRACE twice MARK_AGE to ${VAULT_WINDOW_MAX}. Nothing was sent.`,
+    );
+  }
+  return limits;
 }
 
 /** `MARKET`, refused unless a seat's or a market's access list can name it. */
@@ -1382,6 +1435,25 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
         apply,
         seat: Number(wholeNumber("SEAT", settings.SEAT, U32_MAX)),
         showCap: aboveZero("SHOW_CAP", settings.SHOW_CAP, U64_MAX),
+      };
+    case "vault-init":
+      return { action, apply, limits: vaultLimitsOf(settings) };
+    case "vault-mode":
+      return {
+        action,
+        apply,
+        mode: eitherOf("MODE", settings.MODE, "closed", "allowlist")
+          ? VAULT_MODE.closed
+          : VAULT_MODE.allowlist,
+      };
+    case "vault-bot":
+      return {
+        action,
+        apply,
+        key:
+          settings.BOT === "none"
+            ? null
+            : publicKeyNamed("BOT", settings.BOT, "the bot, or none"),
       };
     case "inbox-setup":
       return {

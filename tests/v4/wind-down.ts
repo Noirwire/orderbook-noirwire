@@ -43,6 +43,7 @@ import {
   SIDE,
   WIND_DOWN,
   decodeMarketExt,
+  decodePassedOver,
   decodePriceFeed,
   homePageOf,
   lossSettingsOf,
@@ -60,6 +61,7 @@ import { shardSeats } from "../../ops/keeper-accounts";
 import { riskPagesOf } from "../../ops/keeper-layout";
 import {
   afterSettleCall,
+  returnedBy,
   settleRangeOf,
   settleWalks,
 } from "../../ops/keeper-wind-down";
@@ -244,12 +246,14 @@ const MONEY = LONG_COLLATERAL + ISOLATED_COLLATERAL + MAKER_COLLATERAL;
 /**
  * Every seat of the ledger settled on W by the stranger in ranges, as the keeper walks
  * them (`ops/keeper-wind-down.ts`): a range that runs out of compute is sent again at
- * half its seats, and any other failure fails the story. Resolves to the calls sent.
+ * half its seats, and any other failure fails the story. Resolves to the signatures of
+ * the calls that landed.
  */
-async function walkedLedger(): Promise<number> {
+async function walkedLedger(): Promise<string[]> {
   const run = shardSeats({ index: 0, of: 1 }, await ledgerSeats());
   let [walk] = settleWalks([], [W], run.from);
   let calls = 0;
+  const landed: string[] = [];
   for (
     let range = settleRangeOf(walk, run.to, 0);
     range !== null;
@@ -261,7 +265,10 @@ async function walkedLedger(): Promise<number> {
       settleWoundDownRange(W, range.start, range.count, settling()),
       stranger,
     ).then(
-      () => null,
+      (signature) => {
+        landed.push(signature);
+        return null;
+      },
       (error: Error) => error.message,
     );
     expect(
@@ -271,7 +278,26 @@ async function walkedLedger(): Promise<number> {
     walk = afterSettleCall(walk, range, failure, 0, 0);
     calls += 1;
   }
-  return calls;
+  return landed;
+}
+
+/**
+ * The seats a landed range settlement passed over, read from the log the rollup shows
+ * for it as the keeper reads it. The log has to be there, whole, and show the program's
+ * success; a call that passed over no seat sets no return data, so it has no
+ * `Program return:` line.
+ */
+async function passedOverIn(signature: string): Promise<number[]> {
+  const shown = await rollup.getTransaction(signature, {
+    commitment: "confirmed",
+    maxSupportedTransactionVersion: 0,
+  });
+  const logs = shown?.meta?.logMessages ?? [];
+  const program = PROGRAM_ID.toBase58();
+  expect(logs, signature).to.include(`Program ${program} success`);
+  const data = returnedBy(logs, program);
+  if (data === null) throw new Error(`the log of ${signature} is truncated`);
+  return decodePassedOver(data);
 }
 
 const leg = (base: bigint, quote: bigint) => ({ base, quote });
@@ -547,7 +573,11 @@ describe("a market whose feed died, wound down at one price", () => {
         async (trader) => positionOn(await seatOf(trader), W).generation,
       ),
     );
-    expect(await walkedLedger()).to.be.above(0);
+    const ranges = await walkedLedger();
+    expect(ranges).to.not.deep.equal([]);
+    for (const signature of ranges) {
+      expect(await passedOverIn(signature), signature).to.deep.equal([]);
+    }
     const { seats, reserves: after, record: done } = await everything();
     expect(
       seats.map(({ collateral, legs, cash, orders }) => ({

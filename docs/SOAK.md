@@ -231,7 +231,16 @@ Switch each thing on only once the one before has run clean for at least 4 hours
     make soak-next-admin ACTION=features OPEN=attached_exits APPLY=yes
     ```
 
-18. The switches nothing here drives, each alone: `make soak-next-admin ACTION=features OPEN=isolated_margin APPLY=yes`, then `OPEN=vault`. No target here moves a seat to isolated margin or creates a vault (`vault_init_v4`), so each proves only that its bit opens and nothing else changes.
+18. The switches no bot drives, each alone. `make soak-next-admin ACTION=features OPEN=isolated_margin APPLY=yes`: no target here moves a seat to isolated margin, so this proves only that its bit opens and nothing else changes. Then the vault: its bit, the vault itself (closed, with the limits you type, each in atoms or seconds, inside the bounds of `docs/next-layout/04-vault.md` R18), its door and its bot key:
+
+    ```sh
+    make soak-next-admin ACTION=features OPEN=vault APPLY=yes
+    make soak-next-admin ACTION=vault-init CAP_TOTAL=<atoms> CAP_HOLDER=<atoms> MIN_DEPOSIT=<atoms> FLOOR=<atoms> EPOCH_SECONDS=<seconds> IMPAIR_GRACE=<seconds> MARK_AGE=<seconds> APPLY=yes
+    make soak-next-admin ACTION=vault-mode MODE=allowlist APPLY=yes
+    make soak-next-admin ACTION=vault-bot BOT=<the bot's public key> APPLY=yes
+    ```
+
+    No target here bootstraps the vault, allows a holder, requests a deposit, closes an epoch or runs a bot on the vault seat, so this proves that the vault is created and reads back as set, and no epoch closes.
 19. The ten new markets, one at a time, each live only once it reads back, the crypto markets first:
 
     ```sh

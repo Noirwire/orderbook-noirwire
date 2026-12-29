@@ -20,6 +20,11 @@
  *   ACTION=seat-access OWNER=<public key> TAKER_MARKETS=<ids,ids>|none BLOCKED=yes|no
  *   ACTION=fund-insurance AMOUNT=<whole USDC>
  *   ACTION=shared-budget SEAT=<the house maker's seat> SHOW_CAP=<atoms>
+ *   ACTION=vault-init CAP_TOTAL=<atoms> CAP_HOLDER=<atoms> MIN_DEPOSIT=<atoms>
+ *     FLOOR=<atoms> EPOCH_SECONDS=<seconds> IMPAIR_GRACE=<seconds>
+ *     MARK_AGE=<seconds>
+ *   ACTION=vault-mode MODE=closed|allowlist
+ *   ACTION=vault-bot BOT=<public key>|none
  *   ACTION=inbox-setup SWEEP_TO=<token account> MIN_DEPOSIT=<atoms>
  *   ACTION=inbox OPEN=yes|no MIN_DEPOSIT=<atoms>
  *   ACTION=inbox-mark [TO_SEQ=<seq>]
@@ -83,7 +88,12 @@
  * moves the admin's USDC into the insurance seat (`fund_insurance_v4`), moving
  * what the admin holds on Solana into the rollup first. `shared-budget` gives the
  * house maker's seat its shared budget and makes it the house seat
- * (`enable_shared_budget_v4`), which the unpause checks for. `inbox-setup` and
+ * (`enable_shared_budget_v4`), which the unpause checks for. `vault-init` creates
+ * the vault closed with the limits given, each one typed (`vault_init_v4`), refused
+ * while the `vault` gate is closed, the exchange is paused or a vault exists;
+ * `vault-mode` sets its door to closed or an allowlist (`vault_set_mode_v4`), and
+ * `vault-bot` names the one key that may trade the vault seat, or revokes it with
+ * `BOT=none` (`vault_set_bot_v4`). `inbox-setup` and
  * `inbox` set up and configure the deposit inbox on Solana (`init_inbox`,
  * `configure_inbox`); `inbox-mark` marks its pending deposits (`ack_inbox`),
  * each bound for credit only when the rollup, read at finalized commitment,

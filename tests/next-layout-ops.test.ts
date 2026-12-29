@@ -48,6 +48,10 @@ import {
   SIZING,
   SESSION,
   GROUP_WAIT,
+  VAULT,
+  VAULT_LEN,
+  VAULT_MODE,
+  VaultInstructionsV4,
   decodeExchange,
   decodeMarketExt,
   decodeRoot4,
@@ -126,6 +130,8 @@ import {
   NEXT_ADMIN_STEPS,
   finishingInstructions,
   nextAdminHelp,
+  stepOf,
+  type AdminContext,
 } from "../ops/next-admin-steps";
 import { growRequest, growthSteps } from "../ops/pool-supply";
 import {
@@ -2761,6 +2767,199 @@ describe("the admin command's deposit inbox steps", () => {
     expect(admin.indexOf("if (step.signedOnSolanaBy) {")).to.be.below(
       admin.indexOf("adminSigner("),
     );
+  });
+});
+
+describe("the admin command's vault steps", () => {
+  const limits = {
+    CAP_TOTAL: "1000000000",
+    CAP_HOLDER: "100000000",
+    MIN_DEPOSIT: "1000000",
+    FLOOR: "1000000",
+    EPOCH_SECONDS: "3600",
+    IMPAIR_GRACE: "7200",
+    MARK_AGE: "60",
+  };
+  const parsed = {
+    capTotal: 1_000_000_000n,
+    capHolder: 100_000_000n,
+    minDeposit: 1_000_000n,
+    floor: 1_000_000n,
+    epochSeconds: 3_600n,
+    impairGrace: 7_200n,
+    markAge: 60n,
+  };
+  const admin = Keypair.generate().publicKey;
+  const bot = Keypair.generate().publicKey;
+  const vaults = new VaultInstructionsV4(PROGRAM_ID);
+
+  /** A ready vault account with `mode`, `botKey` and `limits`, as `decodeVault` reads it. */
+  function vaultBytes(
+    mode: number,
+    botKey: PublicKey,
+    stored = parsed,
+  ): Buffer {
+    const data = Buffer.alloc(VAULT_LEN);
+    data.write("nwvault_", 0);
+    data[8] = 1;
+    data[24] = mode;
+    botKey.toBuffer().copy(data, 32);
+    data.writeBigUInt64LE(stored.capTotal, 176);
+    data.writeBigUInt64LE(stored.capHolder, 184);
+    data.writeBigUInt64LE(stored.minDeposit, 192);
+    data.writeBigUInt64LE(stored.floor, 200);
+    data.writeBigInt64LE(stored.epochSeconds, 216);
+    data.writeBigInt64LE(stored.impairGrace, 232);
+    data.writeBigInt64LE(stored.markAge, 240);
+    return data;
+  }
+
+  const context = (
+    vault: Buffer | null,
+    { gates = VAULT | CORE4, paused = false } = {},
+  ) =>
+    ({
+      signer: admin,
+      root: { gates },
+      exchange: { paused },
+      on: {
+        instructions: { programId: PROGRAM_ID },
+        rollup: {
+          getAccountInfo: async (address: PublicKey) => {
+            expect(address.toBase58()).to.equal(vaults.vault.toBase58());
+            return vault === null ? null : { data: vault };
+          },
+        },
+      },
+    }) as unknown as AdminContext;
+
+  const init = { ACTION: "vault-init", ...limits };
+  const mode = (value: string) => ({ ACTION: "vault-mode", MODE: value });
+  const naming = (value: string) => ({ ACTION: "vault-bot", BOT: value });
+
+  const stepFor = (settings: Record<string, string>) => {
+    const request = nextAdminRequest(settings);
+    const step = stepOf(request);
+    return {
+      build: (ctx: AdminContext) => step.build(ctx, request),
+      readBack: (ctx: AdminContext) => step.readBack(ctx, request),
+    };
+  };
+
+  it("reads every limit, the door and the bot key, and refuses figures outside the program's bounds", () => {
+    expect(nextAdminRequest(init)).to.deep.equal({
+      action: "vault-init",
+      apply: false,
+      limits: parsed,
+    });
+    expect(
+      nextAdminRequest({ ...mode("allowlist"), APPLY: "yes" }),
+    ).to.deep.equal({
+      action: "vault-mode",
+      apply: true,
+      mode: VAULT_MODE.allowlist,
+    });
+    expect(nextAdminRequest(mode("closed"))).to.include({
+      mode: VAULT_MODE.closed,
+    });
+    expect(nextAdminRequest(naming(bot.toBase58()))).to.include({
+      key: bot.toBase58(),
+    });
+    expect(nextAdminRequest(naming("none"))).to.include({ key: null });
+
+    const refusals: [Record<string, string>, RegExp][] = [
+      ...Object.keys(limits).map((name): [Record<string, string>, RegExp] => [
+        { ...init, [name]: "" },
+        new RegExp(`Set ${name}`),
+      ]),
+      [{ ...init, MIN_DEPOSIT: "0" }, /bounds/],
+      [{ ...init, FLOOR: "0" }, /bounds/],
+      [{ ...init, CAP_TOTAL: String(2n ** 40n + 1n) }, /bounds/],
+      [{ ...init, CAP_HOLDER: String(2n ** 40n + 1n) }, /bounds/],
+      [{ ...init, EPOCH_SECONDS: "3599" }, /bounds/],
+      [{ ...init, EPOCH_SECONDS: "604801" }, /bounds/],
+      [{ ...init, MARK_AGE: "0" }, /bounds/],
+      [{ ...init, MARK_AGE: "121" }, /bounds/],
+      [{ ...init, IMPAIR_GRACE: "119" }, /bounds/],
+      [{ ...init, IMPAIR_GRACE: "604801" }, /bounds/],
+      [mode("open"), /MODE to closed or allowlist/],
+      [{ ACTION: "vault-mode" }, /MODE/],
+      [{ ACTION: "vault-bot" }, /BOT/],
+      [naming("nobody"), /BOT/],
+    ];
+    for (const [settings, refusal] of refusals) {
+      const said = JSON.stringify(settings);
+      expect(() => nextAdminRequest(settings), said).to.throw(refusal);
+      expect(() => nextAdminRequest(settings), said).to.throw(
+        /Nothing was sent\.$/,
+      );
+    }
+    for (const bound of [
+      { CAP_TOTAL: String(2n ** 40n), EPOCH_SECONDS: "604800" },
+      { MARK_AGE: "120", IMPAIR_GRACE: "240" },
+    ]) {
+      expect(() => nextAdminRequest({ ...init, ...bound })).to.not.throw();
+    }
+  });
+
+  it("creates a vault only with the vault gate open, the exchange unpaused and no vault yet, and reads back its limits", async () => {
+    const { build, readBack } = stepFor(init);
+    expect(await build(context(null))).to.deep.equal([
+      vaults.init(admin, parsed),
+    ]);
+    await rejects(build(context(null, { gates: CORE4 })), /OPEN=vault/);
+    await rejects(build(context(null, { paused: true })), /paused/);
+    await rejects(
+      build(context(vaultBytes(VAULT_MODE.closed, PublicKey.default))),
+      /exists already/,
+    );
+    expect(await readBack(context(null))).to.equal(null);
+    expect(
+      await readBack(
+        context(
+          vaultBytes(VAULT_MODE.closed, PublicKey.default, {
+            ...parsed,
+            floor: 2n,
+          }),
+        ),
+      ),
+    ).to.equal(null);
+    expect(
+      await readBack(context(vaultBytes(VAULT_MODE.closed, PublicKey.default))),
+    ).to.match(/closed/);
+  });
+
+  it("sets the door of an existing vault, and reads it back", async () => {
+    const { build, readBack } = stepFor(mode("allowlist"));
+    const closed = vaultBytes(VAULT_MODE.closed, PublicKey.default);
+    const listed = vaultBytes(VAULT_MODE.allowlist, PublicKey.default);
+    expect(await build(context(closed))).to.deep.equal([
+      vaults.setMode(admin, VAULT_MODE.allowlist),
+    ]);
+    await rejects(build(context(null)), /ACTION=vault-init/);
+    await rejects(build(context(listed)), /already/);
+    expect(await readBack(context(closed))).to.equal(null);
+    expect(await readBack(context(listed))).to.match(/allowlist/);
+  });
+
+  it("names the bot key of an existing vault or revokes it, and reads it back", async () => {
+    const none = vaultBytes(VAULT_MODE.closed, PublicKey.default);
+    const named = vaultBytes(VAULT_MODE.closed, bot);
+    const set = stepFor(naming(bot.toBase58()));
+    expect(await set.build(context(none))).to.deep.equal([
+      vaults.setBot(admin, bot),
+    ]);
+    await rejects(set.build(context(null)), /ACTION=vault-init/);
+    await rejects(set.build(context(named)), /already/);
+    expect(await set.readBack(context(none))).to.equal(null);
+    expect(await set.readBack(context(named))).to.include(bot.toBase58());
+
+    const revoke = stepFor(naming("none"));
+    expect(await revoke.build(context(named))).to.deep.equal([
+      vaults.setBot(admin, PublicKey.default),
+    ]);
+    await rejects(revoke.build(context(none)), /already/);
+    expect(await revoke.readBack(context(none))).to.match(/no bot key/);
   });
 });
 
