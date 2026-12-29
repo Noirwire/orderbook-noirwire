@@ -18,6 +18,9 @@
 #   make probe-create   the same, then what the rollup does when a trader is opened at a
 #                       view address that already holds lamports, sent on the base chain
 #                       or inside the rollup; the outcome is written under target/probes
+#   make probe-squat    the order book's set-up, then what a transfer of lamports does to a
+#                       view's permission address and to an open view; written under
+#                       target/probes
 #   make test-v4        the same, then the next layout: a second market with a
 #                       five-decimal price, valued across both markets through risk rows,
 #                       and markets bound to price accounts of five and three decimals
@@ -286,6 +289,7 @@
 #                          market-access, seat-access, fund-insurance, shared-budget,
 #                          inbox-setup, inbox, inbox-mark, inbox-sweep, inbox-sweep-seen,
 #                          inbox-mode, inbox-refund, wind-down. ACTION=help prints one line on each,
+#                          claim-book and legacy-claims among them,
 #                          its settings and who signs it, and reads nothing. A step signed
 #                          on Solana by the inbox admin or the upgrade authority is printed
 #                          for that key to sign. Shows the instruction, loads no key and
@@ -363,6 +367,8 @@ UNIT_TESTS := tests/instructions.test.ts tests/orderKeys.test.ts tests/client.te
 UNIT_TESTS += tests/rehearsal.test.ts
 UNIT_TESTS += tests/inbox-bot.test.ts
 UNIT_TESTS += tests/wind-down.test.ts
+UNIT_TESTS += tests/next-layout-held.test.ts
+UNIT_TESTS += tests/claim-book-budget.test.ts
 MOCHA := NODE_OPTIONS=--no-experimental-strip-types npx ts-mocha -p ./tsconfig.json
 RUN := node_modules/.bin/ts-node -P tsconfig.json
 # lsof exits non-zero when any one of the ports is free, so its output is what counts.
@@ -457,6 +463,7 @@ build: pinned-anchor
 # The test networks' interface file alone, which `build` also writes, rebuilt
 # only when the program's sources are newer. It needs no network.
 $(IDL): $(IDL_SOURCES) | pinned-anchor
+	@mkdir -p $(dir $(IDL))
 	$(ANCHOR) idl build -p noirwire_orderbook -o $(IDL) -- --features $(TEST_NETWORK_FEATURES)
 
 build-mainnet: pinned-anchor
@@ -571,6 +578,15 @@ test-wire:
 probe-create:
 	$(MAKE) test TESTS=tests/probes/create-at-funded-address.test.ts
 
+# After the order book's set-up, what a transfer of lamports does to the permission
+# address of an unopened view, to an open view, to the rollup's copy of an unopened
+# address, and from a delegated wallet inside the rollup. Only the open view is
+# asserted (it keeps its data and takes a write); the rest is recorded in
+# target/probes/squat-paths.json. No other target runs it.
+.PHONY: probe-squat
+probe-squat:
+	$(MAKE) test TESTS=tests/probes/squat-paths.test.ts
+
 # The next layout on the local network: a second market whose price feed stores
 # five decimals, trading beside the first, valued through risk rows; then markets
 # bound to price accounts of five and three decimals, which the validator holds
@@ -614,6 +630,13 @@ test-closed-leg:
 test-wind-down:
 	$(MAKE) test-v4 V4_STORY=tests/v4-wind-down.test.ts
 
+# The next layout's story up to the bots, then takeovers and settlements that leave
+# debts on legs that may still act, with the compute they take at twelve positions
+# (tests/v4-debt-marks.test.ts). Not part of any default target.
+.PHONY: test-debt-marks
+test-debt-marks:
+	$(MAKE) test-v4 V4_STORY=tests/v4-debt-marks.test.ts
+
 # The next layout's story up to the bots, then an order with eight exits on a market
 # with an extension and a house seat, its position claimed in the pool, against
 # fifteen makers (tests/v4-fifteen-makers.test.ts). Not part of any default target.
@@ -628,12 +651,26 @@ test-fifteen-makers:
 test-full-side-fires:
 	$(MAKE) test-v4 V4_STORY=tests/v4-full-side-fires.test.ts
 
+# The next layout's story up to the bots, the full side of the book, then the compute of
+# each kind of metered work, one COMPUTE| line a measurement
+# (tests/v4-compute.test.ts). Not part of any default target.
+.PHONY: test-compute
+test-compute:
+	$(MAKE) test-v4 V4_STORY=tests/v4-compute.test.ts
+
 # The next layout's story up to the bots, then the crediting duty over deposits from
 # the base chain, with claims for keys that hold no seat
 # (tests/v4-deposit-claims.test.ts). Not part of any default target.
 .PHONY: test-deposit-claims
 test-deposit-claims:
 	$(MAKE) test-v4 V4_STORY=tests/v4-deposit-claims.test.ts
+
+# The next layout's story up to the bots, then the deposit inbox's crediting bot
+# killed and started again as it credits and around a sweep
+# (tests/v4-restart.test.ts). Not part of any default target.
+.PHONY: test-restart
+test-restart:
+	$(MAKE) test-v4 V4_STORY=tests/v4-restart.test.ts
 
 # An in-place upgrade from the build mainnet runs. The network starts with that
 # build at the program's address, the validator holding the Pyth and MagicBlock
