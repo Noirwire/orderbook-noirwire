@@ -231,16 +231,27 @@ Switch each thing on only once the one before has run clean for at least 4 hours
     make soak-next-admin ACTION=features OPEN=attached_exits APPLY=yes
     ```
 
-18. The switches no bot drives, each alone. `make soak-next-admin ACTION=features OPEN=isolated_margin APPLY=yes`: no target here moves a seat to isolated margin, so this proves only that its bit opens and nothing else changes. Then the vault: its bit, the vault itself (closed, with the limits you type, each in atoms or seconds, inside the bounds of `docs/next-layout/04-vault.md` R18), its door and its bot key:
+18. The switches no bot drives, each alone. `make soak-next-admin ACTION=features OPEN=isolated_margin APPLY=yes`: no target here moves a seat to isolated margin, so this proves only that its bit opens and nothing else changes. Then the vault, run for two epochs.
+
+    Its bit, the vault itself (closed, with the limits you type, each in atoms or seconds, inside the bounds of `docs/next-layout/04-vault.md` R18), its bootstrap, its door and its bot key. For the sim's depositor below, take the shortest epoch (`EPOCH_SECONDS=3600`), caps of at least 400,000,000 atoms (its seat holds 2,000 test USDC and it asks to deposit up to 15% of that) and a `FLOOR` no higher than `BOOT_EQUITY`, such as 1,000,000 atoms for both:
 
     ```sh
     make soak-next-admin ACTION=features OPEN=vault APPLY=yes
     make soak-next-admin ACTION=vault-init CAP_TOTAL=<atoms> CAP_HOLDER=<atoms> MIN_DEPOSIT=<atoms> FLOOR=<atoms> EPOCH_SECONDS=<seconds> IMPAIR_GRACE=<seconds> MARK_AGE=<seconds> APPLY=yes
+    make soak-next-admin ACTION=vault-bootstrap FUNDER=$(solana-keygen pubkey .keys/soak-smoke-a.json) FUNDER_SEAT=<smoke-a's seat> BOOT_EQUITY=1000000 BOOT_LOCKED=1000000 FUNDER_KEY=.keys/soak-smoke-a.json APPLY=yes
     make soak-next-admin ACTION=vault-mode MODE=allowlist APPLY=yes
     make soak-next-admin ACTION=vault-bot BOT=<the bot's public key> APPLY=yes
     ```
 
-    No target here bootstraps the vault, allows a holder, requests a deposit, closes an epoch or runs a bot on the vault seat, so this proves that the vault is created and reads back as set, and no epoch closes.
+    The bootstrap pays from the seat of the smoke's first trader, whose number `soak-smoke` printed in step 14, and its atoms never come out again. No target here trades the vault seat.
+
+    Then start the sim again with `VAULT_DEPOSITORS=1` added, beside `HOUSE_MAKER_PROGRAM_LAYOUT=1`. Its depositor logs that the vault does not admit its owner key; allow that key:
+
+    ```sh
+    make soak-next-admin ACTION=vault-allow OWNER=<the depositor's owner key> ALLOWED=yes APPLY=yes
+    ```
+
+    No admin step closes an epoch: anyone may once its cutoff has passed, and the sim's depositor does. It asks for a deposit, closes the epoch at its cutoff, asks to withdraw, closes the next one and claims what it was paid, checking each close against the price it struck. Run at least 3 hours, then read `vault` in the sim's `/v1/stats`: two closes settled, the claim paid and no invariant failure.
 19. The ten new markets, one at a time, each live only once it reads back, the crypto markets first:
 
     ```sh

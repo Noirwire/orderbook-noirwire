@@ -25,6 +25,13 @@
  *     MARK_AGE=<seconds>
  *   ACTION=vault-mode MODE=closed|allowlist
  *   ACTION=vault-bot BOT=<public key>|none
+ *   ACTION=vault-allow OWNER=<public key> ALLOWED=yes|no
+ *   ACTION=vault-limits CAP_TOTAL=<atoms> CAP_HOLDER=<atoms> MIN_DEPOSIT=<atoms>
+ *     FLOOR=<atoms> EPOCH_SECONDS=<seconds> IMPAIR_GRACE=<seconds>
+ *     MARK_AGE=<seconds>
+ *   ACTION=vault-bootstrap FUNDER=<public key> FUNDER_SEAT=<its seat>
+ *     BOOT_EQUITY=<atoms> BOOT_LOCKED=<shares>
+ *     [FUNDER_KEY=<its key file, with APPLY=yes>]
  *   ACTION=inbox-setup SWEEP_TO=<token account> MIN_DEPOSIT=<atoms>
  *   ACTION=inbox OPEN=yes|no MIN_DEPOSIT=<atoms>
  *   ACTION=inbox-mark [TO_SEQ=<seq>]
@@ -93,7 +100,13 @@
  * while the `vault` gate is closed, the exchange is paused or a vault exists;
  * `vault-mode` sets its door to closed or an allowlist (`vault_set_mode_v4`), and
  * `vault-bot` names the one key that may trade the vault seat, or revokes it with
- * `BOT=none` (`vault_set_bot_v4`). `inbox-setup` and
+ * `BOT=none` (`vault_set_bot_v4`). `vault-allow` lets a holder request deposits
+ * or takes that away (`vault_allow_v4`), refusing a change that changes nothing
+ * and an allow with the holder table full, and `vault-limits` writes every limit
+ * of the vault (`vault_set_limits_v4`). `vault-bootstrap` moves a token amount
+ * once from the funder's seat into the vault for shares locked for ever
+ * (`vault_bootstrap_v4`): the funder signs beside the admin, with the key in
+ * `FUNDER_KEY`, which is read only with APPLY=yes. `inbox-setup` and
  * `inbox` set up and configure the deposit inbox on Solana (`init_inbox`,
  * `configure_inbox`); `inbox-mark` marks its pending deposits (`ack_inbox`),
  * each bound for credit only when the rollup, read at finalized commitment,

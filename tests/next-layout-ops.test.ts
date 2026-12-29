@@ -1457,7 +1457,12 @@ describe("the admin command's steps after the switch", () => {
     const at = 1_800_000_000n;
     const stamped = new Date(Number(at) * 1_000).toISOString();
     expect(riseLine(1_000, 1_000, none)).to.equal(null);
-    expect(riseLine(1_000, 900, { bps: 1_100, at })).to.equal(null);
+    expect(riseLine(1_000, 900, none)).to.equal(null);
+    for (const sent of [900, 1_000]) {
+      expect(riseLine(1_000, sent, { bps: 1_100, at }), `${sent}`).to.equal(
+        `takes back the 1100 bp announced at ${stamped}: this send raises no maintenance, so a later send of 1100 bp announces it again, with a new day`,
+      );
+    }
     expect(riseLine(1_000, 1_100, none)).to.match(
       /^announces maintenance 1100 bp: nothing else of this call lands now\. Send the same line again a full day later.*neither the exchange nor the market is paused.*MarginRiseNotDue/,
     );
@@ -2798,8 +2803,23 @@ describe("the admin command's vault steps", () => {
     mode: number,
     botKey: PublicKey,
     stored = parsed,
+    {
+      seat = 10,
+      escrowSeat = 11,
+      shares = 0n,
+      holders = [] as [PublicKey, boolean][],
+    } = {},
   ): Buffer {
     const data = Buffer.alloc(VAULT_LEN);
+    data.writeUInt32LE(seat, 16);
+    data.writeUInt32LE(escrowSeat, 20);
+    data.writeBigUInt64LE(shares, 96);
+    data.writeBigUInt64LE(shares, 104);
+    data.writeBigUInt64LE(1n << 62n, 208);
+    holders.forEach(([owner, allowed], at) => {
+      owner.toBuffer().copy(data, 256 + at * 80);
+      data.writeUInt32LE(allowed ? 1 : 0, 256 + at * 80 + 64);
+    });
     data.write("nwvault_", 0);
     data[8] = 1;
     data[24] = mode;
@@ -2960,6 +2980,236 @@ describe("the admin command's vault steps", () => {
     ]);
     await rejects(revoke.build(context(none)), /already/);
     expect(await revoke.readBack(context(none))).to.match(/no bot key/);
+  });
+
+  const holder = Keypair.generate().publicKey;
+  const allowing = (allowed: string, owner = holder) => ({
+    ACTION: "vault-allow",
+    OWNER: owner.toBase58(),
+    ALLOWED: allowed,
+  });
+  const relimiting = { ACTION: "vault-limits", ...limits };
+
+  const funder = Keypair.generate();
+  const FUNDER_SEAT = 3;
+  const bootstrapping = {
+    ACTION: "vault-bootstrap",
+    FUNDER: funder.publicKey.toBase58(),
+    FUNDER_SEAT: String(FUNDER_SEAT),
+    BOOT_EQUITY: "1000000",
+    BOOT_LOCKED: "1000000",
+  };
+  const made = (extra?: Parameters<typeof vaultBytes>[3]) =>
+    vaultBytes(VAULT_MODE.closed, PublicKey.default, parsed, extra);
+
+  /** A ledger whose seat `FUNDER_SEAT` is `owner`'s, holding `collateral`. */
+  function ledgerOf(owner: PublicKey, collateral: bigint): Buffer {
+    const data = Buffer.from(ledgerBytes(8, 1));
+    const at = ledgerLen(FUNDER_SEAT);
+    owner.toBuffer().copy(data, at);
+    data.writeBigInt64LE(collateral, at + 40);
+    return data;
+  }
+
+  const bootContext = ({
+    vault = made() as Buffer | null,
+    ledger = null as Buffer | null,
+    gates = VAULT | CORE4,
+    paused = false,
+    homePages = 0,
+  } = {}) => {
+    const addresses = new Instructions(PROGRAM_ID).addresses;
+    return {
+      signer: admin,
+      root: { gates, homePages },
+      perps: [0, 1],
+      exchange: { paused, layout: EXCHANGE_LAYOUT_NEXT },
+      on: {
+        instructions: { programId: PROGRAM_ID, addresses },
+        rollup: {
+          getAccountInfo: async (address: PublicKey) => {
+            const data = address.equals(addresses.ledger) ? ledger : vault;
+            return data === null ? null : { data };
+          },
+        },
+      },
+    } as unknown as AdminContext;
+  };
+
+  it("reads the holder, the new limits and the bootstrap, and refuses what the program would", () => {
+    expect(nextAdminRequest(allowing("yes"))).to.deep.equal({
+      action: "vault-allow",
+      apply: false,
+      owner: holder.toBase58(),
+      allowed: true,
+    });
+    expect(nextAdminRequest(allowing("no"))).to.include({ allowed: false });
+    expect(nextAdminRequest(relimiting)).to.deep.equal({
+      action: "vault-limits",
+      apply: false,
+      limits: parsed,
+    });
+    expect(nextAdminRequest(bootstrapping)).to.deep.equal({
+      action: "vault-bootstrap",
+      apply: false,
+      funder: funder.publicKey.toBase58(),
+      funderSeat: FUNDER_SEAT,
+      bootEquity: 1_000_000n,
+      bootLocked: 1_000_000n,
+      funderKeyFile: null,
+    });
+    expect(
+      nextAdminRequest({
+        ...bootstrapping,
+        APPLY: "yes",
+        FUNDER_KEY: "funder.json",
+      }),
+    ).to.include({ apply: true, funderKeyFile: "funder.json" });
+    expect(() =>
+      nextAdminRequest({
+        ...bootstrapping,
+        BOOT_EQUITY: "10000000",
+        BOOT_LOCKED: "10000000",
+      }),
+    ).to.not.throw();
+
+    const refusals: [Record<string, string>, RegExp][] = [
+      [{ ...allowing("yes"), OWNER: "" }, /OWNER/],
+      [allowing("yes", PublicKey.default), /all zero/],
+      [allowing("maybe"), /ALLOWED to yes or no/],
+      [{ ...relimiting, FLOOR: "0" }, /bounds/],
+      [{ ...relimiting, MARK_AGE: "" }, /Set MARK_AGE/],
+      [{ ...bootstrapping, FUNDER: "" }, /FUNDER/],
+      [{ ...bootstrapping, FUNDER_SEAT: "" }, /FUNDER_SEAT/],
+      [{ ...bootstrapping, BOOT_EQUITY: "0" }, /BOOT_EQUITY/],
+      [
+        { ...bootstrapping, BOOT_EQUITY: "10000001", BOOT_LOCKED: "10000001" },
+        /10000000/,
+      ],
+      [{ ...bootstrapping, BOOT_LOCKED: "999999" }, /BOOT_LOCKED/],
+      [{ ...bootstrapping, APPLY: "yes" }, /FUNDER_KEY/],
+    ];
+    for (const [settings, refusal] of refusals) {
+      const said = JSON.stringify(settings);
+      expect(() => nextAdminRequest(settings), said).to.throw(refusal);
+      expect(() => nextAdminRequest(settings), said).to.throw(
+        /Nothing was sent\.$/,
+      );
+    }
+  });
+
+  it("allows a holder or takes that away, refusing a change that changes nothing and a full table", async () => {
+    const none = made();
+    const listed = made({ holders: [[holder, true]] });
+    const revoked = made({ holders: [[holder, false]] });
+    const full = made({
+      holders: Array.from({ length: 64 }, (): [PublicKey, boolean] => [
+        Keypair.generate().publicKey,
+        true,
+      ]),
+    });
+    const allow = stepFor(allowing("yes"));
+    expect(await allow.build(context(none))).to.deep.equal([
+      vaults.allow(admin, holder, true),
+    ]);
+    await rejects(allow.build(context(null)), /ACTION=vault-init/);
+    await rejects(allow.build(context(listed)), /already/);
+    await rejects(allow.build(context(full)), /full/);
+    expect(await allow.readBack(context(none))).to.equal(null);
+    expect(await allow.readBack(context(listed))).to.include(holder.toBase58());
+
+    const revoke = stepFor(allowing("no"));
+    expect(await revoke.build(context(listed))).to.deep.equal([
+      vaults.allow(admin, holder, false),
+    ]);
+    await rejects(revoke.build(context(none)), /already/);
+    await rejects(revoke.build(context(revoked)), /already/);
+    expect(await revoke.readBack(context(listed))).to.equal(null);
+    expect(await revoke.readBack(context(revoked))).to.match(/not allowed/);
+    expect(await revoke.readBack(context(none))).to.match(/not allowed/);
+  });
+
+  it("sets the limits of an existing vault, and reads them back", async () => {
+    const { build, readBack } = stepFor(relimiting);
+    const same = made();
+    const other = vaultBytes(VAULT_MODE.closed, PublicKey.default, {
+      ...parsed,
+      floor: 2n,
+    });
+    expect(await build(context(other))).to.deep.equal([
+      vaults.setLimits(admin, parsed),
+    ]);
+    await rejects(build(context(null)), /ACTION=vault-init/);
+    await rejects(build(context(same)), /already/);
+    expect(await readBack(context(other))).to.equal(null);
+    expect(await readBack(context(same))).to.match(/limits/);
+  });
+
+  it("bootstraps the vault once from a seat the funder signs for, naming the pool once it is on", async () => {
+    const { build, readBack } = stepFor(bootstrapping);
+    const call = (poolPages?: number[]) =>
+      vaults.bootstrap(
+        admin,
+        funder.publicKey,
+        FUNDER_SEAT,
+        1_000_000n,
+        1_000_000n,
+        { riskPages: [0], poolPages },
+      );
+    expect(await build(bootContext())).to.deep.equal([call()]);
+    expect(await build(bootContext({ homePages: 1 }))).to.deep.equal([
+      call(POOL_PAGE_NUMBERS),
+    ]);
+    expect(
+      await build(
+        bootContext({ ledger: ledgerOf(funder.publicKey, 1_000_000n) }),
+      ),
+    ).to.deep.equal([call()]);
+
+    const refusals: [Parameters<typeof bootContext>[0], RegExp][] = [
+      [{ gates: VAULT }, /core switch/],
+      [{ paused: true }, /paused/],
+      [{ vault: null }, /ACTION=vault-init/],
+      [{ vault: made({ shares: 1n }) }, /bootstrapped already/],
+      [{ vault: made({ seat: FUNDER_SEAT }) }, /vault's own/],
+      [{ vault: made({ escrowSeat: FUNDER_SEAT }) }, /vault's own/],
+      [
+        {
+          vault: vaultBytes(VAULT_MODE.closed, PublicKey.default, {
+            ...parsed,
+            floor: 1_000_001n,
+          }),
+        },
+        /floor/,
+      ],
+      [{ ledger: ledgerOf(holder, 5_000_000n) }, /not the funder's/],
+      [{ ledger: ledgerOf(funder.publicKey, 999_999n) }, /holds 999999/],
+    ];
+    for (const [state, refusal] of refusals) {
+      await rejects(build(bootContext(state)), refusal);
+    }
+    expect(await readBack(bootContext())).to.equal(null);
+    expect(
+      await readBack(bootContext({ vault: made({ shares: 1_000_000n }) })),
+    ).to.match(/1000000 locked shares/);
+  });
+
+  it("refuses to send a bootstrap with a key file that is not the funder's", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "funder-")), "key.json");
+    const other = Keypair.generate();
+    writeFileSync(file, JSON.stringify(Array.from(other.secretKey)), {
+      mode: 0o600,
+    });
+    const request = nextAdminRequest({
+      ...bootstrapping,
+      APPLY: "yes",
+      FUNDER_KEY: file,
+    });
+    const step = stepOf(request);
+    await rejects(
+      step.send!(bootContext(), request, Keypair.generate(), []),
+      /not FUNDER/,
+    );
   });
 });
 

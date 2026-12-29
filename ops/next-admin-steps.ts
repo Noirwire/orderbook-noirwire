@@ -15,6 +15,7 @@ import {
 } from "@solana/spl-token";
 import {
   PublicKey,
+  Transaction,
   type Commitment,
   type Connection,
   type Keypair,
@@ -41,9 +42,12 @@ import {
   SIZING,
   GROUP_WAIT,
   SIZING_GROUPS,
+  CORE4,
   VAULT,
+  VAULT_HOLDERS,
   VAULT_MODE,
   VaultInstructionsV4,
+  vaultEntryOf,
   claimOf,
   clockOf,
   decodeClaimBook,
@@ -87,6 +91,8 @@ import {
   type Root4,
   type Seat,
   type SizingSettings,
+  type VaultLimits,
+  type VaultState,
 } from "../sdk/dist/index.js";
 import {
   atomsPerLot,
@@ -101,6 +107,7 @@ import { statusCode } from "./administering";
 import { schedulesOf } from "./session-calendar";
 import { depositingAs, sendingAs, type Target } from "./deployment";
 import { riskPagesOf } from "./keeper-layout";
+import { heldKey } from "./keys";
 import { shown } from "./leaving";
 import { limitsOf } from "./limits";
 import { insuranceNow } from "./keeping";
@@ -1277,11 +1284,157 @@ const vaultInit: AdminStep<RequestOf<"vault-init">> = {
   async readBack(ctx, request) {
     const found = await vaultNow(ctx);
     if (found === null || !found.ready) return null;
-    const written = (
-      Object.keys(request.limits) as (keyof typeof request.limits)[]
-    ).every((limit) => found[limit] === request.limits[limit]);
-    return written
+    return hasLimits(found, request.limits)
       ? `the vault is created, its door ${doorName(found.mode)}, with the limits sent`
+      : null;
+  },
+};
+
+const hasLimits = (found: VaultState, limits: VaultLimits) =>
+  (Object.keys(limits) as (keyof VaultLimits)[]).every(
+    (limit) => found[limit] === limits[limit],
+  );
+
+const vaultAllow: AdminStep<RequestOf<"vault-allow">> = {
+  async build(ctx, request) {
+    const found = await vaultCreated(ctx);
+    const owner = new PublicKey(request.owner);
+    const entry = vaultEntryOf(found, owner);
+    if ((entry?.allowed ?? false) === request.allowed) {
+      throw new Error(
+        `${request.owner} is ${request.allowed ? "allowed" : "not allowed"} already. Nothing was sent.`,
+      );
+    }
+    if (entry === undefined && found.holders.length >= VAULT_HOLDERS) {
+      throw new Error(
+        `The vault's holder table is full, all ${VAULT_HOLDERS} entries in use. Nothing was sent.`,
+      );
+    }
+    shown(
+      "vault holder",
+      `${request.owner}: ${request.allowed ? "may request deposits" : "may request no more deposits; its shares, requests and claim stay"}`,
+    );
+    return [vaultsOf(ctx).allow(ctx.signer, owner, request.allowed)];
+  },
+  async readBack(ctx, request) {
+    const found = await vaultNow(ctx);
+    if (found === null) return null;
+    const entry = vaultEntryOf(found, new PublicKey(request.owner));
+    return (entry?.allowed ?? false) === request.allowed
+      ? `${request.owner} is ${request.allowed ? "allowed" : "not allowed"}`
+      : null;
+  },
+};
+
+const vaultLimits: AdminStep<RequestOf<"vault-limits">> = {
+  async build(ctx, request) {
+    const found = await vaultCreated(ctx);
+    if (hasLimits(found, request.limits)) {
+      throw new Error("The vault has those limits already. Nothing was sent.");
+    }
+    for (const limit of Object.keys(request.limits) as (keyof VaultLimits)[]) {
+      shown(`vault ${limit}`, `${found[limit]} to ${request.limits[limit]}`);
+    }
+    return [vaultsOf(ctx).setLimits(ctx.signer, request.limits)];
+  },
+  async readBack(ctx, request) {
+    const found = await vaultNow(ctx);
+    return found !== null && hasLimits(found, request.limits)
+      ? "the vault has the limits sent"
+      : null;
+  },
+};
+
+/** Refuses a funder's seat that is not its own or holds too little, where the ledger is readable here; the program's own checks run in the simulation. */
+async function funderSeatChecked(
+  ctx: AdminContext,
+  request: RequestOf<"vault-bootstrap">,
+) {
+  const seats = await ledgerSeats(ctx);
+  if (seats === null) return;
+  const seat = seats[request.funderSeat];
+  if (seat?.owner.toBase58() !== request.funder) {
+    throw new Error(
+      `Seat ${request.funderSeat} is not the funder's. Nothing was sent.`,
+    );
+  }
+  if (seat.collateral < request.bootEquity) {
+    throw new Error(
+      `Seat ${request.funderSeat} holds ${seat.collateral} atoms, below BOOT_EQUITY ${request.bootEquity}. Nothing was sent.`,
+    );
+  }
+}
+
+const vaultBootstrap: AdminStep<RequestOf<"vault-bootstrap">> = {
+  async build(ctx, request) {
+    if ((ctx.root.gates & CORE4) === 0) {
+      throw new Error("The core switch is closed. Nothing was sent.");
+    }
+    if (ctx.exchange.paused) {
+      throw new Error(
+        "The exchange is paused, and no money comes into the vault then: unpause first. Nothing was sent.",
+      );
+    }
+    const found = await vaultCreated(ctx);
+    if (found.totalShares !== 0n) {
+      throw new Error("The vault is bootstrapped already. Nothing was sent.");
+    }
+    if (
+      request.funderSeat === found.seat ||
+      request.funderSeat === found.escrowSeat
+    ) {
+      throw new Error(
+        `Seat ${request.funderSeat} is one of the vault's own, which pays for no bootstrap. Nothing was sent.`,
+      );
+    }
+    if (request.bootEquity < found.floor) {
+      throw new Error(
+        `BOOT_EQUITY ${request.bootEquity} is below the vault's floor ${found.floor}. Nothing was sent.`,
+      );
+    }
+    if (request.bootLocked > found.shareMax) {
+      throw new Error(
+        `BOOT_LOCKED ${request.bootLocked} is above the vault's most shares ${found.shareMax}. Nothing was sent.`,
+      );
+    }
+    await funderSeatChecked(ctx, request);
+    shown(
+      "vault bootstrap",
+      `${request.bootEquity} atoms from seat ${request.funderSeat} of ${request.funder} for ${request.bootLocked} shares, locked for ever: nothing redeems them`,
+    );
+    return [
+      vaultsOf(ctx).bootstrap(
+        ctx.signer,
+        new PublicKey(request.funder),
+        request.funderSeat,
+        request.bootEquity,
+        request.bootLocked,
+        {
+          riskPages: riskPagesOf(ctx.perps),
+          poolPages: ctx.root.homePages === 0 ? undefined : POOL_PAGE_NUMBERS,
+        },
+      ),
+    ];
+  },
+  async send(ctx, request, admin, instructions) {
+    const funder = heldKey(request.funderKeyFile ?? "");
+    if (funder.publicKey.toBase58() !== request.funder) {
+      throw new Error(
+        `FUNDER_KEY holds the key of ${funder.publicKey.toBase58()}, not FUNDER ${request.funder}. Nothing was sent.`,
+      );
+    }
+    await simulatedAndSent(
+      await sendingAs(ctx.on, admin),
+      instructions,
+      admin,
+      request.action,
+      [funder],
+    );
+  },
+  async readBack(ctx, request) {
+    const found = await vaultNow(ctx);
+    return found?.lockedShares === request.bootLocked
+      ? `the vault holds ${found.lockedShares} locked shares`
       : null;
   },
 };
@@ -1848,6 +2001,9 @@ export const NEXT_ADMIN_STEPS: {
   "vault-init": vaultInit,
   "vault-mode": vaultMode,
   "vault-bot": vaultBot,
+  "vault-allow": vaultAllow,
+  "vault-limits": vaultLimits,
+  "vault-bootstrap": vaultBootstrap,
   "inbox-setup": inboxSetup,
   inbox,
   "inbox-mark": inboxMark,
@@ -1909,20 +2065,42 @@ export async function adminContext(
 const sendingWith = (ctx: AdminContext, admin: Keypair) =>
   sendingAs(ctx.on, admin);
 
+/** `simulatedError` for a transaction `signers` sign beside the admin. */
+async function cosignedError(
+  connection: Connection,
+  instructions: TransactionInstruction[],
+  admin: Keypair,
+  signers: Keypair[],
+): Promise<string | null> {
+  const transaction = new Transaction({
+    feePayer: admin.publicKey,
+    ...(await connection.getLatestBlockhash("confirmed")),
+  }).add(...instructions);
+  const { value } = await connection.simulateTransaction(transaction, [
+    admin,
+    ...signers,
+  ]);
+  return value.err === null ? null : JSON.stringify(value.err);
+}
+
 /** Simulates `instructions` behind the full compute budget, stops on a refusal with the program's error, and sends. */
 export async function simulatedAndSent(
   connection: Connection,
   instructions: TransactionInstruction[],
   admin: Keypair,
   action: string,
+  signers: Keypair[] = [],
 ): Promise<void> {
   const [budget] = withFullBudget(instructions[0]);
   const budgeted = [budget, ...instructions];
-  const refusal = await simulatedError(connection, budgeted, admin);
+  const refusal =
+    signers.length === 0
+      ? await simulatedError(connection, budgeted, admin)
+      : await cosignedError(connection, budgeted, admin, signers);
   if (refusal) {
     throw new Error(
       `The program refuses ${action}: ${refusal}. Nothing was sent.`,
     );
   }
-  shown(action, await send(connection, budgeted, admin));
+  shown(action, await send(connection, budgeted, admin, signers));
 }

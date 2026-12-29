@@ -89,6 +89,9 @@ export const NEXT_ADMIN_ACTIONS = [
   "vault-init",
   "vault-mode",
   "vault-bot",
+  "vault-allow",
+  "vault-limits",
+  "vault-bootstrap",
   "inbox-setup",
   "inbox",
   "inbox-mark",
@@ -118,6 +121,8 @@ const VAULT_CAP_MAX = 1n << 40n;
 const VAULT_EPOCH_MIN = 3_600n;
 const VAULT_WINDOW_MAX = 604_800n;
 const VAULT_MARK_AGE_MAX = 120n;
+/** The most a bootstrap moves into the vault, in atoms: its shares are locked for ever (R5). */
+const VAULT_BOOT_EQUITY_MAX = 10_000_000n;
 
 export type NextAdminRequest = { apply: boolean } & (
   | { action: "features"; open: number; close: number }
@@ -169,6 +174,17 @@ export type NextAdminRequest = { apply: boolean } & (
   | { action: "vault-mode"; mode: number }
   /** `key`: the bot key, or null to revoke it. */
   | { action: "vault-bot"; key: string | null }
+  | { action: "vault-allow"; owner: string; allowed: boolean }
+  | { action: "vault-limits"; limits: VaultLimits }
+  /** `funderKeyFile`: the key file of `funder`, which signs beside the admin; null on a dry run. */
+  | {
+      action: "vault-bootstrap";
+      funder: string;
+      funderSeat: number;
+      bootEquity: bigint;
+      bootLocked: bigint;
+      funderKeyFile: string | null;
+    }
   | { action: "inbox-setup"; sweepTo: string; minDeposit: bigint }
   | { action: "inbox"; open: boolean; minDeposit: bigint }
   /** `toSeq`: the last record marked, or null for the newest. */
@@ -224,6 +240,12 @@ export const NEXT_ADMIN_HELP: { [K in NextAdminAction]: string } = {
     "ACTION=vault-mode MODE=closed|allowlist: sets the vault's door (vault_set_mode_v4)",
   "vault-bot":
     "ACTION=vault-bot BOT=<public key>|none: names the one key that may trade the vault seat, or revokes it (vault_set_bot_v4)",
+  "vault-allow":
+    "ACTION=vault-allow OWNER=<public key> ALLOWED=yes|no: lets a holder request deposits while the door is an allowlist, or takes that away, keeping its shares and claim (vault_allow_v4)",
+  "vault-limits":
+    "ACTION=vault-limits CAP_TOTAL=<atoms> CAP_HOLDER=<atoms> MIN_DEPOSIT=<atoms> FLOOR=<atoms> EPOCH_SECONDS=<seconds> IMPAIR_GRACE=<seconds> MARK_AGE=<seconds>: writes every limit of the vault, moving no cutoff (vault_set_limits_v4)",
+  "vault-bootstrap":
+    "ACTION=vault-bootstrap FUNDER=<public key> FUNDER_SEAT=<its seat> BOOT_EQUITY=<atoms> BOOT_LOCKED=<shares> [FUNDER_KEY=<its key file, with APPLY=yes>]: once, moves a token amount from the funder's seat into the vault for shares locked for ever (vault_bootstrap_v4)",
   "inbox-setup":
     "ACTION=inbox-setup SWEEP_TO=<token account> MIN_DEPOSIT=<atoms>: sets up the deposit inbox on Solana, closed (init_inbox)",
   inbox:
@@ -686,6 +708,46 @@ function vaultLimitsOf(settings: Settings): VaultLimits {
   return limits;
 }
 
+/** The holder `OWNER` names, refused when all zero, which names no key. */
+function vaultHolderOf(settings: Settings): string {
+  const owner = publicKeyNamed("OWNER", settings.OWNER, "the holder");
+  if (/^1{32}$/.test(owner)) {
+    throw new Error("OWNER is all zero, which names no key. Nothing was sent.");
+  }
+  return owner;
+}
+
+/** The bootstrap the settings ask for, its figures refused unless the program would take them. */
+function vaultBootstrapOf(settings: Settings, apply: boolean) {
+  const funder = publicKeyNamed(
+    "FUNDER",
+    settings.FUNDER,
+    "the owner of the seat that pays",
+  );
+  const funderSeat = Number(
+    wholeNumber("FUNDER_SEAT", settings.FUNDER_SEAT, U32_MAX),
+  );
+  const bootEquity = aboveZero("BOOT_EQUITY", settings.BOOT_EQUITY, U64_MAX);
+  const bootLocked = aboveZero("BOOT_LOCKED", settings.BOOT_LOCKED, U64_MAX);
+  if (bootEquity > VAULT_BOOT_EQUITY_MAX) {
+    throw new Error(
+      `BOOT_EQUITY is ${bootEquity}: a bootstrap moves at most ${VAULT_BOOT_EQUITY_MAX} atoms, and its shares are locked for ever. Nothing was sent.`,
+    );
+  }
+  if (bootLocked < bootEquity) {
+    throw new Error(
+      `BOOT_LOCKED is ${bootLocked}, below BOOT_EQUITY ${bootEquity}: a share is never priced above an atom. Nothing was sent.`,
+    );
+  }
+  const funderKeyFile = settings.FUNDER_KEY || null;
+  if (apply && funderKeyFile === null) {
+    throw new Error(
+      "Set FUNDER_KEY to the key file of FUNDER, which signs beside the admin. Nothing was sent.",
+    );
+  }
+  return { funder, funderSeat, bootEquity, bootLocked, funderKeyFile };
+}
+
 /** `MARKET`, refused unless a seat's or a market's access list can name it. */
 function listedMarketOf(settings: Settings): number {
   const marketId = marketOf(settings);
@@ -816,10 +878,10 @@ export const rollupTime = (at: bigint) =>
 
 /**
  * What an `update-market` send naming maintenance `mmBps` does with a rise
- * over `keptMmBps`, with `announced` in the market's extension, or null when
- * it raises nothing and lands at once: a figure not announced is announced and
- * nothing else of the call lands; the figure announced is applied with the
- * whole call, once a full day in which neither the exchange nor the market was
+ * over `keptMmBps`, with `announced` in the market's extension: a send that
+ * raises nothing lands at once and takes back a standing announcement, or
+ * null when none stands; a figure not announced is announced and nothing else
+ * of the call lands; the figure announced is applied with the whole call, once a full day in which neither the exchange nor the market was
  * paused has passed since the announcement
  * (docs/next-layout/05-markets-risk-funding-and-sessions.md, 5.3).
  */
@@ -828,7 +890,11 @@ export function riseLine(
   mmBps: number,
   announced: AnnouncedRise,
 ): string | null {
-  if (mmBps <= keptMmBps) return null;
+  if (mmBps <= keptMmBps) {
+    return announced.bps
+      ? `takes back the ${announced.bps} bp announced at ${rollupTime(announced.at)}: this send raises no maintenance, so a later send of ${announced.bps} bp announces it again, with a new day`
+      : null;
+  }
   if (announced.bps === mmBps) {
     return `applies maintenance ${mmBps} bp, announced at ${rollupTime(announced.at)}, with every other limit of this call; the program refuses it (MarginRiseNotDue) until a full day has passed since the announcement and since the last pause change of the exchange and of the market`;
   }
@@ -1455,6 +1521,17 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
             ? null
             : publicKeyNamed("BOT", settings.BOT, "the bot, or none"),
       };
+    case "vault-allow":
+      return {
+        action,
+        apply,
+        owner: vaultHolderOf(settings),
+        allowed: eitherOf("ALLOWED", settings.ALLOWED, "yes", "no"),
+      };
+    case "vault-limits":
+      return { action, apply, limits: vaultLimitsOf(settings) };
+    case "vault-bootstrap":
+      return { action, apply, ...vaultBootstrapOf(settings, apply) };
     case "inbox-setup":
       return {
         action,
