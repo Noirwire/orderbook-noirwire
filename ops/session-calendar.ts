@@ -106,6 +106,16 @@ export function scheduleOf(assetClass: number): ScheduleName | null {
   return null;
 }
 
+/** The schedules the markets of `assetClasses` follow, each once. */
+export const schedulesOf = (assetClasses: number[]): ScheduleName[] => [
+  ...new Set(
+    assetClasses.flatMap((assetClass) => {
+      const name = scheduleOf(assetClass);
+      return name === null ? [] : [name];
+    }),
+  ),
+];
+
 const formats = new Map<string, Intl.DateTimeFormat>();
 
 const formatIn = (timeZone: string) => {
@@ -178,6 +188,40 @@ export function openedWithin(
     if (sessionAt(schedule, ms - back) === "closed") return true;
   }
   return false;
+}
+
+const DAY_SECONDS = 86_400;
+
+/** Seconds from the start of a local day to `HH:MM`. */
+const secondsInto = (time: string) => {
+  const [hours, minutes] = time.split(":").map(Number);
+  return (hours * 60 + minutes) * 60;
+};
+
+/**
+ * The shortest session of the weekly spans, in seconds, a span that ends `24:00`
+ * joined to the next day's span from `00:00`. Holidays and early closes are left
+ * out, so it is the shortest full session.
+ */
+export function shortestFullSession(schedule: Schedule): number {
+  const sessions: { from: number; to: number }[] = [];
+  schedule.weekly.forEach((spans, day) => {
+    for (const [from, to] of spans) {
+      const start = day * DAY_SECONDS + secondsInto(from);
+      const end = day * DAY_SECONDS + secondsInto(to);
+      const last = sessions.at(-1);
+      if (last?.to === start) last.to = end;
+      else sessions.push({ from: start, to: end });
+    }
+  });
+  const week = 7 * DAY_SECONDS;
+  const first = sessions[0];
+  const last = sessions.at(-1);
+  if (sessions.length > 1 && first?.from === 0 && last?.to === week) {
+    first.from = last.from - week;
+    sessions.pop();
+  }
+  return Math.min(...sessions.map(({ from, to }) => to - from));
 }
 
 /** The days left before `ms` passes the last date of `schedule`, rounded down. */

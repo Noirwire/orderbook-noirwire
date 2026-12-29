@@ -7,11 +7,13 @@
  * whose session on chain differs: a round in steady state sends nothing, and
  * a restart at any moment sends only what is still due. It never names a
  * crypto or index market, which the program never closes. A close is due 30
- * seconds before its scheduled time, so that it lands on a mark still fresh;
- * one the program refuses is an ALERT, sent again every round, and the market
- * stays open. A close waits while the `sessions` bit is clear; an open never
- * waits. A market the calendar has no answer for (past its dates) is left as
- * it is.
+ * seconds before its scheduled time, so that it lands on a mark still fresh.
+ * The program records every close it is sent: one that found no frozen mark
+ * (its mark stale, zero or unhealthy) is an ALERT once, and a refusal
+ * `SessionTransitionInvalid` means the market was closed already. Any other
+ * refusal is said and the call sent again every round. A close waits while the
+ * `sessions` bit is clear; an open never waits. A market the calendar has no
+ * answer for (past its dates) is left as it is.
  *
  * It says, once a market's session has differed from its calendar for longer
  * than `SESSIONS_ALERT_AFTER` seconds (120 by default), an ALERT line, again
@@ -64,12 +66,13 @@ import { botStarts } from "./program";
 import {
   CALENDAR,
   coverageAlert,
-  scheduleOf,
+  schedulesOf,
   type ScheduleName,
 } from "./session-calendar";
 import {
   DISAGREE_ALERT_SECONDS,
   afterDisagreement,
+  announceLateCloses,
   announceWoundDown,
   authorityRefusal,
   disagreements,
@@ -142,18 +145,11 @@ type Memory = {
   calendarSaidAt: Map<ScheduleName, number>;
   /** The wound-down markets already said to be left alone. */
   woundDownSaid: Set<number>;
+  /** The close of each market already said to have found no frozen mark. */
+  lateCloseSaid: Map<number, number>;
   /** The override file as last read (`overrideReader`). */
   override: () => SessionOverride | null;
 };
-
-const schedulesOf = (states: MarketSessionState[]): ScheduleName[] => [
-  ...new Set(
-    states.flatMap(({ assetClass }) => {
-      const name = scheduleOf(assetClass);
-      return name === null ? [] : [name];
-    }),
-  ),
-];
 
 /**
  * One round at `nowMs`: the reads, the calls due, and the lines. Resolves to
@@ -185,8 +181,11 @@ async function sessionRound(
   const announced = announceWoundDown(memory.woundDownSaid, states);
   memory.woundDownSaid = announced.said;
   for (const line of announced.lines) say(line);
+  const lateCloses = announceLateCloses(memory.lateCloseSaid, rows);
+  memory.lateCloseSaid = lateCloses.said;
+  for (const line of lateCloses.lines) say(line);
   for (const id of woundDown) memory.standing.delete(id);
-  for (const name of schedulesOf(states)) {
+  for (const name of schedulesOf(states.map(({ assetClass }) => assetClass))) {
     const line = coverageAlert(name, CALENDAR[name], nowMs);
     const saidAt = memory.calendarSaidAt.get(name) ?? -Infinity;
     if (line && nowMs - saidAt >= CALENDAR_SAY_AGAIN_MS) {
@@ -289,6 +288,7 @@ run(async (on) => {
     refusalSaidAt: -Infinity,
     calendarSaidAt: new Map(),
     woundDownSaid: new Set(),
+    lateCloseSaid: new Map(),
     override: overrideReader(rest.overridePath, (line) =>
       console.log(`${at()} ${line}`),
     ),

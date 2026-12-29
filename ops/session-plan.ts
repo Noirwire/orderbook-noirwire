@@ -6,7 +6,7 @@
  * `set_session_v4` (docs/next-layout/05-markets-risk-funding-and-sessions.md, 7.8).
  */
 import { PublicKey } from "@solana/web3.js";
-import { SESSION } from "../sdk/dist/index.js";
+import { ORACLE_HEALTH, SESSION, type RiskRow } from "../sdk/dist/index.js";
 import {
   openedWithin,
   scheduleOf,
@@ -75,9 +75,9 @@ export function marketHours(
 
 /**
  * How long before its scheduled time a close is due (two rounds), so that it
- * lands while the closing market's feed still prints: the program refuses a
- * close on a mark older than the market's max price age. An open is due at its
- * scheduled time.
+ * lands while the closing market's feed still prints and the market gets a
+ * frozen mark: a later close is recorded all the same, with none until a print
+ * reaches its row. An open is due at its scheduled time.
  */
 const CLOSE_LEAD_MS = 30_000;
 
@@ -274,17 +274,12 @@ export function authorityRefusal(
   );
 }
 
-/**
- * `SessionTransitionInvalid`: the market already has the session asked for,
- * or, for a close, its mark is not fresh and healthy or it is paused.
- */
+/** `SessionTransitionInvalid`: the market already has the session asked for. */
 export const SESSION_TRANSITION_INVALID = 6222;
 
 /**
  * What a refused `set_session_v4` means: whether the market has the session
- * asked for all the same, and the line to say. A refused open already happened.
- * A refused close leaves the market open, which is an alert, and the next
- * round sends it again.
+ * asked for all the same, and the line to say.
  */
 export function refusedCall(
   { marketId, to }: SessionStep,
@@ -297,10 +292,66 @@ export function refusedCall(
       line: `market ${marketId}: set_session_v4 failed: ${why}`,
     };
   }
-  return to === SESSION.open
-    ? { landed: true, line: `market ${marketId}: already opened` }
-    : {
-        landed: false,
-        line: `ALERT market ${marketId}: the close was refused (SessionTransitionInvalid). A market closes only on a fresh, healthy mark while it is not paused, so unless it is closed already it stays open, and the close is sent again next round`,
-      };
+  return {
+    landed: true,
+    line: `market ${marketId}: already ${to === SESSION.closed ? "closed" : "opened"}`,
+  };
+}
+
+/** What a close leaves in the market's risk row, as far as its frozen mark depends on it. */
+export type ClosedRow = Pick<
+  RiskRow,
+  | "session"
+  | "mark"
+  | "publishTime"
+  | "sessionChangedAt"
+  | "maxPriceAge"
+  | "oracleHealth"
+  | "woundDown"
+>;
+
+const healthName = (health: number) =>
+  Object.entries(ORACLE_HEALTH).find(([, value]) => value === health)?.[0] ??
+  `unknown (${health})`;
+
+/** Why the close recorded in `row` found no frozen mark, or null where it found one. */
+function noFrozenMark(row: ClosedRow): string | null {
+  if (row.mark === 0n) return "it had no mark";
+  if (row.oracleHealth !== ORACLE_HEALTH.healthy) {
+    return `its health was ${healthName(row.oracleHealth)}`;
+  }
+  const age = row.sessionChangedAt - row.publishTime;
+  return age > BigInt(row.maxPriceAge) ? `its mark was ${age} s old` : null;
+}
+
+/**
+ * The line to say for a market closed with no frozen mark, or null for one that
+ * is open, wound down or holds one (05 7.1).
+ */
+export function lateCloseLine(marketId: number, row: ClosedRow): string | null {
+  if (row.session !== SESSION.closed || row.woundDown !== 0) return null;
+  const why = noFrozenMark(row);
+  if (why === null) return null;
+  return `ALERT market ${marketId}: closed with no frozen mark (${why} at the close). Its holders' withdrawals are refused until its feed publishes again, at the open at the latest`;
+}
+
+/**
+ * The lines to say, once for each close, of the markets closed with no frozen
+ * mark. `said` holds the close (`sessionChangedAt`) already said of each
+ * market, and comes back with the new ones.
+ */
+export function announceLateCloses(
+  said: ReadonlyMap<number, number>,
+  rows: ReadonlyMap<number, ClosedRow>,
+): { said: Map<number, number>; lines: string[] } {
+  const after = new Map(said);
+  const lines: string[] = [];
+  for (const [marketId, row] of rows) {
+    const line = lateCloseLine(marketId, row);
+    const closedAt = Number(row.sessionChangedAt);
+    if (line === null || after.get(marketId) === closedAt) continue;
+    after.set(marketId, closedAt);
+    lines.push(line);
+  }
+  return { said: after, lines };
 }
