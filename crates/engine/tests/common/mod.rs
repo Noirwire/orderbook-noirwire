@@ -335,7 +335,8 @@ impl MarketState {
 
 /// A whole exchange in memory, with custody modelled as counters that only deposits
 /// and withdrawals move. Every call made through it is checked: a refused call must
-/// leave every byte as it was, and every invariant must hold afterwards.
+/// leave every byte as it was, every invariant must hold afterwards, and money moves only
+/// between the classes the call's row of `MONEY_TABLE` names.
 #[derive(Clone)]
 pub struct World {
     pub header: LedgerHeader,
@@ -445,11 +446,18 @@ impl World {
         bytes
     }
 
-    /// RULES 13.2 and the seat version rule, then every other invariant.
-    fn guarded<T>(&mut self, call: impl FnOnce(&mut World) -> EngineResult<T>) -> EngineResult<T> {
+    /// RULES 13.2 and the seat version rule, then every other invariant, then the row of
+    /// the money table for the engine function `call` names.
+    fn guarded<T>(
+        &mut self,
+        call: &'static str,
+        parties: Parties,
+        engine_call: impl FnOnce(&mut World) -> EngineResult<T>,
+    ) -> EngineResult<T> {
         let bytes_before = self.bytes();
         let seats_before = self.seats.clone();
-        let result = call(self);
+        let money_before = self.money_held();
+        let result = engine_call(self);
         if result.is_err() {
             assert!(bytes_before == self.bytes(), "a refused call changed state");
         }
@@ -464,6 +472,7 @@ impl World {
             assert_eq!(after.version, expected, "seat version rule");
         }
         self.check_invariants();
+        self.check_money_moves(call, &parties, money_before.as_ref());
         result
     }
 
@@ -478,7 +487,7 @@ impl World {
         if owns_one {
             return Err(EngineError::SeatAlreadyOpen);
         }
-        let seat = self.guarded(|w| {
+        let seat = self.guarded("take_seat", Parties::none(), |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             take_seat(&mut ledger, &key)
         })?;
@@ -496,7 +505,7 @@ impl World {
     }
 
     pub fn close_as(&mut self, seat: u32, key: [u8; 32]) -> EngineResult<()> {
-        let result = self.guarded(|w| {
+        let result = self.guarded("close_seat", Parties::actor(seat), |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             close_seat(&mut ledger, Trader { seat, owner: &key })
         });
@@ -513,7 +522,7 @@ impl World {
     }
 
     pub fn deposit(&mut self, seat: u32, asset: Asset, amount: u64) -> EngineResult<()> {
-        let result = self.guarded(|w| {
+        let result = self.guarded("deposit", Parties::actor(seat), |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             deposit(&mut ledger, seat, asset, amount)?;
             match asset {
@@ -533,7 +542,7 @@ impl World {
         asset: Asset,
         amount: u64,
     ) -> EngineResult<()> {
-        let result = self.guarded(|w| {
+        let result = self.guarded("withdraw", Parties::actor(seat), |w| {
             let risks = w.risks();
             let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
@@ -581,7 +590,11 @@ impl World {
         let next_order_seq = self.markets[market].book.next_order_seq;
         let bytes_before = self.bytes();
         let seats_before = self.seats.clone();
-        let result = self.guarded(|w| {
+        let parties = Parties {
+            actor: Some(seat),
+            named: NamedSeats::Makers,
+        };
+        let result = self.guarded("place_order_under", parties, |w| {
             let risks = w.risks();
             let env = w.env(&risks);
             let state = &mut w.markets[market];
@@ -682,7 +695,7 @@ impl World {
         access: SeatAccess,
     ) -> EngineResult<u32> {
         let before = self.seats.clone();
-        let result = self.guarded(|w| {
+        let result = self.guarded("set_seat_access", Parties::actor(seat), |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let mut books: Vec<PerpBook<'_>> = w
                 .markets
@@ -736,7 +749,7 @@ impl World {
         makers_listed: bool,
         takers_listed: bool,
     ) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("set_market_access", Parties::none(), |w| {
             set_market_access(&mut w.markets[market].params, makers_listed, takers_listed)
         })
     }
@@ -965,7 +978,7 @@ impl World {
         key: [u8; 32],
         order_seq: u64,
     ) -> EngineResult<()> {
-        let result = self.guarded(|w| {
+        let result = self.guarded("cancel_order", Parties::actor(seat), |w| {
             let state = &mut w.markets[market];
             let mut view = state.as_mut();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
@@ -992,7 +1005,7 @@ impl World {
         key: [u8; 32],
         max_cancels: u32,
     ) -> EngineResult<u32> {
-        let result = self.guarded(|w| {
+        let result = self.guarded("cancel_all", Parties::actor(seat), |w| {
             let state = &mut w.markets[market];
             let mut view = state.as_mut();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
@@ -1013,7 +1026,7 @@ impl World {
     }
 
     pub fn fund(&mut self, market: usize) -> EngineResult<bool> {
-        self.guarded(|w| {
+        self.guarded("update_funding", Parties::none(), |w| {
             let risks = w.risks();
             let env = w.env(&risks);
             let state = &mut w.markets[market];
@@ -1088,7 +1101,11 @@ impl World {
         let cap = self.liquidation_cap(market, target, request.size);
         let seats_before = self.seats.clone();
         let bytes_before = self.bytes();
-        let result = self.guarded(|w| {
+        let parties = Parties {
+            actor: Some(liquidator),
+            named: NamedSeats::Seats(vec![target]),
+        };
+        let result = self.guarded("liquidate", parties, |w| {
             let risks = w.risks();
             let env = w.env(&risks);
             let state = &mut w.markets[market];
@@ -1196,7 +1213,11 @@ impl World {
     }
 
     pub fn cover_shortfall(&mut self, market: usize, seat: u32) -> EngineResult<u64> {
-        self.guarded(|w| {
+        let parties = Parties {
+            actor: None,
+            named: NamedSeats::Seats(vec![seat]),
+        };
+        self.guarded("cover_shortfall", parties, |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             cover_shortfall(&mut ledger, &mut w.markets[market].params, None, seat)
         })
@@ -1214,7 +1235,7 @@ impl World {
     pub fn reconcile_in(&mut self, count: u16) -> EngineResult<u64> {
         let before: Vec<u64> = self.recorded_shortfalls();
         let mut params: Vec<MarketParams> = self.markets.iter().map(|m| m.params).collect();
-        let result = self.guarded(|w| {
+        let result = self.guarded("reconcile_shortfall", Parties::none(), |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             reconcile_shortfall(&mut ledger, &mut params, count)
         });
@@ -1250,21 +1271,21 @@ impl World {
     }
 
     pub fn resume(&mut self, market: usize) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("resume_market", Parties::none(), |w| {
             let markets: Vec<MarketParams> = w.markets.iter().map(|m| m.params).collect();
             resume_market(&mut w.markets[market].params, &markets)
         })
     }
 
     pub fn move_fees_to_insurance(&mut self, amount: u64) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("move_fees_to_insurance", Parties::none(), |w| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             move_fees_to_insurance(&mut ledger, amount)
         })
     }
 
     pub fn collect_fees(&mut self, asset: Asset, amount: u64) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("collect_fees", Parties::none(), |w| {
             let markets: Vec<MarketParams> = w.markets.iter().map(|m| m.params).collect();
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             collect_fees(&mut ledger, &markets, asset, amount)?;
@@ -1295,6 +1316,7 @@ impl World {
         request: &RangeRequest,
     ) -> EngineResult<RangeOutcome> {
         let key = self.key(liquidator);
+        let money_before = self.money_held();
         let risks = self.risks();
         let env = self.env(&risks);
         let state = &mut self.markets[market];
@@ -1314,6 +1336,11 @@ impl World {
             request,
         );
         self.check_invariants();
+        let parties = Parties {
+            actor: Some(liquidator),
+            named: NamedSeats::Seats(self.seats_from(request.start, request.count)),
+        };
+        self.check_money_moves("liquidate_range", &parties, money_before.as_ref());
         result
     }
 
@@ -1323,6 +1350,7 @@ impl World {
         start: u32,
         count: u16,
     ) -> EngineResult<u64> {
+        let money_before = self.money_held();
         let mut ledger = ledger(&mut self.header, &mut self.seats);
         let result = cover_shortfall_range(
             &mut ledger,
@@ -1332,11 +1360,16 @@ impl World {
             count,
         );
         self.check_invariants();
+        let parties = Parties {
+            actor: None,
+            named: NamedSeats::Seats(self.seats_from(start, count)),
+        };
+        self.check_money_moves("cover_shortfall_range", &parties, money_before.as_ref());
         result
     }
 
     pub fn publish(&mut self, market: usize, price: u64, publish_time: i64) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("publish_price", Parties::none(), |w| {
             let now = w.now;
             let state = &mut w.markets[market];
             publish_price(&mut state.price, &state.params, price, publish_time, now)
@@ -1344,7 +1377,7 @@ impl World {
     }
 
     pub fn reset(&mut self, market: usize, price: u64, publish_time: i64) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("reset_price", Parties::none(), |w| {
             let now = w.now;
             let state = &mut w.markets[market];
             reset_price(
@@ -1365,7 +1398,7 @@ impl World {
         feed: &mut PriceFeed,
         observed: Observation,
     ) -> EngineResult<()> {
-        self.guarded(|w| {
+        self.guarded("sync_source", Parties::none(), |w| {
             let now = w.now;
             let state = &mut w.markets[market];
             let mut working = PriceFeed {
@@ -1703,6 +1736,271 @@ fn check_reserved_seat(seat: &Seat) {
         seat.spot.iter().all(|b| b.locked == 0),
         "a reserved seat has a lock"
     );
+}
+
+/// Where money sits, as the money table sorts it. Each seat counts collateral plus, per
+/// position, its quote less the funding it has not settled, and each spot token available
+/// plus locked: what `check_invariants` sums against custody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoneyClass {
+    /// The trader seat the instruction acts for: the taker, the liquidator, the seat a
+    /// deposit pays into or a withdrawal pays out of.
+    Actor,
+    /// The other trader seats it names: the makers of an order's fills, a liquidation's
+    /// target, the seats a cover or a sweep reads.
+    Named,
+    /// Every other trader seat.
+    Others,
+    FeeSeat,
+    Insurance,
+    /// The tokens outside custody: a deposit debits it, a withdrawal credits it.
+    Outside,
+}
+
+pub const MONEY_CLASSES: [MoneyClass; 6] = [
+    MoneyClass::Actor,
+    MoneyClass::Named,
+    MoneyClass::Others,
+    MoneyClass::FeeSeat,
+    MoneyClass::Insurance,
+    MoneyClass::Outside,
+];
+
+/// What an instruction may do to the shortfall the markets record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordMove {
+    Kept,
+    MayRise,
+    MayFall,
+}
+
+/// One row of the money table: the classes an engine call may debit and credit.
+pub struct MoneyRule {
+    pub call: &'static str,
+    pub debit: &'static [MoneyClass],
+    pub credit: &'static [MoneyClass],
+    pub record: RecordMove,
+}
+
+const fn money_rule(
+    call: &'static str,
+    debit: &'static [MoneyClass],
+    credit: &'static [MoneyClass],
+    record: RecordMove,
+) -> MoneyRule {
+    MoneyRule {
+        call,
+        debit,
+        credit,
+        record,
+    }
+}
+
+/// Every engine call the test world makes, with where it may take money from and put it.
+/// `docs/proof-map.md` shows the same table, and `proof_map.rs` holds the two equal.
+pub static MONEY_TABLE: [MoneyRule; 21] = {
+    use MoneyClass::{Actor, FeeSeat, Insurance, Named, Others, Outside};
+    use RecordMove::{Kept, MayFall, MayRise};
+    const TRADE: &[MoneyClass] = &[Actor, Named];
+    const TAKEOVER_DEBITS: &[MoneyClass] = &[Actor, Named, FeeSeat, Insurance];
+    const TAKEOVER_CREDITS: &[MoneyClass] = &[Actor, Named, Insurance];
+    [
+        money_rule("take_seat", &[], &[], Kept),
+        money_rule("close_seat", &[], &[], Kept),
+        money_rule("deposit", &[Outside], &[Actor, FeeSeat, Insurance], Kept),
+        money_rule("withdraw", &[Actor], &[Outside], Kept),
+        money_rule(
+            "place_order_under",
+            TRADE,
+            &[Actor, Named, FeeSeat, Insurance],
+            Kept,
+        ),
+        money_rule("cancel_order", &[], &[], Kept),
+        money_rule("cancel_all", &[], &[], Kept),
+        money_rule("set_seat_access", &[], &[], Kept),
+        money_rule("set_market_access", &[], &[], Kept),
+        money_rule("update_funding", &[Others], &[Others], Kept),
+        money_rule("liquidate", TAKEOVER_DEBITS, TAKEOVER_CREDITS, MayRise),
+        money_rule(
+            "liquidate_range",
+            TAKEOVER_DEBITS,
+            TAKEOVER_CREDITS,
+            MayRise,
+        ),
+        money_rule("cover_shortfall", &[FeeSeat, Insurance], &[Named], MayFall),
+        money_rule(
+            "cover_shortfall_range",
+            &[FeeSeat, Insurance],
+            &[Named],
+            MayFall,
+        ),
+        money_rule("reconcile_shortfall", &[], &[], MayFall),
+        money_rule("resume_market", &[], &[], Kept),
+        money_rule("move_fees_to_insurance", &[FeeSeat], &[Insurance], Kept),
+        money_rule("collect_fees", &[FeeSeat], &[Outside], Kept),
+        money_rule("publish_price", &[], &[], Kept),
+        money_rule("reset_price", &[], &[], Kept),
+        money_rule("sync_source", &[], &[], Kept),
+    ]
+};
+
+fn money_rule_of(call: &str) -> &'static MoneyRule {
+    MONEY_TABLE
+        .iter()
+        .find(|rule| rule.call == call)
+        .unwrap_or_else(|| panic!("the money table has no row for {call}"))
+}
+
+/// The other trader seats an instruction names.
+pub enum NamedSeats {
+    Seats(Vec<u32>),
+    /// The makers of the fills the call left in `World::fills`.
+    Makers,
+}
+
+/// The seats an instruction acts for and names, which the money table sorts seats by.
+pub struct Parties {
+    pub actor: Option<u32>,
+    pub named: NamedSeats,
+}
+
+impl Parties {
+    pub fn none() -> Parties {
+        Parties {
+            actor: None,
+            named: NamedSeats::Seats(Vec::new()),
+        }
+    }
+
+    pub fn actor(seat: u32) -> Parties {
+        Parties {
+            actor: Some(seat),
+            named: NamedSeats::Seats(Vec::new()),
+        }
+    }
+}
+
+/// Collateral first, then each spot token.
+const MONEY_ASSETS: usize = 1 + SPOT_TOKENS;
+
+/// Every seat's money per asset, what is outside custody per asset, and the shortfall the
+/// markets record, at one moment.
+pub struct MoneyHeld {
+    seats: Vec<[i128; MONEY_ASSETS]>,
+    outside: [i128; MONEY_ASSETS],
+    recorded: u128,
+}
+
+impl World {
+    /// `None` when a sum passes `i128`, which only the fuzz tests' amounts reach.
+    pub fn money_held(&self) -> Option<MoneyHeld> {
+        let seats = self
+            .seats
+            .iter()
+            .map(|seat| self.seat_money(seat))
+            .collect::<Option<Vec<_>>>()?;
+        let mut outside = [0i128; MONEY_ASSETS];
+        outside[0] = self.custody_collateral.checked_neg()?;
+        for (token, held) in self.custody_spot.iter().enumerate() {
+            outside[1 + token] = i128::try_from(*held).ok()?.checked_neg()?;
+        }
+        let recorded = self
+            .markets
+            .iter()
+            .map(|state| u128::from(state.params.uncovered_shortfall))
+            .sum();
+        Some(MoneyHeld {
+            seats,
+            outside,
+            recorded,
+        })
+    }
+
+    fn seat_money(&self, seat: &Seat) -> Option<[i128; MONEY_ASSETS]> {
+        let mut held = [0i128; MONEY_ASSETS];
+        held[0] = i128::from(seat.collateral);
+        for (id, slot) in seat.perp().iter().enumerate() {
+            let index = self
+                .markets
+                .get(id)
+                .map_or(0, |state| state.book.funding_index);
+            let moved = i128::from(index) - i128::from(slot.funding_checkpoint);
+            let unpaid = i128::from(slot.base).checked_mul(moved)?;
+            let settled = i128::from(slot.quote).checked_sub(unpaid)?;
+            held[0] = held[0].checked_add(settled)?;
+        }
+        for (token, balance) in seat.spot.iter().enumerate() {
+            held[1 + token] = i128::from(balance.available) + i128::from(balance.locked);
+        }
+        Some(held)
+    }
+
+    /// The money table's row for `call`: from `before` to now, per asset, every class
+    /// that lost money may be debited, every class that gained may be credited, debits
+    /// equal credits, and the recorded shortfall moved only as the row allows.
+    pub fn check_money_moves(&self, call: &str, parties: &Parties, before: Option<&MoneyHeld>) {
+        let rule = money_rule_of(call);
+        let (Some(before), Some(after)) = (before, self.money_held()) else {
+            return;
+        };
+        let named: Vec<u32> = match &parties.named {
+            NamedSeats::Seats(seats) => seats.clone(),
+            NamedSeats::Makers => self.fills.as_slice().iter().map(|f| f.maker_seat).collect(),
+        };
+        let class_of = |seat: u32| match seat {
+            FEE_SEAT => MoneyClass::FeeSeat,
+            INSURANCE_SEAT => MoneyClass::Insurance,
+            _ if parties.actor == Some(seat) => MoneyClass::Actor,
+            _ if named.contains(&seat) => MoneyClass::Named,
+            _ => MoneyClass::Others,
+        };
+        for asset in 0..MONEY_ASSETS {
+            let mut moved = [0i128; MONEY_CLASSES.len()];
+            let pairs = before.seats.iter().zip(&after.seats).enumerate();
+            for (seat, (old, new)) in pairs {
+                let class = class_of(seat as u32) as usize;
+                let change = new[asset].checked_sub(old[asset]);
+                let Some(sum) = change.and_then(|change| moved[class].checked_add(change)) else {
+                    return;
+                };
+                moved[class] = sum;
+            }
+            let outside = MoneyClass::Outside as usize;
+            moved[outside] = after.outside[asset] - before.outside[asset];
+            for class in MONEY_CLASSES {
+                let change = moved[class as usize];
+                assert!(
+                    change >= 0 || rule.debit.contains(&class),
+                    "{call} debited {class:?} by {} (asset {asset})",
+                    -change
+                );
+                assert!(
+                    change <= 0 || rule.credit.contains(&class),
+                    "{call} credited {class:?} by {change} (asset {asset})"
+                );
+            }
+            let net = moved.iter().try_fold(0i128, |sum, m| sum.checked_add(*m));
+            assert_eq!(net, Some(0), "{call}: debits equal credits (asset {asset})");
+        }
+        let (old, new) = (before.recorded, after.recorded);
+        let allowed = match rule.record {
+            RecordMove::Kept => new == old,
+            RecordMove::MayRise => new >= old,
+            RecordMove::MayFall => new <= old,
+        };
+        assert!(
+            allowed,
+            "{call} moved the recorded shortfall from {old} to {new}"
+        );
+    }
+
+    /// The seats a range call reads: `start` and up to `count` after it, within the table.
+    fn seats_from(&self, start: u32, count: u16) -> Vec<u32> {
+        let end = start
+            .saturating_add(u32::from(count))
+            .min(self.seats.len() as u32);
+        (start..end).collect()
+    }
 }
 
 /// The three refusals that come from the access lists (RULES 3a).
