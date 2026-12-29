@@ -75,9 +75,11 @@ impl MarketRisk {
     }
 
     /// RULES 9: a feed older than `max_age` is stale. A missing price, one stamped
-    /// later than `now`, or a dislocated one, is treated as stale too.
+    /// later than `now`, or a dislocated one, is treated as stale too. A wound-down
+    /// market's mark is its settlement price, never a live mark, so it is never fresh
+    /// (05 7.9).
     pub fn is_fresh(&self, now: i64) -> bool {
-        self.has_mark() && is_fresh(self.publish_time, self.max_price_age, now)
+        !self.wound_down && self.has_mark() && is_fresh(self.publish_time, self.max_price_age, now)
     }
 
     /// RULES 8 and 9: the one test of a mark that may act. A mark may settle a
@@ -836,4 +838,38 @@ pub(crate) fn fill_grows_position(base_before: i64, base_after: i64) -> bool {
     let same_side = (base_before > 0) == (base_after > 0);
     let smaller = base_after.unsigned_abs() < base_before.unsigned_abs();
     !(base_after == 0 || (same_side && smaller))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_000_000;
+
+    /// A wound-down perp whose settlement price is stamped `NOW`, well inside its price
+    /// age, with `oracle_health` as the start leaves it: settling while lots are held,
+    /// healthy on an empty market.
+    fn wound_down(oracle_health: u8) -> MarketRisk {
+        MarketRisk {
+            is_perp: true,
+            mark: 1_030,
+            publish_time: NOW,
+            max_price_age: 86_400,
+            oracle_health,
+            wound_down: true,
+            ..MarketRisk::NONE
+        }
+    }
+
+    #[test]
+    fn a_wound_down_mark_is_never_fresh_or_acting_inside_its_price_age() {
+        let holding = wound_down(ORACLE_SETTLING);
+        assert!(!holding.is_fresh(NOW));
+        assert_eq!(holding.liquidation_mark(NOW, true), None);
+
+        let empty = wound_down(ORACLE_HEALTHY);
+        assert!(!empty.is_fresh(NOW));
+        assert_eq!(empty.usable_mark(NOW), None);
+        assert_eq!(empty.liquidation_mark(NOW, false), None);
+    }
 }

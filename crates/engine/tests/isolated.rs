@@ -1849,3 +1849,106 @@ proptest! {
         }
     }
 }
+
+fn dislocate(iso: &mut Iso, market: usize) {
+    iso.w.markets[market].params.oracle_health = ORACLE_DISLOCATED;
+}
+
+#[test]
+fn a_dislocated_bucket_holds_back_no_cross_order() {
+    for holds_position in [true, false] {
+        let (mut iso, trader, maker, _) = isolated_trader();
+        iso.fund(trader, ISO, 300).unwrap();
+        if holds_position {
+            assert_eq!(iso.trade(ISO, trader, maker, 100, 5), 5);
+        } else {
+            iso.place(ISO, trader, limit(Side::Bid, 90, 1)).unwrap();
+        }
+        dislocate(&mut iso, ISO);
+        assert_eq!(
+            iso.place(ISO, trader, limit(Side::Bid, 90, 1)),
+            Err(EngineError::OracleDislocated),
+            "the bucket is refused for itself"
+        );
+        let other = iso.funded(PLENTY);
+        iso.place(CROSS, other, limit(Side::Ask, 100, 1)).unwrap();
+        let bought = iso.place(CROSS, trader, ioc(Side::Bid, 100, 1)).unwrap();
+        assert_eq!(bought.filled, 1, "position {holds_position}");
+        iso.place(CROSS, trader, limit(Side::Bid, 90, 1)).unwrap();
+        let sold = iso.place(CROSS, other, ioc(Side::Ask, 90, 1)).unwrap();
+        assert_eq!(sold.filled, 1, "and its resting cross order fills");
+    }
+}
+
+#[test]
+fn a_dislocated_cross_market_holds_back_no_bucket_order() {
+    let (mut iso, trader, maker, _) = isolated_trader();
+    assert_eq!(iso.trade(CROSS, trader, maker, 100, 1), 1);
+    iso.fund(trader, ISO, 300).unwrap();
+    dislocate(&mut iso, CROSS);
+    let other = iso.funded(PLENTY);
+    iso.place(ISO, other, limit(Side::Ask, 100, 5)).unwrap();
+    let bought = iso.place(ISO, trader, ioc(Side::Bid, 100, 5)).unwrap();
+    assert_eq!(bought.filled, 5);
+    iso.place(ISO, trader, limit(Side::Ask, 110, 10)).unwrap();
+    let mut reduce = ioc(Side::Ask, 100, 5);
+    reduce.reduce_only = true;
+    assert!(
+        iso.place(ISO, trader, reduce).is_ok(),
+        "a reduce-only order that needs the margin check reads the bucket alone"
+    );
+    let taken = iso.place(ISO, other, ioc(Side::Bid, 110, 1)).unwrap();
+    assert_eq!(taken.filled, 1, "and its resting bucket order fills");
+}
+
+#[test]
+fn a_dislocated_cross_leg_or_order_holds_back_every_cross_order() {
+    for holds_position in [true, false] {
+        let (mut iso, _, maker, _) = isolated_trader();
+        let crossed = iso.funded(1_000);
+        if holds_position {
+            assert_eq!(iso.trade(CROSS, crossed, maker, 100, 1), 1);
+        } else {
+            iso.place(CROSS, crossed, limit(Side::Bid, 90, 1)).unwrap();
+        }
+        dislocate(&mut iso, CROSS);
+        assert_eq!(
+            iso.place(ISO, crossed, limit(Side::Bid, 90, 1)),
+            Err(EngineError::OracleDislocated),
+            "position {holds_position}"
+        );
+    }
+}
+
+#[test]
+fn no_resting_order_on_a_dislocated_market_fills_by_any_path() {
+    let (mut iso, trader, maker, liquidator) = isolated_trader();
+    iso.places = true;
+    iso.fund(trader, ISO, 300).unwrap();
+    assert_eq!(iso.trade(ISO, trader, maker, 100, 5), 5);
+    assert!(matches!(
+        iso.set_exits(trader, &[take_profit(110)]),
+        Ok(Ok(_))
+    ));
+    iso.set_mark(ISO, 110);
+    iso.place(ISO, maker, limit(Side::Bid, 110, 5)).unwrap();
+    let quoter = iso.funded(PLENTY);
+    iso.place_shared(ISO, quoter, post_only(Side::Bid, 110, 2))
+        .unwrap();
+    let resting = iso.w.markets[ISO].resting(Side::Bid);
+    dislocate(&mut iso, ISO);
+
+    assert_eq!(
+        iso.place(ISO, liquidator, ioc(Side::Ask, 110, 7)),
+        Err(EngineError::OracleDislocated),
+        "a taker, against a plain order and a shared quote"
+    );
+    let pass = iso.fire(4);
+    assert_eq!(pass.idle, Some(ExitIdle::MarkNotUsable));
+    assert_eq!(pass.filled_lots, 0);
+    assert_eq!(
+        iso.liquidate(ISO, liquidator, trader).status,
+        LiquidationStatus::StalePrice
+    );
+    assert_eq!(iso.w.markets[ISO].resting(Side::Bid), resting);
+}

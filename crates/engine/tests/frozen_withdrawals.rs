@@ -507,24 +507,23 @@ fn fresh_world(funds: u64, legs: [(i64, u64, u64); 2], index: i64) -> (World, u3
 }
 
 proptest! {
-    /// A close is accepted only at a mark fresh at that moment (`require_closable`), so every
-    /// accepted close leaves a frozen mark that values the leg for `CLOSED_VALUATION_MAX`
-    /// after it while the market is healthy.
+    /// A close is recorded whatever the mark, and leaves a frozen mark only when the mark
+    /// was no older than the market's 60 second price age at the close. Every read is past
+    /// that age from the last print, so only the frozen mark can price the leg.
     #[test]
-    fn every_close_records_a_frozen_mark(
+    fn a_close_records_a_frozen_mark_only_at_a_fresh_mark(
         close_after in 0i64..=120,
-        read_after in prop_oneof![Just(0i64), Just(CLOSED_VALUATION_MAX), 0..=CLOSED_VALUATION_MAX],
+        read_after in 61i64..=3_600,
     ) {
         let mut d = long_at(1_000, 1_100);
-        let closes_at = d.printed_at + close_after;
-        let market = &d.w.markets[d.m];
-        let closable = require_closable(&market.params, &market.price, closes_at);
-        prop_assert_eq!(closable.is_ok(), close_after <= 60);
-        if closable.is_ok() {
-            d.w.now = closes_at + read_after;
-            let rows = d.closed_after(close_after);
-            prop_assert_eq!(d.withdraw(&rows, 1, &valued()), Ok(()));
-        }
+        d.w.now = d.printed_at + close_after + read_after;
+        let rows = d.closed_after(close_after);
+        let expected = if close_after <= 60 {
+            Ok(())
+        } else {
+            Err(EngineError::StalePrice)
+        };
+        prop_assert_eq!(d.withdraw(&rows, 1, &valued()), expected);
     }
 
     /// With every held market's mark fresh, turning the valuation of 7.5 on changes no

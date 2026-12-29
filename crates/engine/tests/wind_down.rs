@@ -156,9 +156,20 @@ impl Desk {
     }
 
     fn place(&mut self, m: usize, seat: u32, order: NewOrder) -> EngineResult<PlaceOutcome> {
-        let key = self.w.key(seat);
         let risks = risks_of(&self.w);
-        let env = env_of(self.w.now, &risks);
+        self.place_on(m, seat, order, &risks)
+    }
+
+    /// `place` with the markets as `risks` holds them.
+    fn place_on(
+        &mut self,
+        m: usize,
+        seat: u32,
+        order: NewOrder,
+        risks: &[MarketRisk],
+    ) -> EngineResult<PlaceOutcome> {
+        let key = self.w.key(seat);
+        let env = env_of(self.w.now, risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut view = self.w.markets[m].as_mut();
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
@@ -532,6 +543,25 @@ fn a_start_waits_until_the_feed_has_been_silent_for_dead_after() {
 }
 
 #[test]
+fn a_start_waits_until_the_mark_is_older_than_its_price_age() {
+    let mut desk = Desk::new(0);
+    desk.set_mark(WOUND, 1_000);
+    let long = desk.funded(2_000);
+    let short = desk.funded(2_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    let price_age = i64::from(DEAD_AFTER) + 600;
+    desk.w.markets[WOUND].params.max_price_age = price_age;
+    let refused = Err(EngineError::WindDownEarly);
+
+    desk.w.now += i64::from(DEAD_AFTER);
+    assert_eq!(desk.start(1_000), refused);
+    desk.w.now += 600;
+    assert_eq!(desk.start(1_000), refused, "as old as it may be: fresh");
+    desk.w.now += 1;
+    assert_eq!(desk.start(1_000), Ok(()));
+}
+
+#[test]
 fn a_start_counts_silence_from_a_source_that_gave_an_observation_and_from_its_last_incident() {
     let (desk, _, _) = pair();
     let marked = desk.w.markets[WOUND].price.publish_time;
@@ -880,14 +910,14 @@ impl Desk {
         risks
     }
 
-    /// The closed markets the settlement of `seat` leaves a debt on, read from the seat as
-    /// it stands and the markets as `risks` holds them.
-    fn debt_marks(&self, seat: u32, risks: &[MarketRisk], rules: &LossRules) -> u64 {
+    /// The markets the settlement of `seat` marks, read from the seat as it stands and the
+    /// markets as `risks` holds them.
+    fn debt_marks(&self, seat: u32, risks: &[MarketRisk], rules: &LossRules) -> DebtMarks {
         let mut rows = self.rows.clone();
         let mut pages = self.pages.clone();
         let mut undo = self.undo.clone();
         let store = store(&mut rows, &mut pages, &mut undo);
-        settlement_debt_waits(
+        settlement_debt_marks(
             &self.w.seats,
             Some(&store),
             risks,
@@ -897,6 +927,22 @@ impl Desk {
             rules,
         )
         .unwrap()
+    }
+}
+
+/// A debt on the closed legs of the markets in `markets`: profit waits for their marks.
+fn waits_on(markets: u64) -> DebtMarks {
+    DebtMarks {
+        debt_waits: markets,
+        owing: 0,
+    }
+}
+
+/// A debt left on legs of the markets in `markets` whose marks may still act.
+fn owed_on(markets: u64) -> DebtMarks {
+    DebtMarks {
+        debt_waits: 0,
+        owing: markets,
     }
 }
 
@@ -923,26 +969,27 @@ fn settled_beside_other() -> (Desk, u32) {
 /// silent, settles a loss on `WOUND` that leaves it only the closed leg. Below zero once
 /// that leg is valued at its group's planned gap, it owes a debt no takeover can record
 /// before `OTHER` opens: the settlement marks `OTHER`, as a takeover would, and records no
-/// amount anywhere. Nothing is marked when the leg survives the gap, when its mark may
-/// act, with bit 12 clear, or for a seat the settlement left nothing on.
+/// amount anywhere. Nothing is marked when the leg survives the gap, when the account is
+/// not below zero at a mark that may act, with bit 12 clear, or for a seat the settlement
+/// left nothing on.
 #[test]
 fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
     let (mut desk, long) = settled_beside_other();
     let closed = desk.other_closed();
     assert_eq!(
         desk.debt_marks(long, &closed, &marking(2_500)),
-        1 << OTHER,
+        waits_on(1 << OTHER),
         "valued at 750, the leg leaves 2,300 - 2,500 below zero"
     );
     assert_eq!(desk.recorded(), 0);
     assert_eq!(
         desk.debt_marks(long, &closed, &marking(200)),
-        0,
+        DebtMarks::default(),
         "valued at 980, the leg leaves 2,100"
     );
     assert_eq!(
         desk.debt_marks(long, &closed, &LossRules::default()),
-        0,
+        DebtMarks::default(),
         "with bit 12 clear nothing is marked"
     );
 
@@ -950,12 +997,15 @@ fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
     let fresh = risks_of(&desk.w);
     assert_eq!(
         desk.debt_marks(long, &fresh, &marking(2_500)),
-        0,
-        "a leg whose mark may act is taken by the next takeover"
+        DebtMarks::default(),
+        "at its fresh mark the leg leaves the account above zero"
     );
 
     let flat = desk.funded(1_000);
-    assert_eq!(desk.debt_marks(flat, &closed, &marking(2_500)), 0);
+    assert_eq!(
+        desk.debt_marks(flat, &closed, &marking(2_500)),
+        DebtMarks::default()
+    );
 }
 
 /// A settlement that leaves its seat a leg on a dislocated market never fails for it,
@@ -969,19 +1019,22 @@ fn a_dislocated_other_leg_never_fails_a_settlement() {
     dislocated[OTHER].oracle_health = ORACLE_DISLOCATED;
     assert_eq!(
         desk.debt_marks(long, &dislocated, &marking(2_500)),
-        1 << OTHER
+        waits_on(1 << OTHER)
     );
 }
 
 /// A settlement that leaves its seat below zero on a leg that may not act marks that
 /// leg's market, open and in another group: a feed silent past `max_price_age`, or a
-/// market paused on a healthy, fresh feed. Unpaused at a fresh mark the leg may act, and
-/// nothing is marked.
+/// market paused on a healthy, fresh feed. Unpaused at a fresh mark the leg may act, so
+/// the debt is left on a leg a takeover can still reach.
 #[test]
 fn a_settlement_that_leaves_a_debt_on_a_stale_or_paused_leg_marks_that_market() {
     let (mut desk, long) = settled_beside_other();
     let stale = risks_of(&desk.w);
-    assert_eq!(desk.debt_marks(long, &stale, &marking(2_500)), 1 << OTHER);
+    assert_eq!(
+        desk.debt_marks(long, &stale, &marking(2_500)),
+        waits_on(1 << OTHER)
+    );
 
     desk.set_mark(OTHER, 760);
     let fresh = risks_of(&desk.w);
@@ -991,10 +1044,46 @@ fn a_settlement_that_leaves_a_debt_on_a_stale_or_paused_leg_marks_that_market() 
     };
     assert_eq!(
         desk.debt_marks(long, &fresh, &paused),
-        1 << OTHER,
+        waits_on(1 << OTHER),
         "valued at 760, the leg leaves 2,300 - 2,400 below zero"
     );
-    assert_eq!(desk.debt_marks(long, &fresh, &marking(2_500)), 0);
+    assert_eq!(
+        desk.debt_marks(long, &fresh, &marking(2_500)),
+        owed_on(1 << OTHER)
+    );
+}
+
+/// A settlement that leaves a solvent seat a leg that may act and another with no price
+/// marks nothing: whether it is below zero is read with every leg counted, the unpriced
+/// one at its edge.
+#[test]
+fn a_settlement_of_a_solvent_seat_with_an_unpriced_leg_arms_nothing() {
+    const THIRD: usize = 2;
+    let mut desk = Desk::new(0);
+    desk.w.add_market(params(2, 0));
+    let long = desk.funded(3_100);
+    let short = desk.funded(20_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    assert_eq!(desk.trade(OTHER, long, short, 1_000, 10), 10);
+    assert_eq!(desk.trade(THIRD, long, short, 1_000, 10), 10);
+    desk.w.now += i64::from(DEAD_AFTER);
+    desk.start(980).unwrap();
+    desk.set_mark(OTHER, 1_000);
+
+    desk.settle(long).unwrap();
+    assert_eq!(desk.collateral(long), 3_100 - 200);
+    let rules = LossRules {
+        debt_marks: Some(PlannedGaps {
+            gap_bps: [2_500; GROUPS],
+            markets: [1 << WOUND, 1 << OTHER | 1 << THIRD, 0],
+        }),
+        ..LossRules::default()
+    };
+    assert_eq!(
+        desk.debt_marks(long, &risks_of(&desk.w), &rules),
+        DebtMarks::default(),
+        "counted: 2,900 + 0 - 500"
+    );
 }
 
 impl Desk {
@@ -1070,6 +1159,76 @@ fn a_wound_down_leg_never_shields_the_seat() {
         "the leg's loss of 200 at 980 leaves the account below zero"
     );
     assert_eq!(tally.debt_waits, 0, "the wound-down leg is never marked");
+}
+
+/// The start leaves the settlement price as the row's mark. Even with that mark inside
+/// its price age, the wound-down leg is not a priced position to lean on for a new order.
+#[test]
+fn a_wound_down_leg_inside_its_price_age_refuses_new_orders() {
+    let mut desk = Desk::new(0);
+    let long = desk.funded(1_100);
+    let short = desk.funded(50_000);
+    let maker = desk.funded(50_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    desk.w.now += i64::from(DEAD_AFTER);
+    desk.start(1_030).unwrap();
+    desk.set_mark(OTHER, 1_000);
+    desk.place(OTHER, maker, limit(Side::Ask, 1_000, 3))
+        .unwrap();
+
+    let mut rows = risks_of(&desk.w);
+    rows[WOUND].wound_down = true;
+    rows[WOUND].mark = 1_030;
+    rows[WOUND].publish_time = desk.w.now;
+    rows[WOUND].max_price_age = 86_400;
+    assert_eq!(rows[WOUND].oracle_health, ORACLE_SETTLING);
+    assert_eq!(
+        desk.place_on(OTHER, long, ioc(Side::Bid, 1_000, 3), &rows),
+        Err(EngineError::StalePrice)
+    );
+}
+
+/// A winning leg on a wound-down market counts its loss side only: its profit never
+/// makes up for a losing leg elsewhere.
+#[test]
+fn a_wound_down_winner_never_props_up_a_losing_leg() {
+    let mut desk = Desk::new(0);
+    let long = desk.funded(2_700);
+    let short = desk.funded(50_000);
+    let keeper = desk.funded(50_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    assert_eq!(desk.trade(OTHER, long, short, 1_000, 10), 10);
+    desk.w.now += i64::from(DEAD_AFTER);
+    desk.start(1_030).unwrap();
+    desk.set_mark(OTHER, 800);
+    let mut rows = risks_of(&desk.w);
+    rows[WOUND].wound_down = true;
+    rows[WOUND].mark = 1_030;
+
+    let (outcome, _) = desk.liquidate(OTHER, &rows, keeper, long, &marking(2_500));
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    assert_eq!(desk.wide(long).slot(WOUND).unwrap().base, 10);
+}
+
+/// A losing leg on a wound-down market counts at the settlement price, which is what its
+/// settlement pays, and not across a planned gap.
+#[test]
+fn a_wound_down_loser_counts_at_the_settlement_price_not_its_edge() {
+    let mut desk = Desk::new(0);
+    let long = desk.funded(2_100);
+    let short = desk.funded(50_000);
+    let keeper = desk.funded(50_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    assert_eq!(desk.trade(OTHER, long, short, 1_000, 10), 10);
+    desk.w.now += i64::from(DEAD_AFTER);
+    desk.start(970).unwrap();
+    desk.set_mark(OTHER, 940);
+    let mut rows = risks_of(&desk.w);
+    rows[WOUND].wound_down = true;
+    rows[WOUND].mark = 970;
+
+    let (outcome, _) = desk.liquidate(OTHER, &rows, keeper, long, &marking(2_500));
+    assert_eq!(outcome.status, LiquidationStatus::NotLiquidatable);
 }
 
 #[derive(Clone, Debug)]

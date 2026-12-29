@@ -56,7 +56,8 @@ const LIQ_PENALTY_AT: usize = 72;
 const LOSS_CAPPED_AT: usize = 74;
 const DEBT_WAITS_AT: usize = 75;
 const WOUND_DOWN_AT: usize = 76;
-const RESERVED_AT: usize = 77;
+const OWING_AT: usize = 77;
+const RESERVED_AT: usize = 78;
 const RESERVED_END: usize = 80;
 const INSURANCE_SPENT_AT: usize = 80;
 const SETTLED_AT: usize = 88;
@@ -65,6 +66,10 @@ const KIND_SPOT_BYTE: u8 = 1;
 const KIND_PERP_BYTE: u8 = 2;
 const SESSION_MAX: u8 = 2;
 const HEALTHY: u8 = 0;
+
+/// Seconds a market must act in one stretch before its `owing` mark lapses
+/// (`docs/next-layout/08-loss-bounds.md`, 4.5).
+pub const OWING_LAPSE: i64 = 900;
 
 const _: () = assert!(ROWS_AT + RISK_ROWS_PER_PAGE * RISK_ROW_SIZE == RISK_PAGE_SIZE);
 const _: () = assert!(RISK_ROW_SIZE % 8 == 0 && ROWS_AT % 8 == 0 && RISK_PAGES <= 7);
@@ -113,12 +118,19 @@ pub struct RiskRow {
     /// 1 once the market is wound down, its mark then the price it settles at, which
     /// `mirrored` keeps (`docs/next-layout/08-loss-bounds.md`, 2.5); else 0.
     pub wound_down: u8,
+    /// 1 from when a takeover or a wind-down's settlement left an account below zero while
+    /// it held a leg on this market that may act (`owed`), or a write let a market with a
+    /// debt mark act (`stamped`), until a write finds the market acting `OWING_LAPSE`
+    /// after `settled_at`. While it is set the market is unsettled at every moment its
+    /// mark may not act (`is_unsettled_at`), and `mirrored` keeps it
+    /// (`docs/next-layout/08-loss-bounds.md`, 4.5); else 0.
+    pub owing: u8,
     /// What the insurance seat has paid toward this market's shortfalls since the admin
     /// last cleared it (08, 3.1). No market account holds it or `loss_capped`, so
     /// `mirrored` keeps both.
     pub insurance_spent: u64,
-    /// The last time a write found this market unsettled, before or after the write: an
-    /// incident open or a shortfall recorded (08, 4.2). `write_row` sets it.
+    /// The last time a write found this market unsettled, before or after the write, or
+    /// armed its `owing` mark (08, 4.2). `stamped` and `owed` set it; it never moves back.
     pub settled_at: i64,
 }
 
@@ -166,6 +178,7 @@ impl RiskTable {
             loss_capped: 0,
             debt_waits: 0,
             wound_down: 0,
+            owing: 0,
             insurance_spent: 0,
             settled_at: 0,
         }; RISK_MARKETS],
@@ -336,31 +349,64 @@ impl RiskRow {
         self.kind == KIND_PERP_BYTE
     }
 
-    /// Whether the market is unsettled: its incident is open, it records a shortfall or a
-    /// debt waits on its open.
+    /// Whether the market is unsettled by what the row stores: its incident is open, it
+    /// records a shortfall or a debt waits on its open.
     pub const fn is_unsettled(&self) -> bool {
         self.incident_open != 0 || self.uncovered_shortfall != 0 || self.debt_waits != 0
     }
 
-    /// This row, about to replace `stored`, with `settled_at` at `now` when the market is
-    /// unsettled in either, and else `stored`'s: the last moment a write saw the market
-    /// unsettled, which every later write keeps (`docs/next-layout/08-loss-bounds.md`, 4.2).
-    /// A row whose mark may act at `now` loses its `debt_waits` (4.5): its session open, its
-    /// status not paused, its health healthy, its market not wound down and its mark fresh.
-    pub fn stamped(self, stored: &RiskRow, now: i64) -> RiskRow {
-        let may_act = self.session != SESSION_CLOSED
+    /// Whether the market's mark may act at `now`: its session open, its status not paused,
+    /// its health healthy, its market not wound down and its mark fresh.
+    pub fn may_act(&self, now: i64) -> bool {
+        self.session != SESSION_CLOSED
             && self.status != STATUS_PAUSED
             && self.oracle_health == HEALTHY
             && self.wound_down == 0
-            && self.market_risk().is_fresh(now);
+            && self.market_risk().is_fresh(now)
+    }
+
+    /// Whether the market is unsettled at `now`, read at that moment: `is_unsettled`, or
+    /// an `owing` mark while the mark may not act (`docs/next-layout/08-loss-bounds.md`,
+    /// 4.5). A feed that stops writes nothing, so only a read at the moment sees it.
+    pub fn is_unsettled_at(&self, now: i64) -> bool {
+        self.is_unsettled() || (self.owing == 1 && !self.may_act(now))
+    }
+
+    /// This row with its `owing` mark armed at `now`, which stamps `settled_at` so the
+    /// profit wait runs from the arming (`docs/next-layout/08-loss-bounds.md`, 4.5).
+    pub fn owed(self, now: i64) -> RiskRow {
+        RiskRow {
+            owing: 1,
+            settled_at: self.settled_at.max(now),
+            ..self
+        }
+    }
+
+    /// This row, about to replace `stored`, with `settled_at` at `now` when the market is
+    /// unsettled at `now` in either (`is_unsettled_at`), and else the later of the two
+    /// stamps: the last moment a write saw the market unsettled or armed its `owing` mark,
+    /// which every later write keeps (`docs/next-layout/08-loss-bounds.md`, 4.2). A row whose
+    /// mark may act at `now` loses its `debt_waits` and carries it as `owing` instead, and
+    /// the `owing` mark lapses at a write that finds `stored` already acting `OWING_LAPSE`
+    /// after that stamp (4.5). Every return to acting finds `stored` unsettled and stamps
+    /// `now`, so the lapse counts from the latest one.
+    pub fn stamped(self, stored: &RiskRow, now: i64) -> RiskRow {
+        let may_act = self.may_act(now);
         let debt_waits = if may_act { 0 } else { self.debt_waits };
-        let row = RiskRow { debt_waits, ..self };
-        let settled_at = if stored.is_unsettled() || row.is_unsettled() {
-            now
-        } else {
-            stored.settled_at
+        let carried = self.owing | u8::from(self.debt_waits != 0 && may_act);
+        let since = stored.settled_at.max(self.settled_at);
+        let lapsed = stored.may_act(now) && now.saturating_sub(since) >= OWING_LAPSE;
+        let owing = if lapsed { 0 } else { carried };
+        let row = RiskRow {
+            debt_waits,
+            owing,
+            ..self
         };
-        RiskRow { settled_at, ..row }
+        let unsettled = stored.is_unsettled_at(now) || row.is_unsettled_at(now);
+        RiskRow {
+            settled_at: if unsettled { now } else { since },
+            ..row
+        }
     }
 
     /// What margin reads of this row, with no planned gap.
@@ -404,7 +450,8 @@ impl RiskRow {
         let flags_known = self.session <= SESSION_MAX
             && self.loss_capped <= 1
             && self.debt_waits <= 1
-            && self.wound_down <= 1;
+            && self.wound_down <= 1
+            && self.owing <= 1;
         if kind_known && flags_known && self.incident_open == incident {
             Ok(())
         } else {
@@ -440,6 +487,7 @@ impl RiskRow {
             loss_capped: read_u8(bytes, LOSS_CAPPED_AT)?,
             debt_waits: read_u8(bytes, DEBT_WAITS_AT)?,
             wound_down: read_u8(bytes, WOUND_DOWN_AT)?,
+            owing: read_u8(bytes, OWING_AT)?,
             insurance_spent: read_u64(bytes, INSURANCE_SPENT_AT)?,
             settled_at: read_i64(bytes, SETTLED_AT)?,
         };
@@ -489,6 +537,7 @@ impl RiskRow {
         put(bytes, LOSS_CAPPED_AT, &[self.loss_capped])?;
         put(bytes, DEBT_WAITS_AT, &[self.debt_waits])?;
         put(bytes, WOUND_DOWN_AT, &[self.wound_down])?;
+        put(bytes, OWING_AT, &[self.owing])?;
         bytes
             .get_mut(RESERVED_AT..RESERVED_END)
             .ok_or(EngineError::RiskPageCorrupt)?

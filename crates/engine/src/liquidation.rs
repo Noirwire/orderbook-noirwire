@@ -2,7 +2,7 @@ use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
 use crate::isolated::settle_bucket_shortfall;
 use crate::journal::{Journal, Tx, LIQUIDATION_JOURNAL_ENTRIES};
-use crate::loss::{debt_waits_on, LossRules, LossTally};
+use crate::loss::{debt_marks_on, DebtMarks, LossRules, LossTally};
 use crate::margin::{
     apply_trade, below_maintenance, counted_below_maintenance, counted_equity, counted_maintenance,
     equity_of, liquidator_markets_are_usable, margin_times_bps, meets_initial_margin,
@@ -11,7 +11,7 @@ use crate::margin::{
 };
 use crate::math::{
     add, bps_ceil, count, credit_signed, index, mul, notional, signed, sub, u64_from,
-    BPS_DENOMINATOR, BPS_DENOMINATOR_SIGNED,
+    BPS_DENOMINATOR_SIGNED,
 };
 use crate::overflow::{wide_of, OverflowStore, Wide};
 use crate::risk_page::market_bit;
@@ -78,7 +78,8 @@ pub struct LiquidationOutcome {
     /// RULES 8.3: mark less the penalty for a long target, mark plus it for a short one.
     pub price: u64,
     pub orders_cancelled: u32,
-    /// RULES 8.3a: the part of the penalty that went to the insurance seat.
+    /// RULES 8.3a: the part of the penalty that went to the insurance seat, and with it
+    /// what a capped penalty left of the target's equity (8.3).
     pub penalty_to_insurance: u64,
     /// RULES 8.5: what the insurance seat paid toward the target's negative equity.
     pub insurance_paid: u64,
@@ -117,7 +118,7 @@ struct LiquidationPlan {
     uncovered_shortfall: u64,
     open_interest: u64,
     house: HouseTake,
-    debt_waits: u64,
+    debt_marks: DebtMarks,
 }
 
 enum Planned {
@@ -139,29 +140,54 @@ impl LiquidationPlan {
     }
 }
 
+/// What a takeover charges its target (RULES 8.3).
+struct Penalty {
+    /// Per lot taken, paid to the liquidator through the liquidation price.
+    per_lot: u64,
+    /// What a capped `per_lot` leaves of the target's equity, paid to the insurance seat.
+    left_over: u64,
+}
+
 /// RULES 8.3: `liq_penalty_bps` of the mark per lot, rounded up against the target
 /// (RULES 1), but never more than the target can pay: its equity as the liquidation
-/// counts it before the takeover (`counted_equity`), shared over the lots taken and
-/// rounded down, and nothing when that equity is not positive. So at the prices this
-/// liquidation uses, the insurance seat pays no part of a liquidator's bonus, and no
-/// penalty comes out of a profit no live mark confirms.
-fn penalty_per_lot(
+/// counts it before the takeover (`counted_equity`), shared over its whole `position` on
+/// the market and rounded down, and nothing when that equity is not positive. When that
+/// cap binds, the atoms the rounding leaves of the equity, fewer than the lots of the
+/// position, go to the insurance seat, so a later call on the rest of the position finds
+/// exactly the same penalty per lot. So at the prices this liquidation uses, the insurance
+/// seat pays no part of a liquidator's bonus, no penalty comes out of a profit no live
+/// mark confirms, and no slicing of the position pays a liquidator more.
+fn penalty(
     seat: &Wide,
     params: &MarketParams,
     risk: &Risk<'_>,
     mark: u64,
-    lots: u64,
+    position: u64,
     now: i64,
     settling: bool,
-) -> EngineResult<u64> {
+) -> EngineResult<Penalty> {
     let full = u64_from(bps_ceil(u128::from(mark), params.liq_penalty_bps)?)?;
     let payable = counted_equity(seat, risk, now, settling)?
         .max(0)
         .unsigned_abs();
-    let per_lot = payable
-        .checked_div(u128::from(lots))
+    let position = u128::from(position);
+    let shared = payable
+        .checked_div(position)
         .ok_or(EngineError::MathOverflow)?;
-    Ok(u64::try_from(per_lot).map_or(full, |per_lot| per_lot.min(full)))
+    if shared >= u128::from(full) {
+        return Ok(Penalty {
+            per_lot: full,
+            left_over: 0,
+        });
+    }
+    let left_over = shared
+        .checked_mul(position)
+        .and_then(|paid| payable.checked_sub(paid))
+        .ok_or(EngineError::InvariantBroken)?;
+    Ok(Penalty {
+        per_lot: u64_from(shared)?,
+        left_over: u64_from(left_over)?,
+    })
 }
 
 /// RULES 8.3: mark less the penalty for a long target, mark plus it for a short one.
@@ -272,6 +298,8 @@ struct Takeover {
     liquidated: u64,
     price: u64,
     liquidator_side: Side,
+    /// What the insurance seat receives, the target's part already taken from it.
+    paid: ToInsurance,
 }
 
 /// RULES 8.3: the fewest lots whose takeover brings the target back to maintenance
@@ -282,7 +310,7 @@ struct Takeover {
 /// `ceil(shortage / (mark * (mm_bps + buffer_bps) - 10000 * penalty_per_lot))`, both
 /// sides already multiplied by 10,000. A divisor that is not positive takes the whole
 /// position. A target that keeps part of its position after this size can pay the full
-/// penalty on it, so the cap of `penalty_per_lot` never changes the answer.
+/// penalty on its whole position, so the cap of `penalty` never changes the answer.
 fn lots_that_restore_margin(
     seat: &Wide,
     params: &MarketParams,
@@ -490,8 +518,10 @@ fn takeover_candidates(seat: &Wide, risk: &Risk<'_>, now: i64, rules: &LossRules
 /// RULES 8.1 to 8.3 on the target's seat alone, on the account that carries the market:
 /// its bucket when the market is held in isolated margin, else the cross account. Only
 /// that account's markets are read, so a market of the other one that cannot be priced
-/// never shields it. `Ok(Err(status))` is a target that is not to be liquidated; the seat
-/// may have been touched and the caller rolls it back.
+/// never shields it. The target pays what a capped penalty left of its equity out of
+/// that account's money (`to_insurance`, given `insurance`, the insurance seat's
+/// collateral or none when it is not open). `Ok(Err(status))` is a target that is not
+/// to be liquidated; the seat may have been touched and the caller rolls it back.
 fn take_from_target(
     seat: &mut Wide,
     market: &MarketMut<'_>,
@@ -499,6 +529,7 @@ fn take_from_target(
     request: &LiquidationRequest,
     now: i64,
     rules: &LossRules,
+    insurance: Option<i64>,
 ) -> EngineResult<Result<Takeover, LiquidationStatus>> {
     let params = &*market.params;
     let market_index = usize::from(params.market_id);
@@ -511,8 +542,9 @@ fn take_from_target(
     let mark = risk.priced(market_index)?.mark;
     let settling = rules.settling;
     let liquidated = liquidation_size(seat, params, risk, request.size, now, settling)?;
-    let penalty = penalty_per_lot(seat, params, risk, mark, liquidated, now, settling)?;
-    let price = liquidation_price(mark, penalty, target_is_long)?;
+    let held = position.unsigned_abs();
+    let charge = penalty(seat, params, risk, mark, held, now, settling)?;
+    let price = liquidation_price(mark, charge.per_lot, target_is_long)?;
     let too_expensive = if target_is_long {
         price > request.worst_price
     } else {
@@ -532,50 +564,70 @@ fn take_from_target(
         signed_lots(liquidator_side.opposite(), liquidated)?,
         price,
     )?;
+    let paid = to_insurance(insurance, params, mark, liquidated, price, charge.left_over)?;
+    if paid.left_over > 0 {
+        credit_signed(
+            seat.cash_mut(market_index)?,
+            sub(0, i128::from(paid.left_over))?,
+        )?;
+    }
     Ok(Ok(Takeover {
         bids,
         asks,
         liquidated,
         price,
         liquidator_side,
+        paid,
     }))
 }
 
-/// RULES 8.3a: `liq_insurance_share_bps` of the penalty, rounded down, goes to the
-/// insurance seat and the liquidator keeps the rest. Zero when the insurance seat is
-/// closed or could not take the credit, so the reason never fails a liquidation.
-fn insurance_share_of_penalty(
-    tx: &Tx<'_, '_, '_, '_>,
+/// What a takeover pays the insurance seat (RULES 8.3 and 8.3a).
+#[derive(Clone, Copy, Default)]
+struct ToInsurance {
+    /// `liq_insurance_share_bps` of the penalty, rounded up, from the liquidator.
+    share: u64,
+    /// `Penalty::left_over`, from the target.
+    left_over: u64,
+}
+
+/// RULES 8.3a: `liq_insurance_share_bps` of the penalty on `lots` taken at `price`,
+/// rounded up so that no slicing of a position into small calls rounds it away, goes to
+/// the insurance seat and the liquidator keeps the rest; with it goes `left_over`, what a
+/// capped penalty left of the target's equity (8.3). Nothing when the insurance seat, of
+/// collateral `insurance`, is not open or could not take the credit, so the reason never
+/// fails a liquidation.
+fn to_insurance(
+    insurance: Option<i64>,
     params: &MarketParams,
     mark: u64,
-    takeover: &Takeover,
-) -> EngineResult<u64> {
-    let penalty = u128::from(mark.abs_diff(takeover.price))
-        .checked_mul(u128::from(takeover.liquidated))
+    lots: u64,
+    price: u64,
+    left_over: u64,
+) -> EngineResult<ToInsurance> {
+    let penalty = u128::from(mark.abs_diff(price))
+        .checked_mul(u128::from(lots))
         .ok_or(EngineError::MathOverflow)?;
-    let share = penalty
-        .checked_mul(u128::from(params.liq_insurance_share_bps))
-        .and_then(|scaled| scaled.checked_div(BPS_DENOMINATOR))
-        .ok_or(EngineError::MathOverflow)?;
-    let share = u64_from(share)?;
-    let fits = match tx.seat(INSURANCE_SEAT) {
-        Ok(insurance) => {
-            let mut collateral = insurance.collateral;
-            credit_signed(&mut collateral, i128::from(share)).is_ok()
-        }
-        Err(_) => false,
-    };
-    Ok(if fits { share } else { 0 })
+    let share = u64_from(bps_ceil(penalty, params.liq_insurance_share_bps)?)?;
+    let total = add(i128::from(share), i128::from(left_over))?;
+    let fits =
+        insurance.is_some_and(|mut collateral| credit_signed(&mut collateral, total).is_ok());
+    Ok(if fits {
+        ToInsurance { share, left_over }
+    } else {
+        ToInsurance::default()
+    })
 }
 
 /// RULES 8.3a and 8.4 on the liquidator's seat: it receives the position, hands the
-/// insurance seat its share of the penalty and must then meet initial margin. Returns
-/// that share, or the status that stops it: `LiquidatorSlotsFull` when it has no slot
-/// for this market, `LiquidatorMarginInsufficient` when the margin is not met. Only those
-/// two are statuses: any other error, a broken invariant or an arithmetic limit such as
-/// the liquidator's funding overflowing its quote, fails a single call and is passed
-/// over by a range, so that no fault of the engine reads as a keeper that only needs
-/// more collateral.
+/// insurance seat its share of the penalty, the insurance seat also receives what the
+/// target paid it (`Takeover::paid`), and the liquidator must then meet initial margin.
+/// Returns what the insurance seat got, or the status that stops it:
+/// `LiquidatorSlotsFull` when it has no slot for this market,
+/// `LiquidatorMarginInsufficient` when the margin is not met. Only those two are
+/// statuses: any other error, a broken invariant or an arithmetic limit such as the
+/// liquidator's funding overflowing its quote, fails a single call and is passed over by
+/// a range, so that no fault of the engine reads as a keeper that only needs more
+/// collateral.
 fn take_as_liquidator(
     tx: &mut Tx<'_, '_, '_, '_>,
     market: &MarketMut<'_>,
@@ -609,10 +661,16 @@ fn take_as_liquidator(
             takeover.price,
         )
     })?;
-    let penalty_to_insurance = insurance_share_of_penalty(tx, params, active.mark, takeover)?;
+    let ToInsurance { share, left_over } = takeover.paid;
+    if share > 0 {
+        let debit = sub(0, i128::from(share))?;
+        credit_signed(&mut tx.seat_mut(liquidator)?.collateral, debit)?;
+    }
+    let penalty_to_insurance = share
+        .checked_add(left_over)
+        .ok_or(EngineError::MathOverflow)?;
     if penalty_to_insurance > 0 {
         let amount = i128::from(penalty_to_insurance);
-        credit_signed(&mut tx.seat_mut(liquidator)?.collateral, sub(0, amount)?)?;
         credit_signed(&mut tx.seat_mut(INSURANCE_SEAT)?.collateral, amount)?;
     }
     let meets = meets_initial_margin(&tx.wide(liquidator)?, risk, None)?;
@@ -676,14 +734,15 @@ struct HouseTake {
 }
 
 /// The price at which closing a position of `lots` lots on the side `long` leaves the
-/// target's equity, `deficit` atoms below zero at `mark`, at zero or just above: the mark
-/// moved against the house by the deficit per lot, rounded up so the house takes the
-/// rounding. None for a short target whose price would not stay above zero.
+/// target's equity, `deficit` atoms below zero at `mark`, at zero or just below: the mark
+/// moved against the house by the deficit per lot, rounded down against the target, so
+/// the house never pays more than the deficit and the atoms the rounding leaves, fewer
+/// than the lots, stay the target's shortfall (RULES 8.5). None for a short target whose
+/// price would not stay above zero.
 fn bankruptcy_price(mark: u64, deficit: u128, lots: u64, long: bool) -> EngineResult<Option<u64>> {
-    let lots = u128::from(lots);
-    let whole = deficit.checked_div(lots).ok_or(EngineError::MathOverflow)?;
-    let exact = whole.checked_mul(lots).ok_or(EngineError::MathOverflow)? == deficit;
-    let per_lot = if exact { whole } else { add_u128(whole, 1)? };
+    let per_lot = deficit
+        .checked_div(u128::from(lots))
+        .ok_or(EngineError::MathOverflow)?;
     let Ok(per_lot) = u64::try_from(per_lot) else {
         return Ok(None);
     };
@@ -694,17 +753,14 @@ fn bankruptcy_price(mark: u64, deficit: u128, lots: u64, long: bool) -> EngineRe
     })
 }
 
-fn add_u128(a: u128, b: u128) -> EngineResult<u128> {
-    a.checked_add(b).ok_or(EngineError::MathOverflow)
-}
-
 /// The house's offset of a bankrupt target (08, 5.1): when the target is below
 /// maintenance with equity at or below zero, this market is the only position of the
 /// account that carries it, and the house seat holds the opposite side of this market in
 /// cross margin, the house closes `q` lots of both at the target's bankruptcy price, `q`
 /// the smaller position cut to what keeps the house at or above maintenance. Both seats
 /// only reduce, so neither needs a slot or opens risk, and the target's deficit on those
-/// lots becomes the house's loss at the mark. The deficit priced in is the whole
+/// lots becomes the house's loss at the mark, less what `bankruptcy_price` rounds away,
+/// which stays the target's shortfall. The deficit priced in is the whole
 /// account's, so the house takes only an account's last leg: a target that kept another
 /// leg would keep its upside while the house paid its loss. Writes both seats when it
 /// takes anything; any reason not to take is nothing taken, never an error.
@@ -820,6 +876,7 @@ fn house_only(
         } else {
             Side::Ask
         },
+        paid: ToInsurance::default(),
     })
 }
 
@@ -866,6 +923,7 @@ fn plan_liquidation(
     }
     let target_was_long = tx.wide(target)?.slot(market_index)?.base > 0;
     let collateral_before = tx.seat(target)?.collateral;
+    let insurance = tx.seat(INSURANCE_SEAT).ok().map(|seat| seat.collateral);
     let took = match house {
         Some(house) => house_first(tx, &risk, market_index, target, house, env.now, settling)?,
         None => HouseTake::default(),
@@ -874,7 +932,8 @@ fn plan_liquidation(
         (house_only(tx, market, target, took, target_was_long)?, 0)
     } else {
         let taken = tx.wide(target).and_then(|mut seat| {
-            let taken = take_from_target(&mut seat, market, &risk, request, env.now, rules)?;
+            let taken =
+                take_from_target(&mut seat, market, &risk, request, env.now, rules, insurance)?;
             tx.put(target, &seat)?;
             Ok(taken)
         });
@@ -899,7 +958,7 @@ fn plan_liquidation(
     let Ok(paid) = paid else {
         return Ok(Planned::NothingDone(LiquidationStatus::NotLiquidatable));
     };
-    let debt_waits = debt_waits_on(&tx.wide(target)?, &risk, market_index, env.now, rules)?;
+    let debt_marks = debt_marks_on(&tx.wide(target)?, &risk, market_index, env.now, rules)?;
     let uncovered_shortfall = params.uncovered_shortfall.saturating_add(paid.uncovered);
     let longs_after = add(long_lots(tx, target)?, long_lots(tx, liquidator.seat)?)?;
     let longs_after = add(longs_after, house_longs(tx)?)?;
@@ -941,7 +1000,7 @@ fn plan_liquidation(
         uncovered_shortfall,
         open_interest,
         house: took,
-        debt_waits,
+        debt_marks,
     }))
 }
 
@@ -1051,7 +1110,8 @@ fn attempt_liquidation(
         insurance_spent: plan.outcome.insurance_paid,
         house_lots: plan.house.lots,
         house_price: plan.house.price,
-        debt_waits: plan.debt_waits,
+        debt_waits: plan.debt_marks.debt_waits,
+        owing: plan.debt_marks.owing,
     };
     Ok(Ok((plan.outcome, tally)))
 }

@@ -12,7 +12,7 @@ use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
 use crate::journal::{Journal, Tx};
 use crate::liquidation::settle_shortfall;
-use crate::margin::{apply_trade, settle_slot, MarketRisk};
+use crate::margin::{apply_trade, is_fresh, settle_slot, MarketRisk};
 use crate::math::{add, count, mul, sub};
 use crate::overflow::{wide_of, OverflowStore};
 use crate::price::breaches_crossing_band;
@@ -123,8 +123,8 @@ fn health_while(long_lots: u64, short_lots: u64) -> u8 {
 /// Starts the wind-down of `market` at `price`. Refused, changing nothing, with
 /// `WindDownState` for a market that is not a perp or is wound down already,
 /// `WindDownEarly` while the feed has not been silent for `dead_after` seconds, its bound
-/// source has given the market no observation, its session is closed, or `dead_after` is
-/// zero, and `WindDownPrice` for a price that is zero, above `MAX_PRICE`
+/// source has given the market no observation, its session is closed, `dead_after` is
+/// zero, or its mark is no older than `max_price_age`, and `WindDownPrice` for a price that is zero, above `MAX_PRICE`
 /// or outside the market's `max_move_bps` of its mark, or a market with no mark.
 ///
 /// The market becomes PAUSED, and SETTLING while it holds a position, and `wind_down`
@@ -140,7 +140,12 @@ pub fn start_wind_down(
     if market.checked_kind()? != MarketKind::Perp || wind_down.price != 0 {
         return Err(EngineError::WindDownState);
     }
-    if !silent(market.price, feed)? {
+    let mark_reads_fresh = is_fresh(
+        market.price.publish_time,
+        market.params.max_price_age,
+        feed.now,
+    );
+    if !silent(market.price, feed)? || mark_reads_fresh {
         return Err(EngineError::WindDownEarly);
     }
     if !settles_within_band(price, market.price.price, market.params.max_move_bps)? {

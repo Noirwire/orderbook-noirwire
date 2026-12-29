@@ -1135,9 +1135,13 @@ impl World {
         result
     }
 
-    /// RULES 8.3a: the penalty is split between the liquidator and the insurance seat
-    /// and nothing of it is lost: the target pays exactly what the two receive. An
-    /// insurance seat that could not take its share leaves all of it to the liquidator.
+    /// RULES 8.3: the penalty per lot is the full penalty, capped by the target's counted
+    /// equity shared over its whole position and rounded down; when the cap binds, what
+    /// the rounding leaves of that equity goes from the target to the insurance seat.
+    /// RULES 8.3a: the penalty is split between the liquidator and the insurance seat,
+    /// whose share rounds up, and nothing of it is lost: the target pays exactly what the
+    /// two receive. An insurance seat that could not take its share and that left-over
+    /// gets neither: the liquidator keeps the penalty and the target the rest.
     /// RULES 8.5: a deficit is paid by the insurance seat first, then by the fee seat,
     /// which pays only once the insurance seat has nothing left.
     fn check_penalty_split(
@@ -1150,24 +1154,39 @@ impl World {
         let (liquidator, target) = parties;
         let params = &self.markets[market].params;
         let mark = self.markets[market].price.price;
-        let penalty = u128::from(mark.abs_diff(outcome.price)) * u128::from(outcome.liquidated);
-        let share = penalty * u128::from(params.liq_insurance_share_bps) / 10_000;
-        let insurance = i128::from(seats_before[INSURANCE_SEAT as usize].collateral);
-        let fits = (insurance + share as i128).unsigned_abs() <= u128::from(BALANCE_CAP);
-        let share = if fits { share } else { 0 };
-        assert_eq!(u128::from(outcome.penalty_to_insurance), share);
         let risks = self.risks();
+        let held = &seats_before[target as usize];
+        let full = (u128::from(mark) * u128::from(params.liq_penalty_bps)).div_ceil(10_000);
+        let position = u128::from(held.slot(market).unwrap().base.unsigned_abs());
+        let equity = try_counted_equity(held, &risks, self.now).unwrap();
+        let payable = equity.max(0).unsigned_abs();
+        let per_lot = full.min(payable / position);
+        let charged = u128::from(mark.abs_diff(outcome.price));
+        assert_eq!(charged, per_lot, "RULES 8.3 penalty per lot");
+        let left_over = if per_lot < full {
+            payable - per_lot * position
+        } else {
+            0
+        };
+        let penalty = per_lot * u128::from(outcome.liquidated);
+        let share = (penalty * u128::from(params.liq_insurance_share_bps)).div_ceil(10_000);
+        let insurance = i128::from(seats_before[INSURANCE_SEAT as usize].collateral);
+        let credit = (share + left_over) as i128;
+        let fits = (insurance + credit).unsigned_abs() <= u128::from(BALANCE_CAP);
+        let (share, left_over) = if fits { (share, left_over) } else { (0, 0) };
+        assert_eq!(u128::from(outcome.penalty_to_insurance), share + left_over);
         let gain = |seat: u32| {
             let before = margins(&seats_before[seat as usize], &risks).0;
             margins(&self.seats[seat as usize], &risks).0 - before
         };
         let to_insurance = i128::from(outcome.penalty_to_insurance);
-        assert_eq!(gain(liquidator), penalty as i128 - to_insurance);
+        assert_eq!(gain(liquidator), (penalty - share) as i128);
         let from_insurance = i128::from(outcome.insurance_paid);
         let from_fees = i128::from(outcome.fee_seat_paid);
         assert_eq!(gain(INSURANCE_SEAT), to_insurance - from_insurance);
         assert_eq!(gain(FEE_SEAT), -from_fees);
-        assert_eq!(gain(target), from_insurance + from_fees - penalty as i128);
+        let target_paid = (penalty + left_over) as i128;
+        assert_eq!(gain(target), from_insurance + from_fees - target_paid);
         if from_fees > 0 {
             assert!(self.seats[INSURANCE_SEAT as usize].collateral <= 0);
         }

@@ -10,7 +10,7 @@ use crate::liquidation::{
     liquidate_accounts_ruled, liquidate_range_ruled, liquidate_ruled, AccountsOutcome,
     AccountsRequest, LiquidationOutcome, LiquidationRequest, RangeOutcome, RangeRequest, SeatWork,
 };
-use crate::margin::{withdrawal_equity, MarketRisk, Risk};
+use crate::margin::{counted_equity, withdrawal_equity, MarketRisk, Risk};
 use crate::math::{index, BPS_DENOMINATOR};
 use crate::overflow::{wide_of, OverflowStore, Wide, SIDECAR_ROW_LEN};
 use crate::risk_page::{has_market, market_bit};
@@ -40,8 +40,8 @@ pub struct LossRules {
     /// with a room, and by the debt marks, where a paused leg may not act.
     pub paused: u64,
     /// With the profit wait, each group's planned gap and markets: a takeover that leaves
-    /// its target a debt only legs that may not act carry marks those legs' markets (08,
-    /// 4.5). None marks nothing.
+    /// its target a debt marks the markets of its legs (`debt_marks_on`; 08, 4.5). None
+    /// marks nothing.
     pub debt_marks: Option<PlannedGaps>,
 }
 
@@ -74,6 +74,18 @@ pub struct LossTally {
     /// The markets a takeover marked, as a mask of market ids, whose rows take
     /// `debt_waits` (08, 4.5).
     pub debt_waits: u64,
+    /// The markets a takeover armed, as a mask of market ids, whose rows take `owing`
+    /// (08, 4.5).
+    pub owing: u64,
+}
+
+/// The markets a takeover or a wind-down's settlement marks (08, 4.5), each a mask of
+/// market ids: `debt_waits` for a debt only legs whose mark may not act carry, `owing`
+/// for a debt left on legs whose mark may still act.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebtMarks {
+    pub debt_waits: u64,
+    pub owing: u64,
 }
 
 impl LossTally {
@@ -91,6 +103,7 @@ impl LossTally {
             self.house_price = other.house_price;
         }
         self.debt_waits |= other.debt_waits;
+        self.owing |= other.owing;
         Ok(())
     }
 }
@@ -476,30 +489,32 @@ impl PlannedGaps {
     }
 }
 
-/// The markets a takeover of `market` marks (08, 4.5), as a mask of market ids: with
-/// `rules.debt_marks`, when the target's cross account, read from `seat` once the
-/// takeover is done, holds no leg that may act (a mark that may act, on a market not in
-/// `rules.paused`) and its equity as a withdrawal values it is below zero or cannot be
-/// computed, the market of each of its legs that may not act, wound-down legs aside; else
-/// none. A leg no price values, such as one on a dislocated or stale feed, is never an
-/// error: it is equity that cannot be computed. A bucket's debt is its own market's and
-/// is settled there.
-pub(crate) fn debt_waits_on(
+/// The markets a takeover of `market` marks (08, 4.5), with `rules.debt_marks`, read from
+/// the account that carries `market` in `seat` once the takeover is done, its bucket or
+/// its cross account, wound-down legs aside; none without them or without a leg:
+///
+/// - while a leg may act (a mark that may act, on a market not in `rules.paused`), the
+///   market of each such leg takes `owing` when the account is below zero as the
+///   liquidation counts it (`counted_equity`, every leg read whatever its price), the
+///   valuation the next takeover of that leg uses, so a solvent account arms nothing;
+/// - else the market of each leg takes `debt_waits` when the account's equity as a
+///   withdrawal values it is below zero or cannot be computed. A leg no price values, such
+///   as one on a dislocated or stale feed, is never an error: it is equity that cannot be
+///   computed.
+pub(crate) fn debt_marks_on(
     seat: &Wide,
     risk: &Risk<'_>,
     market: usize,
     now: i64,
     rules: &LossRules,
-) -> EngineResult<u64> {
+) -> EngineResult<DebtMarks> {
+    let none = DebtMarks::default();
     let Some(gaps) = rules.debt_marks else {
-        return Ok(0);
+        return Ok(none);
     };
-    if seat.holds_isolated(market) {
-        return Ok(0);
-    }
     let mut account = *seat;
     account.focus(market)?;
-    let mut idle = 0u64;
+    let (mut acting, mut idle) = (0u64, 0u64);
     for (id, slot) in account.in_focus() {
         if slot.base == 0 {
             continue;
@@ -511,12 +526,20 @@ pub(crate) fn debt_waits_on(
         let bit = u8::try_from(id).ok().and_then(market_bit).unwrap_or(0);
         let paused = rules.paused & bit != 0;
         if leg.liquidation_mark(now, rules.settling).is_some() && !paused {
-            return Ok(0);
+            acting |= bit;
+        } else {
+            idle |= bit;
         }
-        idle |= bit;
+    }
+    if acting != 0 {
+        let below = counted_equity(&account, risk, now, rules.settling)? < 0;
+        return Ok(DebtMarks {
+            owing: if below { acting } else { 0 },
+            ..none
+        });
     }
     if idle == 0 {
-        return Ok(0);
+        return Ok(none);
     }
     let groups = gaps.groups();
     let hold = Hold {
@@ -526,14 +549,17 @@ pub(crate) fn debt_waits_on(
         ..Hold::default()
     };
     let below = withdrawal_equity(&account, risk, now, &hold).map_or(true, |equity| equity < 0);
-    Ok(if below { idle } else { 0 })
+    Ok(DebtMarks {
+        debt_waits: if below { idle } else { 0 },
+        ..none
+    })
 }
 
 /// The markets a wind-down's settlement of `seat` on `market` marks (08, 4.5): the
-/// takeover's rule (`debt_waits_on`), read from the seat as the settlement left it in
-/// `seats` and `overflow`, with every market as `markets` holds it, each leg that may not
-/// act marked, wound-down legs aside. The seat's own state never fails it.
-pub fn settlement_debt_waits(
+/// takeover's rule (`debt_marks_on`), read from the seat as the settlement left it in
+/// `seats` and `overflow`, with every market as `markets` holds it, wound-down legs aside.
+/// The seat's own state never fails it.
+pub fn settlement_debt_marks(
     seats: &[Seat],
     overflow: Option<&OverflowStore<'_>>,
     markets: &[MarketRisk],
@@ -541,10 +567,10 @@ pub fn settlement_debt_waits(
     seat: u32,
     now: i64,
     rules: &LossRules,
-) -> EngineResult<u64> {
+) -> EngineResult<DebtMarks> {
     let stored = seats.get(index(seat)?).ok_or(EngineError::SeatOutOfRange)?;
     let wide = wide_of(seat, stored, overflow)?;
-    debt_waits_on(&wide, &Risk::new(markets), market, now, rules)
+    debt_marks_on(&wide, &Risk::new(markets), market, now, rules)
 }
 
 /// Where a seat's principal lives in its sidecar row (08, 4.1): the low four bytes at

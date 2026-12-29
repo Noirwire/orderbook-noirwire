@@ -64,12 +64,25 @@ fn liquidate_on_rows(
     target: u32,
     rules: &LossRules,
 ) -> (LiquidationOutcome, LossTally) {
+    liquidate_sized(w, risks, m, liquidator, target, u64::MAX, rules)
+}
+
+/// `liquidate_on_rows` asking for at most `size` lots.
+fn liquidate_sized(
+    w: &mut World,
+    risks: &[MarketRisk],
+    m: usize,
+    liquidator: u32,
+    target: u32,
+    size: u64,
+    rules: &LossRules,
+) -> (LiquidationOutcome, LossTally) {
     let env = env_of(w, risks);
     let key = w.key(liquidator);
     let long = base(w, target, m) > 0;
     let request = LiquidationRequest {
         target,
-        size: u64::MAX,
+        size,
         worst_price: if long { u64::MAX } else { 0 },
     };
     let before = money(w);
@@ -267,6 +280,40 @@ fn the_house_takes_a_bankrupt_position_at_its_bankruptcy_price_before_insurance(
     assert_eq!((base(&w, long, m), base(&w, house, m)), (0, 0));
     assert_eq!(w.markets[m].book.open_interest, open_interest - 50);
     assert_eq!(w.markets[m].params.uncovered_shortfall, 0);
+}
+
+#[test]
+fn the_bankruptcy_price_rounds_against_the_target_so_the_house_never_pays_more_than_the_deficit() {
+    for long in [true, false] {
+        let (mut w, m) = perp_world(free_perp());
+        let target = funded(&mut w, 6_013);
+        let house = funded(&mut w, 6_000);
+        let keeper = funded(&mut w, 1_000_000);
+        w.deposit(INSURANCE_SEAT, Asset::Collateral, 1_000).unwrap();
+        let (mark, bankruptcy_price) = if long {
+            buy_from(&mut w, m, target, house, MARK, 50);
+            (850, 879)
+        } else {
+            buy_from(&mut w, m, house, target, MARK, 50);
+            (1_150, 1_121)
+        };
+        w.set_price(m, mark);
+        let rules = LossRules {
+            house: Some(house),
+            ..NO_ROOM
+        };
+        // A deficit of 7,500 - 6,013 = 1,487 over 50 lots is 29 a lot, rounded down: the
+        // house pays 1,450 of it at the mark and the 37 left over is the target's shortfall.
+        let (outcome, tally) = liquidate_ruled(&mut w, m, keeper, target, &rules);
+        assert_eq!(
+            (tally.house_lots, tally.house_price),
+            (50, bankruptcy_price)
+        );
+        assert_eq!(w.seat(house).collateral, 6_000 + 50 * 121);
+        assert_eq!(outcome.insurance_paid, 37);
+        assert_eq!(w.seat(target).collateral, 0);
+        assert_eq!(w.seat(INSURANCE_SEAT).collateral, 1_000 - 37);
+    }
 }
 
 #[test]
@@ -929,6 +976,151 @@ fn a_takeover_that_leaves_a_debt_on_a_dislocated_leg_marks_that_market_and_never
         risks
     });
     assert_eq!(marked, 1 << 1);
+}
+
+/// A winning leg whose gap is confirmed and still settling counts in full once a settling
+/// mark may act, so it keeps the seat above maintenance; while it may not act its profit
+/// counts as zero and the seat is taken on its losing leg.
+#[test]
+fn a_confirmed_settling_winner_counts_in_full_under_bit_11() {
+    let (mut w, a) = perp_world(free_perp());
+    let mut params = free_perp();
+    params.market_id = 1;
+    let b = w.add_market(params);
+    let seat = funded(&mut w, 2_100);
+    let seller = funded(&mut w, 1_000_000);
+    let keeper = funded(&mut w, 1_000_000);
+    buy_from(&mut w, a, seat, seller, MARK, 10);
+    buy_from(&mut w, b, seat, seller, MARK, 10);
+    w.set_price(a, 1_100);
+    w.markets[a].params.oracle_health = ORACLE_SETTLING;
+    w.set_price(b, 850);
+    let mut held = w.clone();
+
+    let settling = LossRules {
+        settling: true,
+        ..NO_ROOM
+    };
+    let (counted, _) = liquidate_ruled(&mut held, b, keeper, seat, &settling);
+    assert_eq!(
+        counted.status,
+        LiquidationStatus::NotLiquidatable,
+        "equity 1,600 against maintenance 975"
+    );
+    let (taken, _) = liquidate_ruled(&mut w, b, keeper, seat, &NO_ROOM);
+    assert_eq!(
+        taken.status,
+        LiquidationStatus::Liquidated,
+        "equity 600 with the winner's profit at zero"
+    );
+}
+
+/// A liquidator that takes 1 lot of a bankrupt target leaves its debt on a leg that may
+/// still act: the takeover arms that leg's market, so a close before the next takeover
+/// still holds profit. With bit 12 clear nothing is armed.
+#[test]
+fn a_partial_takeover_of_a_bankrupt_target_arms_its_market() {
+    for (rules, armed) in [(marking(2_500), 1u64), (NO_ROOM, 0)] {
+        let (mut w, m, long, _, keeper) = bankrupt_long(850, 6_000);
+        let risks = w.risks();
+        let (outcome, tally) = liquidate_sized(&mut w, &risks, m, keeper, long, 1, &rules);
+        assert_eq!(
+            (outcome.status, outcome.liquidated),
+            (LiquidationStatus::Liquidated, 1)
+        );
+        assert_eq!(base(&w, long, m), 49);
+        assert_eq!(w.equity(long), -1_500, "5,850 - 7,350");
+        assert_eq!(
+            (tally.debt_waits, tally.owing),
+            (0, armed << m),
+            "{rules:?}"
+        );
+    }
+}
+
+/// A solvent target arms nothing, whatever its other legs: a leg no withdrawal could
+/// price (an open market whose feed is silent) counts at its edge as the liquidation
+/// counts it, and only that counted equity below zero arms the leg that may act.
+#[test]
+fn a_partial_of_a_solvent_target_with_an_unpriced_leg_arms_nothing() {
+    for (collateral, crash, armed) in [(7_000, 880, 0u64), (6_000, 870, 1)] {
+        let (mut w, crypto, stock, seat, keeper) =
+            a_silent_leg_beside_a_crypto_leg(collateral, 50, 2, crash);
+        let risks = w.risks();
+        let (outcome, tally) =
+            liquidate_sized(&mut w, &risks, crypto, keeper, seat, 1, &marking(2_500));
+        assert_eq!(
+            (outcome.status, outcome.liquidated),
+            (LiquidationStatus::Liquidated, 1)
+        );
+        assert_eq!((base(&w, seat, crypto), base(&w, seat, stock)), (49, 2));
+        assert_eq!(
+            (tally.debt_waits, tally.owing),
+            (0, armed << crypto),
+            "collateral {collateral}"
+        );
+    }
+}
+
+/// The house's take that stops at its own maintenance leaves the bankrupt target lots on
+/// a market that may act; the keeper's takeover of them waits for its next call, so the
+/// house's take arms that market.
+#[test]
+fn a_house_take_that_leaves_lots_arms_their_market() {
+    let (mut w, a) = perp_world(free_perp());
+    let mut other = free_perp();
+    other.market_id = 1;
+    let b = w.add_market(other);
+    let long = funded(&mut w, 6_000);
+    let house = funded(&mut w, 20_000);
+    let seller = funded(&mut w, 50_000);
+    let keeper = funded(&mut w, 1_000_000);
+    buy_from(&mut w, a, long, house, MARK, 50);
+    buy_from(&mut w, b, house, seller, MARK, 100);
+    w.set_price(b, 760);
+    w.set_price(a, 700);
+    let rules = LossRules {
+        house: Some(house),
+        ..marking(2_500)
+    };
+    let (first, tally) = liquidate_ruled(&mut w, a, keeper, long, &rules);
+    assert_eq!(first.liquidated, 0);
+    assert_eq!((tally.house_lots, tally.house_price), (37, 880));
+    assert_eq!(base(&w, long, a), 13);
+    assert_eq!(w.equity(long), -2_340, "6,000 - 37 * 120 - 13 * 300");
+    assert_eq!((tally.debt_waits, tally.owing), (0, 1 << a));
+}
+
+/// A takeover that leaves a bankrupt target a leg on another market that may act arms
+/// that market; a paused one is marked as today; with bit 12 clear nothing is armed; and a
+/// partial take that leaves the target above zero arms nothing.
+#[test]
+fn a_takeover_that_leaves_a_bankrupt_target_a_leg_that_may_act_arms_that_leg() {
+    let paused = LossRules {
+        paused: 1 << 1,
+        ..marking(2_500)
+    };
+    for (rules, marks) in [
+        (marking(2_500), (0, 1 << 1)),
+        (paused, (1 << 1, 0)),
+        (NO_ROOM, (0, 0)),
+    ] {
+        let (mut w, crypto, stock, seat, keeper) =
+            a_silent_leg_beside_a_crypto_leg(6_000, 50, 2, 870);
+        let risks = fresh_stock(&mut w, stock);
+        let (outcome, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, &rules);
+        assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+        assert_eq!((base(&w, seat, crypto), base(&w, seat, stock)), (0, 2));
+        assert_eq!(w.seat(seat).collateral, -500);
+        assert_eq!((tally.debt_waits, tally.owing), marks, "{rules:?}");
+    }
+
+    let (mut w, crypto, stock, seat, keeper) = a_silent_leg_beside_a_crypto_leg(7_000, 50, 2, 880);
+    let risks = fresh_stock(&mut w, stock);
+    let (outcome, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, &marking(2_500));
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    assert!(base(&w, seat, crypto) > 0, "a partial take");
+    assert_eq!((tally.debt_waits, tally.owing), (0, 0));
 }
 
 /// A marked row reads unsettled, keeps its mark through every write while its market is

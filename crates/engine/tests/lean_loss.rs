@@ -8,21 +8,24 @@
 //! principal through `principal_after_deposit`, `principal_after_withdrawal`,
 //! `principal_of` and `set_principal`; a collateral withdrawal through `withdraw_held`
 //! under the profit wait, its `last_unsettled` read from the rows as `withdraw_loss`
-//! reads them; a move between balances through `withdraw` and `deposit`, refused while
-//! profit waits as `require_transfer_free` refuses it; every row write through
-//! `RiskRow::stamped`, written only when it changed, as `refresh_row` writes; a seat given
-//! back through `close_seat_pooled` and taken again through `take_seat`. A state line
-//! reads `RiskRow::is_unsettled`, `MarketRisk::is_fresh` and `settled_at` of each row,
-//! and the principal and the largest collateral withdrawal `withdraw_held` accepts of each
-//! seat.
+//! reads them, each row unsettled at the moment (`RiskRow::is_unsettled_at`); a move
+//! between balances through `withdraw` and `deposit`, refused while profit waits as
+//! `require_transfer_free` refuses it; every row write through `RiskRow::stamped`, written
+//! only when it changed, as `refresh_row` writes; an arming through `RiskRow::owed`; a seat
+//! given back through `close_seat_pooled` and taken again through `take_seat`. A state line
+//! reads the debt and owing marks, `MarketRisk::is_fresh`, `RiskRow::is_unsettled_at` and
+//! `settled_at` of each row, and the principal and the largest collateral withdrawal
+//! `withdraw_held` accepts of each seat.
 //!
 //! What the model takes as given is applied to the seat bytes directly, as the model
 //! applies it: a trade result credited or debited to collateral, one position per seat in
 //! slot 0, closed into collateral when it returns to flat, and a wound-down market's leg
-//! settled at its mark. The markets a takeover or a settlement names are an input of the
-//! operation, and each of them that is not wound down and whose mark may not act takes the
-//! mark, as `debt_waits_on` returns; whether a mark may act is what `RiskRow::stamped`
-//! decides when it keeps or clears a mark.
+//! settled at its mark. The markets a takeover, a settlement or an arming names are an
+//! input of the operation: each of them that is not wound down and whose mark may not act
+//! (`RiskRow::may_act`) takes the debt mark, and each of them that is not wound down takes
+//! the owing mark. One operation asks the engine instead: `settlement_debt_marks` reads a
+//! seat as it stands and returns the markets it marks or arms, and those are sent, so an
+//! arming of a seat that is not below zero names no market.
 //!
 //! The test is ignored so a plain `cargo test` needs no Lean; `make lean` builds the model
 //! and runs it with `NOIRWIRE_LEAN_LOSS` set to the executable.
@@ -33,8 +36,9 @@ use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
 use common::{ledger, sha, World, START};
 use noirwire_orderbook_engine::{
     close_seat_pooled, deposit, principal_after_deposit, principal_after_withdrawal, principal_of,
-    set_principal, take_seat, withdraw, withdraw_held, Asset, Env, Hold, LedgerHeader, MarketRisk,
-    ProfitWait, RiskRow, Seat, Trader, MARKETS, ORACLE_DISLOCATED, ORACLE_HEALTHY, ORACLE_SETTLING,
+    set_principal, settlement_debt_marks, take_seat, withdraw, withdraw_held, Asset, Env, Hold,
+    LedgerHeader, LossRules, MarketRisk, PlannedGaps, ProfitWait, RiskRow, Seat, Trader, GROUPS,
+    MARKETS, MIN_GAP_BPS, ORACLE_DISLOCATED, ORACLE_HEALTHY, ORACLE_SETTLING, OWING_LAPSE,
     RESERVED_SEATS, SESSION_CLOSED, SESSION_OPEN, SIDECAR_ROW_LEN, STATUS_ACTIVE, STATUS_PAUSED,
 };
 use proptest::prelude::*;
@@ -47,6 +51,8 @@ const CASES: u32 = 400;
 const MOST_OPERATIONS: usize = 40;
 /// The shortest wait that applies, as `profit_wait_of` floors the setting.
 const MIN_PROFIT_WAIT: u32 = 3_600;
+/// `OWING_LAPSE` as a tick.
+const LAPSE: u64 = OWING_LAPSE.unsigned_abs();
 const PERP: u8 = 2;
 const SPOT_TOKEN: u8 = 0;
 
@@ -111,6 +117,7 @@ enum Op {
     SetHealth(usize, Health),
     Record(usize, u64),
     Takeover(Vec<usize>),
+    Owe(Vec<usize>),
     WindDown(usize),
     Settle(usize, Vec<usize>),
     /// A collateral withdrawal this far from the engine's largest allowed one.
@@ -132,9 +139,12 @@ enum Op {
     SettleHeld(Vec<usize>),
     /// The seat emptied and given back: `CloseOut`, `Empty`, `SpotOutAll`, `GiveBack`.
     Vacate(usize),
+    /// The markets `settlement_debt_marks` marks or arms for the seat as it stands: a
+    /// `Takeover` of its debt marks, else an `Owe` of its owing marks.
+    ArmHeld(usize),
 }
 
-const CLASSES: usize = 31;
+const CLASSES: usize = 33;
 
 impl Op {
     fn class(&self) -> usize {
@@ -170,6 +180,8 @@ impl Op {
             Op::Vacate(..) => 28,
             Op::Pause(..) => 29,
             Op::Resume(..) => 30,
+            Op::Owe(..) => 31,
+            Op::ArmHeld(..) => 32,
         }
     }
 
@@ -236,6 +248,7 @@ impl Op {
                 });
                 Op::Settle(held.unwrap_or(0), ids.clone())
             }
+            Op::ArmHeld(s) => engine.armed(*s),
             Op::Vacate(..) => panic!("an operation is expanded before it is resolved"),
             other => other.clone(),
         }
@@ -263,6 +276,7 @@ impl Op {
             Op::SetHealth(m, h) => format!("health {m} {}", h.word()),
             Op::Record(m, x) => format!("record {m} {x}"),
             Op::Takeover(ids) => format!("takeover {}", id_list(ids)),
+            Op::Owe(ids) => format!("owe {}", id_list(ids)),
             Op::WindDown(m) => format!("winddown {m}"),
             Op::Settle(s, ids) => format!("settle {s} {}", id_list(ids)),
             Op::WithdrawNear(..)
@@ -273,7 +287,8 @@ impl Op {
             | Op::TickToEnd(..)
             | Op::CloseOut(..)
             | Op::SettleHeld(..)
-            | Op::Vacate(..) => panic!("an operation is resolved before it is sent"),
+            | Op::Vacate(..)
+            | Op::ArmHeld(..) => panic!("an operation is resolved before it is sent"),
         }
     }
 }
@@ -389,13 +404,13 @@ impl Engine {
             .expect("every seat has a sidecar row");
     }
 
-    /// `withdraw_loss`: the latest `settled_at` of the perp rows, a row still unsettled
-    /// seen unsettled to the end of time.
+    /// `withdraw_loss`: the latest `settled_at` of the perp rows, a row unsettled now seen
+    /// unsettled to the end of time.
     fn last_unsettled(&self) -> i64 {
         self.rows
             .iter()
             .map(|row| {
-                if row.is_unsettled() {
+                if row.is_unsettled_at(self.now) {
                     i64::MAX
                 } else {
                     row.settled_at
@@ -408,11 +423,12 @@ impl Engine {
         self.rows.iter().map(|row| row.settled_at).fold(0, i64::max)
     }
 
-    /// `require_transfer_free`: profit waits while a row is unsettled or until the wait
-    /// has passed since its `settled_at`.
+    /// `require_transfer_free`: profit waits while a row is unsettled now or until the
+    /// wait has passed since its `settled_at`.
     fn waiting(&self) -> bool {
         self.rows.iter().any(|row| {
-            row.is_unsettled() || self.now < row.settled_at.saturating_add(i64::from(self.wait))
+            row.is_unsettled_at(self.now)
+                || self.now < row.settled_at.saturating_add(i64::from(self.wait))
         })
     }
 
@@ -640,23 +656,67 @@ impl Engine {
         m < self.rows.len() && self.rows[m].wound_down == 0
     }
 
-    /// Whether market `m`'s mark may act now: a mark on its row is one `RiskRow::stamped`
-    /// clears.
-    fn may_act(&self, m: usize) -> bool {
-        let marked = RiskRow {
-            debt_waits: 1,
-            ..self.rows[m]
-        };
-        marked.stamped(&marked, self.now).debt_waits == 0
-    }
-
-    /// `mark_debts` over what `debt_waits_on` returns: each market named that is a market
-    /// of the book, not wound down and whose mark may not act.
+    /// `mark_debts` over the `debt_waits` that `debt_marks_on` returns: each market named
+    /// that is a market of the book, not wound down and whose mark may not act.
     fn mark_debts(&mut self, ids: &[usize]) {
         for &m in ids {
-            if self.unwound(m) && !self.may_act(m) {
+            if self.unwound(m) && !self.rows[m].may_act(self.now) {
                 self.write(m, |row| row.debt_waits = 1);
             }
+        }
+    }
+
+    /// `mark_debts` over the `owing` that `debt_marks_on` returns: each market named that
+    /// is a market of the book and not wound down is armed.
+    fn owe(&mut self, ids: &[usize]) {
+        let now = self.now;
+        for &m in ids {
+            if self.unwound(m) {
+                self.write(m, |row| *row = row.owed(now));
+            }
+        }
+    }
+
+    /// What `settlement_debt_marks` marks or arms for seat `s` as it stands, every market
+    /// of the book in one group planned to gap `MIN_GAP_BPS`, the paused ones named: a
+    /// takeover of its debt marks, else an arming of its owing marks, which is empty for
+    /// a seat that is not below zero.
+    fn armed(&self, s: usize) -> Op {
+        let seat = self.seat(s);
+        let market = usize::from(seat.slot_markets[0]).saturating_sub(1);
+        let book = (0..self.rows.len()).fold(0u64, |mask, m| mask | (1 << m));
+        let paused = (0..self.rows.len())
+            .filter(|m| self.rows[*m].status == STATUS_PAUSED)
+            .fold(0u64, |mask, m| mask | (1 << m));
+        let mut markets = [0u64; GROUPS];
+        markets[0] = book;
+        let rules = LossRules {
+            paused,
+            debt_marks: Some(PlannedGaps {
+                gap_bps: [MIN_GAP_BPS; GROUPS],
+                markets,
+            }),
+            ..LossRules::default()
+        };
+        let marks = settlement_debt_marks(
+            &self.seats,
+            None,
+            &self.risks(),
+            market,
+            self.index[s],
+            self.now,
+            &rules,
+        )
+        .expect("the engine reads the marks of every seat of the model");
+        let ids = |mask: u64| -> Vec<usize> {
+            (0..self.rows.len())
+                .filter(|m| mask & (1 << m) != 0)
+                .collect()
+        };
+        if marks.debt_waits != 0 {
+            Op::Takeover(ids(marks.debt_waits))
+        } else {
+            Op::Owe(ids(marks.owing))
         }
     }
 
@@ -676,8 +736,9 @@ impl Engine {
         }
     }
 
-    /// `start_wind_down`: the market paused and wound down with the health its open
-    /// interest calls for, then its debt mark cleared, each a write of its own.
+    /// `start_wind_down`: the market paused with the health its open interest calls for
+    /// (`mirror_market`), then wound down with its debt and owing marks cleared
+    /// (`wound_down_row`), each a write of its own.
     fn wind_down(&mut self, m: usize) -> bool {
         if !self.unwound(m) || self.rows[m].session == SESSION_CLOSED {
             return false;
@@ -685,11 +746,14 @@ impl Engine {
         let health = self.health_while_settling(m);
         self.write(m, |row| {
             row.status = STATUS_PAUSED;
-            row.wound_down = 1;
             row.oracle_health = health;
             row.incident_open = u8::from(health != ORACLE_HEALTHY);
         });
-        self.write(m, |row| row.debt_waits = 0);
+        self.write(m, |row| {
+            row.wound_down = 1;
+            row.debt_waits = 0;
+            row.owing = 0;
+        });
         true
     }
 
@@ -776,6 +840,10 @@ impl Engine {
                 self.mark_debts(ids);
                 true
             }
+            Op::Owe(ids) => {
+                self.owe(ids);
+                true
+            }
             Op::WindDown(m) => self.wind_down(*m),
             Op::Settle(s, ids) => self.settle(*s, ids),
             Op::WithdrawNear(..)
@@ -786,7 +854,8 @@ impl Engine {
             | Op::TickToEnd(..)
             | Op::CloseOut(..)
             | Op::SettleHeld(..)
-            | Op::Vacate(..) => panic!("an operation is resolved before it runs"),
+            | Op::Vacate(..)
+            | Op::ArmHeld(..) => panic!("an operation is resolved before it runs"),
         };
         if done { "ok" } else { "refused" }.to_string()
     }
@@ -811,13 +880,14 @@ impl Engine {
         let mut fields = vec![format!("state {} {}", self.now, flag(self.waiting()))];
         for (m, row) in self.rows.iter().enumerate() {
             fields.push(format!(
-                "{m}:{}:{}:{}:{}:{}:{}:{}",
+                "{m}:{}:{}:{}:{}:{}:{}:{}:{}",
                 flag(row.session == SESSION_CLOSED),
                 flag(row.status == STATUS_PAUSED),
                 flag(row.wound_down != 0),
                 flag(row.debt_waits != 0),
+                flag(row.owing != 0),
                 flag(row.market_risk().is_fresh(self.now)),
-                flag(row.is_unsettled()),
+                flag(row.is_unsettled_at(self.now)),
                 row.settled_at
             ));
         }
@@ -914,8 +984,23 @@ fn op(settings: &Settings) -> BoxedStrategy<Op> {
             .prop_map(|(s, m, q, p)| Op::Trade(s, m, q, p)),
         1 => seat().prop_map(Op::GiveBack),
         3 => Just(Op::Retake),
-        3 => prop::sample::select(vec![0u64, 1, 59, 60, 61, 600, 3_599, 3_600, 3_601, 7_200])
-            .prop_map(Op::Tick),
+        3 => prop::sample::select(vec![
+            0u64,
+            1,
+            59,
+            60,
+            61,
+            300,
+            600,
+            LAPSE - 1,
+            LAPSE,
+            LAPSE + 1,
+            3_599,
+            3_600,
+            3_601,
+            7_200
+        ])
+        .prop_map(Op::Tick),
         2 => market().prop_map(Op::Close),
         2 => market().prop_map(Op::Open),
         2 => market().prop_map(Op::Pause),
@@ -925,6 +1010,8 @@ fn op(settings: &Settings) -> BoxedStrategy<Op> {
         1 => (market(), prop::sample::select(vec![0u64, 0, 5, 100]))
             .prop_map(|(m, x)| Op::Record(m, x)),
         2 => ids().prop_map(Op::Takeover),
+        2 => ids().prop_map(Op::Owe),
+        3 => seat().prop_map(Op::ArmHeld),
         2 => market().prop_map(Op::WindDown),
         1 => (seat(), ids()).prop_map(|(s, ms)| Op::Settle(s, ms)),
         2 => ids().prop_map(Op::SettleHeld),
@@ -1159,7 +1246,120 @@ fn named_cases() -> Vec<(&'static str, Case)> {
                 ],
             ),
         ),
+        (
+            "an owing mark holds profit at a stale moment with no write, and lapses after a stretch of acting",
+            named(
+                1,
+                0,
+                &[(600, 1_000, 1_000)],
+                vec![
+                    Deposit(0, 1_000),
+                    Gain(0, 500),
+                    Owe(vec![0]),
+                    WithdrawNear(0, 1),
+                    TickToEnd(0),
+                    WithdrawNear(0, 1),
+                    Price(0, 1_000),
+                    Tick(600),
+                    Price(0, 1_001),
+                    Tick(LAPSE - 601),
+                    Price(0, 1_000),
+                    Tick(1),
+                    Price(0, 1_001),
+                    TickToEnd(0),
+                    WithdrawNear(0, 0),
+                ],
+            ),
+        ),
+        (
+            "a debt mark opened into an owing mark holds profit again when the feed goes stale",
+            named(
+                1,
+                0,
+                &[(600, 1_000, 1_000)],
+                vec![
+                    Deposit(0, 1_000),
+                    Gain(0, 500),
+                    Close(0),
+                    Takeover(vec![0]),
+                    Tick(3_600),
+                    Open(0),
+                    Price(0, 1_000),
+                    WithdrawNear(0, 1),
+                    Tick(601),
+                    TickToEnd(0),
+                    WithdrawNear(0, 1),
+                    WithdrawNear(0, 0),
+                ],
+            ),
+        ),
+        (
+            "a close before the lapse keeps the owing mark, and one after it clears it",
+            named(
+                1,
+                0,
+                &[(600, 1_000, 1_000), (600, 1_000, 1_000)],
+                vec![
+                    Deposit(0, 1_000),
+                    Gain(0, 500),
+                    Owe(vec![0, 1]),
+                    Tick(600),
+                    Price(0, 1_000),
+                    Price(1, 1_000),
+                    Close(0),
+                    Tick(LAPSE - 600),
+                    Close(1),
+                    TickToEnd(0),
+                    WithdrawNear(0, 1),
+                    Open(1),
+                    Open(0),
+                    WithdrawNear(0, 1),
+                ],
+            ),
+        ),
+        (
+            "a seat not below zero arms nothing, and one below zero arms its leg that may act",
+            named(
+                1,
+                0,
+                &[(600, 1_000, 1_000)],
+                vec![
+                    Deposit(0, 2_000),
+                    Trade(0, 0, 1, 1_000),
+                    ArmHeld(0),
+                    Price(0, 1),
+                    Lose(0, 1_500),
+                    ArmHeld(0),
+                    WithdrawNear(0, 1),
+                    Close(0),
+                    Tick(601),
+                    ArmHeld(0),
+                    TickToEnd(1),
+                ],
+            ),
+        ),
     ]
+}
+
+/// The arming the engine decides for the seat of the last named case, read without the
+/// model: a seat whose equity is not below zero arms nothing, and one below zero arms the
+/// market of its leg that may act.
+#[test]
+fn a_seat_arms_its_leg_that_may_act_only_once_it_is_below_zero() {
+    let (_, case) = named_cases()
+        .into_iter()
+        .last()
+        .expect("the named cases end with the arming one");
+    let mut engine = Engine::new(&case.settings);
+    let mut armed = Vec::new();
+    for planned in case.operations.iter().flat_map(Op::expanded) {
+        let op = planned.resolve(&engine);
+        if matches!(planned, Op::ArmHeld(..)) {
+            armed.push(op.line());
+        }
+        engine.run(&op);
+    }
+    assert_eq!(armed, ["owe -", "owe 0", "takeover 0"]);
 }
 
 #[test]

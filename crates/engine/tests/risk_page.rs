@@ -35,6 +35,7 @@ fn sample(n: u8) -> RiskRow {
         loss_capped: n % 2,
         debt_waits: u8::from(n % 4 == 1),
         wound_down: u8::from(n % 5 == 0),
+        owing: u8::from(n % 3 == 2),
         insurance_spent: 9 * n64,
         settled_at: 1_600_000_000 + i64::from(n),
     }
@@ -101,7 +102,8 @@ fn a_row_sits_at_the_fixed_offsets_and_widths() {
     assert_eq!(page[at + 74], row.loss_capped);
     assert_eq!(page[at + 75], row.debt_waits);
     assert_eq!((row.wound_down, page[at + 76]), (1, 1));
-    assert!(page[at + 77..at + 80].iter().all(|b| *b == 0));
+    assert_eq!((row.owing, page[at + 77]), (1, 1));
+    assert!(page[at + 78..at + 80].iter().all(|b| *b == 0));
     assert_eq!(le64(&page, at + 80), row.insurance_spent);
     assert_eq!(le64(&page, at + 88) as i64, row.settled_at);
 }
@@ -277,7 +279,8 @@ fn a_stored_row_that_breaks_the_layout_is_corrupt() {
         (74, 2),
         (75, 2),
         (76, 2),
-        (77, 1),
+        (77, 2),
+        (78, 1),
         (79, 1),
     ] {
         let mut broken = page.clone();
@@ -350,7 +353,7 @@ fn a_row_that_is_not_96_bytes_does_not_decode_or_encode() {
 fn rewriting_a_row_replaces_it_and_clears_the_reserved_tail() {
     let mut page = empty_page(0);
     write_risk_row(&mut page, 5, &sample(1), 1).unwrap();
-    page[32 + 96 * 5 + 77] = 0xFF;
+    page[32 + 96 * 5 + 78] = 0xFF;
     write_risk_row(&mut page, 5, &sample(2), 2).unwrap();
     assert_eq!(risk_row(&page, 5).unwrap(), sample(2));
 }
@@ -495,6 +498,168 @@ fn a_marked_paused_row_clears_only_when_resumed_at_a_fresh_mark() {
 
     let resumed = marked.stamped(&kept, now + 1);
     assert_eq!((resumed.debt_waits, resumed.settled_at), (0, now + 1));
+}
+
+/// A perp row open, active and healthy, priced at 100 with a 60 second price age.
+fn r0() -> RiskRow {
+    RiskRow {
+        kind: 2,
+        mark: 1_000,
+        publish_time: 100,
+        max_price_age: 60,
+        session: SESSION_OPEN,
+        ..RiskRow::default()
+    }
+}
+
+#[test]
+fn an_owing_row_holds_profit_only_while_its_mark_may_not_act_and_lapses_after_its_lapse_of_acting()
+{
+    assert_eq!(OWING_LAPSE, 900);
+    let armed = r0().owed(100).stamped(&r0(), 100);
+    assert_eq!((armed.owing, armed.settled_at), (1, 100));
+    assert!(!armed.is_unsettled_at(100), "its mark may act");
+    assert!(armed.is_unsettled_at(161), "stale, read at the moment");
+    assert!(!armed.is_unsettled(), "nothing stored holds it");
+
+    let mut bytes = [0u8; RISK_ROW_SIZE];
+    armed.encode(&mut bytes).unwrap();
+    assert_eq!(bytes[77], 1);
+    assert_eq!(RiskRow::decode(&bytes), Ok(armed));
+    for (at, value) in [(77usize, 2u8), (78, 1)] {
+        let mut broken = bytes;
+        broken[at] = value;
+        assert_eq!(
+            RiskRow::decode(&broken),
+            Err(EngineError::RiskPageCorrupt),
+            "{at} {value}"
+        );
+    }
+
+    let synced = RiskRow {
+        publish_time: 130,
+        ..armed
+    }
+    .stamped(&armed, 130);
+    assert_eq!((synced.owing, synced.settled_at), (1, 100));
+    let closed = RiskRow {
+        session: SESSION_CLOSED,
+        session_changed_at: 140,
+        ..synced
+    }
+    .stamped(&synced, 140);
+    assert_eq!((closed.owing, closed.settled_at), (1, 140));
+    assert!(closed.is_unsettled_at(140));
+
+    let opened = RiskRow {
+        session: SESSION_OPEN,
+        session_changed_at: 9_000,
+        publish_time: 9_000,
+        ..closed
+    }
+    .stamped(&closed, 9_000);
+    assert_eq!((opened.owing, opened.settled_at), (1, 9_000));
+    assert!(!opened.is_unsettled_at(9_000));
+
+    let acting = RiskRow {
+        publish_time: 9_870,
+        ..opened
+    };
+    let short_of_the_lapse = RiskRow {
+        publish_time: 9_899,
+        ..acting
+    }
+    .stamped(&acting, 9_899);
+    assert_eq!(
+        (short_of_the_lapse.owing, short_of_the_lapse.settled_at),
+        (1, 9_000)
+    );
+    let lapsed = RiskRow {
+        publish_time: 9_900,
+        ..short_of_the_lapse
+    }
+    .stamped(&short_of_the_lapse, 9_900);
+    assert_eq!((lapsed.owing, lapsed.settled_at), (0, 9_000));
+    let after_a_stale_stretch = RiskRow {
+        publish_time: 9_940,
+        ..acting
+    }
+    .stamped(&acting, 9_940);
+    assert_eq!(
+        (
+            after_a_stale_stretch.owing,
+            after_a_stale_stretch.settled_at
+        ),
+        (1, 9_940),
+        "a stored row gone stale restarts the lapse"
+    );
+
+    let close_at = |stored: RiskRow| {
+        RiskRow {
+            session: SESSION_CLOSED,
+            session_changed_at: 1_000,
+            ..stored
+        }
+        .stamped(&stored, 1_000)
+    };
+    let after_acting = close_at(RiskRow {
+        publish_time: 990,
+        ..armed
+    });
+    assert_eq!((after_acting.owing, after_acting.settled_at), (0, 100));
+    assert!(!after_acting.is_unsettled_at(1_000));
+    let after_a_stale_mark = close_at(RiskRow {
+        publish_time: 900,
+        ..armed
+    });
+    assert_eq!(
+        (after_a_stale_mark.owing, after_a_stale_mark.settled_at),
+        (1, 1_000)
+    );
+    assert!(after_a_stale_mark.is_unsettled_at(1_000));
+
+    let paused = RiskRow {
+        status: STATUS_PAUSED,
+        publish_time: 200,
+        ..armed
+    }
+    .stamped(&armed, 200);
+    assert_eq!((paused.owing, paused.settled_at), (1, 200));
+    assert!(paused.is_unsettled_at(200));
+    let resumed = RiskRow {
+        status: STATUS_ACTIVE,
+        publish_time: 400,
+        ..paused
+    }
+    .stamped(&paused, 400);
+    assert_eq!((resumed.owing, resumed.settled_at), (1, 400));
+}
+
+#[test]
+fn a_debt_mark_turns_into_owing_at_the_first_write_that_may_act() {
+    let marked = RiskRow {
+        debt_waits: 1,
+        session: SESSION_CLOSED,
+        publish_time: 100,
+        settled_at: 140,
+        ..r0()
+    };
+    let opened = RiskRow {
+        session: SESSION_OPEN,
+        session_changed_at: 9_000,
+        publish_time: 9_000,
+        ..marked
+    }
+    .stamped(&marked, 9_000);
+    assert_eq!(
+        (opened.debt_waits, opened.owing, opened.settled_at),
+        (0, 1, 9_000)
+    );
+    assert!(!opened.is_unsettled_at(9_030));
+    assert!(
+        opened.is_unsettled_at(9_061),
+        "the feed gone stale after the open, with no write"
+    );
 }
 
 fn full_set() -> [Option<RiskRow>; 56] {
@@ -776,6 +941,7 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
             loss_capped: u8::from(e.2 % 2 == 1),
             debt_waits: u8::from(e.3 % 2 == 1),
             wound_down: u8::from(e.0 % 2 == 1),
+            owing: u8::from(e.1 % 2 == 1),
             insurance_spent: e.2,
             settled_at: e.3,
         })

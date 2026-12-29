@@ -3,7 +3,8 @@
 //! `end`: equity, initial and maintenance margin in quote atoms (rounded up, as the
 //! public functions return them), how equity compares with the maintenance requirement,
 //! and whether the seat is liquidatable on a target market, each other leg whose mark may
-//! not act counted at its edge across its planned gap. Alongside each figure it
+//! not act counted at its edge across its planned gap, and a wound-down leg at its
+//! settlement price across no gap, whatever its health and age. Alongside each figure it
 //! prints the largest magnitude the exact arithmetic passes through (`x` for `x >= 0`,
 //! `-x - 1` below, so it is at most `i128::MAX` exactly when every step fits `i128`) and
 //! whether the engine must refuse because it reads a mark of zero on a slot it values.
@@ -47,13 +48,35 @@ fn counted(class: usize) -> usize {
     COUNTS.counted(class)
 }
 
-/// How a position's market reads at `NOW`: healthy and fresh, stale, or settling.
+/// How a position's market reads at `NOW`: healthy and fresh, stale, settling, or wound
+/// down with its mark the settlement price, settling or healthy and published inside its
+/// price age or past it.
 #[derive(Clone, Copy, Debug)]
 enum Feed {
     Usable,
     Stale,
     Settling,
+    Wound { settling: bool, stale: bool },
 }
+
+const WOUND_FEEDS: [Feed; 4] = [
+    Feed::Wound {
+        settling: true,
+        stale: false,
+    },
+    Feed::Wound {
+        settling: true,
+        stale: true,
+    },
+    Feed::Wound {
+        settling: false,
+        stale: false,
+    },
+    Feed::Wound {
+        settling: false,
+        stale: true,
+    },
+];
 
 #[derive(Clone, Debug)]
 struct Pos {
@@ -68,7 +91,7 @@ struct Pos {
     index: i64,
     feed: Feed,
     /// The planned gap of the market's group, which a leg whose mark may not act is
-    /// counted across, never less than `MIN_GAP_BPS`.
+    /// counted across, never less than `MIN_GAP_BPS`; a wound-down leg ignores it.
     gap: u16,
 }
 
@@ -94,8 +117,9 @@ impl Case {
         let mut line = format!("seat {} {target} {}", self.collateral, self.rows.len());
         for (market, p) in &self.rows {
             let usable = u8::from(matches!(p.feed, Feed::Usable));
+            let wound = u8::from(matches!(p.feed, Feed::Wound { .. }));
             line.push_str(&format!(
-                " {market} {} {} {} {} {} {} {} {} {} {usable} {}",
+                " {market} {} {} {} {} {} {} {} {} {} {usable} {} {wound}",
                 p.base, p.quote, p.checkpoint, p.bids, p.asks, p.mark, p.im, p.mm, p.index, p.gap
             ));
         }
@@ -119,7 +143,7 @@ impl Case {
                 is_perp: true,
                 mark: p.mark,
                 publish_time: match p.feed {
-                    Feed::Stale => NOW - MAX_AGE - 1,
+                    Feed::Stale | Feed::Wound { stale: true, .. } => NOW - MAX_AGE - 1,
                     _ => NOW,
                 },
                 max_price_age: MAX_AGE,
@@ -128,10 +152,11 @@ impl Case {
                 im_bps: p.im,
                 mm_bps: p.mm,
                 oracle_health: match p.feed {
-                    Feed::Settling => ORACLE_SETTLING,
+                    Feed::Settling | Feed::Wound { settling: true, .. } => ORACLE_SETTLING,
                     _ => ORACLE_HEALTHY,
                 },
                 gap_bps: p.gap,
+                wound_down: matches!(p.feed, Feed::Wound { .. }),
                 ..MarketRisk::NONE
             };
         }
@@ -208,7 +233,12 @@ fn any_mark() -> impl Strategy<Value = u64> {
 }
 
 fn any_feed() -> impl Strategy<Value = Feed> {
-    prop_oneof![8 => Just(Feed::Usable), 1 => Just(Feed::Stale), 1 => Just(Feed::Settling)]
+    prop_oneof![
+        8 => Just(Feed::Usable),
+        1 => Just(Feed::Stale),
+        1 => Just(Feed::Settling),
+        1 => prop::sample::select(WOUND_FEEDS.to_vec()),
+    ]
 }
 
 /// Planned gaps: none, the floor, the vector's, the whole price, past it and the largest.
@@ -579,6 +609,33 @@ fn short_edge(mark: u64) -> Case {
     }
 }
 
+/// A wound-down long of 10 bought at 1,000 on market 0, its mark the settlement price and
+/// its group's planned gap 2,500, beside a usable long of 10 bought at 1,000 on market 1, the
+/// target, maintenance 5%. At a settlement price of 1,030, the other mark 800 and collateral
+/// 2,700, the winner's 300 counts as zero: 700 against 915 of maintenance, liquidatable. At
+/// 970, the other mark 940 and collateral 2,100, the loser counts in full at the settlement
+/// price and not across the gap: 1,200 against 955, not liquidatable.
+fn wound_beside_live(collateral: i64, settlement: u64, other: u64, feed: Feed) -> Case {
+    let leg = |mark: u64, feed: Feed| Pos {
+        quote: -10_000,
+        gap: 2_500,
+        ..directed_pos(10, mark, feed)
+    };
+    Case {
+        collateral,
+        target: Some(1),
+        rows: vec![(0, leg(settlement, feed)), (1, leg(other, Feed::Usable))],
+        tuning: None,
+    }
+}
+
+/// A long of 10 at a mark of 5 on a wound-down market, the target, with no collateral:
+/// below maintenance once its profit counts as zero, but its mark never acts, fresh and
+/// healthy or not, so it is not liquidatable.
+fn wound_target(feed: Feed) -> Case {
+    directed_case(0, directed_pos(10, 5, feed), None)
+}
+
 fn directed_case(collateral: i64, pos: Pos, tuning: Option<Tuning>) -> Case {
     Case {
         collateral,
@@ -612,6 +669,11 @@ fn directed_cases() -> Vec<Case> {
     cases.push(frozen_winner());
     cases.push(short_edge(u64::MAX));
     cases.push(short_edge(17_000_000_000_000_000_000));
+    for feed in WOUND_FEEDS {
+        cases.push(wound_beside_live(2_700, 1_030, 800, feed));
+        cases.push(wound_beside_live(2_100, 970, 940, feed));
+        cases.push(wound_target(feed));
+    }
     cases
 }
 
@@ -636,6 +698,24 @@ fn the_frozen_winner_vector_is_liquidatable_on_its_live_leg() {
     assert_eq!(wide.equity(&risks), Ok(3_000));
     assert_eq!(wide.maintenance_margin(&risks), Ok(2_200));
     assert_eq!(wide.is_liquidatable(&risks, 0, NOW), Ok(true));
+}
+
+/// The wound-down vectors the model is also asked, at every health and age the start
+/// leaves: the leg counts at its settlement price with its profit zero, and its market is
+/// never the one liquidated.
+#[test]
+fn a_wound_down_leg_counts_at_its_settlement_price_and_never_acts() {
+    let liquidatable = |case: Case, market: usize| {
+        let (seat, risks) = case.seat();
+        Wide::inline(seat).is_liquidatable(&risks, market, NOW)
+    };
+    for feed in WOUND_FEEDS {
+        let winner = wound_beside_live(2_700, 1_030, 800, feed);
+        let loser = wound_beside_live(2_100, 970, 940, feed);
+        assert_eq!(liquidatable(winner, 1), Ok(true), "{feed:?}");
+        assert_eq!(liquidatable(loser, 1), Ok(false), "{feed:?}");
+        assert_eq!(liquidatable(wound_target(feed), 0), Ok(false), "{feed:?}");
+    }
 }
 
 #[test]

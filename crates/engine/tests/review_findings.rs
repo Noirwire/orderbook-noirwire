@@ -346,7 +346,11 @@ fn finding_6_only_the_liquidators_own_state_produces_an_error() {
 
     let outcome = w.liquidate(m, liquidator, target, 1).unwrap();
     assert_eq!(outcome.status, LiquidationStatus::Liquidated);
-    assert_eq!((outcome.liquidated, outcome.price), (1, 891));
+    assert_eq!(
+        (outcome.liquidated, outcome.price),
+        (1, 893),
+        "equity 70 shared over the 10 lots held caps the penalty at 7"
+    );
 }
 
 #[test]

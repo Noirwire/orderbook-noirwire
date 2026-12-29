@@ -629,22 +629,6 @@ pub fn may_close(asset_class: u8) -> EngineResult<bool> {
     Ok(asset_class != ASSET_CRYPTO && asset_class != ASSET_INDEX)
 }
 
-/// Whether a market may close at `now`: it has a mark, the mark is no older than
-/// `max_price_age`, the market is healthy and it is not paused. A close that fails this
-/// would leave the market closed with no frozen mark to value its holders by, so it is
-/// refused and the market stays open. `SessionTransitionInvalid` otherwise.
-pub fn require_closable(params: &MarketParams, price: &Price, now: i64) -> EngineResult<()> {
-    let closable = price.price > 0
-        && is_fresh(price.publish_time, params.max_price_age, now)
-        && params.oracle_health == ORACLE_HEALTHY
-        && params.status != STATUS_PAUSED;
-    if closable {
-        Ok(())
-    } else {
-        Err(EngineError::SessionTransitionInvalid)
-    }
-}
-
 /// Sets the session of a market of `asset_class` to `session` at `now`. The clock is
 /// brought up to `now` first, so the seconds before the change are counted under the old
 /// session and none after it under the old one. Closing a market that is always open is
