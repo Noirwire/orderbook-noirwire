@@ -5,14 +5,15 @@
  * docs/next-layout/08-loss-bounds.md, 6.1). Two markets with no taker
  * fee and a quarter of each liquidation penalty to the insurance seat: L, open, and C, a
  * stock market with an extension. The victim is long 10 lots on each at 100,000 with
- * 220,000 of collateral. C closes with its mark fresh and then goes stale, so the only
- * mark a liquidation may value the C leg at is its frozen mark, 100,000, and no call may
- * act on C. L falls to 80,000: valued at the frozen mark the account holds 20,000 against
- * 90,000 of maintenance. The pass takes the whole L leg at 79,200 (a penalty of 800 a
- * lot, 2,000 of it to the insurance seat) and leaves the C leg as it was. C opens again
- * at 100,000: the pass, started on L, is named to C and takes the C leg at 99,000 (a
- * penalty of 1,000 a lot, 2,500 to the insurance seat). Every figure is exact, and the
- * seats' collateral plus their quote on both markets is the same before and after.
+ * 340,000 of collateral. A close of C is refused while its mark is stale and while it is
+ * paused, and changes nothing. C then closes with its mark fresh and goes stale: no call
+ * may act on C, and its leg counts at most zero, at the edge of the stocks' planned gap,
+ * 12% under the frozen mark of 100,000, a loss of 120,000. L falls to 80,000: the account
+ * counts 20,000 against 90,000 of maintenance. The pass takes the whole L leg at 79,200 (a
+ * penalty of 800 a lot, 2,000 of it to the insurance seat) and leaves the C leg as it
+ * was. C opens again at 87,800: the pass, started on L, is named to C and takes the C leg
+ * at 86,922 (a penalty of 878 a lot, 2,195 to the insurance seat). Every figure is exact,
+ * and the seats' collateral plus their quote on both markets is the same before and after.
  * Runs after the bots, through `make test-closed-leg`.
  */
 import { expect } from "chai";
@@ -23,10 +24,13 @@ import {
   NEW_FUNDING,
   GROUP_CAPS,
   HOUSE_FIRST,
+  LAUNCH_SIZING,
+  MARKET_STATUS,
   SESSION,
   SESSIONS,
   accountsCursor,
   decodeRoot4,
+  marketExtAddress,
   marketsWithExt,
   type OrderInput,
 } from "../../sdk/dist/index.js";
@@ -38,6 +42,8 @@ import {
 import { riskPagesOf } from "../../ops/keeper-layout";
 import { worstPriceFor } from "../../ops/upkeep";
 import {
+  PROGRAM_ID,
+  addresses,
   admin,
   computeUnits,
   rollup,
@@ -46,7 +52,7 @@ import {
   throughThePort,
   until,
 } from "../support";
-import { limits, type Trader } from "../orderbook/world";
+import { limits, refuses, type Trader } from "../orderbook/world";
 import { bid, measured, offer, reportedUnits, reserves } from "./markets";
 import {
   createdMarkets,
@@ -60,6 +66,7 @@ import { perpsOnChain } from "./protection-support";
 import { seatedWith } from "./seats";
 import {
   gatesOnChain,
+  marketOf,
   next,
   nextAddresses,
   resultOf,
@@ -71,7 +78,7 @@ const C = 38;
 const ENTRY = 100_000n;
 const FALLEN = 80_000n;
 const LOTS = 10n;
-const VICTIM_COLLATERAL = 220_000n;
+const VICTIM_COLLATERAL = 340_000n;
 const MAKER_COLLATERAL = 1_000_000n;
 const LIQUIDATOR_COLLATERAL = 2_000_000n;
 /** C's price age once closed: its mark goes stale this many seconds after the close. */
@@ -80,14 +87,15 @@ const OPEN_PRICE_AGE = 3_600n;
 const TAKEOVERS_PER_CALL = 4;
 const LIMITS = limits({ takerFeeBps: 0, liqInsuranceShareBps: 2_500 });
 
-/** The L leg taken at 80,000 less 1% (800 a lot); the victim keeps 220,000 - 1,000,000 + 792,000. */
+/** The L leg taken at 80,000 less 1% (800 a lot); the victim keeps 340,000 - 1,000,000 + 792,000. */
 const L_PRICE = 79_200n;
-const VICTIM_AFTER_L = 12_000n;
+const VICTIM_AFTER_L = 132_000n;
 const INSURANCE_FROM_L = 2_000n;
-/** The C leg taken at 100,000 less 1% (1,000 a lot, under the 1,200 its equity pays); the victim keeps 12,000 - 1,000,000 + 990,000. */
-const C_PRICE = 99_000n;
-const VICTIM_AFTER_C = 2_000n;
-const INSURANCE_FROM_C = 2_500n;
+/** C's mark when it opens again; the C leg is taken at it less 1% (878 a lot, under the 1,000 its equity pays); the victim keeps 132,000 - 1,000,000 + 869,220. */
+const C_REOPENED = 87_800n;
+const C_PRICE = 86_922n;
+const VICTIM_AFTER_C = 1_220n;
+const INSURANCE_FROM_C = 2_195n;
 
 type Swept = {
   acting: number;
@@ -180,6 +188,24 @@ async function moneyHeld(): Promise<bigint> {
 
 const leg = (base: bigint, quote: bigint) => ({ base, quote });
 
+/** Every account a session change of C would write. */
+const sessionState = async () => ({
+  market: await marketOf(C),
+  row: await riskRowOnChain(C),
+  extension: await throughThePort(marketExtAddress(PROGRAM_ID, C)),
+  feed: await throughThePort(addresses.priceFeed(C)),
+});
+
+async function closeRefused(why: string): Promise<void> {
+  const before = await sessionState();
+  await refuses(
+    send(rollup, next.setSession(admin.publicKey, C, SESSION.closed), admin),
+    "SessionTransitionInvalid",
+    why,
+  );
+  expect(await sessionState()).to.deep.equal(before);
+}
+
 describe("a seat with a leg on a closed market, liquidated account-wide", () => {
   before(async () => {
     story.gates = await gatesOnChain();
@@ -192,6 +218,7 @@ describe("a seat with a leg on a closed market, liquidated account-wide", () => 
       "no house seat",
     ).to.equal(null);
     await featuring(story.gates | SESSIONS);
+    await send(rollup, next.setSizing(admin.publicKey, LAUNCH_SIZING), admin);
     await createdMarkets([L, C], LIMITS);
     story.pages = riskPagesOf(await perpsOnChain());
     story.extended = [];
@@ -246,7 +273,25 @@ describe("a seat with a leg on a closed market, liquidated account-wide", () => 
     );
   });
 
-  it("closes C with a fresh mark and lets that mark go stale: the frozen mark is all a liquidation may value the leg at", async () => {
+  it("refuses a close on a stale or paused mark, and leaves the market and its row as they were", async () => {
+    await updatingMarket(C, { maxPriceAge: CLOSED_PRICE_AGE }, true);
+    const { publishTime } = await riskRowOnChain(C);
+    await until(
+      async () => BigInt(await rollupNow()) > publishTime + CLOSED_PRICE_AGE,
+      "C's mark to go stale",
+    );
+    await closeRefused("a stale mark");
+    await updatingMarket(C, { maxPriceAge: OPEN_PRICE_AGE }, true);
+    await send(
+      rollup,
+      next.restrictMarket(admin.publicKey, C, MARKET_STATUS.paused, true),
+      admin,
+    );
+    await closeRefused("a paused market");
+    await pricedAt(C, ENTRY, story.pages, true);
+  });
+
+  it("closes C with a fresh mark and lets that mark go stale: a liquidation may count the leg at its edge only", async () => {
     const closedAt = await pricedAt(C, ENTRY, story.pages, true, [
       next.setSession(admin.publicKey, C, SESSION.closed),
     ]);
@@ -284,7 +329,7 @@ describe("a seat with a leg on a closed market, liquidated account-wide", () => 
     expect((await reserves()).insurance).to.equal(story.insurance);
   });
 
-  it("takes the open leg whole, valuing the closed leg at its frozen mark, and leaves the closed leg as it was", async () => {
+  it("takes the open leg whole, counting the closed leg's loss at its edge, and leaves the closed leg as it was", async () => {
     const calls = await passOverVictim([L]);
     expect(calls).to.deep.equal([
       { acting: L, takeovers: 1, lots: LOTS, named: false, nextMarket: 0 },
@@ -321,7 +366,7 @@ describe("a seat with a leg on a closed market, liquidated account-wide", () => 
       admin,
     );
     await updatingMarket(C, { maxPriceAge: OPEN_PRICE_AGE }, true);
-    await pricedAt(C, ENTRY, story.pages, true);
+    await pricedAt(C, C_REOPENED, story.pages, true);
     expect((await riskRowOnChain(C)).session).to.equal(SESSION.open);
 
     const calls = await passOverVictim([L, C]);

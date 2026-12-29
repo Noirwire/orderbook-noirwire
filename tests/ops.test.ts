@@ -71,6 +71,7 @@ import {
   magicblockPriceAccount,
   marketHoldsEarlierBytes,
   positionOn,
+  rollupBalanceStep,
   verifyOwnerSignature,
   type MarketLimits,
   type MarketParams,
@@ -125,7 +126,6 @@ import {
   heldRefusal,
   isStaleMark,
   returnShortfall,
-  rollupBalanceStep,
   roundTripDepositFailure,
   roundTripLoss,
   roundTripRefusal,
@@ -2121,7 +2121,9 @@ describe("what the ops scripts decide and report, without a network", () => {
     });
 
     const agreed = (...atoms: number[]) =>
-      referenceOf(atoms.map((value) => ({ atoms: BigInt(value) })));
+      referenceOf(
+        atoms.map((value) => ({ atoms: BigInt(value), timed: true })),
+      );
 
     it("takes the median of the answering sources, the mean rounded down for two, and needs two", () => {
       expect(agreed(106_500, 106_492, 106_520)).to.equal(106_500n);
@@ -2129,10 +2131,6 @@ describe("what the ops scripts decide and report, without a network", () => {
         agreed(106_520, 106_500, 106_492),
         "order does not matter",
       ).to.equal(106_500n);
-      expect(
-        agreed(106_500, 106_492, 5_000),
-        "one wild source is outvoted",
-      ).to.equal(106_492n);
       expect(agreed(106_500, 106_493)).to.equal(106_496n);
       expect(agreed(106_500, 106_500)).to.equal(106_500n);
       expect(
@@ -2154,6 +2152,30 @@ describe("what the ops scripts decide and report, without a network", () => {
         "four split in two: the middle two disagree",
       ).to.throw(/more than 100 bps/);
       expect(() => agreed(0, 106_500, 106_500)).to.throw(/not positive/);
+    });
+
+    it("makes no reference of three or more quotes that disagree, however the middle ones agree", () => {
+      expect(() => agreed(100, 100, 130)).to.throw(/more than 100 bps/);
+      expect(() => agreed(106_500, 106_492, 5_000), "a wild one").to.throw(
+        /more than 100 bps/,
+      );
+      expect(agreed(100_000, 100_500, 101_000), "exactly 1%").to.equal(
+        100_500n,
+      );
+    });
+
+    it("counts only the quotes whose source stamped a time", () => {
+      const quote = (atoms: bigint, timed: boolean) => ({ atoms, timed });
+      expect(
+        referenceOf([
+          quote(100_000n, true),
+          quote(100_200n, true),
+          quote(5n, false),
+        ]),
+      ).to.equal(100_100n);
+      expect(() =>
+        referenceOf([quote(100_000n, true), quote(100_000n, false)]),
+      ).to.throw(/1 reference source answered, 2 needed/);
     });
 
     const serving =
@@ -2203,7 +2225,17 @@ describe("what the ops scripts decide and report, without a network", () => {
       ]);
       for (const { signal } of asked)
         expect(signal).to.be.instanceOf(AbortSignal);
-      expect(referenceOf(absent.quotes)).to.equal(106_500n);
+      expect(
+        absent.quotes.map(({ name, timed }) => [name, timed]),
+      ).to.deep.equal([
+        ["Coinbase", true],
+        ["Kraken", false],
+        ["Bitstamp", true],
+      ]);
+      expect(
+        referenceOf(absent.quotes),
+        "Kraken stamps no time, so the two that do give the mean",
+      ).to.equal(106_496n);
     });
 
     it("skips a source that is down, malformed or slow, and still stands on two", async () => {
@@ -2276,7 +2308,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       ]);
     });
 
-    it("outvotes a wrong source", async () => {
+    it("leaves out a source that stamps no time, right or wrong", async () => {
       const wrongKraken = await gatherQuotes(
         referenceSources(
           lot,
@@ -2291,7 +2323,7 @@ describe("what the ops scripts decide and report, without a network", () => {
           at,
         ),
       );
-      expect(referenceOf(wrongKraken.quotes)).to.equal(106_492n);
+      expect(referenceOf(wrongKraken.quotes)).to.equal(106_496n);
     });
 
     const nvda = {
@@ -2712,7 +2744,16 @@ describe("what the ops scripts decide and report, without a network", () => {
       const spyx = await gatherQuotes(
         referenceSources(lotOf("SPYx"), serving(equities), "SPYx", monday),
       );
-      expect(referenceOf(spyx.quotes)).to.equal(736_770n);
+      expect(spyx.quotes.map(({ name, timed }) => [name, timed])).to.deep.equal(
+        [
+          ["Kraken", false],
+          ["Gate", false],
+        ],
+      );
+      expect(
+        () => referenceOf(spyx.quotes),
+        "the token's two exchanges stamp no time and the stock services are closed",
+      ).to.throw(/0 reference sources answered, 2 needed/);
     });
 
     it("lands a metal priced per troy ounce and a stock priced in dollars in the market's own units", () => {
@@ -4963,7 +5004,7 @@ describe("what the ops scripts decide and report, without a network", () => {
     }
     const keeper = readFileSync("ops/keeper.ts", "utf8");
     expect(keeper).to.match(
-      /covered\(on, owner, toCover, capacity, signal\)\)\) \{\s*failed = true;\s*\}\s*if \(\s*await settledWoundDown\([^;{]*\)\s*\) \{\s*alert = true;\s*\}\s*outcome = \{ failed, stale, alert, markets \};/,
+      /covered\(on, owner, toCover, capacity, signal\)\)\) \{\s*failed = true;\s*\}\s*if \(\s*await settledWoundDown\([^;{]*\)\s*\) \{\s*alert = true;\s*\}\s*outcome = \{\s*failed,\s*stale,\s*alert,\s*markets,/,
     );
     expect(keeper).to.match(
       /if \(!triggerSweep\.inFlight\) \{\s*triggerSweep\.inFlight = true;\s*startUntilSettled\(\s*"The trigger sweep",\s*passDeadline,/,
@@ -6859,6 +6900,7 @@ describe("the Makefile's soak targets", () => {
       "soak-float-topup",
       "soak-next-layout",
       "soak-next-admin",
+      "soak-exit",
     ]);
     const rehearsal =
       blocks.find((block) => block.includes(": rehearsal-%: sdk-build")) ?? "";

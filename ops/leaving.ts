@@ -10,23 +10,21 @@
 import { randomBytes } from "crypto";
 import { existsSync } from "fs";
 import { type Connection, type Keypair, PublicKey } from "@solana/web3.js";
-import {
-  createAssociatedTokenAccountIdempotentInstruction,
-  getAssociatedTokenAddressSync,
-  getMint,
-} from "@solana/spl-token";
+import { getAssociatedTokenAddressSync, getMint } from "@solana/spl-token";
 import {
   DELEGATION_PROGRAM_ID,
   DelegationStatus,
   decodeEphemeralAta,
-  delegateEphemeralAtaIx,
   deriveEphemeralAta,
   getDelegationRecord,
-  initEphemeralAtaIx,
   undelegateIx,
   withdrawSpl,
 } from "@magicblock-labs/ephemeral-rollups-sdk";
-import type { TokenInfo } from "../sdk/dist/index.js";
+import {
+  rollupBalanceStep,
+  rollupBalanceTransaction,
+  type TokenInfo,
+} from "../sdk/dist/index.js";
 import {
   adminKeyPath,
   depositingAs,
@@ -38,7 +36,6 @@ import {
   handBackStep,
   heldRefusal,
   isStaleMark,
-  rollupBalanceStep,
   returnShortfall,
   sealedBalanceRefusal,
   seatWithdrawalFailure,
@@ -213,23 +210,12 @@ async function balanceInRollup(l: Leaving): Promise<void> {
     if (sealed) throw new Error(sealed);
     const signature = await sendOnSolana(
       on.solana,
-      step === "create"
-        ? [
-            createAssociatedTokenAccountIdempotentInstruction(
-              l.payer.publicKey,
-              account,
-              owner.publicKey,
-              token.mint,
-            ),
-            initEphemeralAtaIx(
-              balance,
-              owner.publicKey,
-              token.mint,
-              l.payer.publicKey,
-            ),
-            delegateEphemeralAtaIx(l.payer.publicKey, balance, on.validator),
-          ]
-        : delegateEphemeralAtaIx(l.payer.publicKey, balance, on.validator),
+      rollupBalanceTransaction(step, {
+        payer: l.payer.publicKey,
+        owner: owner.publicKey,
+        mint: token.mint,
+        validator: on.validator,
+      }).instructions,
       l.payer,
       signingFor(l),
     );

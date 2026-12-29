@@ -6,9 +6,12 @@
  * what each market's schedule says now, and sends a call only for a market
  * whose session on chain differs: a round in steady state sends nothing, and
  * a restart at any moment sends only what is still due. It never names a
- * crypto or index market, which the program never closes. A close waits while
- * the `sessions` bit is clear; an open never waits. A market the calendar has
- * no answer for (past its dates) is left as it is.
+ * crypto or index market, which the program never closes. A close is due 30
+ * seconds before its scheduled time, so that it lands on a mark still fresh;
+ * one the program refuses is an ALERT, sent again every round, and the market
+ * stays open. A close waits while the `sessions` bit is clear; an open never
+ * waits. A market the calendar has no answer for (past its dates) is left as
+ * it is.
  *
  * It says, once a market's session has differed from its calendar for longer
  * than `SESSIONS_ALERT_AFTER` seconds (120 by default), an ALERT line, again
@@ -48,7 +51,12 @@ import {
   sessionAuthorityOf,
 } from "../sdk/dist/index.js";
 import { Health, healthFile } from "./bot-health";
-import { readerOf, riskRows, sessionStatesOf } from "./bot-reads";
+import {
+  readerOf,
+  riskRows,
+  sessionStatesOf,
+  woundDownMarkets,
+} from "./bot-reads";
 import { errorLine, keyPath, run, sendingAs, type Target } from "./deployment";
 import { at, heartbeatTo, heartbeatUrl } from "./heartbeat";
 import { keyAt } from "./keys";
@@ -61,10 +69,11 @@ import {
 } from "./session-calendar";
 import {
   DISAGREE_ALERT_SECONDS,
-  SESSION_TRANSITION_INVALID,
   afterDisagreement,
+  announceWoundDown,
   authorityRefusal,
   disagreements,
+  refusedCall,
   sessionPlan,
   type MarketSessionState,
   type Standing,
@@ -131,6 +140,8 @@ type Memory = {
   standing: Map<number, Standing>;
   refusalSaidAt: number;
   calendarSaidAt: Map<ScheduleName, number>;
+  /** The wound-down markets already said to be left alone. */
+  woundDownSaid: Set<number>;
   /** The override file as last read (`overrideReader`). */
   override: () => SessionOverride | null;
 };
@@ -168,8 +179,13 @@ async function sessionRound(
   const { gates } = decodeRoot4(root.data);
   const ids = marketsWithExt(root.data);
   const rows = await riskRows(programId, readerOf(on.rollup), ids);
-  const states = sessionStatesOf(rows);
+  const woundDown = await woundDownMarkets(programId, readerOf(on.rollup), ids);
+  const states = sessionStatesOf(rows, woundDown);
   health.duty("read", true, nowMs);
+  const announced = announceWoundDown(memory.woundDownSaid, states);
+  memory.woundDownSaid = announced.said;
+  for (const line of announced.lines) say(line);
+  for (const id of woundDown) memory.standing.delete(id);
   for (const name of schedulesOf(states)) {
     const line = coverageAlert(name, CALENDAR[name], nowMs);
     const saidAt = memory.calendarSaidAt.get(name) ?? -Infinity;
@@ -203,8 +219,8 @@ async function sessionRound(
     } else {
       const sender = await sendingAs(on, key);
       const instructions = new InstructionsV4(programId);
-      for (const { marketId, to } of plan.steps) {
-        const name = to === SESSION.closed ? "closed" : "opened";
+      for (const step of plan.steps) {
+        const { marketId, to } = step;
         await send(
           sender,
           instructions.setSession(key.publicKey, marketId, to),
@@ -212,18 +228,19 @@ async function sessionRound(
         ).then(
           () => {
             landed.set(marketId, to);
-            say(`market ${marketId}: session ${name}`);
+            say(
+              `market ${marketId}: session ${to === SESSION.closed ? "closed" : "opened"}`,
+            );
           },
           (error: Error) => {
-            if (errorCode(error.message) === SESSION_TRANSITION_INVALID) {
-              landed.set(marketId, to);
-              say(`market ${marketId}: already ${name}`);
-              return;
-            }
-            good = false;
-            say(
-              `market ${marketId}: set_session_v4 failed: ${errorLine(error)}`,
+            const refused = refusedCall(
+              step,
+              errorCode(error.message),
+              errorLine(error),
             );
+            if (refused.landed) landed.set(marketId, to);
+            else good = false;
+            say(refused.line);
           },
         );
       }
@@ -271,6 +288,7 @@ run(async (on) => {
     standing: new Map(),
     refusalSaidAt: -Infinity,
     calendarSaidAt: new Map(),
+    woundDownSaid: new Set(),
     override: overrideReader(rest.overridePath, (line) =>
       console.log(`${at()} ${line}`),
     ),

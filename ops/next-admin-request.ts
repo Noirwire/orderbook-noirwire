@@ -18,6 +18,7 @@ import {
   LAUNCH_MARKETS,
   MARKET_STATUS,
   MAX_PROFIT_WAIT,
+  MAX_DEAD_AFTER,
   MIN_DEAD_AFTER,
   NEW_CLAIMS,
   NEW_FUNDING,
@@ -149,7 +150,7 @@ export type NextAdminRequest = { apply: boolean } & (
   /** `mode`: `INBOX_MODE`, 1 the rollup reading the inbox or 0 closed. */
   | { action: "inbox-mode"; mode: number }
   /** `to`: the depositor's token account the refund pays, in place of its associated one. */
-  | { action: "inbox-refund"; seq: bigint; to: string }
+  | { action: "inbox-refund"; seq: bigint; to: string | null }
   | { action: "wind-down"; marketId: number; price: bigint }
 );
 
@@ -199,7 +200,7 @@ export const NEXT_ADMIN_HELP: { [K in NextAdminAction]: string } = {
   "inbox-mode":
     "ACTION=inbox-mode MODE=1|0: opens the deposit route, the rollup reading the inbox, or closes it (set_inbox_mode_v4)",
   "inbox-refund":
-    "ACTION=inbox-refund SEQ=<seq> TO=<token account>: pays a deposit marked refundable to another token account of the inbox's mint its depositor owns, with no delegate, the admin paying only the fee (refund_deposit)",
+    "ACTION=inbox-refund SEQ=<seq> [TO=<token account>]: pays a deposit marked refundable to another token account of the inbox's mint its depositor owns, with no delegate, the admin paying only the fee (refund_deposit); with TO left out, to one the depositor already holds, and it refuses when there is none, so no account is made for a depositor who already has one",
   "wind-down":
     "ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>: ends a perp market whose feed has been silent for the dead-feed age (start_wind_down_v4)",
 };
@@ -534,6 +535,25 @@ export function refundToRefusal(
   return null;
 }
 
+/**
+ * The address, as text, of the first of `held` that can take the refund of
+ * record `seq`, or null when none can: a token account its depositor already
+ * holds is used again, so the admin pays the rent of a new one only when there
+ * is nothing to use.
+ */
+export function reusableRefundAccount(
+  seq: bigint,
+  record: Pick<InboxRecord, "seq" | "depositor" | "state"> | undefined,
+  mint: PublicKey,
+  held: { address: PublicKey; account: NonNullable<RefundAccount> }[],
+): string | null {
+  const usable = held.find(
+    ({ address, account }) =>
+      refundToRefusal(seq, record, mint, address.toBase58(), account) === null,
+  );
+  return usable ? usable.address.toBase58() : null;
+}
+
 /** `MIN_DEPOSIT`, the inbox's smallest deposit in atoms, at least 1 as the program asks. */
 function minDepositOf(settings: Settings): bigint {
   const found = wholeNumber("MIN_DEPOSIT", settings.MIN_DEPOSIT, U64_MAX);
@@ -811,6 +831,21 @@ export function resumeReference(
     : { from: "override", price: override };
 }
 
+/**
+ * Why the operator's typed outside price is not taken for market `marketId`
+ * (`symbol`), or null: it is taken only where the market's public sources
+ * cannot give one. `answered` is what the sources gave, a reference in quote
+ * atoms a lot or the reason none stands.
+ */
+export function overrideRefusal(
+  marketId: number,
+  symbol: string,
+  answered: { atoms: bigint } | { why: string },
+): string | null {
+  if (!("atoms" in answered)) return null;
+  return `Market ${marketId} (${symbol}): its public sources give an outside price, ${answered.atoms} quote atoms a lot, so a typed REFERENCE with REFERENCE_OVERRIDE=yes is not taken: leave both out. Nothing was sent.`;
+}
+
 /** `REFERENCE`, taken only with `REFERENCE_OVERRIDE=yes`: the outside price typed in place of the one the resume fetches, or null. */
 function referenceOverrideOf(settings: Settings): DecimalPrice | null {
   const typed = settings.REFERENCE ?? "";
@@ -943,10 +978,25 @@ function lossSettingsFrom(settings: Settings): LossSettings {
   };
   if (!lossSettingsInBounds(loss)) {
     throw new Error(
-      `The loss settings are outside the program's bounds: PROFIT_WAIT 0 to ${MAX_PROFIT_WAIT} seconds, DEAD_AFTER 0 or at least ${MIN_DEAD_AFTER} seconds. Nothing was sent.`,
+      `The loss settings are outside the program's bounds: PROFIT_WAIT 0 to ${MAX_PROFIT_WAIT} seconds, DEAD_AFTER ${MIN_DEAD_AFTER} to ${MAX_DEAD_AFTER} seconds. Nothing was sent.`,
     );
   }
   return loss;
+}
+
+/**
+ * Why the features `change` cannot be sent while the stored dead-feed age is
+ * `deadAfter`, or null: the program does not open the wind-down before an age
+ * is stored.
+ */
+export function windDownOpenRefusal(
+  change: { open: number; close: number },
+  deadAfter: number,
+): string | null {
+  if ((change.open & WIND_DOWN) === 0 || deadAfter >= MIN_DEAD_AFTER) {
+    return null;
+  }
+  return `The stored dead-feed age is ${deadAfter} seconds, so the program would refuse to open wind_down (LossSettingsInvalid): first store one of ${MIN_DEAD_AFTER} to ${MAX_DEAD_AFTER} seconds with ACTION=loss-settings. Nothing was sent.`;
 }
 
 /** A public key named by `name`, refused unless it reads as one. */
@@ -1257,11 +1307,14 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
         action,
         apply,
         seq: aboveZero("SEQ", settings.SEQ, U64_MAX),
-        to: publicKeyNamed(
-          "TO",
-          settings.TO,
-          "a token account of the depositor's",
-        ),
+        to:
+          settings.TO === undefined
+            ? null
+            : publicKeyNamed(
+                "TO",
+                settings.TO,
+                "a token account of the depositor's",
+              ),
       };
     case "sizing":
       return { action, apply, settings: sizingOf(settings) };

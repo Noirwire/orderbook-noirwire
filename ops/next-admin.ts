@@ -26,7 +26,7 @@
  *   ACTION=inbox-sweep
  *   ACTION=inbox-sweep-seen
  *   ACTION=inbox-mode MODE=1|0
- *   ACTION=inbox-refund SEQ=<seq> TO=<token account>
+ *   ACTION=inbox-refund SEQ=<seq> [TO=<token account>]
  *   ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>
  *   [APPLY=yes]
  *
@@ -94,7 +94,9 @@
  * or closes the deposit route (`set_inbox_mode_v4`), refusing mode 1 while the
  * cursor or the custody meter is not ready. `inbox-refund` pays a record marked
  * refundable to `TO`, another token account of the inbox's mint its depositor
- * owns with no delegate, when its associated token account is closed or frozen
+ * owns with no delegate (with `TO` left out, one the depositor already holds,
+ * refused where it holds none, so an account is made for it only once), when
+ * its associated token account is closed or frozen
  * (`refund_deposit`); anyone may send that, so it goes on Solana with the admin
  * paying the fee, after the record and the account are read at finalized
  * commitment and refused unless the program would take them. `wind-down` closes a

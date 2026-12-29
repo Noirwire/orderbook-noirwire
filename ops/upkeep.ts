@@ -1458,6 +1458,9 @@ export function floatAlert(lamports: bigint, floor: bigint): string | null {
 const FEE_READ_SECONDS = 10;
 const HOUR_MS = 3_600_000;
 
+/** The reads after a send paid elsewhere in which its fee may still show in the rollup's copy of the key. */
+const PAID_FEE_READS = 3;
+
 /** A fall of a fee payer's balance between two reads: when it was read, by how much, and whether only calls meant to be free were sent across it. */
 type Fall = { atMs: number; lamports: number; free: boolean };
 
@@ -1473,14 +1476,15 @@ const lamportsIn = (falls: Fall[]) =>
  * calls meant to be free sent between them, whatever `alertPerHour`, and
  * while the last hour's spend is over `alertPerHour` lamports. A send the bot
  * paid for elsewhere (a refund on Solana, whose fee may show in the rollup's
- * copy of the key) is marked with `paidElsewhere`, and a fall across one
- * counts toward the hour's spend only. The alert is said when it begins,
+ * copy of the key, which may show it a read or two late) is marked with
+ * `paidElsewhere`, and a fall in the next `PAID_FEE_READS` reads counts toward
+ * the hour's spend only. The alert is said when it begins,
  * every `NOTICE_REPEAT_MS` while it lasts and once when it ends, and each
  * read goes to the bot's health.
  */
 export class RollupFees {
   private last: number | null = null;
-  private paid = false;
+  private paidReadsLeft = 0;
   private spent = 0;
   private falls: Fall[] = [];
   private alert: Standing<string> | undefined;
@@ -1506,7 +1510,7 @@ export class RollupFees {
 
   /** Marks a send the bot paid for outside the rollup since the last read. */
   paidElsewhere(): void {
-    this.paid = true;
+    this.paidReadsLeft = PAID_FEE_READS;
   }
 
   /**
@@ -1544,10 +1548,16 @@ export class RollupFees {
     if (this.last !== null && lamports < this.last) {
       const fell = this.last - lamports;
       this.spent += fell;
-      this.falls.push({ atMs: nowMs, lamports: fell, free: !this.paid });
+      this.falls.push({
+        atMs: nowMs,
+        lamports: fell,
+        free: this.paidReadsLeft === 0,
+      });
+      this.paidReadsLeft = 0;
+    } else {
+      this.paidReadsLeft = Math.max(0, this.paidReadsLeft - 1);
     }
     this.last = lamports;
-    this.paid = false;
     this.falls = this.falls.filter(({ atMs }) => nowMs - atMs < HOUR_MS);
     const lastHour = lamportsIn(this.falls);
     const free = lamportsIn(this.falls.filter((fall) => fall.free));

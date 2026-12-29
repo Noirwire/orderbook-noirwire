@@ -347,6 +347,10 @@ export type RiskRow = {
   liqPenaltyBps: number;
   /** 1 while the market records a shortfall a liquidation recorded under its group's cap. */
   lossCapped: number;
+  /** 1 while a takeover or a wind-down's settlement has marked the market's leg in debt while its mark could not act, so profit waits until a write finds the market open, not paused, healthy and freshly priced. */
+  debtWaits: number;
+  /** 1 once the market is wound down: `mark` is then its settlement price, for good. */
+  woundDown: number;
   /** What the insurance seat has paid toward the market's shortfalls since the admin last cleared it. */
   insuranceSpent: bigint;
   /** The last time a write of the row found the market unsettled. */
@@ -384,7 +388,9 @@ function riskRow(reader: Reader): RiskRow {
     openInterestCap: reader.u64(),
     liqPenaltyBps: reader.u16(),
     lossCapped: reader.u8(),
-    insuranceSpent: reader.skip(5).u64(),
+    debtWaits: reader.u8(),
+    woundDown: reader.u8(),
+    insuranceSpent: reader.skip(3).u64(),
     settledAt: reader.i64(),
   };
   return row;

@@ -1427,9 +1427,8 @@ export class InstructionsV4 {
    * principal and needs neither, the profit wait on or off; so a caller that cannot tell
    * whether a spot withdrawal empties its seat passes `principal`, which is never
    * refused once the pool is on. Before the pool is on, none needs it. `principal` is
-   * `false` unless given. `woundDown` names, read only and last, the extensions of the
-   * wound-down markets the seat holds a position on, so that while `sessions` is open
-   * each is valued at its settlement price.
+   * `false` unless given. A position on a wound-down market is valued from its risk
+   * row, so no market's extension is named.
    */
   withdraw(
     owner: PublicKey,
@@ -1440,7 +1439,6 @@ export class InstructionsV4 {
     riskPages: number[],
     poolPages?: number[],
     principal = false,
-    woundDown: number[] = [],
   ) {
     return this.instruction(
       this.withdrawMetas(
@@ -1451,7 +1449,6 @@ export class InstructionsV4 {
         riskPages,
         poolPages,
         principal,
-        woundDown,
       ),
       assetKind(instructionData("withdraw_v4"), asset).u64(amount).build(),
     );
@@ -1466,7 +1463,6 @@ export class InstructionsV4 {
     riskPages: number[],
     poolPages: number[] | undefined,
     principal: boolean,
-    woundDown: number[],
   ): Meta[] {
     return [
       signer(signedBy),
@@ -1481,7 +1477,6 @@ export class InstructionsV4 {
       ...this.outflowMetas(),
       ...this.riskPageMetas(riskPages),
       ...(poolPages ?? []).map((page) => writable(this.next.poolPage(page))),
-      ...woundDown.map((id) => readonly(marketExtAddress(this.programId, id))),
     ];
   }
 
@@ -1667,7 +1662,7 @@ export class InstructionsV4 {
     );
   }
 
-  /** `withdrawByKey` on the next layout, with the risk pages, pool pages, `principal` and wound-down markets `withdraw` takes. */
+  /** `withdrawByKey` on the next layout, with the risk pages, pool pages and `principal` `withdraw` takes. */
   withdrawByKey(
     orderKey: PublicKey,
     owner: PublicKey,
@@ -1680,7 +1675,6 @@ export class InstructionsV4 {
     riskPages: number[],
     poolPages?: number[],
     principal = false,
-    woundDown: number[] = [],
   ) {
     return this.instruction(
       this.withdrawMetas(
@@ -1691,7 +1685,6 @@ export class InstructionsV4 {
         riskPages,
         poolPages,
         principal,
-        woundDown,
       ),
       assetKind(
         instructionData("withdraw_by_key_v4")

@@ -189,7 +189,12 @@ import {
 import { firePass, priceSync } from "./keeper-layout";
 import { finishedPerps, marketsWithHeaps, perpMarketIds } from "./keeper-reads";
 import { Health, healthFile } from "./bot-health";
-import { fundingAges, riskRows, sessionStatesOf } from "./bot-reads";
+import {
+  fundingAges,
+  riskRows,
+  sessionStatesOf,
+  woundDownMarkets,
+} from "./bot-reads";
 import { afterHeld, countedByHours, type Held } from "./crank-hours";
 import {
   ROLLUP_READ,
@@ -199,6 +204,7 @@ import {
   sourceBackoff,
   sourceDeadlineSeconds,
   sourceDue,
+  withoutWoundDown,
   type SourceBackoff,
 } from "./crank-sources";
 import { CALENDAR } from "./session-calendar";
@@ -399,6 +405,7 @@ async function sources(rig: Rig): Promise<{
   funding: FundingTarget[];
   extended: number[];
   sessions: MarketSessionState[];
+  woundDown: Set<number>;
 }> {
   const { on, watch } = rig;
   const { addresses } = on.instructions;
@@ -486,8 +493,14 @@ async function sources(rig: Rig): Promise<{
         .map(({ id }) => id),
     ),
   );
+  const woundDown = await woundDownMarkets(
+    addresses.programId,
+    watch,
+    extended,
+  );
   const sessions = sessionStatesOf(
     await riskRows(addresses.programId, watch, extended),
+    woundDown,
   );
   return {
     found,
@@ -498,6 +511,7 @@ async function sources(rig: Rig): Promise<{
     funding,
     extended,
     sessions,
+    woundDown,
   };
 }
 
@@ -866,7 +880,13 @@ async function round(
       throw new SetupError("No market or guard is bound to a price account.");
     }
     clock = rig.clock.seconds();
-    found = read.found;
+    const live = withoutWoundDown(read.found, read.woundDown, streaks);
+    found = live.live;
+    streaks = live.streaks;
+    for (const name of live.cleared) {
+      silent.set(name, null);
+      held.set(name, null);
+    }
     perp = read.perp;
     heaped = read.heaped;
     funding = read.funding;

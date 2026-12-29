@@ -199,8 +199,9 @@ async function shortfallsOf(
 
 /**
  * The mark of the profile's market against the reference, in quote atoms per
- * lot: the median of the free public exchanges' SOL/USD prices (Coinbase,
- * Kraken, Bitstamp). Also the lots insurance covers across the
+ * lot: the median of the free public exchanges' SOL/USD prices that carry a
+ * time of their own (Coinbase, Bitstamp; Kraken's is read and shown but
+ * stamps no time, so `referenceOf` does not count it). Also the lots insurance covers across the
  * planned gap from that mark, once the market is the one the launch sets up
  * (`launchReferenceSources`), from `insurance` atoms, which is the insurance
  * the launch funded unless the caller knows the seat holds less.

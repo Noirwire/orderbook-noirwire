@@ -106,10 +106,10 @@
  * reconcile and the release sweep (`release_empty_seats_v4`), and no trigger
  * sweep, which has no form there (`ops/keeper-layout.ts`). There, before the
  * reconcile and the liquidation sweep, it also sends `sync_price_v4` for
- * every perp market whose risk row has passed half its max price age: one
- * stale row would shield every seat
- * that holds a position on that market from liquidation on all of them. With
- * the pool on, it first reaps its own seat's exits that protect nothing on
+ * every perp market whose risk row has passed half its max price age: past it,
+ * a leg on that market counts its loss at the edge of its group's planned gap
+ * and its profit as zero, so a lagging row would judge a live position too
+ * strictly. With the pool on, it first reaps its own seat's exits that protect nothing on
  * every market whose slot it holds flat with no order, once all four of its
  * slots are tagged, so such a slot is free for a takeover. Each sweep reads
  * the layout afresh.
@@ -195,6 +195,7 @@ import {
   decodeView,
   marketExtAddress,
   marketsWithExt,
+  sizingOf,
   positionOn,
   settleWoundDown,
   settleWoundDownRange,
@@ -203,8 +204,14 @@ import {
   type OrderResult,
   type Root4,
 } from "../sdk/dist/index.js";
-import { Health, healthFile } from "./bot-health";
-import { groupShortfalls, riskRows, sessionStatesOf } from "./bot-reads";
+import { Health, healthFile, type KeeperDepositHealth } from "./bot-health";
+import {
+  groupExposure,
+  groupShortfalls,
+  riskRows,
+  sessionStatesOf,
+  woundDownMarkets,
+} from "./bot-reads";
 import {
   DEFAULT_SCAN_SEATS,
   afterPassRanges,
@@ -258,6 +265,7 @@ import {
   type KeeperSeat,
   type ReapCursor,
 } from "./keeper-layout";
+import { keeperDepositCheck } from "./launch";
 import {
   markOf as heldMarkOf,
   marketsWithHeaps,
@@ -1178,10 +1186,36 @@ async function closedNow(
   }
   if (withHealth) {
     health.shortfalls(groupShortfalls(rows));
+    const sizing = sizingOf(root4.data);
+    if (sizing.keeperSteps > 0) {
+      const wound = await woundDownMarkets(programId, rollupWatch, [
+        ...extended,
+      ]);
+      health.exposure(
+        groupExposure(
+          new Map([...rows].filter(([id]) => !wound.has(id))),
+          sizing,
+          fundedInsurance(on),
+        ),
+      );
+    }
     const meter = await meterNow(on);
     health.custodyOf(meter?.booked ?? null, meter?.cap ?? null);
   }
   return closed;
+}
+
+/**
+ * The insurance the deployment funded, which the group rooms are sized from,
+ * or null where none is recorded and none is set: the fee income since is not
+ * counted, so a room read from it is a floor.
+ */
+function fundedInsurance(on: Target): bigint | null {
+  try {
+    return on.insurance;
+  } catch {
+    return null;
+  }
 }
 
 /** The custody meter as the rollup holds it now, or null where it does not exist. */
@@ -1665,6 +1699,8 @@ type SweepOutcome = {
   stale: number[];
   alert: boolean;
   markets: PerpMarket[];
+  /** The keeper's collateral against the largest takeover the position caps allow. */
+  deposit: KeeperDepositHealth;
 } & PassReach;
 
 /** The markets the liquidation step reached, the seat counts of the ranges that ran out of compute, and where it stopped. */
@@ -1899,7 +1935,16 @@ async function sweptAll(
     ) {
       alert = true;
     }
-    outcome = { failed, stale, alert, markets };
+    outcome = {
+      failed,
+      stale,
+      alert,
+      markets,
+      deposit: keeperDepositCheck(
+        collateral,
+        markets.filter(({ id }) => !windingDown.includes(id)),
+      ),
+    };
     reach = { visited, outOfCompute, cursor };
   } finally {
     keptKeys(on, client);
@@ -2022,6 +2067,7 @@ async function keeper(on: Target): Promise<void> {
       }
       rangeWindow = window;
       cursor = sweep.cursor;
+      health.keeperDeposit(sweep.deposit);
       const took = Date.now() - passBegan;
       if (passIsSlow(took, passDeadline)) {
         console.log(

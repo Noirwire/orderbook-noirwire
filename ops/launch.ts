@@ -18,6 +18,7 @@ import {
   resumeVerdict,
   type ResumeCheck,
 } from "../sdk/dist/operator/index.js";
+import type { KeeperDepositHealth } from "./bot-health";
 import type { DeploymentDescription } from "./deployment";
 import { tokenAtoms } from "./exiting";
 import { CUSTODY_CAP_REACHED, NO_SEAT, wholeTokens } from "./funding";
@@ -284,6 +285,27 @@ export function keeperCollateralFloor(
   imBps: number,
 ): bigint {
   return (positionCap * mark * BigInt(imBps) + 9_999n) / 10_000n;
+}
+
+/**
+ * The keeper's collateral against the margin of taking over the largest
+ * position the markets' position caps allow: the most of
+ * `keeperCollateralFloor` across `markets`, each at its own mark and initial
+ * margin. A market with no mark needs nothing.
+ */
+export function keeperDepositCheck(
+  collateral: bigint,
+  markets: { params: { positionCap: bigint; imBps: number }; mark: bigint }[],
+): KeeperDepositHealth {
+  const needed = markets.reduce((most, { params, mark }) => {
+    const floor = keeperCollateralFloor(params.positionCap, mark, params.imBps);
+    return floor > most ? floor : most;
+  }, 0n);
+  return {
+    collateral: collateral.toString(),
+    needed: needed.toString(),
+    enough: collateral >= needed,
+  };
 }
 
 /**

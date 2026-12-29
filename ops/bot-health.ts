@@ -53,6 +53,21 @@ export type SourceHealth = {
   retryAtMs: number | null;
 };
 
+/** The keeper's collateral against the margin of taking over the largest position the position caps allow, in quote atoms as decimal strings. */
+export type KeeperDepositHealth = {
+  collateral: string;
+  needed: string;
+  /** Whether the collateral covers that takeover. */
+  enough: boolean;
+};
+
+/** One sizing group's loss at its planned gap against its room, in quote atoms as decimal strings; the room and `fits` are null while the fund is not known. */
+export type GroupExposureHealth = {
+  lossAtGap: string;
+  room: string | null;
+  fits: boolean | null;
+};
+
 export type HealthReport = {
   v: number;
   bot: string;
@@ -72,6 +87,10 @@ export type HealthReport = {
   custody?: { booked: string; cap: string; usedPercent: number } | null;
   /** What the bot's fee payer spent on the rollup. */
   rollupFees?: RollupFeeHealth;
+  /** The keeper's collateral against the largest takeover the position caps allow. */
+  keeperDeposit?: KeeperDepositHealth;
+  /** Each sizing group's loss at its planned gap against its room, by the group's name. */
+  exposure?: Record<string, GroupExposureHealth>;
 };
 
 /** A bot's health as it goes: duties, markets, groups and custody, read out as one report. */
@@ -84,6 +103,8 @@ export class Health {
   private groups: Record<string, string> | undefined;
   private custody: HealthReport["custody"];
   private rollupFees: RollupFeeHealth | undefined;
+  private deposit: KeeperDepositHealth | undefined;
+  private groupExposure: Record<string, GroupExposureHealth> | undefined;
 
   constructor(
     readonly bot: string,
@@ -146,6 +167,16 @@ export class Health {
     this.rollupFees = spent;
   }
 
+  /** The keeper's collateral against the largest takeover the position caps allow. */
+  keeperDeposit(check: KeeperDepositHealth): void {
+    this.deposit = check;
+  }
+
+  /** Each group's loss at its planned gap against its room, by group name. */
+  exposure(byGroup: Record<string, GroupExposureHealth>): void {
+    this.groupExposure = byGroup;
+  }
+
   report(nowMs: number): HealthReport {
     const report: HealthReport = {
       v: HEALTH_VERSION,
@@ -162,6 +193,8 @@ export class Health {
     if (this.groups !== undefined) report.groups = this.groups;
     if (this.custody !== undefined) report.custody = this.custody;
     if (this.rollupFees !== undefined) report.rollupFees = this.rollupFees;
+    if (this.deposit !== undefined) report.keeperDeposit = this.deposit;
+    if (this.groupExposure !== undefined) report.exposure = this.groupExposure;
     return report;
   }
 }

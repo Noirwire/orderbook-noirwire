@@ -70,6 +70,7 @@ import {
   startWindDown,
   type CursorState,
   type Exchange,
+  type InboxRecord,
   type InboxState,
   type MarketLimits,
   type MarketParams,
@@ -80,13 +81,13 @@ import {
   type SizingSettings,
 } from "../sdk/dist/index.js";
 import {
-  MIN_SOURCES,
   atomsPerLot,
   gapBps,
   gatherQuotes,
   referenceOf,
   referenceSources,
   type Lot,
+  type Quote,
 } from "../sdk/dist/operator/index.js";
 import { statusCode } from "./administering";
 import { depositingAs, sendingAs, type Target } from "./deployment";
@@ -110,17 +111,20 @@ import {
   markLines,
   markedUpTo,
   marksOf,
+  overrideRefusal,
   overrideRequested,
   readinessRefusal,
   refundToRefusal,
   resumeCheckRefusal,
   resumeReference,
+  reusableRefundAccount,
   riseLine,
   rollupTime,
   sweepSeenRefusal,
   sweepUpTo,
   sweptAmount,
   updateReadsBack,
+  windDownOpenRefusal,
   viewReadOf,
   windDownNotice,
   windDownRefusal,
@@ -418,6 +422,11 @@ const features: AdminStep<RequestOf<"features">> = {
         `The gates are ${ctx.root.gates} (${namesOf(ctx.root.gates)}) already. Nothing was sent.`,
       );
     }
+    const refusal = windDownOpenRefusal(
+      request,
+      lossSettingsOf(ctx.rootData).deadAfter,
+    );
+    if (refusal) throw new Error(refusal);
     shown(
       "gates",
       `${ctx.root.gates} (${namesOf(ctx.root.gates)}) to ${gates} (${namesOf(gates)})`,
@@ -560,24 +569,31 @@ function coveredLots(
 }
 
 /**
- * The resume's outside price in quote atoms per `lot`: the median of the
- * market's public sources, fetched now, or the operator's override, which is
- * printed first on its own line. Too few fresh sources is refused, naming the
- * market and the override.
+ * What the sources that answered give as the outside price: the reference in
+ * quote atoms per lot, or why they give none (too few answered, or those that
+ * did do not agree).
+ */
+function sourcesAnswer(
+  quotes: Pick<Quote, "atoms" | "timed">[],
+): { atoms: bigint } | { why: string } {
+  try {
+    return { atoms: referenceOf(quotes) };
+  } catch (error) {
+    return { why: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * The resume's outside price in quote atoms per `lot`: the reference of the
+ * market's public sources, fetched now. The operator's override is taken only
+ * where they give none, and is printed first on its own line. No price from
+ * the sources and no override is refused, naming the market and the override.
  */
 async function outsidePrice(
   request: RequestOf<"market-status">,
   lot: Lot,
 ): Promise<bigint> {
   const reference = resumeReference(request.referenceOverride ?? null);
-  if (reference.from === "override") {
-    const atoms = atomsPerLot(reference.price, lot);
-    shown(
-      "OVERRIDE",
-      `the outside price is REFERENCE=${process.env.REFERENCE} USD, ${atoms} quote atoms a lot, typed by the operator and not fetched: check it on two public exchanges before APPLY=yes`,
-    );
-    return atoms;
-  }
   const symbol =
     LAUNCH_MARKETS.find(({ id }) => id === request.marketId)?.symbol ?? "";
   const answered = await gatherQuotes(referenceSources(lot, fetch, symbol));
@@ -590,12 +606,23 @@ async function outsidePrice(
   for (const { name, why } of skipped) {
     console.error(`reference source ${name} skipped: ${why}`);
   }
-  if (quotes.length < MIN_SOURCES) {
+  const answer = sourcesAnswer(quotes);
+  if (reference.from === "override") {
+    const refusal = overrideRefusal(request.marketId, symbol, answer);
+    if (refusal !== null) throw new Error(refusal);
+    const atoms = atomsPerLot(reference.price, lot);
+    shown(
+      "OVERRIDE",
+      `the outside price is REFERENCE=${process.env.REFERENCE} USD, ${atoms} quote atoms a lot, typed by the operator and not fetched, because the public sources gave none (${"why" in answer ? answer.why : ""}): check it on two public exchanges before APPLY=yes`,
+    );
+    return atoms;
+  }
+  if (!("atoms" in answer)) {
     throw new Error(
-      `Market ${request.marketId} (${symbol}) has ${quotes.length} public price source${quotes.length === 1 ? "" : "s"} with a fresh price, ${MIN_SOURCES} needed (each one skipped is listed above). Read the price in USD of one whole base token on two public exchanges now, and give it as REFERENCE=<it> REFERENCE_OVERRIDE=yes. Nothing was sent.`,
+      `Market ${request.marketId} (${symbol}) has no outside price from its public sources: ${answer.why} (each source skipped is listed above). Read the price in USD of one whole base token on two public exchanges now, and give it as REFERENCE=<it> REFERENCE_OVERRIDE=yes. Nothing was sent.`,
     );
   }
-  const median = referenceOf(quotes);
+  const median = answer.atoms;
   shown(
     "outside price",
     `${median} quote atoms a lot, the median of ${quotes.map(({ name }) => name).join(", ")}`,
@@ -1348,6 +1375,44 @@ async function refundAccount(
   }
 }
 
+/**
+ * The token account of the inbox's mint that record `seq`'s depositor already
+ * holds and the refund can go to, at finalized commitment. Refused, with
+ * nothing sent, where it holds none: the admin then makes one, once.
+ */
+async function heldRefundAccount(
+  ctx: AdminContext,
+  seq: bigint,
+  record: InboxRecord | undefined,
+  mint: PublicKey,
+): Promise<string> {
+  if (record === undefined) {
+    throw new Error(
+      `The inbox ring does not hold record ${seq}. Nothing was sent.`,
+    );
+  }
+  const { value } = await ctx.on.solana.getTokenAccountsByOwner(
+    record.depositor,
+    { mint },
+    "finalized",
+  );
+  const found = reusableRefundAccount(
+    seq,
+    record,
+    mint,
+    value.map(({ pubkey, account }) => ({
+      address: pubkey,
+      account: unpackAccount(pubkey, account, TOKEN_PROGRAM_ID),
+    })),
+  );
+  if (found === null) {
+    throw new Error(
+      `Depositor ${record.depositor.toBase58()} holds no token account of the mint that can take the refund (an initialised, unfrozen one with no delegate). Make one owned by the depositor, once, and send the refund with TO=<that account>; a depositor who holds an account is never given another. Nothing was sent.`,
+    );
+  }
+  return found;
+}
+
 const recordOf = (found: InboxState, seq: bigint) =>
   found.records.find((record) => record.seq === seq);
 
@@ -1355,12 +1420,15 @@ const inboxRefund: AdminStep<RequestOf<"inbox-refund">> = {
   async build(ctx, request) {
     const found = await inboxSetUp(ctx, "finalized");
     const record = recordOf(found, request.seq);
-    const to = new PublicKey(request.to);
+    const target =
+      request.to ??
+      (await heldRefundAccount(ctx, request.seq, record, found.mint));
+    const to = new PublicKey(target);
     const refusal = refundToRefusal(
       request.seq,
       record,
       found.mint,
-      request.to,
+      target,
       await refundAccount(ctx, to),
     );
     if (refusal || record === undefined) {
@@ -1368,7 +1436,7 @@ const inboxRefund: AdminStep<RequestOf<"inbox-refund">> = {
     }
     shown(
       "refund",
-      `record ${record.seq}, ${record.amount} atoms, to ${request.to} of its depositor ${record.depositor.toBase58()}, in place of the depositor's associated token account; anyone may send it, so the admin pays the fee on Solana alone`,
+      `record ${record.seq}, ${record.amount} atoms, to ${target} of its depositor ${record.depositor.toBase58()}, in place of the depositor's associated token account; anyone may send it, so the admin pays the fee on Solana alone`,
     );
     return [
       inboxesOf(ctx).refundDeposit(

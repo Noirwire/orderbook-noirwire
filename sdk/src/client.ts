@@ -76,6 +76,12 @@ import {
 import { EXIT_RESULT_KIND, exitsOfView, type ExitLine } from "./v4/exits.js";
 import { marketsWithExt } from "./v4/funding.js";
 import {
+  MarginInstructionsV4,
+  RESULT_MARGIN_MODE,
+  RESULT_MOVE_ISOLATED,
+  type MarginV4Call,
+} from "./v4/margin.js";
+import {
   InstructionsV4,
   type ExitSpec,
   type PlaceOrderV4Call,
@@ -133,8 +139,9 @@ export type TraderClientOptions = {
    * exit taken back), asks the compute budget program for this many units, 1
    * to `MAX_COMPUTE_UNITS`, the same request every time, and none is sent
    * with `extend_compute`. Pick
-   * a number that covers the costliest call the client sends. Unset by
-   * default: no call asks for compute.
+   * a number that covers the costliest call the client sends. Unset: on the
+   * next layout every call asks for `MAX_COMPUTE_UNITS`, which covers its
+   * costliest order; on the current layout no call asks for compute.
    */
   computeUnits?: number;
 };
@@ -197,6 +204,10 @@ const refusedForItsExpiry = (error: unknown) =>
   error instanceof TransactionFailed &&
   error.code !== null &&
   EXPIRY_REFUSALS.includes(error.code);
+
+const NEXT_LAYOUT_COMPUTE_REQUEST = ComputeBudgetProgram.setComputeUnitLimit({
+  units: MAX_COMPUTE_UNITS,
+});
 
 /** The one compute request every order-key call carries when `units` is set. */
 function computeRequestOf(
@@ -337,6 +348,7 @@ export class TraderClient {
   readonly instructions: Instructions;
   readonly addresses: Addresses;
   private readonly exitCalls: InstructionsV4;
+  private readonly marginCalls: MarginInstructionsV4;
   reader: Connection;
   private readonly feed?: ViewFeed;
   private readonly blockhashes: BlockhashCache;
@@ -362,6 +374,7 @@ export class TraderClient {
     this.instructions = options.instructions ?? new Instructions(programId);
     this.addresses = this.instructions.addresses;
     this.exitCalls = new InstructionsV4(this.instructions.programId);
+    this.marginCalls = new MarginInstructionsV4(this.instructions.programId);
     this.computeRequest = computeRequestOf(options.computeUnits);
     this.blockhashes = new BlockhashCache(connection);
     this.clock = new RollupClock(connection);
@@ -464,6 +477,7 @@ export class TraderClient {
         statusCheckMs: options.statusCheckMs ?? ORDER_WAITS.statusCheckMs,
         pushWaitMs: options.pushWaitMs ?? ORDER_WAITS.pushWaitMs,
       },
+      this.computeFor(valued),
       (use, clientOrderId, expiresAt) => [
         this.instructions.placeOrder(
           {
@@ -599,10 +613,12 @@ export class TraderClient {
   ): Promise<Withdrawn> {
     const to = associatedTokenAddress(this.owner, token.mint);
     const perp = await this.perpMarkets();
+    const compute = this.computeFor(await this.nextLayoutValuation(0));
     const { watched, confirmation } = await this.keyedCall(
       null,
       expirySeconds ?? DEFAULT_EXPIRY_SECONDS,
       UNREPEATED_CALL_WAITS,
+      compute,
       (use, _clientOrderId, expiresAt) => [
         this.instructions.withdrawByKey(
           use.keypair.publicKey,
@@ -812,19 +828,84 @@ export class TraderClient {
   }
 
   /**
+   * Puts the next layout's market `marketId` in isolated margin when
+   * `isolated`, else back in cross, in one call; a refusal is a result whose
+   * `code` says why (a position, an order or an exit on the market, no free
+   * inline slot, a bucket in debt).
+   */
+  async setMarginMode(
+    marketId: number,
+    isolated: boolean,
+    expirySeconds?: number,
+  ): Promise<OrderResult & Timing> {
+    const valued = await this.marginCallOn(marketId);
+    return this.keyed(
+      RESULT_MARGIN_MODE,
+      marketId,
+      (call) => this.marginCalls.setMarginMode(valued(call), isolated),
+      false,
+      expirySeconds,
+    );
+  }
+
+  /**
+   * Moves `amount` atoms from the seat's collateral into the isolated bucket
+   * of the next layout's market `marketId`, or out of it when negative, in
+   * one call: the result's `filled` is the bucket's cash after it
+   * (`bucketCashOfResult`).
+   */
+  async moveIsolated(
+    marketId: number,
+    amount: bigint,
+    expirySeconds?: number,
+  ): Promise<OrderResult & Timing> {
+    const valued = await this.marginCallOn(marketId);
+    return this.keyed(
+      RESULT_MOVE_ISOLATED,
+      marketId,
+      (call) => this.marginCalls.moveIsolated(valued(call), amount),
+      false,
+      expirySeconds,
+    );
+  }
+
+  /**
    * An order-key call on `marketId` as the next layout's exit calls take it,
    * valued from the root record read now (`nextLayoutValuation`).
    */
   private async exitCallOn(
     marketId: number,
   ): Promise<(call: OrderKeyCall) => PlaceOrderV4Call> {
+    const valued = await this.valuedOnNextLayout("exits run", marketId);
+    return ({ riskMarkets: _, ...call }) => ({ ...call, ...valued });
+  }
+
+  /**
+   * An order-key call on `marketId` as the isolated margin calls take it:
+   * every perp market's risk page and every pool page, from the root record
+   * read now.
+   */
+  private async marginCallOn(
+    marketId: number,
+  ): Promise<(call: OrderKeyCall) => MarginV4Call & { riskPages: number[] }> {
+    const { riskPages, poolPages = [] } = await this.valuedOnNextLayout(
+      "isolated margin runs",
+      marketId,
+    );
+    return ({ riskMarkets: _, ...call }) => ({ ...call, riskPages, poolPages });
+  }
+
+  private async valuedOnNextLayout(
+    what: string,
+    marketId: number,
+  ): Promise<NextLayoutValuation> {
     const valued = await this.nextLayoutValuation(marketId);
     if (!valued) {
       throw new Error(
-        `exits run on the next layout only, and its root record does not exist: market ${marketId}`,
+        `${what} on the next layout only, and its root record does not exist: market ${marketId}`,
       );
     }
-    return ({ riskMarkets: _, ...call }) => ({ ...call, ...valued });
+    return valued;
   }
 
   /**
@@ -917,6 +998,7 @@ export class TraderClient {
     const perp = await this.perpMarkets();
     const market = typeof marketId === "function" ? marketId(perp) : marketId;
     const valued = await this.nextLayoutValuation(market);
+    const compute = this.computeFor(valued);
     return this.sendKeyed(
       kind,
       (use, clientOrderId, expiresAt) => [
@@ -924,11 +1006,24 @@ export class TraderClient {
           ...this.keyCall(use, market, clientOrderId, expiresAt, perp),
           ...valued,
         }),
-        ...(extend && !this.computeRequest
-          ? [this.instructions.extendCompute()]
-          : []),
+        ...(extend && !compute ? [this.instructions.extendCompute()] : []),
       ],
+      compute,
       expirySeconds,
+    );
+  }
+
+  /**
+   * The compute request every order-key call carries: the one `computeUnits`
+   * set, else on the next layout the whole ceiling, since its costliest order
+   * comes within 100,000 units of it and a request that differed by call would
+   * mark the call; none on the current layout.
+   */
+  private computeFor(
+    valued: NextLayoutValuation | undefined,
+  ): TransactionInstruction | undefined {
+    return (
+      this.computeRequest ?? (valued ? NEXT_LAYOUT_COMPUTE_REQUEST : undefined)
     );
   }
 
@@ -936,12 +1031,14 @@ export class TraderClient {
   private async sendKeyed(
     kind: number,
     build: BuildInstructions,
+    compute: TransactionInstruction | undefined,
     expirySeconds = DEFAULT_EXPIRY_SECONDS,
   ): Promise<OrderResult & Timing> {
     const { watched, confirmation } = await this.keyedCall(
       kind,
       expirySeconds,
       UNREPEATED_CALL_WAITS,
+      compute,
       build,
     );
     const { sentAt } = confirmation;
@@ -959,6 +1056,7 @@ export class TraderClient {
     kind: number | null,
     expirySeconds: number,
     waits: Waits,
+    compute: TransactionInstruction | undefined,
     build: BuildInstructions,
     now?: () => number,
   ): Promise<{ watched: Watched; confirmation: Confirmation }> {
@@ -967,7 +1065,7 @@ export class TraderClient {
       const expiresAt = clock() + within;
       const watched = this.begin(before, kind, expiresAt);
       const confirmation = await this.confirmed(watched, clock, waits, () => [
-        ...(this.computeRequest ? [this.computeRequest] : []),
+        ...(compute ? [compute] : []),
         ...build(watched.use, watched.clientOrderId, BigInt(expiresAt)),
       ]);
       return { watched, confirmation };

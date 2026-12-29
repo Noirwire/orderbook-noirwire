@@ -80,11 +80,12 @@ import {
   send,
   throughThePort,
 } from "../support";
-import { refuses, stranger, type Trader } from "../orderbook/world";
+import { oracle, refuses, stranger, type Trader } from "../orderbook/world";
 import { bid, measured, offer, reportedUnits } from "./markets";
 import { ledgerSeats, perpsOnChain } from "./protection-support";
 import { seatedWith } from "./seats";
 import {
+  afterLastAccepted,
   gatesOnChain,
   keyedCall,
   next,
@@ -142,6 +143,27 @@ const FALLEN = 115_000n;
 async function sessionsOnChain() {
   const ids = marketsWithExt(await throughThePort(nextAddresses.root4));
   return sessionStatesOf(await riskRows(PROGRAM_ID, reader, ids));
+}
+
+/**
+ * The oracle prints market `marketId`'s mark again, unchanged, stamped now, as the
+ * crank keeps a market's mark fresh up to its close: a close on a mark older than the
+ * market's max price age is refused, and S's last print came from the funding story.
+ */
+async function markedFresh(marketId: number) {
+  await afterLastAccepted(marketId);
+  const { mark } = await riskRowOnChain(marketId);
+  await send(
+    rollup,
+    next.publishPrice(
+      oracle.publicKey,
+      marketId,
+      mark,
+      BigInt(await rollupNow()),
+      true,
+    ),
+    oracle,
+  );
 }
 
 /** Every call the session bot's plan holds at `nowMs`, sent as the session authority. */
@@ -203,6 +225,7 @@ describe("the bots on the next layout", () => {
     );
     expect((await riskRowOnChain(S)).session).to.equal(SESSION.open);
     expect((await sessionRound(OPEN)).steps).to.deep.equal([]);
+    await markedFresh(S);
     const closing = await sessionRound(CLOSE);
     story.closed = closing.steps
       .filter(({ to }) => to === SESSION.closed)

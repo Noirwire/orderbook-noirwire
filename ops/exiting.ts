@@ -132,29 +132,6 @@ export function roundTripRefusal(
     : `A round trip is a proof done with dust: it takes ${ROUND_TRIP_MOST_TOKENS} tokens at the most, and ${atoms} atoms is more. Use the exit target to move more. Nothing was sent.`;
 }
 
-/**
- * What to do about the owner's token account, which the program's withdrawal
- * pays into and the rollup must already show, when it does not:
- * `create` the owner's ephemeral balance on Solana and delegate it,
- * `delegate` one that exists on Solana but was handed back to it, or `wait`
- * for the rollup to show one that is delegated to this rollup already. A
- * balance delegated to another rollup is refused, since only its owner could
- * undo that.
- */
-export function rollupBalanceStep(
-  existsOnSolana: boolean,
-  delegatedTo: PublicKey | null,
-  validator: PublicKey,
-): "create" | "delegate" | "wait" {
-  if (delegatedTo && !delegatedTo.equals(validator)) {
-    throw new Error(
-      `The owner's balance is delegated to ${delegatedTo.toBase58()}, not to this rollup (${validator.toBase58()}). Nothing was sent.`,
-    );
-  }
-  if (delegatedTo) return "wait";
-  return existsOnSolana ? "delegate" : "create";
-}
-
 /** Why the owner's balance cannot be made in a sealed custody's rollup, or null: a sealed balance is made by the deposit's own move. */
 export function sealedBalanceRefusal(
   visibility: CustodyVisibility,

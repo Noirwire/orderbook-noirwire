@@ -80,9 +80,11 @@ import {
   markedUpTo,
   marksOf,
   nextAdminRequest,
+  overrideRefusal,
   readinessRefusal,
   refundToRefusal,
   resumeCheckRefusal,
+  reusableRefundAccount,
   resumeReference,
   riseLine,
   sweepSeenRefusal,
@@ -91,6 +93,7 @@ import {
   updateReadsBack,
   viewReadOf,
   windDownNotice,
+  windDownOpenRefusal,
   windDownRefusal,
   type CreditRead,
   type PendingRecord,
@@ -711,20 +714,25 @@ describe("the admin command of the next layout", () => {
       nextAdminRequest({
         ACTION: "loss-settings",
         PROFIT_WAIT: "3600",
-        DEAD_AFTER: "0",
+        DEAD_AFTER: "3600",
         ...over,
       });
     expect(loss({})).to.deep.equal({
       action: "loss-settings",
       apply: false,
-      settings: { profitWait: 3_600, deadAfter: 0 },
+      settings: { profitWait: 3_600, deadAfter: 3_600 },
+    });
+    expect(loss({ DEAD_AFTER: "604800" })).to.deep.include({
+      settings: { profitWait: 3_600, deadAfter: 604_800 },
     });
     expect(() => loss({ PROFIT_WAIT: "604801" })).to.throw(
       /outside the program's bounds/,
     );
-    expect(() => loss({ DEAD_AFTER: "3599" })).to.throw(
-      /outside the program's bounds/,
-    );
+    for (const DEAD_AFTER of ["0", "3599", "604801"]) {
+      expect(() => loss({ DEAD_AFTER }), DEAD_AFTER).to.throw(
+        /outside the program's bounds.*DEAD_AFTER 3600 to 604800 seconds/,
+      );
+    }
     expect(
       nextAdminRequest({ ACTION: "insurance-spent", MARKET: "3" }),
     ).to.deep.equal({ action: "insurance-spent", apply: false, marketId: 3 });
@@ -1070,6 +1078,27 @@ describe("the admin command's steps after the switch", () => {
       expect(resume, part).to.include(part);
     }
     expect(resume).to.match(/shown\( ?"OVERRIDE",/);
+  });
+
+  it("takes a typed outside price only where the market's public sources cannot give one, and refuses it where they can", () => {
+    expect(overrideRefusal(4, "NVDA", { atoms: 1_500_000n })).to.match(
+      /Market 4 \(NVDA\): its public sources give an outside price, 1500000 quote atoms a lot.*REFERENCE_OVERRIDE.*Nothing was sent\.$/,
+    );
+    expect(
+      overrideRefusal(4, "NVDA", { why: "1 reference source answered" }),
+    ).to.equal(null);
+    const steps = readFileSync("ops/next-admin-steps.ts", "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    const outside = steps.slice(
+      steps.indexOf("async function outsidePrice("),
+      steps.indexOf("async function resumeChecked("),
+    );
+    expect(
+      outside.indexOf("gatherQuotes("),
+      "the sources are asked before an override is taken",
+    ).to.be.within(0, outside.indexOf("overrideRefusal("));
   });
 
   it("resumes a market only once it has its heap and its extension", () => {
@@ -1535,6 +1564,16 @@ describe("the admin command's wind-down", () => {
     expect(
       nextAdminRequest({ ACTION: "features", OPEN: "wind_down" }),
     ).to.deep.include({ open: 1 << 14, close: 0 });
+  });
+
+  it("refuses to open the wind-down while no dead-feed age is stored, naming the call that stores one", () => {
+    const windDown = { open: 1 << 14, close: 0 };
+    expect(windDownOpenRefusal(windDown, 0)).to.match(
+      /dead-feed age is 0.*ACTION=loss-settings/,
+    );
+    expect(windDownOpenRefusal(windDown, 3_600)).to.equal(null);
+    expect(windDownOpenRefusal({ open: 1 << 13, close: 0 }, 0)).to.equal(null);
+    expect(windDownOpenRefusal({ open: 0, close: 1 << 14 }, 0)).to.equal(null);
   });
 
   it("refuses a market it cannot wind down, and a price outside the market's move band of its last mark, compared exactly", () => {
@@ -2021,7 +2060,6 @@ describe("the admin command's deposit inbox steps", () => {
     const refusals: [Record<string, string>, RegExp][] = [
       [{ ACTION: "inbox-refund", TO: to }, /SEQ/],
       [{ ACTION: "inbox-refund", SEQ: "0", TO: to }, /SEQ is 0/],
-      [{ ACTION: "inbox-refund", SEQ: "7" }, /TO/],
       [{ ACTION: "inbox-refund", SEQ: "7", TO: "nobody" }, /TO/],
     ];
     for (const [settings, refusal] of refusals) {
@@ -2095,6 +2133,50 @@ describe("the admin command's deposit inbox steps", () => {
     expect(source).to.include('"finalized"');
     const bot = readFileSync("ops/inbox-credit.ts", "utf8");
     expect(bot).to.not.match(/createAssociatedTokenAccount|createAccount/);
+  });
+
+  it("pays a refund to a token account its depositor already holds, and creates none unless it holds none", () => {
+    const [depositor, other] = depositors;
+    const mint = Keypair.generate().publicKey;
+    const record = {
+      seq: 7n,
+      depositor,
+      state: RECORD_STATE.refundable,
+    };
+    const held = {
+      mint,
+      owner: depositor,
+      delegate: null,
+      isInitialized: true,
+      isFrozen: false,
+    };
+    const at = () => Keypair.generate().publicKey;
+    const frozen = { address: at(), account: { ...held, isFrozen: true } };
+    const delegated = { address: at(), account: { ...held, delegate: other } };
+    const good = { address: at(), account: held };
+    const second = { address: at(), account: held };
+    expect(
+      reusableRefundAccount(7n, record, mint, [
+        frozen,
+        delegated,
+        good,
+        second,
+      ]),
+    ).to.equal(good.address.toBase58());
+    expect(
+      reusableRefundAccount(7n, record, mint, [frozen, delegated]),
+    ).to.equal(null);
+    expect(reusableRefundAccount(7n, record, mint, [])).to.equal(null);
+    expect(
+      nextAdminRequest({ ACTION: "inbox-refund", SEQ: "7" }),
+      "TO may be left out: the tool then looks for an account the depositor already holds",
+    ).to.deep.equal({
+      action: "inbox-refund",
+      apply: false,
+      seq: 7n,
+      to: null,
+    });
+    expect(NEXT_ADMIN_HELP["inbox-refund"]).to.match(/already holds/);
   });
 
   it("prints what the inbox admin signs on Solana and sends none of it, reading the rollup at finalized commitment", () => {

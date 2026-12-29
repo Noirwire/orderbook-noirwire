@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import nacl from "tweetnacl";
 import {
+  EPHEMERAL_SPL_TOKEN_PROGRAM_ID,
+  deriveEphemeralAta,
+} from "@magicblock-labs/ephemeral-rollups-sdk";
+import {
   ComputeBudgetProgram,
   Ed25519Program,
   Keypair,
@@ -16,6 +20,12 @@ import {
 import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  RISK_PAGE_LEN,
+  RISK_PAGE_TAG,
+  decodeRiskPage,
+  rollupBalanceStep,
+  rollupBalanceTransaction,
   Addresses,
   AddressesV4,
   EXCHANGE_LAYOUT,
@@ -67,6 +77,9 @@ import {
   EXIT_WHOLE,
   HOME_PAGES_ON,
   InstructionsV4,
+  MarginInstructionsV4,
+  RESULT_MARGIN_MODE,
+  RESULT_MOVE_ISOLATED,
   MAX_COMPUTE_UNITS,
   POOL_PAGE_NUMBERS,
   PROGRAM_ID,
@@ -101,6 +114,8 @@ const KIND_OF: [string, number][] = [
   ["list_exits_v4", EXIT_RESULT_KIND.listExits],
   ["replace_trigger_v4", EXIT_RESULT_KIND.replaceTrigger],
   ["cancel_exits_v4", EXIT_RESULT_KIND.cancelExits],
+  ["set_margin_mode_v4", RESULT_MARGIN_MODE],
+  ["move_isolated_v4", RESULT_MOVE_ISOLATED],
 ];
 
 /** Where a view's snapshot keeps its market, its list's marker and count, and the list. */
@@ -190,7 +205,7 @@ class FakeRollup {
    * the markets with an extension and whether the pool is on. Null for an
    * exchange with none.
    */
-  root: RootRecord | null = { perps: [], extended: [], poolOn: false };
+  root: RootRecord | null = null;
   orderKeys: PublicKey[];
   /** The counter of the owner's key replacements, signed or not. */
   ownerNonce = 0;
@@ -1175,6 +1190,7 @@ describe("the client, against a fake rollup", () => {
       PROGRAM_ID,
       { instructions: calls, computeUnits: 600_000 },
     );
+    rollup.root = { perps: [], extended: [], poolOn: false };
     const sentBy = async (call: () => Promise<unknown>) => {
       await call();
       return Transaction.from(rollup.sent[rollup.sent.length - 1]);
@@ -1221,6 +1237,75 @@ describe("the client, against a fake rollup", () => {
     }
     sameKeys(keys, rollup);
     client.close();
+  });
+
+  it("on the next layout asks for the whole compute ceiling in every call it signs, whatever it is, unless computeUnits says otherwise, and on the current layout asks for none", async () => {
+    const token = { mint: Keypair.generate().publicKey, custodyNonce: 1n };
+    const unitsOf = (transaction: Transaction) =>
+      transaction.instructions
+        .filter((instruction) =>
+          instruction.programId.equals(ComputeBudgetProgram.programId),
+        )
+        .map((instruction) => instruction.data.readUInt32LE(1));
+    const extendCompute = new Instructions().extendCompute();
+    const withExtend = (transaction: Transaction) =>
+      transaction.instructions.some(
+        (instruction) =>
+          instruction.programId.equals(extendCompute.programId) &&
+          instruction.data.equals(extendCompute.data),
+      );
+    const asked = async (
+      root: RootRecord | null,
+      computeUnits?: number,
+    ): Promise<Record<string, { units: number[]; extended: boolean }>> => {
+      const keys = OrderKeyManager.fresh(seed());
+      const rollup = new FakeRollup(keys);
+      rollup.root = root;
+      const client = new TraderClient(
+        rollup.connection,
+        rollup.connection,
+        rollup.owner,
+        keys,
+        PROGRAM_ID,
+        { instructions: new NextLayoutCalls(), computeUnits },
+      );
+      const sentBy = async (call: () => Promise<unknown>) => {
+        await call();
+        return Transaction.from(rollup.sent[rollup.sent.length - 1]);
+      };
+      const sent = {
+        order: await sentBy(() => client.placeOrder(0, bid)),
+        cancel: await sentBy(() => client.cancelOrder(0, 1n)),
+        cancelAll: await sentBy(() => client.cancelAll(0)),
+        sync: await sentBy(() => client.syncView(0)),
+        withdrawal: await sentBy(() =>
+          client.withdrawByKey(token, { collateral: true }, 5n),
+        ),
+      };
+      client.close();
+      return Object.fromEntries(
+        Object.entries(sent).map(([name, transaction]) => [
+          name,
+          { units: unitsOf(transaction), extended: withExtend(transaction) },
+        ]),
+      );
+    };
+    const next: RootRecord = { perps: [0], extended: [], poolOn: true };
+    for (const [name, call] of Object.entries(await asked(next))) {
+      expect(call, name).to.deep.equal({
+        units: [MAX_COMPUTE_UNITS],
+        extended: false,
+      });
+    }
+    for (const [name, call] of Object.entries(await asked(next, 700_000))) {
+      expect(call.units, name).to.deep.equal([700_000]);
+    }
+    const current = await asked(null);
+    for (const [name, call] of Object.entries(current)) {
+      expect(call.units, name).to.deep.equal([]);
+    }
+    expect(current.cancelAll.extended).to.equal(true);
+    expect(current.order.extended).to.equal(false);
   });
 
   it("refuses a computeUnits that the compute budget program would not grant", () => {
@@ -1327,6 +1412,7 @@ describe("the client, against a fake rollup", () => {
       .build();
     expect(line).to.have.length(EXIT_VIEW_LEN);
     rollup.exitLines = [line];
+    rollup.root = { perps: [], extended: [], poolOn: false };
 
     const { exits } = await client.listExits(0);
     expect(exits).to.deep.equal([
@@ -1508,6 +1594,94 @@ describe("the client, against a fake rollup", () => {
       const refused = await call().catch((error: unknown) => error);
       expect(String(refused)).to.include(
         "exits run on the next layout only, and its root record does not exist: market 0",
+      );
+    }
+    expect(rollup.sent).to.have.length(0);
+    client.close();
+  });
+
+  it("sets the margin mode and moves collateral into and out of a market's bucket with no builders passed, valued from the root record", async () => {
+    const { keys, rollup, client } = trader();
+    const margin = new MarginInstructionsV4();
+    const marketId = 9;
+    const sent = async (call: () => Promise<unknown>) => {
+      const before = rollup.sent.length;
+      await call();
+      expect(rollup.sent).to.have.length(before + 1);
+      const [instruction] = Transaction.from(
+        rollup.sent[before],
+      ).instructions.filter((each) => each.programId.equals(PROGRAM_ID));
+      const { data } = instruction;
+      return {
+        instruction,
+        call: {
+          orderKey: instruction.keys[0].pubkey,
+          owner: rollup.owner,
+          expiresAt: data.readBigInt64LE(8),
+          replacement: new PublicKey(data.subarray(16, 48)),
+          clientOrderId: data.readBigUInt64LE(48),
+          marketId,
+        },
+      };
+    };
+    const shape = ({
+      keys: [first, ...rest],
+      data,
+    }: TransactionInstruction) => ({
+      signer: [first.pubkey.toBase58(), first.isSigner],
+      accounts: rest.map(
+        ({ pubkey, isSigner, isWritable }) =>
+          `${pubkey.toBase58()} ${isSigner} ${isWritable}`,
+      ),
+      data: data.toString("hex"),
+    });
+    const cases: {
+      root: RootRecord;
+      riskPages: number[];
+      poolPages: number[];
+    }[] = [
+      {
+        root: { perps: [1, 9, 17], extended: [], poolOn: true },
+        riskPages: [0, 1, 2],
+        poolPages: POOL_PAGE_NUMBERS,
+      },
+      {
+        root: { perps: [9], extended: [], poolOn: false },
+        riskPages: [1],
+        poolPages: [],
+      },
+    ];
+    for (const { root, riskPages, poolPages } of cases) {
+      const named = JSON.stringify(root);
+      rollup.root = root;
+      const mode = await sent(() => client.setMarginMode(marketId, true));
+      expect(shape(mode.instruction), `mode, ${named}`).to.deep.equal(
+        shape(margin.setMarginMode({ ...mode.call, poolPages }, true)),
+      );
+      const moved = await sent(() => client.moveIsolated(marketId, -5n));
+      expect(shape(moved.instruction), `move, ${named}`).to.deep.equal(
+        shape(
+          margin.moveIsolated({ ...moved.call, poolPages, riskPages }, -5n),
+        ),
+      );
+    }
+    expect(rollup.written.map(({ kind }) => kind)).to.deep.equal(
+      cases.flatMap(() => [RESULT_MARGIN_MODE, RESULT_MOVE_ISOLATED]),
+    );
+    sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("refuses a margin call where the exchange has no root record, before anything is signed", async () => {
+    const { rollup, client } = trader();
+    rollup.root = null;
+    for (const call of [
+      () => client.setMarginMode(0, true),
+      () => client.moveIsolated(0, 1n),
+    ]) {
+      const refused = await call().catch((error: unknown) => error);
+      expect(String(refused)).to.include(
+        "isolated margin runs on the next layout only, and its root record does not exist: market 0",
       );
     }
     expect(rollup.sent).to.have.length(0);
@@ -2173,5 +2347,106 @@ describe("the public statistics on either layout", () => {
     expect(readFileSync("ops/network.ts", "utf8")).to.match(
       /statsAccountOf\(layout, addresses\.programId\)/,
     );
+  });
+});
+
+describe("the rollup token account of a trader, made from the SDK's own builders", () => {
+  const validator = Keypair.generate().publicKey;
+  const owner = Keypair.generate().publicKey;
+  const payer = Keypair.generate().publicKey;
+  const mint = Keypair.generate().publicKey;
+  const made = { payer, owner, mint, validator };
+  const flags = (built: TransactionInstruction[]) =>
+    built.flatMap(({ keys }) =>
+      keys.filter(({ isSigner }) => isSigner).map(({ pubkey }) => pubkey),
+    );
+
+  it("picks the step from what exists on Solana and where the balance is delegated", () => {
+    const other = Keypair.generate().publicKey;
+    expect(rollupBalanceStep(false, null, validator)).to.equal("create");
+    expect(rollupBalanceStep(true, null, validator)).to.equal("delegate");
+    expect(rollupBalanceStep(true, validator, validator)).to.equal("wait");
+    expect(() => rollupBalanceStep(true, other, validator)).to.throw(
+      /not to this rollup/,
+    );
+  });
+
+  it("creates the token account, then the balance, then delegates it, all paid by the payer", () => {
+    const { instructions, signers } = rollupBalanceTransaction("create", made);
+    expect(instructions).to.have.length(3);
+    expect(
+      instructions.map(({ programId }) => programId.toBase58()),
+    ).to.deep.equal([
+      ASSOCIATED_TOKEN_PROGRAM_ID.toBase58(),
+      EPHEMERAL_SPL_TOKEN_PROGRAM_ID.toBase58(),
+      EPHEMERAL_SPL_TOKEN_PROGRAM_ID.toBase58(),
+    ]);
+    expect(instructions[0].keys[0].pubkey.toBase58()).to.equal(
+      payer.toBase58(),
+    );
+    expect(instructions[0].keys[2].pubkey.toBase58()).to.equal(
+      owner.toBase58(),
+    );
+    expect(instructions[1].keys[0].pubkey.toBase58()).to.equal(
+      deriveEphemeralAta(owner, mint)[0].toBase58(),
+    );
+    expect(instructions[2].data.subarray(1).toString("hex")).to.equal(
+      validator.toBuffer().toString("hex"),
+    );
+    expect(
+      new Set(flags(instructions).map((key) => key.toBase58())),
+    ).to.deep.equal(new Set([payer.toBase58()]));
+    expect(signers.map((key) => key.toBase58())).to.deep.equal([
+      payer.toBase58(),
+      owner.toBase58(),
+    ]);
+  });
+
+  it("only delegates a balance that was handed back to Solana, and asks the owner's signature once when the owner pays", () => {
+    const { instructions, signers } = rollupBalanceTransaction("delegate", {
+      ...made,
+      payer: owner,
+    });
+    expect(instructions).to.have.length(1);
+    expect(instructions[0].programId.toBase58()).to.equal(
+      EPHEMERAL_SPL_TOKEN_PROGRAM_ID.toBase58(),
+    );
+    expect(signers.map((key) => key.toBase58())).to.deep.equal([
+      owner.toBase58(),
+    ]);
+  });
+});
+
+describe("the risk page's loss fields", () => {
+  const ROW_AT = 32;
+  const pageWith = (row: (bytes: Buffer) => void) => {
+    const data = Buffer.alloc(RISK_PAGE_LEN);
+    data.set(new TextEncoder().encode(RISK_PAGE_TAG));
+    data[8] = 1;
+    data[17] = 1;
+    row(data.subarray(ROW_AT, ROW_AT + 96));
+    return data;
+  };
+
+  it("reads the loss mark, the shortfall's insurance spend and the settled time where the row layout puts them", () => {
+    const [row] = decodeRiskPage(
+      pageWith((bytes) => {
+        bytes[74] = 1;
+        bytes[75] = 1;
+        bytes.writeBigUInt64LE(7_000n, 80);
+        bytes.writeBigInt64LE(1_700_000_000n, 88);
+      }),
+    ).rows;
+    expect(row).to.include({
+      lossCapped: 1,
+      debtWaits: 1,
+      insuranceSpent: 7_000n,
+      settledAt: 1_700_000_000n,
+    });
+  });
+
+  it("reads a row with no loss mark as not waiting on a debt", () => {
+    const [row] = decodeRiskPage(pageWith((bytes) => (bytes[74] = 1))).rows;
+    expect(row).to.include({ lossCapped: 1, debtWaits: 0 });
   });
 });

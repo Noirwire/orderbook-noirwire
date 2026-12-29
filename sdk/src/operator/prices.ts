@@ -483,8 +483,8 @@ type VenueId = keyof typeof VENUES;
  * trade, so a closed market reads stale; the S&P token on the two exchanges
  * that list it, which trade it all day (Gate against USDT), and its fund, SPY,
  * at the stock services; gold's and silver's spot price per troy ounce. A
- * source that stamps no time (Kraken, Gate) is named only for a market that
- * trades all day.
+ * source that stamps no time (Kraken, Gate) is read and shown, but
+ * `referenceOf` never counts it.
  */
 const REFERENCE_SYMBOLS: Record<string, Partial<Record<VenueId, string>>> = {
   SOL: { coinbase: "SOL-USD", kraken: "SOLUSD", bitstamp: "solusd" },
@@ -529,10 +529,16 @@ function refuseStale(name: string, time: number, now: number): void {
 /** One reference source: what it is called and how to ask it for a price in quote atoms per lot. */
 export type ReferenceSource = {
   name: string;
-  read: () => Promise<{ atoms: bigint; note?: string }>;
+  read: () => Promise<{ atoms: bigint; note?: string; timed: boolean }>;
 };
 
-export type Quote = { name: string; atoms: bigint; note?: string };
+/** `timed` is whether the source stamped the price with a time, which `referenceOf` needs of every quote it counts. */
+export type Quote = {
+  name: string;
+  atoms: bigint;
+  note?: string;
+  timed: boolean;
+};
 
 /** The sources that answered, in the order given, and why each of the others did not. */
 export type Gathered = {
@@ -564,32 +570,36 @@ export async function gatherQuotes(
 }
 
 /**
- * The reference price: the median of the answering sources, in quote atoms
- * per lot. Fewer than `MIN_SOURCES` is an error. With an even number the two
- * middle prices must be within `SOURCES_AGREE_BPS` of each other, else it is an
- * error, and the reference is their mean, rounded down; an odd number's
- * median is the middle price itself.
+ * The reference price: the median of the sources that answered with a time
+ * of their own, in quote atoms per lot; a quote whose source stamped none is
+ * not counted. Fewer than `MIN_SOURCES` is an error. The highest price must be
+ * within `SOURCES_AGREE_BPS` of the lowest, else it is an error: a median is
+ * never taken of prices that disagree. The reference is the mean of the middle
+ * two, rounded down, for an even number; an odd number's median is the middle
+ * price itself.
  */
-export function referenceOf(quotes: Pick<Quote, "atoms">[]): bigint {
-  if (quotes.length < MIN_SOURCES) {
+export function referenceOf(quotes: Pick<Quote, "atoms" | "timed">[]): bigint {
+  const counted = quotes.filter(({ timed }) => timed);
+  if (counted.length < MIN_SOURCES) {
     throw new Error(
-      `${quotes.length} reference source${quotes.length === 1 ? "" : "s"} answered, ${MIN_SOURCES} needed`,
+      `${counted.length} reference source${counted.length === 1 ? "" : "s"} answered, ${MIN_SOURCES} needed`,
     );
   }
-  const sorted = quotes
+  const sorted = counted
     .map(({ atoms }) => atoms)
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   if (sorted[0] <= 0n)
     throw new Error("a reference source's price is not positive");
-  const middle = Math.floor(sorted.length / 2);
-  if (sorted.length % 2) return sorted[middle];
-  const [low, high] = [sorted[middle - 1], sorted[middle]];
+  const [low, high] = [sorted[0], sorted[sorted.length - 1]];
   if ((high - low) * 10_000n > low * SOURCES_AGREE_BPS) {
     throw new Error(
-      `the middle two reference prices, ${low} and ${high}, are more than ${SOURCES_AGREE_BPS} bps apart`,
+      `the lowest and highest reference prices, ${low} and ${high}, are more than ${SOURCES_AGREE_BPS} bps apart`,
     );
   }
-  return (low + high) / 2n;
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2n;
 }
 
 /**
@@ -619,7 +629,11 @@ export function referenceSources(
         if (!answer.ok) throw new Error(`${name} answered ${answer.status}`);
         const { time, ...price } = parse(await answer.json());
         if (time !== undefined) refuseStale(name, time, now());
-        return { atoms: atomsPerLot(price, lot), note };
+        return {
+          atoms: atomsPerLot(price, lot),
+          note,
+          timed: time !== undefined,
+        };
       },
     };
   });

@@ -256,7 +256,8 @@ export const LAUNCH_LOT: Lot = {
 /**
  * The sources the launch's first mark is checked against, in quote atoms per
  * lot of the launch's own settings: the free public exchanges' SOL/USD prices
- * (Coinbase, Kraken, Bitstamp).
+ * (Coinbase, Kraken, Bitstamp). Kraken stamps no time, so `referenceOf` counts
+ * only Coinbase and Bitstamp.
  */
 export function launchReferenceSources(
   fetcher: typeof fetch = fetch,

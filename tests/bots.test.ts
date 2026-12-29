@@ -24,7 +24,12 @@ import {
 import { Health, healthFile, usedPercent } from "../ops/bot-health";
 import type { Target } from "../ops/deployment";
 import { botStarts } from "../ops/program";
-import { groupShortfalls, markAges, sessionStatesOf } from "../ops/bot-reads";
+import {
+  groupExposure,
+  groupShortfalls,
+  markAges,
+  sessionStatesOf,
+} from "../ops/bot-reads";
 import {
   fundingSendable,
   fundingSettled,
@@ -40,6 +45,7 @@ import {
   sourceBackoff,
   sourceDeadlineSeconds,
   sourceDue,
+  withoutWoundDown,
   type SourceBackoff,
 } from "../ops/crank-sources";
 import {
@@ -51,6 +57,7 @@ import {
   type AccountsLane,
 } from "../ops/keeper-accounts";
 import { keeperCalls } from "../ops/keeper-layout";
+import { keeperDepositCheck } from "../ops/launch";
 import {
   RANGE_CLEAN_PASSES_BEFORE_GROWING,
   afterPassRanges,
@@ -78,10 +85,13 @@ import {
 } from "../ops/session-calendar";
 import {
   afterDisagreement,
+  announceWoundDown,
   authorityRefusal,
   disagreements,
   marketHours,
   sessionPlan,
+  refusedCall,
+  SESSION_TRANSITION_INVALID,
   type MarketSessionState,
 } from "../ops/session-plan";
 import {
@@ -298,6 +308,48 @@ describe("the session bot's rounds", () => {
     expect(weekend.steps.map(({ marketId }) => marketId)).to.deep.equal([4, 9]);
   });
 
+  it("treats a close as due thirty seconds before its scheduled time, and opens no earlier than the calendar says", () => {
+    const closeAt = newYork("2027-02-10", "16:00");
+    const openAt = newYork("2027-02-11", "09:30");
+    const steps = (session: number, at: number) =>
+      sessionPlan([stock(session)], CALENDAR, at, true).steps;
+    const closing = [{ marketId: 4, to: SESSION.closed }];
+    expect(steps(SESSION.open, closeAt - 31_000)).to.deep.equal([]);
+    expect(steps(SESSION.open, closeAt - 30_000)).to.deep.equal(closing);
+    expect(steps(SESSION.closed, closeAt - 30_000)).to.deep.equal([]);
+    expect(steps(SESSION.closed, openAt - 1_000)).to.deep.equal([]);
+    expect(steps(SESSION.closed, openAt)).to.deep.equal([
+      { marketId: 4, to: SESSION.open },
+    ]);
+  });
+
+  it("alerts on a refused close and leaves it to be tried again, and reads a refused open as done already", () => {
+    const close = refusedCall(
+      { marketId: 4, to: SESSION.closed },
+      SESSION_TRANSITION_INVALID,
+      "custom program error",
+    );
+    expect(close.landed).to.equal(false);
+    expect(close.line).to.match(/^ALERT market 4: the close was refused/);
+    expect(
+      refusedCall(
+        { marketId: 4, to: SESSION.open },
+        SESSION_TRANSITION_INVALID,
+        "custom program error",
+      ),
+    ).to.deep.equal({ landed: true, line: "market 4: already opened" });
+    expect(
+      refusedCall(
+        { marketId: 4, to: SESSION.closed },
+        null,
+        "the rollup did not answer",
+      ),
+    ).to.deep.equal({
+      landed: false,
+      line: "market 4: set_session_v4 failed: the rollup did not answer",
+    });
+  });
+
   it("sends nothing in steady state, so any number of restarts sends only what is due", () => {
     const steady = [
       stock(SESSION.open),
@@ -305,6 +357,44 @@ describe("the session bot's rounds", () => {
     ];
     expect(sessionPlan(steady, CALENDAR, open, true).steps).to.deep.equal([]);
     expect(sessionPlan(steady, CALENDAR, open, false).steps).to.deep.equal([]);
+  });
+
+  it("plans nothing for a wound-down market and says so once, however many rounds go by", () => {
+    const wound: MarketSessionState = {
+      ...stock(SESSION.open),
+      woundDown: true,
+    };
+    const plan = sessionPlan([wound], CALENDAR, evening, true);
+    expect(plan.steps).to.deep.equal([]);
+    expect([...plan.wanted.keys()]).to.deep.equal([]);
+    expect(disagreements([wound], plan.wanted).size).to.equal(0);
+    const first = announceWoundDown(new Set(), [wound]);
+    expect(first.lines).to.have.length(1);
+    expect(first.lines[0]).to.match(/market 4 is wound down/);
+    const again = announceWoundDown(first.said, [wound]);
+    expect(again.lines).to.deep.equal([]);
+    const metal = of(9, ASSET_CLASS.metal, SESSION.closed);
+    const alone = sessionPlan([metal], CALENDAR, evening, true);
+    expect(alone.steps, "the metal market has something due").to.have.length(1);
+    expect(
+      sessionPlan([wound, metal], CALENDAR, evening, true).steps,
+      "the other markets are still planned",
+    ).to.deep.equal(alone.steps);
+  });
+
+  it("reads a market as wound down from the set it is given", () => {
+    const rows = new Map([
+      [
+        4,
+        {
+          assetClass: ASSET_CLASS.stock,
+          session: 0,
+          sessionChangedAt: 0n,
+        } as RiskRow,
+      ],
+    ]);
+    expect(sessionStatesOf(rows, new Set([4]))[0].woundDown).to.equal(true);
+    expect(sessionStatesOf(rows)[0].woundDown).to.equal(undefined);
   });
 
   it("waits to close while the sessions bit is clear, but opens whatever the bit says, and leaves a market the calendar has no answer for", () => {
@@ -576,6 +666,26 @@ describe("the crank with one market in trouble", () => {
     expect(sourceDue(undefined, 0)).to.equal(true);
     expect(sourceDeadlineSeconds(15), "two thirds of the round").to.equal(10);
     expect(sourceDeadlineSeconds(1)).to.equal(1);
+  });
+
+  it("drops a wound-down market's source and clears its failure streak, so a feed that stays dead raises nothing", () => {
+    const found = [
+      { name: "market 3", marketId: 3 },
+      { name: "market 4", marketId: 4 },
+      { name: "USDC guard", marketId: null },
+    ];
+    const streaks = new Map([
+      ["market 3", 0],
+      ["market 4", 7],
+    ]);
+    const kept = withoutWoundDown(found, new Set([4]), streaks);
+    expect(kept.live.map(({ name }) => name)).to.deep.equal([
+      "market 3",
+      "USDC guard",
+    ]);
+    expect(kept.cleared).to.deep.equal(["market 4"]);
+    expect(kept.streaks.get("market 4")).to.equal(0);
+    expect(roundWasGood(kept.streaks, false)).to.equal(true);
   });
 
   it("alerts an incident on an open market or the USDC guard when it begins, every three minutes and when it ends, and counts it for the ping only", () => {
@@ -1248,8 +1358,83 @@ describe("the bots' health", () => {
     openInterestCap: 0n,
     liqPenaltyBps: 0,
     lossCapped: 0,
+    debtWaits: 0,
+    woundDown: 0,
     insuranceSpent: 0n,
     settledAt: 0n,
+  });
+
+  it("gives each group's loss at its planned gap against its room from the rows, and the room only where the fund is known", () => {
+    const rows = new Map([
+      [
+        0,
+        {
+          ...row(ASSET_CLASS.crypto, 0n),
+          mark: 1_000_000n,
+          openInterestCap: 1_000n,
+          liqPenaltyBps: 100,
+        },
+      ],
+      [
+        4,
+        {
+          ...row(ASSET_CLASS.stock, 0n),
+          mark: 2_000_000n,
+          openInterestCap: 1_000n,
+          liqPenaltyBps: 100,
+          insuranceSpent: 100_000_000n,
+        },
+      ],
+    ]);
+    const settings = {
+      keeperSteps: 3,
+      gapBps: [2_000, 1_200, 1_000] as [number, number, number],
+      shareBps: [4_000, 4_000, 2_000] as [number, number, number],
+    };
+    expect(groupExposure(rows, settings, 500_000_000n)).to.deep.equal({
+      crypto: { lossAtGap: "190000000", room: "240000000", fits: true },
+      "stocks and index": {
+        lossAtGap: "220000000",
+        room: "140000000",
+        fits: false,
+      },
+      metals: { lossAtGap: "0", room: "120000000", fits: true },
+    });
+    expect(groupExposure(rows, settings, null).crypto).to.deep.equal({
+      lossAtGap: "190000000",
+      room: null,
+      fits: null,
+    });
+    const health = new Health("keeper", "devnet");
+    health.exposure(groupExposure(rows, settings, null));
+    expect(health.report(0).exposure?.crypto.lossAtGap).to.equal("190000000");
+  });
+
+  it("checks the keeper's collateral against the margin of taking over the largest position the position caps allow, and puts the check in its health", () => {
+    const market = (positionCap: bigint, mark: bigint, imBps: number) => ({
+      params: { positionCap, imBps },
+      mark,
+    });
+    const markets = [
+      market(52n, 719_210n, 2_000),
+      market(154n, 719_210n, 2_000),
+      market(300n, 0n, 2_000),
+    ];
+    expect(keeperDepositCheck(22_151_668n, markets)).to.deep.equal({
+      collateral: "22151668",
+      needed: "22151668",
+      enough: true,
+    });
+    expect(keeperDepositCheck(22_151_667n, markets).enough).to.equal(false);
+    expect(keeperDepositCheck(0n, []).enough).to.equal(true);
+    const health = new Health("keeper", "devnet");
+    expect(health.report(0)).to.not.have.property("keeperDeposit");
+    health.keeperDeposit(keeperDepositCheck(1n, markets));
+    expect(health.report(0).keeperDeposit).to.deep.equal({
+      collateral: "1",
+      needed: "22151668",
+      enough: false,
+    });
   });
 
   it("keeps each duty's last success and failure, each market's fields, each group's shortfall and custody against its cap", () => {
@@ -1426,6 +1611,30 @@ describe("the bots' rollup fees", () => {
     expect(await next.fees.check(MINUTE_MS)).to.equal(false);
     expect(await next.fees.check(2 * MINUTE_MS)).to.equal(true);
     expect(next.said[0]).to.include("only calls meant to be free");
+  });
+
+  it("counts a paid send's fee that shows a read or two late as paid, alerts on a real overspend, and on a fall long after the send", async () => {
+    const late = feesOf([1_000, 1_000, 995], 1_000_000);
+    await late.fees.check(0);
+    late.fees.paidElsewhere();
+    expect(await late.fees.check(MINUTE_MS)).to.equal(false);
+    expect(await late.fees.check(2 * MINUTE_MS)).to.equal(false);
+    expect(late.said).to.deep.equal([]);
+    expect(late.health.report(0).rollupFees?.spentLamports).to.equal(5);
+    const over = feesOf([1_000_000, 1_000_000, 900_000], 10_000);
+    await over.fees.check(0);
+    over.fees.paidElsewhere();
+    await over.fees.check(MINUTE_MS);
+    expect(await over.fees.check(2 * MINUTE_MS)).to.equal(true);
+    expect(over.said[0]).to.include("ROLLUP_SPEND_ALERT_PER_HOUR (10000)");
+    const stale = feesOf([1_000, 1_000, 1_000, 1_000, 1_000, 995], 1_000_000);
+    await stale.fees.check(0);
+    stale.fees.paidElsewhere();
+    for (let read = 1; read <= 4; read += 1) {
+      await stale.fees.check(read * MINUTE_MS);
+    }
+    expect(await stale.fees.check(5 * MINUTE_MS)).to.equal(true);
+    expect(stale.said[0]).to.include("only calls meant to be free");
   });
 
   it("says a read that fails once until one works, changes nothing on it, and makes one read at a time", async () => {

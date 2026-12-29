@@ -2,7 +2,8 @@
  * The loss bounds' settings on the next layout (docs/next-layout/08-loss-bounds.md,
  * sections 3 and 4). The admin alone writes how long profit waits after the last perp
  * market settles and how long a mark must be stale before a wind-down may start, each
- * within its bounds, and alone clears a market's insurance spend. The group caps bit is
+ * within its bounds (the dead-feed age is never 0 once written, and the wind-down bit
+ * stays shut until it is), and alone clears a market's insurance spend. The group caps bit is
  * taken only beside the sizing bit, and the profit wait only once the pool is on. Nothing
  * is set by default. Runs after the sizing story.
  */
@@ -11,10 +12,12 @@ import { TransactionInstruction } from "@solana/web3.js";
 import {
   GROUP_CAPS,
   LAUNCH_SIZING,
+  MAX_DEAD_AFTER,
   MAX_PROFIT_WAIT,
   MIN_DEAD_AFTER,
   PROFIT_WAIT,
   SIZING,
+  WIND_DOWN,
   decodeRoot4,
   lossSettingsOf,
   principalOf,
@@ -70,7 +73,7 @@ describe("the loss bounds' settings on the next layout", () => {
   });
 
   after(async () => {
-    await settingLoss(0, 0);
+    await settingLoss(0, MIN_DEAD_AFTER);
     if ((await gatesOnChain()) !== story.gates) await featuring(story.gates);
   });
 
@@ -79,9 +82,23 @@ describe("the loss bounds' settings on the next layout", () => {
       profitWait: 0,
       deadAfter: 0,
     });
-    await refuses(settingLoss(MAX_PROFIT_WAIT + 1, 0), "LossSettingsInvalid");
-    await refuses(settingLoss(0, MIN_DEAD_AFTER - 1), "LossSettingsInvalid");
-    await refuses(settingLoss(3_600, 0, stranger), "NotAdmin");
+    await refuses(
+      featuring(story.gates | WIND_DOWN),
+      "LossSettingsInvalid",
+      "the wind-down, with no dead-feed age stored",
+    );
+    await refuses(
+      settingLoss(MAX_PROFIT_WAIT + 1, MIN_DEAD_AFTER),
+      "LossSettingsInvalid",
+    );
+    for (const deadAfter of [0, MIN_DEAD_AFTER - 1, MAX_DEAD_AFTER + 1]) {
+      await refuses(
+        settingLoss(0, deadAfter),
+        "LossSettingsInvalid",
+        `${deadAfter}`,
+      );
+    }
+    await refuses(settingLoss(3_600, MIN_DEAD_AFTER, stranger), "NotAdmin");
     await settingLoss(3_600, MIN_DEAD_AFTER);
     expect(await lossSettingsOnChain()).to.deep.equal({
       profitWait: 3_600,

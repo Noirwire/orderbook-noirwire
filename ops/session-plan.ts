@@ -13,6 +13,7 @@ import {
   sessionAt,
   type Calendar,
   type CalendarSession,
+  type Schedule,
 } from "./session-calendar";
 
 /** How a market's hours read to the crank and the keeper. */
@@ -34,6 +35,8 @@ export type MarketSessionState = {
   session: number;
   /** When the session last changed, in rollup seconds, from the market's risk row; 0 when never. */
   sessionChangedAt: number;
+  /** Whether the market is wound down: its session can no longer change, so the bot leaves it alone. */
+  woundDown?: boolean;
 };
 
 /**
@@ -68,6 +71,23 @@ export function marketHours(
     return "reopening";
   }
   return "open";
+}
+
+/**
+ * How long before its scheduled time a close is due (two rounds), so that it
+ * lands while the closing market's feed still prints: the program refuses a
+ * close on a mark older than the market's max price age. An open is due at its
+ * scheduled time.
+ */
+const CLOSE_LEAD_MS = 30_000;
+
+/** What the schedule wants at `nowMs`, a close counting from `CLOSE_LEAD_MS` before it. */
+function wantedAt(schedule: Schedule, nowMs: number): CalendarSession {
+  const now = sessionAt(schedule, nowMs);
+  return now === "open" &&
+    sessionAt(schedule, nowMs + CLOSE_LEAD_MS) === "closed"
+    ? "closed"
+    : now;
 }
 
 /** One `set_session_v4` the bot sends. */
@@ -107,8 +127,8 @@ export function sessionPlan(
   const wanted = new Map<number, CalendarSession>();
   for (const market of markets) {
     const name = scheduleOf(market.assetClass);
-    if (name === null) continue;
-    const scheduled = sessionAt(calendar[name], nowMs);
+    if (name === null || market.woundDown) continue;
+    const scheduled = wantedAt(calendar[name], nowMs);
     const isHeld = held.has(market.marketId);
     if (isHeld && scheduled === "open" && market.session === SESSION.closed) {
       lines.push(
@@ -134,6 +154,27 @@ export function sessionPlan(
     steps.push({ marketId: market.marketId, to });
   }
   return { steps, lines, wanted };
+}
+
+/**
+ * The line to say, once for each market, that a wound-down market is left
+ * alone: its session is final, so the program would refuse every change.
+ * `said` holds the markets already said, and comes back with the new ones.
+ */
+export function announceWoundDown(
+  said: ReadonlySet<number>,
+  markets: MarketSessionState[],
+): { said: Set<number>; lines: string[] } {
+  const after = new Set(said);
+  const lines: string[] = [];
+  for (const { marketId, woundDown } of markets) {
+    if (!woundDown || after.has(marketId)) continue;
+    after.add(marketId);
+    lines.push(
+      `market ${marketId} is wound down: its session is final, so the bot sets nothing on it and says nothing more of it`,
+    );
+  }
+  return { said: after, lines };
 }
 
 /** How the chain and the calendar disagree on a market. */
@@ -233,5 +274,33 @@ export function authorityRefusal(
   );
 }
 
-/** `SessionTransitionInvalid`: the market already has the session asked for, which a round that raced another call reads as done. */
+/**
+ * `SessionTransitionInvalid`: the market already has the session asked for,
+ * or, for a close, its mark is not fresh and healthy or it is paused.
+ */
 export const SESSION_TRANSITION_INVALID = 6222;
+
+/**
+ * What a refused `set_session_v4` means: whether the market has the session
+ * asked for all the same, and the line to say. A refused open already happened.
+ * A refused close leaves the market open, which is an alert, and the next
+ * round sends it again.
+ */
+export function refusedCall(
+  { marketId, to }: SessionStep,
+  code: number | null,
+  why: string,
+): { landed: boolean; line: string } {
+  if (code !== SESSION_TRANSITION_INVALID) {
+    return {
+      landed: false,
+      line: `market ${marketId}: set_session_v4 failed: ${why}`,
+    };
+  }
+  return to === SESSION.open
+    ? { landed: true, line: `market ${marketId}: already opened` }
+    : {
+        landed: false,
+        line: `ALERT market ${marketId}: the close was refused (SessionTransitionInvalid). A market closes only on a fresh, healthy mark while it is not paused, so unless it is closed already it stays open, and the close is sent again next round`,
+      };
+}

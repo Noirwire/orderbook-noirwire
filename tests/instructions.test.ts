@@ -1,12 +1,14 @@
 import { expect } from "chai";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { PublicKey } from "@solana/web3.js";
+import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import {
   Instructions,
   InstructionsV4,
   PROGRAM_ID,
-  marketExtAddress,
+  RISK_PAGE_LEN,
+  RISK_PAGE_TAG,
+  decodeRiskPage,
 } from "../sdk/dist/index.js";
 import { builtInstructions, limits, snapshot } from "./builders";
 import { decodeArgs, idl } from "./idl";
@@ -169,48 +171,45 @@ describe("the client's instruction builders", () => {
     });
   });
 
-  it("name the extensions of the wound-down markets a withdrawal is given read only and last, after the pool pages, in both withdrawals, and nothing more without them", () => {
-    const programId = new PublicKey(idl.address);
-    const next = new InstructionsV4(programId);
+  it("end both withdrawals at the pool pages, naming no market's extension whatever the seat holds", () => {
+    const next = new InstructionsV4(new PublicKey(idl.address));
     const [owner, to, orderKey, replacement] = [1, 2, 3, 4].map(() =>
       PublicKey.unique(),
     );
     const token = { mint: PublicKey.unique(), custodyNonce: 7n };
     const asset = { collateral: true } as const;
-    const builds = (woundDown?: number[]) => [
-      next.withdraw(owner, to, token, asset, 1n, [0], [1], true, woundDown),
-      next.withdrawByKey(
+    const call = (build: (...args: never[]) => TransactionInstruction) =>
+      build as unknown as (...args: unknown[]) => TransactionInstruction;
+    const sent = [token, asset, 1n, [0], [1], true, [20, 5]];
+    for (const withdrawal of [
+      call(next.withdraw.bind(next))(owner, to, ...sent),
+      call(next.withdrawByKey.bind(next))(
         orderKey,
         owner,
         replacement,
         1n,
         to,
-        token,
-        asset,
-        1n,
-        [0],
-        [1],
-        true,
-        woundDown,
+        ...sent,
       ),
-    ];
-    const extensions = [20, 5].map((id) => ({
-      pubkey: marketExtAddress(programId, id),
-      isSigner: false,
-      isWritable: false,
-    }));
-    const without = builds();
-    builds([20, 5]).forEach((withdrawal, at) => {
-      const before = without[at].keys;
-      expect(withdrawal.keys.slice(0, before.length)).to.deep.equal(before);
-      expect(withdrawal.keys.slice(before.length)).to.deep.equal(extensions);
-      expect(withdrawal.data.equals(without[at].data)).to.equal(true);
+    ]) {
+      const last = withdrawal.keys[withdrawal.keys.length - 1];
+      expect(last.pubkey.equals(next.next.poolPage(1))).to.equal(true);
+    }
+  });
+
+  it("read a risk row's wound-down flag from the byte after its debt mark, and the insurance spend after the reserved bytes", () => {
+    const data = Buffer.alloc(RISK_PAGE_LEN);
+    data.set(new TextEncoder().encode(RISK_PAGE_TAG));
+    data[8] = 1;
+    data[17] = 1;
+    const row = data.subarray(32, 32 + 96);
+    row[76] = 1;
+    row.writeBigUInt64LE(9n, 80);
+    expect(decodeRiskPage(data).rows[0]).to.include({
+      debtWaits: 0,
+      woundDown: 1,
+      insuranceSpent: 9n,
     });
-    expect(
-      without[0].keys[without[0].keys.length - 1].pubkey.equals(
-        next.next.poolPage(1),
-      ),
-    ).to.equal(true);
   });
 
   it("send both key resets to the owner, the view, the exchange and the ledger, with no trigger book and the ledger writable", () => {

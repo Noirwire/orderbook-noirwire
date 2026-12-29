@@ -17,6 +17,31 @@ export const ROUND = "Round deadline";
 
 const CRANK_FAULTS: ReadonlySet<string> = new Set([ROLLUP_READ, SOCKET, ROUND]);
 
+/**
+ * The sources that are still live once the wound-down markets' are taken out,
+ * the names taken out, and the streaks with those names back at zero. A market
+ * wound down is final and its feed is meant to be dead, so nothing of it is
+ * synced, alerted or counted for the ping.
+ */
+export function withoutWoundDown<
+  S extends { name: string; marketId: number | null },
+>(
+  found: S[],
+  woundDown: ReadonlySet<number>,
+  streaks: ReadonlyMap<string, number>,
+): { live: S[]; cleared: string[]; streaks: Map<string, number> } {
+  const gone = (source: S) =>
+    source.marketId !== null && woundDown.has(source.marketId);
+  const cleared = found.filter(gone).map(({ name }) => name);
+  const next = new Map(streaks);
+  for (const name of cleared) next.set(name, 0);
+  return {
+    live: found.filter((source) => !gone(source)),
+    cleared,
+    streaks: next,
+  };
+}
+
 /** The streaks the crank gives up on: its own faults alone. */
 export const crankFaults = (
   streaks: ReadonlyMap<string, number>,

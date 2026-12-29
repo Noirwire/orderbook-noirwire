@@ -12,10 +12,13 @@ import {
   SIZING_GROUPS,
   decodeMarketExt,
   decodeRiskPage,
+  exposureLoss,
   groupOf,
   marketExtAddress,
   type RiskRow,
+  type SizingSettings,
 } from "../sdk/dist/index.js";
+import type { GroupExposureHealth } from "./bot-health";
 import type { MarketSessionState } from "./session-plan";
 
 /** Anything that hands out an account's data: the bots' account watch, or a plain read. */
@@ -51,16 +54,34 @@ export async function riskRows(
   return rows;
 }
 
-/** Each market's session state from its risk row. */
+/** Each market's session state from its risk row, with the markets of `woundDown` marked as such. */
 export const sessionStatesOf = (
   rows: ReadonlyMap<number, RiskRow>,
+  woundDown: ReadonlySet<number> = new Set(),
 ): MarketSessionState[] =>
   [...rows].map(([marketId, row]) => ({
     marketId,
     assetClass: row.assetClass,
     session: row.session,
     sessionChangedAt: Number(row.sessionChangedAt),
+    ...(woundDown.has(marketId) ? { woundDown: true } : {}),
   }));
+
+/** The markets of `extended` whose extension holds a settlement price: wound down for good. A market whose extension cannot be read is left out. */
+export async function woundDownMarkets(
+  programId: PublicKey,
+  reader: AccountReader,
+  extended: number[],
+): Promise<Set<number>> {
+  const found = new Set<number>();
+  for (const id of extended) {
+    const account = await reader.get(marketExtAddress(programId, id));
+    if (account && decodeMarketExt(account.data).windDown.price !== 0n) {
+      found.add(id);
+    }
+  }
+  return found;
+}
 
 /** The age of each market's mark at `clock`, in seconds, from its row's publish time; null for a market with no mark yet. */
 export const markAges = (
@@ -96,6 +117,69 @@ export async function fundingAges(
 }
 
 /**
+ * Each sizing group's loss at its planned gap against its room, in quote
+ * atoms, from the markets' risk rows (docs/next-layout/08-loss-bounds.md, 2
+ * and 3.1): the loss is what the group's open interest caps cost the fund at
+ * their marks when the group gaps `settings.gapBps`, and the room is the
+ * group's share of `fund`, the insurance as it stood before any recorded
+ * spend, plus all that has been spent, less what the group has spent. With
+ * `fund` unknown the room and `fits` are null. A group is outside its room
+ * when `fits` is false.
+ */
+export function groupExposure(
+  rows: ReadonlyMap<number, RiskRow>,
+  settings: SizingSettings,
+  fund: bigint | null,
+): Record<string, GroupExposureHealth> {
+  const losses: [bigint, bigint, bigint] = [0n, 0n, 0n];
+  const spent: [bigint, bigint, bigint] = [0n, 0n, 0n];
+  for (const row of rows.values()) {
+    const group = groupOfClass(row.assetClass);
+    losses[group] += exposureLoss(
+      {
+        group,
+        mark: row.mark,
+        openInterestCap: row.openInterestCap,
+        liqPenaltyBps: row.liqPenaltyBps,
+      },
+      settings.gapBps[group],
+    );
+    spent[group] += row.insuranceSpent;
+  }
+  const everSpent = spent[0] + spent[1] + spent[2];
+  return Object.fromEntries(
+    SIZING_GROUPS.map((name, group) => {
+      if (fund === null) {
+        return [
+          name,
+          { lossAtGap: losses[group].toString(), room: null, fits: null },
+        ];
+      }
+      const share = BigInt(settings.shareBps[group]);
+      const left = ((fund + everSpent) * share) / 10_000n - spent[group];
+      const room = left > 0n ? left : 0n;
+      return [
+        name,
+        {
+          lossAtGap: losses[group].toString(),
+          room: room.toString(),
+          fits: losses[group] <= room,
+        },
+      ];
+    }),
+  );
+}
+
+/** A class with no group counts with crypto, as the program counts a market with no extension. */
+function groupOfClass(assetClass: number): number {
+  try {
+    return groupOf(assetClass);
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Each sizing group's recorded shortfall, summed over the markets of `rows`,
  * by the group's name (docs/next-layout/08-loss-bounds.md, 2). A class with no
  * group counts with crypto, as the program counts a market with no extension.
@@ -105,13 +189,7 @@ export function groupShortfalls(
 ): Map<string, bigint> {
   const sums = new Map<string, bigint>(SIZING_GROUPS.map((name) => [name, 0n]));
   for (const row of rows.values()) {
-    let group = 0;
-    try {
-      group = groupOf(row.assetClass);
-    } catch {
-      group = 0;
-    }
-    const name = SIZING_GROUPS[group];
+    const name = SIZING_GROUPS[groupOfClass(row.assetClass)];
     sums.set(name, (sums.get(name) ?? 0n) + row.uncoveredShortfall);
   }
   return sums;

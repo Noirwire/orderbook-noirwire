@@ -75,7 +75,7 @@ client.close();
 
 `placeOrder` returns `placed` once the result shows in the trader's view, `expired` when the order can no longer run, or `unknown` while it could still run; `settled` then resolves to one of the first two. A call the program refuses throws `TransactionFailed`; an order the client can see is invalid from the market's public settings throws `OrderInvalid`, before anything is signed. `cancelOrder`, `cancelAll` and `syncView` return the result, or throw `OutcomeUnknown`, whose `settled` resolves to it.
 
-Every call reads the exchange's perp markets, at most every 30 seconds, and names all of them whatever market it is for, so that the public accounts a call names do not tell what kind of call it is. By default no call asks the compute budget program for compute: `cancelAll`, `liquidate`, `liquidateRange` and `liquidateAccounts` are sent with the program's `extend_compute` instead, for 400,000 units. A request for compute is public, so a client that asks for it on one kind of call marks that call. The `computeUnits` option closes this: when it is set, every call the client signs with an order key (an order with or without exits, a cancel, a sync, an exit set, replaced, listed or cancelled, a liquidation, a transfer, a withdrawal) asks for that same number of units, and none is sent with `extend_compute`. Pick one number that covers the costliest call the client sends; a number outside 1 to `MAX_COMPUTE_UNITS` throws when the client is made.
+Every call reads the exchange's perp markets, at most every 30 seconds, and names all of them whatever market it is for, so that the public accounts a call names do not tell what kind of call it is. On the next layout every call asks the compute budget program for the whole ceiling, `MAX_COMPUTE_UNITS`, which covers its costliest order. On the current layout, by default no call asks for compute: `cancelAll`, `liquidate`, `liquidateRange` and `liquidateAccounts` are sent with the program's `extend_compute` instead, for 400,000 units. A request for compute is public, so a client that asks for it on one kind of call marks that call. The `computeUnits` option closes this: when it is set, every call the client signs with an order key (an order with or without exits, a cancel, a sync, an exit set, replaced, listed or cancelled, a liquidation, a transfer, a withdrawal) asks for that same number of units, and none is sent with `extend_compute`. Pick one number that covers the costliest call the client sends; a number outside 1 to `MAX_COMPUTE_UNITS` throws when the client is made.
 
 ```ts
 const client = new TraderClient(
@@ -183,7 +183,7 @@ const { nextStart, nextMarket, named } = accountsCursor(result.orderSeq);
 
 `sizingOf(root4)` reads the admin's sizing settings (`SizingSettings`: `keeperSteps`, and a gap and an insurance share for each of three groups). The pure helpers check a market against them as the program does while `SIZING` is on: `marginDeficit` and `marginUsedBps` for the margin rule, `groupLosses`, `groupAllowance` and `largestCap` for the group rule, `groupOf(assetClass)` for a market's group.
 
-`lossSettingsOf(root4)` reads `{ profitWait, deadAfter }`, and `lossSettingsInBounds` checks a pair before `setLossSettings(admin, profitWait, deadAfter)` sends it. With `PROFIT_WAIT` on, a withdrawal above a seat's principal waits after an incident for `profitWait` seconds, never less than `MIN_PROFIT_WAIT` (3,600) and never more than `MAX_PROFIT_WAIT` (seven days), so a setting of 0 waits `MIN_PROFIT_WAIT`. `deadAfter` is 0 or at least `MIN_DEAD_AFTER`. `groupRoom(shareBps, insurance, spentByGroup, group)` is what a group may still spend.
+`lossSettingsOf(root4)` reads `{ profitWait, deadAfter }`, and `lossSettingsInBounds` checks a pair before `setLossSettings(admin, profitWait, deadAfter)` sends it. With `PROFIT_WAIT` on, a withdrawal above a seat's principal waits after an incident for `profitWait` seconds, never less than `MIN_PROFIT_WAIT` (3,600) and never more than `MAX_PROFIT_WAIT` (seven days), so a setting of 0 waits `MIN_PROFIT_WAIT`. `deadAfter` is `MIN_DEAD_AFTER` (3,600) to `MAX_DEAD_AFTER` (seven days), and the `WIND_DOWN` gate does not open before it is stored. `groupRoom(shareBps, insurance, spentByGroup, group)` is what a group may still spend.
 
 ```ts
 const { profitWait, deadAfter } = lossSettingsOf(root4Data);
@@ -219,6 +219,16 @@ const band = windDownBand(feed.price, market.params);
 startWindDown(marketId, price, { admin, oraclePrice: feed.binding.account });
 settleWoundDownRange(marketId, 0, 64, { riskPages, poolPages });
 ```
+
+## 0.14.0
+
+- `rollupBalanceStep` and `rollupBalanceTransaction` say what the owner's token account, which a next-layout withdrawal pays into, still needs before the rollup shows it (`create`, `delegate` or `wait`) and build the Solana transaction for a `create` or `delegate` step. A balance delegated to another rollup throws.
+- `TraderClient.setMarginMode(marketId, isolated)` and `moveIsolated(marketId, amount)` put a next-layout market in isolated or cross margin and move collateral into or out of its bucket, valued from the root record like the exit calls.
+- On the next layout every call `TraderClient` signs with an order key asks for `MAX_COMPUTE_UNITS` when `computeUnits` is unset, so no call is marked by the compute it asks for; the current layout is unchanged.
+- `RiskRow` decodes `debtWaits`, 1 while a takeover or a wind-down's settlement has marked the market's leg in debt while its mark could not act, and `woundDown`, 1 once the market is wound down and its mark is its settlement price.
+- `InstructionsV4.withdraw` and `withdrawByKey` no longer take `woundDown`: a position on a wound-down market is valued from its risk row, so neither withdrawal names a market's extension.
+- `deadAfter` is now `MIN_DEAD_AFTER` (3,600) to `MAX_DEAD_AFTER` (seven days), never 0, and `lossSettingsInBounds` checks it so.
+- `referenceOf` counts only quotes whose source stamps a time (`Quote.timed`), and its highest counted price must be within `SOURCES_AGREE_BPS` of its lowest, not only its middle two. A crypto market's reference is the median of Coinbase and Bitstamp; Kraken's price is read and shown but not counted.
 
 ## 0.13.0
 

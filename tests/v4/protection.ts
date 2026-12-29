@@ -42,7 +42,9 @@
  * position inline and one in the pool each set their pair into their places, while a
  * position opened on a market before it had a heap holds none, and its stop is refused
  * for room. On a market bound to a price account the crank sends the sync in one
- * transaction with a pass, which fires on the mark the sync set, measured. Runs after the
+ * transaction with a pass, which fires on the mark the sync set, measured. An order with
+ * eight exits from a seat whose exits rode on a bid it cancelled is measured against a full
+ * side of bids, beside the same order from a seat with none. Runs after the
  * pool story, which turns the pool on, and closes attached exits again at the end, so the
  * stories after it claim no places.
  *
@@ -78,6 +80,7 @@ import {
   NEW_CLAIMS,
   NO_SEAT,
   ORACLE_HEALTH,
+  ORDERS_PER_SIDE,
   ORDER_TYPE,
   POOL_PAGE_NUMBERS,
   REAP_MAX,
@@ -224,6 +227,7 @@ import {
   stopLoss,
   story,
 } from "./protection-support";
+import { inBatches } from "./pool-on";
 import { creating, grownAndFinalised } from "./risk-pages";
 import { seated, seatedWith } from "./seats";
 import {
@@ -357,6 +361,13 @@ const WALL_SEATS = 4;
 const FIRED_ORDER_PASSES = 82;
 /** The held-back orders one attempt of a fired order removes at most (the engine's `FIRED_ORDER_REMOVALS`). */
 const FIRED_ORDER_REMOVALS = 10;
+/** Ticks under G's mark: the bid a seat rests with two exits and cancels, and the bids that fill the side below it. */
+const PARENT_TICKS_UNDER = 2n;
+const WALL_TICKS_UNDER = 3n;
+/** What the look for an order exits rode on, through a full side, and the releases of eight exits add to an order at most (file 07 3.6, derived). */
+const LOOKS_AND_RELEASES = 66_800;
+/** The seats that fill a side of bids at once. */
+const WALL_BATCH = 8;
 
 const byHandle = (a: ExitLine, b: ExitLine) =>
   a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0;
@@ -2879,5 +2890,165 @@ describe("take profits and stop losses on the next layout", () => {
       "the rest of the position closes",
     ).to.equal(LOTS - 1n);
     await reaped(holder);
+  });
+
+  it(`measures an order carrying eight exits from a seat whose stop loss and take profit rode on a bid it cancelled with nothing filled, against a side of ${ORDERS_PER_SIDE} bids: the order looks for that bid once through the whole side, releases both exits before it runs and sets its eight, and costs at most the bound on that look and the releases more than the same order from a seat with no exit`, async function () {
+    this.timeout(3_600_000);
+    const { maker } = story;
+    let gates = await gatesOnChain();
+    for (const bit of [NEW_CLAIMS, ATTACHED_EXITS]) {
+      if ((gates & bit) !== 0) continue;
+      gates |= bit;
+      await send(rollup, next.setFeatures(admin.publicKey, gates), admin);
+    }
+    await clearedOnG(maker);
+    const entry = ((await riskRowOnChain(G)).mark / G_TICK) * G_TICK;
+    const pricedAtEntry = async () =>
+      send(
+        rollup,
+        [
+          next.resetPrice(admin.publicKey, G, entry, BigInt(await rollupNow())),
+          next.resumeMarket(admin.publicKey, G, story.pages),
+        ],
+        admin,
+      );
+    await pricedAtEntry();
+    const above = (steps: bigint) => entry + steps * 1_000n;
+    const below = (steps: bigint) => entry - steps * 1_000n;
+    const takeProfit = (trigger: bigint) =>
+      stopLoss(trigger, { kind: EXIT_KIND.takeProfit });
+    const quarter = (trigger: bigint) =>
+      stopLoss(trigger, {
+        kind: EXIT_KIND.takeProfit,
+        flags: 0,
+        shareBps: 2_500,
+      });
+    const eight = () => [
+      quarter(above(3n)),
+      stopLoss(below(3n)),
+      quarter(above(4n)),
+      stopLoss(below(4n)),
+      quarter(above(5n)),
+      stopLoss(below(5n)),
+      quarter(above(6n)),
+      stopLoss(below(6n)),
+    ];
+    const onG =
+      (
+        seat: Trader,
+        sample: OrderInput,
+        exits: ExitSpec[],
+      ): Parameters<typeof resultsOnRollupOf>[1] =>
+      (use, clientOrderId, expiresAt) =>
+        next.placeOrder(
+          {
+            ...keyedCall(seat, use, G, clientOrderId, expiresAt),
+            riskPages: story.pages,
+            poolPages: POOL_PAGE_NUMBERS,
+          },
+          sample,
+          exits,
+        );
+
+    const holder = await seatedWith(4n * USD);
+    const plain = await seatedWith(4n * USD);
+    for (const seat of [holder, plain]) {
+      await roomOnHomePage(seat, EXIT_LIMIT);
+      await bought(maker, seat, LOTS, entry);
+    }
+    const parent = await resultsOnRollupOf(
+      holder,
+      onG(holder, restingBid(entry - PARENT_TICKS_UNDER * G_TICK, LOTS), [
+        stopLoss(below(2n)),
+        takeProfit(above(2n)),
+      ]),
+      3,
+    );
+    expect(
+      parent.results.map((result) => result.status),
+      "the bid rests, both its exits waiting on it",
+    ).to.deep.equal([
+      RESULT_STATUS.rested,
+      RESULT_STATUS.done,
+      RESULT_STATUS.done,
+    ]);
+    await clearedOnG(holder);
+    expect(
+      [(await held(holder)).openBidLots, (await bucket(holder)).count],
+      "the bid is gone and both its exits wait for a reap",
+    ).to.deep.equal([0n, 2]);
+
+    const wallBid = entry - WALL_TICKS_UNDER * G_TICK;
+    const walls: Trader[] = [];
+    for (let at = 0; at < ORDERS_PER_SIDE / MAX_OPEN_ORDERS; at += 1) {
+      walls.push(await seatedWith(USD));
+    }
+    await inBatches(walls, WALL_BATCH, async (wall) => {
+      for (let bid = 0; bid < MAX_OPEN_ORDERS; bid += 1) {
+        const { status } = await ordered(wall, restingBid(wallBid, 1n));
+        if (status === RESULT_STATUS.remainderCancelledBookFull) return;
+        expect(status, `seat ${wall.seat}, bid ${bid}`).to.equal(
+          RESULT_STATUS.rested,
+        );
+      }
+    });
+    expect(
+      (await ordered(maker, restingBid(wallBid, 1n))).status,
+      "the side of bids is full",
+    ).to.equal(RESULT_STATUS.remainderCancelledBookFull);
+    await grownForTheLedger(G);
+    await bestEffortRoomOnG(2 * (EXIT_LIMIT - 2));
+    await pricedAtEntry();
+
+    const measuredOrder = async (seat: Trader, label: string) => {
+      expect(
+        (await ordered(maker, offer(entry, LOTS))).status,
+        `${label}: the offer`,
+      ).to.equal(RESULT_STATUS.rested);
+      const placed = await resultsOnRollupOf(
+        seat,
+        onG(seat, bid(entry, LOTS), eight()),
+        1 + EXIT_LIMIT,
+      );
+      expect(
+        placed.results.map((result) => [result.kind, result.status]),
+        `${label}: the order fills and sets eight exits`,
+      ).to.deep.equal([
+        [RESULT_KIND.place, RESULT_STATUS.filled],
+        ...Array(EXIT_LIMIT).fill([
+          TRIGGER_RESULT_KIND.setTrigger,
+          RESULT_STATUS.done,
+        ]),
+      ]);
+      await reportedUnits(label, placed.signature);
+      return computeUnits(placed.signature);
+    };
+    const none = await measuredOrder(
+      plain,
+      `place_order_v4 with eight exits on a position, against a side of ${ORDERS_PER_SIDE} bids, its seat holding no exit`,
+    );
+    const looked = await measuredOrder(
+      holder,
+      `place_order_v4 with eight exits on a position whose two exits rode on a bid it cancelled, looked for through a side of ${ORDERS_PER_SIDE} bids`,
+    );
+    expect(
+      (await bucket(holder)).count,
+      "both exits released before the order ran, and its eight set",
+    ).to.equal(EXIT_LIMIT);
+    console.log(
+      `      the look and the releases: ${looked - none} units, at most ${LOOKS_AND_RELEASES} derived`,
+    );
+    expect(looked - none).to.be.at.most(LOOKS_AND_RELEASES);
+    expect(looked).to.be.below(MAX_COMPUTE_UNITS);
+
+    await inBatches(walls, WALL_BATCH, async (wall) => {
+      await clearedOnG(wall);
+    });
+    for (const seat of [holder, plain]) {
+      await closed(maker, seat, entry);
+      await closed(maker, seat, entry);
+      await reaped(seat);
+      expect((await held(seat)).base, "the position is closed").to.equal(0n);
+    }
   });
 });

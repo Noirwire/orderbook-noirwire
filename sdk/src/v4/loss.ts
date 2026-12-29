@@ -17,8 +17,9 @@ export const HOUSE_FIRST = 1 << 13;
 export const MAX_PROFIT_WAIT = 7 * 24 * 3_600;
 /** The shortest profit wait that applies, in seconds: a setting below it, zero by default, waits this long. */
 export const MIN_PROFIT_WAIT = 3_600;
-/** The shortest stale span a dead feed limit may name, in seconds, when one is set. */
+/** The shortest and the longest stale span the dead feed limit may name, in seconds. */
 export const MIN_DEAD_AFTER = 3_600;
+export const MAX_DEAD_AFTER = 7 * 24 * 3_600;
 
 const ROOT4_PROFIT_WAIT_AT = 88;
 const ROOT4_DEAD_AFTER_AT = 92;
@@ -43,8 +44,8 @@ export function lossSettingsInBounds(settings: LossSettings): boolean {
     profitWait >= 0 &&
     profitWait <= MAX_PROFIT_WAIT &&
     Number.isInteger(deadAfter) &&
-    (deadAfter === 0 ||
-      (deadAfter >= MIN_DEAD_AFTER && deadAfter <= 0xffff_ffff))
+    deadAfter >= MIN_DEAD_AFTER &&
+    deadAfter <= MAX_DEAD_AFTER
   );
 }
 

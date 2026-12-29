@@ -7,8 +7,9 @@
  * and a bid of 2 resting and a stop loss on its short. The dead-feed age is set to its
  * least, 3,600 seconds. A start is refused while the feed publishes; once the mark is
  * 3,660 seconds old, a price outside 250 bp of it is refused, and 102,000 is taken:
- * W is paused, settling, and records the price and its 10 short lots, and refuses every
- * order and every price change. Anyone settles the cross seat (10 * 2,000 = 20,000
+ * W is paused, settling, and records the price and its 10 short lots, writes the price
+ * into its risk row as the mark with the wound-down flag, and refuses every order and
+ * every price change. Anyone settles the cross seat (10 * 2,000 = 20,000
  * gained) while the exchange is paused and bit 14 is clear, since the market's record,
  * not the bit, admits a settlement, then every seat of the ledger in ranges as the
  * keeper walks it: the isolated
@@ -304,17 +305,17 @@ describe("a market whose feed died, wound down at one price", () => {
     await pricedAt(W, ENTRY, story.pages, true);
 
     await exitsOpened(story.gates);
+    await send(
+      rollup,
+      next.setLossSettings(admin.publicKey, story.loss.profitWait, DEAD_AFTER),
+      admin,
+    );
     let gates = story.gates | ATTACHED_EXITS;
     for (const bit of [ISOLATED_MARGIN, WIND_DOWN]) {
       if ((gates & bit) !== 0) continue;
       gates |= bit;
       await featuring(gates);
     }
-    await send(
-      rollup,
-      next.setLossSettings(admin.publicKey, story.loss.profitWait, DEAD_AFTER),
-      admin,
-    );
 
     story.long = await seatedWith(LONG_COLLATERAL);
     story.isolated = await seatedWith(ISOLATED_COLLATERAL);
@@ -380,16 +381,16 @@ describe("a market whose feed died, wound down at one price", () => {
   });
 
   after(async () => {
+    await featuring(story.gates);
     await send(
       rollup,
       next.setLossSettings(
         admin.publicKey,
         story.loss.profitWait,
-        story.loss.deadAfter,
+        Math.max(story.loss.deadAfter, MIN_DEAD_AFTER),
       ),
       admin,
     );
-    await featuring(story.gates);
   });
 
   it("opens with a cross long, an isolated short and a short maker with two resting orders and a stop loss, no fee taken", async () => {
@@ -453,18 +454,22 @@ describe("a market whose feed died, wound down at one price", () => {
 
   it("starts at a price inside the band: paused, settling, the price and the open interest recorded, every seat as it was", async () => {
     const before = await everything();
-    const fundingIndex = (await riskRowOnChain(W)).fundingIndex;
+    const { fundingIndex, publishTime } = await riskRowOnChain(W);
     await started(PRICE);
     expect(await record()).to.deep.equal({
       price: PRICE,
       shortLots: LONG_LOTS,
     });
     const row = await riskRowOnChain(W);
-    expect([row.status, row.mark, row.fundingIndex]).to.deep.equal([
-      MARKET_STATUS.paused,
-      ENTRY,
-      fundingIndex,
-    ]);
+    expect([
+      row.status,
+      row.mark,
+      row.woundDown,
+      row.fundingIndex,
+    ]).to.deep.equal([MARKET_STATUS.paused, PRICE, 1, fundingIndex]);
+    expect(row.publishTime, "the dead feed's stamp stays").to.equal(
+      publishTime,
+    );
     expect((await marketOf(W)).oracleHealth).to.equal(ORACLE_HEALTH.settling);
     expect((await everything()).seats).to.deep.equal(before.seats);
     await refuses(started(PRICE), "WindDownState", "a second start");
