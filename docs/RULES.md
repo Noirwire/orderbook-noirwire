@@ -39,10 +39,12 @@ these exceptions:
 | bps        | one hundredth of one percent; ratios are stored in bps                    |
 
 Fees and penalties round up against the payer, except that a liquidation penalty
-capped by what the target can pay rounds down (section 8), and a source price scaled
-to quote atoms per lot rounds down (section 9). The insurance seat's share of a perp
-fee and of a penalty rounds down, and the rest goes to the fee seat or the
-liquidator (sections 5 and 8). Nothing else rounds: every other formula below is
+capped by what the target can pay rounds down, the atoms that leaves going to the
+insurance seat (section 8), and a source price scaled to quote atoms per lot rounds
+down (section 9). The insurance seat's share of a perp fee rounds down, and the rest
+goes to the fee seat (section 5); its share of a liquidation penalty rounds up, and
+the rest goes to the liquidator (section 8), so no liquidator gains by splitting a
+liquidation into small calls. Nothing else rounds: every other formula below is
 exact in integers.
 
 **USD points.** A mark is the price source's USD price in quote atoms per lot, one
@@ -125,7 +127,8 @@ An order is refused, changing nothing, if any check fails:
    feed here and on every market where the seat holds a position, and initial margin
    as in check 6, so a stale feed refuses it. Cancelling those orders first lets it
    through. A seat with a position or an order on a dislocated market is refused here
-   on every perp, reduce-only orders included: it cannot be valued (section 9).
+   on every perp, reduce-only orders included: it cannot be valued (section 9). With
+   isolated margin this holds for each account on its own (section 9).
 5. The trader has fewer than the per-trader open order limit on this market, if any
    part of the order could rest.
 6. Spot: the trader's available balance covers the lock (section 5), and, for a bid
@@ -522,14 +525,20 @@ liquidated (section 3a).
    rounded up to a whole atom. If what would remain is below the market's minimum
    size, the whole position is taken. The penalty per lot is that full penalty, but
    never more than the target can pay: its equity at the mark before the takeover,
-   divided by the size taken and rounded down, and zero when that equity is not
-   positive. A target bankrupt at those prices is therefore taken over at the mark and
-   earns its liquidator nothing; a target that keeps part of its position can always pay the
-   full penalty, so the cap changes only a takeover of the whole position or of less
-   than the size that restores margin.
-3a. The penalty is split: `liq_insurance_share_bps` of it, rounded down, goes to the
-   insurance seat, the rest to the liquidator. When the insurance seat is not open or
-   could not take the credit, the liquidator keeps all of it.
+   divided by its whole position on the market and rounded down, and zero when that
+   equity is not positive. When this cap binds, what the rounding leaves of that
+   equity, less than one atom per lot of the position, goes from the target to the
+   insurance seat in the same takeover, so a later liquidation of the rest finds the
+   same penalty per lot and no way of splitting the position into calls pays a
+   liquidator more. A target bankrupt at those prices is therefore taken over at the
+   mark and earns its liquidator nothing; a target that keeps part of its position can
+   always pay the full penalty on its whole position, so the cap changes only a
+   takeover of the whole position or of less than the size that restores margin.
+3a. The penalty is split: `liq_insurance_share_bps` of it, rounded up, goes to the
+   insurance seat, the rest to the liquidator, so a liquidation split into one-lot
+   calls still pays the insurance seat its share. When the insurance seat is not open
+   or could not take the credit, the liquidator keeps all of the penalty, and the
+   target what step 3 would have sent the insurance seat.
 4. The liquidator must meet initial margin afterwards, or it stops as "liquidator
    margin insufficient". Whenever `liquidate` stops, at this step or an earlier one,
    nothing changes: the cancellations of step 3 happen only together with the
@@ -711,7 +720,10 @@ cover (section 8, step 5; `SECURITY.md`).
 
 A seat with a position or an order on a dislocated market cannot be valued, so a
 resting perp order of that seat on any other market fails its fill check when matching
-reaches it and is cancelled (section 4), like any maker that fails its check.
+reaches it and is cancelled (section 4), like any maker that fails its check. With
+isolated margin the cross account and each bucket are valued apart, so a dislocated
+market holds back only the account that has a position or an order on it
+(`docs/next-layout/02-money-margin-and-liquidation.md`, 4.3).
 
 Cancels, deposits, `sync_view`, spot withdrawals by a seat with no position on a
 dislocated market, `cover_shortfall`, `reconcile_shortfall` and moving fees to

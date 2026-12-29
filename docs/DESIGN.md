@@ -76,11 +76,11 @@ Five limits, stated plainly:
      any class needs (`Exchange::place_steps`). So every order on a market stops at 13
      steps, 12 with an extension, whether it is plain, carries exits or is
      reduce-only, and a sweep that stops there says nothing about its class.
-   - **One charge for every fill.** Every fill of such a call costs a step and a half,
+   - **One charge for every fill.** Every fill of such a call costs two steps,
      whether or not its maker's order carries exits, so the call can pay for crediting
-     a maker's exits without charging those makers alone
-     (`docs/next-layout/07-orders-seats-and-trader-calls.md`, 3.6). A call fills at
-     most 8 makers and a fired exit's order at most 6, the same against a book whose
+     a maker's exits and arming the ones that waited without charging those makers
+     alone (`docs/next-layout/07-orders-seats-and-trader-calls.md`, 3.6). A call fills
+     at most 6 makers and a fired exit's order at most 5, the same against a book whose
      orders carry exits as against the same book without them, so a trader who rests
      its own orders behind another's and sweeps to the step limit learns nothing of
      that order from its fill count, nor does the tape after a fired exit.
@@ -95,10 +95,11 @@ Five limits, stated plainly:
      nothing on the tape, and leaves them if it fills behind them, so a wall loses the
      same orders to either, or none, and their makers cannot tell which it met
      (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, 12.5a). The budgets
-     still differ: a fired exit's order fills at most 6 and any other call 8, so an
-     order that stops at exactly 6 fills on a deep book can hint at a fired exit, and
-     the smaller budget ends a fired exit on a wall of 83 to 96 that a trader's order
-     passes and fills behind.
+     still differ: a fired exit's order fills at most 5 and any other call 6, so an
+     order that stops at exactly 5 fills on a deep book can hint at a fired exit, and
+     the smaller budget ends a fired exit on a wall of 77 to 96 that a trader's order
+     passes and fills behind. The budgets are equal in what they count, not in the
+     compute a call spends.
 
    One more thing shows on the next layout:
    - **A fired exit.** Its close is a `fire_triggers_v4` transaction, which the keeper

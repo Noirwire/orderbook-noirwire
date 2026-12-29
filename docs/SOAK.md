@@ -291,9 +291,7 @@ Switch each thing on only once the one before has run clean for at least 4 hours
 
 23. The loss settings, the wind-down's switch, then the wind-down of a stock or metal market whose feed has published nothing for `DEAD_AFTER` seconds, at a settlement price within its move band of its last mark. It cannot be undone.
 
-    The program refuses the start with `WindDownEarly` (314) unless the market's session is open and every time its feed shows is `DEAD_AFTER` seconds old: the mark's, the source's, the bound oracle account's, the last incident's and the last change of session. A closed session is never silent, so a market outside its hours cannot be wound down, and a feed that stops only outside its hours is live again at the open. The step needs a market whose bound oracle account has stopped publishing for good while its session is open. Name it first: read the oracle account's newest publish time, and go on only when it is more than `DEAD_AFTER` seconds old. When no stock or metal market has such a feed, this step does not run in the soak: write that down, and the wind-down is proved by `make test-wind-down` on the local network.
-
-    Keep the market's session open while it waits: stop the session bot (`make soak-down BOTS=sessions`) before the market's close, so it is not closed, and let `DEAD_AFTER` seconds pass from the last of the five times above, the last change of session included.
+    The program refuses the start with `WindDownEarly` (314) unless the market's session is open and every time its feed shows is `DEAD_AFTER` seconds old: the mark's, the source's, the bound oracle account's, the last incident's and the last change of session. A closed session is never silent and every close is recorded, so a market outside its hours cannot be wound down, and a feed that stops only outside its hours is live again at the open. Run the step inside the market's hours with the session bot running: a feed that stopped before today's open is silent from the open (`session_changed_at`), so with `DEAD_AFTER=3600` the start is possible an hour after the open, 10:30 New York time on a stock market. Name the market first: read the oracle account's newest publish time, and go on only when it is more than `DEAD_AFTER` seconds before now and before the last open. When hour 66 falls outside its hours, wait for its next open. When no stock or metal market has such a feed, this step does not run in the soak: write that down, and the wind-down is proved by `make test-wind-down` on the local network.
 
     ```sh
     make soak-next-admin ACTION=loss-settings PROFIT_WAIT=<seconds> DEAD_AFTER=3600 APPLY=yes
@@ -304,7 +302,7 @@ Switch each thing on only once the one before has run clean for at least 4 hours
 
     The dry run prints what users are told; it does not read the feed's silence, so a `WindDownEarly` on the last line means a time above is younger than `DEAD_AFTER`: wait and send it again. The read-back gives the price, the short lots and the seats left to settle, which the keeper then settles. Every seat then withdraws; the traders send their own withdrawals, since no target here withdraws from a seat on the next layout. What a withdrawal paid into an owner's token account in the rollup goes on to Solana with `make soak-exit KEYFILE=<the owner's key file> AMOUNT=<tokens> FROM=rollup`, which sends no seat withdrawal of its own.
 
-    Start the session bot again afterwards (`make soak-bots BOTS=sessions`). The session bot and the crank leave a wound-down market alone: the session bot says once that it is wound down and sets nothing on it, and the crank stops syncing it and no longer alerts on its silent feed, so neither holds an alert for it and the ping at the end of the soak is not held by it.
+    The session bot and the crank leave a wound-down market alone: the session bot says once that it is wound down and sets nothing on it, and the crank stops syncing it and no longer alerts on its silent feed, so neither holds an alert for it and the ping at the end of the soak is not held by it.
 
 24. The close:
 
@@ -314,6 +312,38 @@ Switch each thing on only once the one before has run clean for at least 4 hours
     ```
 
     Stop the sim (`make devnet-stop` in the sim's repository). Close any buffer it lists, paying its SOL back to the deployer, with `solana program close --buffers --authority .keys/soak-deployer.json --keypair .keys/soak-deployer.json --recipient $(solana-keygen pubkey .keys/soak-deployer.json) --url https://api.devnet.solana.com`, and write the figures down.
+
+## Failure drills
+
+Each is run once, on the next layout where it says so, and written down with its times and figures.
+
+1. **A full pool page.** The soak cannot fill a page of 4,400 slots, so this runs on the local network:
+
+   ```sh
+   make test-v4
+   ```
+
+   Watch for the two cases `with the home page full refuses a new pool position by the pool's own error and changes nothing, while a liquidation, a cancel, a withdrawal, a close and a reduce of the seat land` and `lets a liquidation takeover use a page's reserve that refuses every ordinary claim, one reserve slot per seat at a time, marks that slot until it is given back, and refuses a takeover once no slot is free at all`. It passes when the target exits 0 with both passing. On the soak, `make soak-pool-pages` reads each page's supply, and no page may read low at the end without the keeper having alerted on it.
+
+2. **The keeper down for 30 minutes**, on the next layout with the house maker and takers trading:
+
+   ```sh
+   make soak-down BOTS=keeper
+   # wait 30 minutes
+   make soak-bots BOTS=keeper
+   ```
+
+   Nothing liquidates or fires an exit or a stop while it is down. Watch `target/soak/keeper.log` and `target/soak/keeper-health.json` from the start: the first sweep's `lastPassSeconds`, the liquidations and fires it sends, and any `ALERT`. Then read `make soak-status`. It passes when the first sweep ends within its deadline, every seat under maintenance is liquidated and every crossed exit fired within 2 sweeps, no `ALERT` stands after the second sweep, no shortfall goes unexplained, and custody holds at least the booked sum.
+
+3. **A rollup restart.** No target restarts the rollup. Run the drill when MagicBlock restarts its devnet rollup, or make the same outage for the bots by cutting this machine's network for 5 minutes. The crank and the keeper exit after their give-up counts (`CRANK_GIVE_UP`, `KEEPER_GIVE_UP`), and nothing on the soak restarts them. When the network or the rollup is back:
+
+   ```sh
+   make soak-bots BOTS="crank keeper sessions inbox-credit"
+   make soak-status
+   make soak-markcheck
+   ```
+
+   A bot still running is left alone. Watch each bot's log and health file. It passes when the crank and the keeper said why they stopped, every bot runs again with no key or checkpoint made anew, every mark is fresh within one minute, `make soak-markcheck` says a resume is safe, no `ALERT` stands after the second sweep, and every seat, balance, position and resting order reads as before the outage except for what traded.
 
 ## The bots
 
