@@ -4,8 +4,11 @@
 //! A record is a slot of kind exit on the seat's home page. It sits on its position's
 //! list, which an inline slot's bucket in the sidecar row heads, and an overflow
 //! position's body, and while it is armed it has one entry in the market's trigger heap.
-//! The heap names a record by its handle and never owns it, so every heap entry is checked
-//! against its record before it is acted on.
+//! A record that covers an order's fills and has nothing to close yet is parked instead:
+//! it keeps its heap place and its tie but holds no entry, so no pass ever spends work on
+//! it, and a fill of its order that gives it lots arms it. The heap names a record by its
+//! handle and never owns it, so every heap entry is checked against its record before it
+//! is acted on.
 //!
 //! A position, inline or in the pool, carries at most `EXIT_LIMIT` exits of any mix of
 //! kinds, each on the whole position, on a fixed number of its lots, or on a share of
@@ -18,17 +21,15 @@
 //! reports privately; only a spec that contradicts itself, or bytes that contradict each
 //! other, are errors.
 
-use core::cell::Cell;
-
-use crate::book::crosses;
+use crate::book::{crosses, parent_rests};
 use crate::bytes::{get_array, put};
 use crate::error::{EngineError, EngineResult};
 use crate::journal::Journal;
 use crate::margin::MarketRisk;
 use crate::math::increment;
 use crate::orders::{
-    attempt_place, fill_units, place_journal_entries, Blocked, Fill, Fills, MinimumNotional,
-    NewOrder, OrderType, PlaceOutcome, Trading, SKIPS_PER_STEP,
+    attempt_place, place_journal_entries, Fill, Fills, MinimumNotional, NewOrder, OrderType,
+    PlaceOutcome, Trading, FILL_UNITS, HOLD_UNITS, STEP_UNITS,
 };
 use crate::overflow::{
     read_handle, wide_of, write_handle, At, ExitList, ListHead, OverflowStore, MAX_POSITIONS,
@@ -73,28 +74,11 @@ pub const MAX_LIST: usize = 66;
 pub const COMPANIONS_PER_PASS: usize = 12;
 /// The records a pass moves or releases at most beside the ones it fires, every kind
 /// counted together: stale records popped, records released with them, retried records
-/// moved back and records that wait moved on. Each costs about 15,350 compute units at
-/// twelve positions in the pool, so twelve keep a one-fire pass within the measured
-/// costliest pass (`docs/next-layout/README.md`, 5.1), whatever mix of them the heap
-/// holds.
+/// moved back, and records found waiting in the heap parked out of it. Each costs about
+/// 15,350 compute units at twelve positions in the pool, so twelve keep a one-fire pass
+/// within the measured costliest pass (`docs/next-layout/README.md`, 5.1), whatever mix of
+/// them the heap holds.
 pub const CHORES_PER_PASS: usize = 12;
-/// The resting orders a pass reads at most to find the orders parent-bound records cover:
-/// each look is charged a whole side of the book. The look that would pass this counts its
-/// order as resting, as a judgment with no book does, and ends the pass at that record,
-/// which keeps its place for the next pass: so records whose orders are looked for take
-/// their turns, and none waits behind others looked for in every pass. Four whole sides
-/// of 1,024.
-pub const PARENT_ORDERS_PER_PASS: usize = 4_096;
-/// The resting orders any other call reads at most to find the orders parent-bound records
-/// cover (`Parents::of`), each look charged a whole side of the book as in a pass, and each
-/// order looked for once a call however often its records are judged. The look that would
-/// pass this counts its order as resting, as a judgment with no book does, so the record
-/// is kept, counted and listed as waiting, never released on a guess, and a later call or
-/// pass looks again. One whole side of 1,024, so a call always pays for one look, about
-/// 25,600 compute units.
-pub const PARENT_ORDERS_PER_CALL: usize = 1_024;
-/// The count of orders read once a look was refused.
-const LOOKS_SPENT: usize = usize::MAX;
 /// `Order.flags` bit 1: exits name the resting order as the parent whose fills they
 /// cover.
 pub const ORDER_FLAG_ATTACHED: u8 = 2;
@@ -102,60 +86,46 @@ pub const ORDER_FLAG_ATTACHED: u8 = 2;
 const _: () = assert!(EXITS_PER_CALL == EXIT_LIMIT as usize);
 const _: () = assert!(EXIT_LIMIT as usize + EXITS_PER_POSITION as usize <= MAX_LIST);
 const _: () = assert!(EXITS_PER_POSITION as u32 == PLACES_PER_SEAT);
+const _: () = assert!(MAX_LIST <= u128::BITS as usize);
 /// Stale records a pass releases at most, on top of the ones it fires.
 pub const STALE_POPS_PER_PASS: usize = 8;
 /// Retried records a pass moves back to their exit region at most, on top of the ones it
 /// fires: those whose trigger the mark no longer crosses once their retry time comes.
 pub const PROMOTE_PER_PASS: usize = 4;
-/// Due records a pass moves to the retry region at most, on top of the ones it fires,
-/// because they wait for fills of the order they ride on and have nothing to close yet.
-/// Such a record takes no fire step.
-pub const WAITING_POPS_PER_PASS: usize = 8;
 /// The steps an order a fire places may take, below the step limit the caller gives. The
 /// costliest single fire, every step spent on fills against makers at twelve positions,
 /// fits one transaction with room to spare. A fire that stops on it is a partial fill.
 pub const FIRED_ORDER_STEPS: u32 = 10;
 /// Under a stop, the resting orders whose maker a fill could only grow that a reduce-only
 /// order, whatever placed it, holds back to remove for one of its steps: each costs a
-/// quarter of one. The first `FIRED_ORDER_REMOVALS` it holds back are removed once its
-/// budget ends on them, so an attempt removes only what stood between it and the rest of
-/// the book: one that fills behind them leaves them, one that walks every order it crosses
-/// and fills nothing removes nothing, and one resting under a shared budget is held back
-/// as any other. A wall of such orders deeper than `FIRED_ORDER_PASSES` thus loses
-/// `FIRED_ORDER_REMOVALS` at each attempt, and nobody can rest it again while the stop
-/// holds; a shallower one leaves the attempt at least one fill. Every other such order the
-/// attempt passes it leaves, as an ordinary order skips one, at `SKIPS_PER_STEP` a step.
-/// A removal costs at most a quarter of a fill's compute
-/// and a skip at most a twelfth (`docs/next-layout/README.md`, 5.1), so the fire's cost
-/// stays within ten fills without their walks.
+/// quarter of one (`HOLD_UNITS`). The first `FIRED_ORDER_REMOVALS` it holds back are
+/// removed once its budget ends on them, so an attempt removes only what stood between it
+/// and the rest of the book: one that fills behind them leaves them, one that walks every
+/// order it crosses and fills nothing removes nothing, and one resting under a shared
+/// budget is held back as any other. A wall of such orders deeper than
+/// `FIRED_ORDER_PASSES` thus loses `FIRED_ORDER_REMOVALS` at each attempt, and nobody can
+/// rest it again while the stop holds; a shallower one leaves the attempt at least one
+/// fill. Every other such order the attempt passes it leaves, as an ordinary order skips
+/// one, at `SKIP_UNITS` each.
 pub const HOLDS_PER_STEP: u32 = 4;
 /// The held-back orders one reduce-only order under a stop removes at most, a fired one
 /// or a trader's alike, each a journal entry.
 pub const FIRED_ORDER_REMOVALS: usize = FIRED_ORDER_STEPS as usize;
-/// The units of a fired order's step (`FIRED_BLOCKED`): a skip costs one, a removal a
-/// quarter of a step and a fill a step and a half (`WALKS_PER_STEP`).
-const FIRED_UNITS_PER_STEP: u32 = SKIPS_PER_STEP;
-const FIRED_HOLD_UNITS: u32 = FIRED_UNITS_PER_STEP / HOLDS_PER_STEP;
-const FIRED_FILL_UNITS: u32 = fill_units(FIRED_UNITS_PER_STEP);
-const FIRED_UNITS: u32 = FIRED_ORDER_STEPS * FIRED_UNITS_PER_STEP;
+/// The units an order a fire places spends, of the unit table every metered call shares
+/// (`STEP_UNITS` a step): 120.
+const FIRED_UNITS: u32 = FIRED_ORDER_STEPS * STEP_UNITS;
 /// The fills an order a fire places makes at most, whatever exits its makers' orders carry:
-/// 6, at 18 units each of its 120.
-pub const FIRED_ORDER_FILLS: u32 = FIRED_UNITS / FIRED_FILL_UNITS;
+/// 5, at `FILL_UNITS` (24) each of its 120 units.
+pub const FIRED_ORDER_FILLS: u32 = FIRED_UNITS / FILL_UNITS;
 /// The resting orders a fired order passes under a stop, whose makers a fill could only
 /// grow, and still fills the one behind them: its removals and as many skips as its units
-/// allow beside one fill. 82, more than the 64 two seats may rest on a market.
-pub const FIRED_ORDER_PASSES: usize = FIRED_ORDER_REMOVALS
-    + (FIRED_UNITS - FIRED_FILL_UNITS) as usize
-    - FIRED_ORDER_REMOVALS * FIRED_HOLD_UNITS as usize;
+/// allow beside one fill. 76, more than the 64 two seats may rest on a market.
+pub const FIRED_ORDER_PASSES: usize = FIRED_ORDER_REMOVALS + (FIRED_UNITS - FILL_UNITS) as usize
+    - FIRED_ORDER_REMOVALS * HOLD_UNITS as usize;
 
 const _: () = assert!(FIRED_ORDER_STEPS as usize <= MAX_FILLS);
-const _: () = assert!(FIRED_HOLD_UNITS * HOLDS_PER_STEP == FIRED_UNITS_PER_STEP);
+const _: () = assert!(HOLD_UNITS * HOLDS_PER_STEP == STEP_UNITS);
 const _: () = assert!(FIRED_ORDER_PASSES <= MAX_SKIPS);
-
-/// What a resting order an order a fire places cannot fill under a stop costs it.
-const FIRED_BLOCKED: Blocked = Blocked {
-    per_step: FIRED_UNITS_PER_STEP,
-};
 
 /// The record's subtype at body byte 111, and its flag bits at byte 108.
 pub const SUBTYPE_EXIT: u8 = 1;
@@ -200,6 +170,10 @@ const KEY_EPOCH_AT: usize = 88;
 const ENT_ID_AT: usize = 92;
 const SHARE_AT: usize = 96;
 const EXIT_KIND_AT: usize = 98;
+/// Body bytes 99..=106 of a record: the price of the resting order a parent-bound record
+/// covers the fills of, by which that order is found on its side of the book; zero for any
+/// other record, and for one whose order did not rest.
+pub const RECORD_PARENT_PRICE: usize = 99;
 const FLAGS_AT: usize = 108;
 const WHERE_AT: usize = 109;
 const MARKET_AT: usize = 110;
@@ -317,6 +291,11 @@ pub struct ExitRecord {
     /// The sequence of the resting order a parent-bound record covers the fills of; zero
     /// for any other record.
     pub parent_seq: u64,
+    /// That order's price, by which it is found on its side of the book; zero for any other
+    /// record, and for one whose order did not rest (`RECORD_PARENT_PRICE`).
+    pub parent_price: u64,
+    /// The record's place among records of equal trigger, taken when it was made and kept
+    /// while it lives, parked or armed.
     pub tie: u64,
     pub secret: [u8; 16],
     pub next: Option<ExitHandle>,
@@ -333,7 +312,7 @@ pub struct ExitRecord {
     pub share_bps: u16,
     pub exit_kind: u8,
     pub flags: u8,
-    /// The heap region the entry is in; zero while the record has none.
+    /// The heap region the entry is in; zero while the record is parked and has none.
     pub region: u8,
     pub market: u8,
 }
@@ -352,6 +331,7 @@ impl ExitRecord {
             expiry: i64::from_le_bytes(array_at(body, EXPIRY_AT)?),
             next_attempt: i64::from_le_bytes(array_at(body, NEXT_ATTEMPT_AT)?),
             parent_seq: u64_at(body, PARENT_AT)?,
+            parent_price: u64_at(body, RECORD_PARENT_PRICE)?,
             tie: u64_at(body, TIE_AT)?,
             secret: array_at(body, SECRET_AT)?,
             next: read_handle(body, NEXT_AT)?,
@@ -389,6 +369,7 @@ impl ExitRecord {
         put(body, ENT_ID_AT, &self.ent_id.to_le_bytes()).ok_or_else(fail)?;
         put(body, SHARE_AT, &self.share_bps.to_le_bytes()).ok_or_else(fail)?;
         put(body, EXIT_KIND_AT, &[self.exit_kind]).ok_or_else(fail)?;
+        put(body, RECORD_PARENT_PRICE, &self.parent_price.to_le_bytes()).ok_or_else(fail)?;
         put(
             body,
             FLAGS_AT,
@@ -409,6 +390,11 @@ impl ExitRecord {
     /// a take profit that fires above.
     fn closes_long(&self) -> bool {
         (self.exit_kind == EXIT_STOP_LOSS) == self.fires_below()
+    }
+
+    /// Whether a position of `base` lots is open on the side the record closes.
+    fn closes_side_of(&self, base: i64) -> bool {
+        base != 0 && (base > 0) == self.closes_long()
     }
 
     /// A record that covers a share of a resting order's fills (`share_bps` set).
@@ -443,9 +429,20 @@ impl ExitRecord {
     /// A parent-bound record with nothing left to close while its order still rests: it
     /// waits for more fills.
     fn waiting(&self) -> bool {
-        self.is_parent_bound()
-            && !self.parent_done()
-            && u64::from(self.executed) >= self.entitlement()
+        self.is_parent_bound() && !self.parent_done() && !self.has_lots()
+    }
+
+    /// Whether the record has lots to close while its position is open: one set on the
+    /// position always, a parent-bound one while its order's fills entitle it to more than
+    /// it has closed. Only such a record is armed in the heap; a parent-bound one without
+    /// is parked out of it.
+    fn has_lots(&self) -> bool {
+        !self.is_parent_bound() || u64::from(self.executed) < self.entitlement()
+    }
+
+    /// A record that holds no heap entry: one that waits for its order's fills.
+    fn is_parked(&self) -> bool {
+        HeapRegion::from_where(self.region).is_none()
     }
 
     /// The lots the record closes of a live position of `live` lots (10.1): all of them
@@ -474,6 +471,49 @@ impl ExitRecord {
             generation: handle.generation,
         })
     }
+
+    /// The record, of the seat's slot `handle`, armed in the exit region its mark crosses
+    /// from with the tie it took when it was made: one heap insert, which never finds the
+    /// heap full, as a parked record keeps its heap place (`TriggerHeap::reserve`).
+    fn armed_in(
+        self,
+        heap: &mut TriggerHeap<'_>,
+        seat: u32,
+        handle: ExitHandle,
+    ) -> EngineResult<ExitRecord> {
+        let region = exit_region(self.fires_below());
+        let id = heap.insert(region, self.trigger, self.tie, self.owner(seat, handle)?)?;
+        Ok(ExitRecord {
+            region: region.number(),
+            ent_id: id.checked_add(1).ok_or(EngineError::MathOverflow)?,
+            next_attempt: 0,
+            ..self
+        })
+    }
+
+    /// The record parked: no region, no heap entry and no retry time, its tie kept.
+    fn parked(self) -> ExitRecord {
+        ExitRecord {
+            region: 0,
+            ent_id: 0,
+            next_attempt: 0,
+            ..self
+        }
+    }
+}
+
+/// Writes `record` into the body of the seat's slot `handle`.
+fn rewrite(
+    store: &mut OverflowStore<'_>,
+    seat: u32,
+    handle: ExitHandle,
+    record: &ExitRecord,
+) -> EngineResult<()> {
+    let body = store
+        .home_mut(seat)?
+        .resolve_owned_mut(handle, seat)
+        .ok_or(EngineError::ChainIncomplete)?;
+    record.write(body)
 }
 
 /// A list's `held` byte with both places held by placeholders.
@@ -572,25 +612,27 @@ fn exit_region(fires_below: bool) -> HeapRegion {
     }
 }
 
-/// A default worst price: `bps` past the trigger on the side the close fills, rounded away
-/// from it onto the tick, so a sell's floor rounds down and a buy's ceiling up. `None`
-/// when that is below one tick or above `MAX_PRICE`.
+/// A default worst price: `bps` past the trigger on the side the close fills, rounded
+/// toward it onto the tick, so a sell's floor rounds up and a buy's ceiling down, and a
+/// close never fills past that share of its trigger: the owner, not whoever fills the
+/// close, bears the part of a tick the rounding takes. `None` when that is below one tick
+/// or above `MAX_PRICE`.
 fn default_worst(trigger: u64, sells: bool, tick: u64, bps: u64) -> Option<u64> {
     let trigger = u128::from(trigger);
     let bps = u128::from(bps);
     let scale = u128::from(BPS);
     let tick = u128::from(tick);
     let worst = if sells {
-        let exact = trigger
-            .checked_mul(scale.checked_sub(bps)?)?
-            .checked_div(scale)?;
-        exact.checked_sub(exact.checked_rem(tick)?)?
-    } else {
-        let scaled = trigger.checked_mul(scale.checked_add(bps)?)?;
+        let scaled = trigger.checked_mul(scale.checked_sub(bps)?)?;
         let exact = scaled
             .checked_add(scale.checked_sub(1)?)?
             .checked_div(scale)?;
         exact.checked_next_multiple_of(tick)?
+    } else {
+        let exact = trigger
+            .checked_mul(scale.checked_add(bps)?)?
+            .checked_div(scale)?;
+        exact.checked_sub(exact.checked_rem(tick)?)?
     };
     u64::try_from(worst)
         .ok()
@@ -884,9 +926,9 @@ fn no_room(
 /// for their order's fills, counted with the specs of the call, so specs in one call pass
 /// no limit several calls would not, and every take profit of a long sits above every one
 /// of its stop losses (below, of a short). Before it claims, the set releases the seat's
-/// own records on the market that no longer protect a position (`reap_exits`, judging the
-/// orders of parent-bound ones against `parents`), so a stale exit never takes the room of
-/// a new one.
+/// own records on the market that no longer protect a position, as the walk that counted
+/// the position's exits judged them (`standing`, the orders of parent-bound ones looked
+/// for in `parents`), so a stale exit never takes the room of a new one.
 ///
 /// The outer error is one the call must fail on: a malformed list (`check_specs`), a
 /// market that is not a perp, a seat that is not the trader's, or bytes that contradict
@@ -928,7 +970,7 @@ pub fn set_exits(
             Err(error) => return Err(error),
         };
     }
-    let mut standing = standing(
+    let (mut standing, stale) = standing(
         &seat,
         store,
         trader.seat,
@@ -952,9 +994,8 @@ pub fn set_exits(
         trader.seat,
         target.list,
         market,
-        now,
         specs,
-        parents,
+        stale,
     )? {
         Ok(rooms) => rooms,
         Err(refusal) => return Ok(Err(refusal)),
@@ -973,7 +1014,7 @@ pub fn set_exits(
             room,
             ledger,
         };
-        *handle = Some(arm(store, heap, &seat, trader.seat, &exit)?);
+        *handle = Some(make_record(store, heap, &seat, trader.seat, &exit)?);
     }
     Ok(Ok(handles))
 }
@@ -994,11 +1035,14 @@ pub struct AttachPlan {
 /// price and expiry as a set judges them for the side the order opens at `mark`; the
 /// position's exits that still protect it or wait for their orders, with the specs, within
 /// `EXIT_LIMIT` and uncrossed; and room for them, after the seat's own stale records on
-/// the market are released (`reap_exits`), for the specs that take no place: a slot each
-/// on the home page above whatever the order's own market slot may claim there, and a
-/// best-effort heap record each. The first spec of each kind takes that kind's place, held
-/// now by a placeholder or claimed by the order's slot as it comes into use, so a pair
-/// alone is never refused for room.
+/// the market are released, for the specs that take no place: a slot each on the home page
+/// above whatever the order's own market slot may claim there, and a best-effort heap
+/// record each. The position is found once and its list judged in one walk (`standing`,
+/// the orders of parent-bound records looked for in `parents`), which counts the exits and
+/// marks the stale ones; nothing is released before the count passes, and then exactly
+/// those marked, without judging them again (`reap_list`). The first spec of each kind
+/// takes that kind's place, held now by a placeholder or claimed by the order's slot as it
+/// comes into use, so a pair alone is never refused for room.
 ///
 /// The outer error is one the call must fail on: a malformed list
 /// (`check_attached_specs`), a reduce-only order (`InvalidOrderFlags`, file 07 R1), a
@@ -1046,7 +1090,7 @@ pub fn check_attached(
             Err(error) => return Err(error),
         };
     }
-    let mut standing = match position {
+    let (mut standing, stale) = match position {
         Some(target) => standing(
             &seat,
             store,
@@ -1057,7 +1101,7 @@ pub fn check_attached(
             parents,
             None,
         )?,
-        None => Standing::default(),
+        None => (Standing::default(), 0),
     };
     for spec in specs {
         standing.add(spec.kind, spec.trigger)?;
@@ -1068,7 +1112,17 @@ pub fn check_attached(
     let (planned, slot_claims) = match position {
         Some(target) => {
             let max = usize::from(EXIT_LIMIT);
-            reap_exits(seats, store, heap, trader.seat, market, now, max, parents)?;
+            let marked = |at: usize, _: &mut ExitRecord| marked_stale(stale, at);
+            reap_list(
+                seats,
+                store,
+                heap,
+                trader.seat,
+                market,
+                target.list,
+                max,
+                marked,
+            )?;
             (list_rooms(store, trader.seat, target.list, specs)?, 0)
         }
         None if store.places_wanted(trader.seat, usize::from(market))? => {
@@ -1149,8 +1203,13 @@ pub type AttachedExit = Result<Option<ExitHandle>, EngineError>;
 /// later (`credit_parent_fills`), bound to the generation of the order's slot, so a
 /// position that ends or flips while the order rests takes them with it. An order that
 /// opened nothing and rests not gets none, and of one that rests not, a spec whose share
-/// rounds to no lot gets none. Each is armed in the market's heap at once, so a fill never
-/// needs the heap; a resting order that got any is marked `ORDER_FLAG_ATTACHED`.
+/// rounds to no lot gets none. Each record takes its tie now and keeps it for life. One
+/// whose share of what the order opened is a lot or more is armed in the market's heap at
+/// once; any other waits for the order's fills parked out of the heap, holding its heap
+/// place, and a fill that gives it lots arms it. Each record stores the resting order's
+/// price beside its sequence, read from the order on the book, so a later judgment finds
+/// the order by search; a resting order that got any record, armed or parked, is marked
+/// `ORDER_FLAG_ATTACHED`.
 ///
 /// Room was judged before the order ran, but the order's own fills may have claimed on the
 /// same page since, so each spec is judged again for its own room (`no_room`) and one that
@@ -1182,27 +1241,31 @@ pub fn attach_exits(
     }
     let economic_gen = target.generation;
     let ledger = ledger_seats(seats)?;
-    let parent_of = |spec: &ExitSpec| Parent {
-        seq: resting.unwrap_or(0),
-        share: spec.attached_share(),
-        cum: opened,
-        done: resting.is_none(),
-    };
     let mut made = [(ExitSpec::default(), 0u64, 0usize); EXITS_PER_CALL];
     let mut count = 0usize;
     for (at, (spec, worst)) in specs.iter().zip(plan.worst).enumerate() {
-        let parent = parent_of(spec);
         let covers = u64::from(opened)
-            .saturating_mul(u64::from(parent.share))
+            .saturating_mul(u64::from(spec.attached_share()))
             .checked_div(BPS)
             .unwrap_or(0);
-        if parent.done && covers == 0 {
+        if resting.is_none() && covers == 0 {
             continue;
         }
         *made.get_mut(count).ok_or(EngineError::InvariantBroken)? = (*spec, worst, at);
         count = count.checked_add(1).ok_or(EngineError::MathOverflow)?;
     }
     let made = made.get(..count).ok_or(EngineError::InvariantBroken)?;
+    let order = match resting {
+        Some(seq) if count != 0 => Some(resting_order(market, plan.long, trader.seat, seq)?),
+        _ => None,
+    };
+    let parent_of = |spec: &ExitSpec| Parent {
+        seq: resting.unwrap_or(0),
+        price: order.map_or(0, |(_, price)| price),
+        share: spec.attached_share(),
+        cum: opened,
+        done: resting.is_none(),
+    };
     let kept = made.iter().map(|(spec, _, _)| *spec);
     let mut chosen = [ExitSpec::default(); EXITS_PER_CALL];
     for (slot, spec) in chosen.iter_mut().zip(kept) {
@@ -1210,7 +1273,7 @@ pub fn attach_exits(
     }
     let chosen = chosen.get(..count).ok_or(EngineError::InvariantBroken)?;
     let rooms = list_rooms(store, trader.seat, target.list, chosen)?;
-    let mut armed = false;
+    let mut made_any = false;
     for ((spec, worst, at), room) in made.iter().zip(rooms) {
         let outcome = attached.get_mut(*at).ok_or(EngineError::InvariantBroken)?;
         if opened == 0 && room == Room::BestEffort {
@@ -1233,54 +1296,77 @@ pub fn attach_exits(
             room,
             ledger,
         };
-        *outcome = Ok(Some(arm(store, heap, &seat, trader.seat, &exit)?));
-        armed = true;
+        *outcome = Ok(Some(make_record(store, heap, &seat, trader.seat, &exit)?));
+        made_any = true;
     }
-    if let (Some(seq), true) = (resting, armed) {
-        mark_attached(market, plan.long, trader.seat, seq)?;
+    if let (Some((at, _)), true) = (order, made_any) {
+        mark_attached(market, plan.long, at)?;
     }
     Ok(attached)
 }
 
-/// Marks the trader's resting order `seq` as carrying exits.
-fn mark_attached(market: &mut MarketMut<'_>, bid: bool, seat: u32, seq: u64) -> EngineResult<()> {
-    let (orders, count) = if bid {
-        (&mut *market.bids, market.book.bid_count)
+/// Where the trader's resting order `seq` sits among the live orders of its side, a bid
+/// when `bid`, and its price. An order that is not there is `InvariantBroken`.
+fn resting_order(
+    market: &MarketMut<'_>,
+    bid: bool,
+    seat: u32,
+    seq: u64,
+) -> EngineResult<(usize, u64)> {
+    let side = if bid { Side::Bid } else { Side::Ask };
+    let live = market.live(side)?;
+    live.iter()
+        .position(|order| order.sequence == seq)
+        .and_then(|at| live.get(at).map(|order| (at, order)))
+        .filter(|(_, order)| order.seat == seat)
+        .map(|(at, order)| (at, order.price))
+        .ok_or(EngineError::InvariantBroken)
+}
+
+/// Marks the live order at `at` of its side, a bid when `bid`, as carrying exits.
+fn mark_attached(market: &mut MarketMut<'_>, bid: bool, at: usize) -> EngineResult<()> {
+    let orders = if bid {
+        &mut *market.bids
     } else {
-        (&mut *market.asks, market.book.ask_count)
+        &mut *market.asks
     };
-    let live = usize::try_from(count).map_err(|_| EngineError::MathOverflow)?;
-    let order = orders
-        .get_mut(..live)
-        .and_then(|live| live.iter_mut().find(|order| order.sequence == seq))
-        .filter(|order| order.seat == seat)
-        .ok_or(EngineError::InvariantBroken)?;
+    let order = orders.get_mut(at).ok_or(EngineError::InvariantBroken)?;
     order.flags |= ORDER_FLAG_ATTACHED;
     Ok(())
 }
 
 /// After an order's fills: every maker whose filled order carried exits
 /// (`ORDER_FLAG_ATTACHED`) has the lots those fills opened counted on its parent-bound
-/// records of the order; a record of an earlier generation, whose position ended or
-/// flipped while the order rested, is stale and counts nothing, so the order's later
-/// fills open a position with no exits. The lots a fill
-/// opened are those beyond flat on the maker's side, its fills in the call taken in
-/// order, so lots that only closed the other side count nothing. Each such maker's list
-/// on the market is walked once. No heap entry moves: the records are armed since they
-/// were made. A fill of such an order without the pool, `store`, is `ChainIncomplete`.
-/// Never inlined: the place call's frame has no room for its walk.
+/// records of the order. Each record is judged first, with no look at the book, as the
+/// order just filled: one whose seat is not open or whose epoch moved, that expired at
+/// `now`, or whose position ended or flipped while the order rested (its generation), or
+/// that closes the other side, is stale, counts nothing and stays as it is for the next
+/// reap, so the order's later fills open a position with no exits. Any other counts the
+/// lots, and a parked one whose count now entitles it to more lots than it has closed is
+/// armed in `heap` with the tie it took when it was made, so it is due as soon as the mark
+/// crosses it; one already armed only counts. The lots a fill opened are those beyond flat
+/// on the maker's side, its fills in the call taken in order, so lots that only closed the
+/// other side count nothing. Each such maker's list on the market is walked once, so a
+/// maker seat arms at most `EXIT_LIMIT` records a call. A fill of such an order without
+/// the pool, `store`, is `ChainIncomplete`, and without the market's heap
+/// `MarketDataMissing`. It runs once the order's journal concluded and the book was
+/// written, so an error here fails the call, and a caller that is not a transaction
+/// discards its state. Never inlined: the place call's frame has no room for its walk.
 #[inline(never)]
 pub(crate) fn credit_parent_fills(
     store: Option<&mut OverflowStore<'_>>,
     seats: &[Seat],
     market: u8,
     fills: &[Fill],
+    now: i64,
+    heap: Option<&mut TriggerHeap<'_>>,
 ) -> EngineResult<()> {
     let carries = |fill: &Fill| fill.maker_flags & ORDER_FLAG_ATTACHED != 0;
     if !fills.iter().any(carries) {
         return Ok(());
     }
     let store = store.ok_or(EngineError::ChainIncomplete)?;
+    let heap = heap.ok_or(EngineError::MarketDataMissing)?;
     for (at, fill) in fills.iter().enumerate() {
         let seen = fills.get(..at).is_some_and(|earlier| {
             earlier
@@ -1288,7 +1374,7 @@ pub(crate) fn credit_parent_fills(
                 .any(|other| other.maker_seat == fill.maker_seat && carries(other))
         });
         if carries(fill) && !seen {
-            credit_seat(store, seats, fill.maker_seat, market, fills)?;
+            credit_seat(store, heap, seats, fill.maker_seat, market, fills, now)?;
         }
     }
     Ok(())
@@ -1297,10 +1383,12 @@ pub(crate) fn credit_parent_fills(
 /// `credit_parent_fills` for one maker seat.
 fn credit_seat(
     store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
     seats: &[Seat],
     seat_index: u32,
     market: u8,
     fills: &[Fill],
+    now: i64,
 ) -> EngineResult<()> {
     let seat = usize::try_from(seat_index)
         .ok()
@@ -1357,17 +1445,12 @@ fn credit_seat(
     if credits.is_empty() {
         return Ok(());
     }
-    let mut members = [None; MAX_LIST];
-    for (walked, member) in Lists::one(store, seat_index, target.list).zip(members.iter_mut()) {
-        let (_, handle, _) = walked?;
-        *member = Some(handle);
-    }
-    for handle in members.into_iter().flatten() {
-        let body = store
-            .home_mut(seat_index)?
-            .resolve_owned_mut(handle, seat_index)
-            .ok_or(EngineError::ChainIncomplete)?;
-        let mut record = ExitRecord::read(body)?;
+    let mut cursor = Cursor::new(store, seat_index, target.list)?;
+    while let Some(node) = cursor.next(store)? {
+        cursor.stays(node.handle);
+        let Some(mut record) = node.record else {
+            continue;
+        };
         let lots = credits
             .iter()
             .find(|(seq, _)| record.is_parent_bound() && *seq == record.parent_seq)
@@ -1375,14 +1458,17 @@ fn credit_seat(
         let Some(lots) = lots.filter(|_| record.market == market && !record.parent_done()) else {
             continue;
         };
-        if record.economic_gen != target.generation {
+        if stale_by_seat(seat, target, &record, now) || !record.closes_side_of(target.base) {
             continue;
         }
         record.cum = record
             .cum
             .checked_add(lots)
             .ok_or(EngineError::MathOverflow)?;
-        record.write(body)?;
+        if record.is_parked() && record.has_lots() {
+            record = record.armed_in(heap, seat_index, node.handle)?;
+        }
+        rewrite(store, seat_index, node.handle, &record)?;
     }
     Ok(())
 }
@@ -1437,7 +1523,10 @@ fn held(
 }
 
 /// The exits on the list of the seat's position `target` that are of `market` and still
-/// protect it or wait for their order's fills, by kind, but for the one `except` names.
+/// protect it or wait for their order's fills, by kind, but for the one `except` names,
+/// from one walk that judges each exit once (`judge`): with them, the exits of `market`
+/// that can never close anything again, as a mask of their positions among the list's
+/// exits in list order (`marked_stale`).
 #[allow(clippy::too_many_arguments)]
 fn standing(
     seat: &Seat,
@@ -1448,14 +1537,18 @@ fn standing(
     now: i64,
     parents: Option<&Parents<'_>>,
     except: Option<ExitHandle>,
-) -> EngineResult<Standing> {
+) -> EngineResult<(Standing, u128)> {
     let mut standing = Standing::default();
-    for walked in Lists::one(store, seat_index, target.list) {
+    let mut stale = 0u128;
+    for (at, walked) in Lists::one(store, seat_index, target.list).enumerate() {
         let (_, handle, body) = walked?;
         if Some(handle) == except {
             continue;
         }
         let mut record = ExitRecord::read(body)?;
+        if record.market != market {
+            continue;
+        }
         let judged = judge(
             seat,
             seat_index,
@@ -1465,18 +1558,35 @@ fn standing(
             now,
             parents,
         );
-        if record.market == market && judged != Judged::Stale {
+        if judged == Judged::Stale {
+            stale |= position_bit(at);
+        } else {
             standing.add(record.exit_kind, record.trigger)?;
         }
     }
-    Ok(standing)
+    Ok((standing, stale))
+}
+
+/// The bit of position `at` in a mask of a list's exits; none past `u128::BITS`, which no
+/// list reaches (`MAX_LIST`).
+fn position_bit(at: usize) -> u128 {
+    u32::try_from(at)
+        .ok()
+        .and_then(|at| 1u128.checked_shl(at))
+        .unwrap_or(0)
+}
+
+/// Whether the exit at position `at` of its list is in the mask `stale` (`standing`).
+fn marked_stale(stale: u128, at: usize) -> bool {
+    stale & position_bit(at) != 0
 }
 
 /// Makes room for the records of `specs` on the seat's list `list` of `market`: the seat's
-/// records on the market that no longer protect a position are released first
-/// (`reap_exits`), which gives a place they held back to a placeholder, then `no_room` is
-/// asked for what the specs want where they go (`rooms`, `wanted`), which it returns. A
-/// refusal of `no_room` keeps the release.
+/// records on the market that no longer protect a position, those `stale` marks
+/// (`standing`), are released first, at most `EXIT_LIMIT` (`reap_list`), which gives a
+/// place they held back to a placeholder, then `no_room` is asked for what the specs want
+/// where they go (`rooms`, `wanted`), which it returns. A refusal of `no_room` keeps the
+/// release.
 #[allow(clippy::too_many_arguments)]
 fn made_room(
     seats: &mut [Seat],
@@ -1485,20 +1595,12 @@ fn made_room(
     seat_index: u32,
     list: ExitList,
     market: u8,
-    now: i64,
     specs: &[ExitSpec],
-    parents: Option<&Parents<'_>>,
+    stale: u128,
 ) -> EngineResult<Result<[Room; EXITS_PER_CALL], EngineError>> {
-    reap_exits(
-        seats,
-        store,
-        heap,
-        seat_index,
-        market,
-        now,
-        usize::from(EXIT_LIMIT),
-        parents,
-    )?;
+    let marked = |at: usize, _: &mut ExitRecord| marked_stale(stale, at);
+    let max = usize::from(EXIT_LIMIT);
+    reap_list(seats, store, heap, seat_index, market, list, max, marked)?;
     let rooms = list_rooms(store, seat_index, list, specs)?;
     let ledger = ledger_seats(seats)?;
     let wanted = wanted(&rooms, specs.len())?;
@@ -1589,11 +1691,13 @@ fn node_after(store: &OverflowStore<'_>, seat: u32, place: Listed) -> EngineResu
 }
 
 /// What a new record covers: a standalone exit covers the position (`share` zero); a
-/// parent-bound one `share` basis points of the opening fills of the order `seq`, `cum`
-/// lots of them so far, and `done` once that order has left the book.
+/// parent-bound one `share` basis points of the opening fills of the order `seq` resting
+/// at `price`, `cum` lots of them so far, and `done` once that order has left the book
+/// (`price` zero then).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Parent {
     seq: u64,
+    price: u64,
     share: u16,
     cum: u32,
     done: bool,
@@ -1602,13 +1706,14 @@ struct Parent {
 impl Parent {
     const STANDALONE: Parent = Parent {
         seq: 0,
+        price: 0,
         share: 0,
         cum: 0,
         done: false,
     };
 }
 
-/// An exit with room on its list, ready to be armed: its spec and worst price, the side
+/// An exit with room on its list, ready to be made: its spec and worst price, the side
 /// and market of the position, the list it goes on, the generation it binds, what it
 /// covers, where it goes, and the seats of the ledger.
 struct NewExit<'a> {
@@ -1626,9 +1731,11 @@ struct NewExit<'a> {
 /// Gives the record a slot as its room says: the placeholder of its kind, which it then
 /// takes where it is on the list under a new handle (`RECORD_PLACE`), or else a new slot
 /// on the seat's home page at the head of the list, with one of its seat's two heap
-/// records (`RECORD_GUARANTEED`) or a best-effort one. Then arms it in the exit region its
-/// mark crosses from and binds its generation and the seat's epoch.
-fn arm(
+/// records (`RECORD_GUARANTEED`) or a best-effort one. It takes its tie and binds its
+/// generation and the seat's epoch. A record with lots to close (`ExitRecord::has_lots`)
+/// is armed in the exit region its mark crosses from; a parent-bound one whose order's
+/// fills have given it none yet is parked, holding its heap place and its tie.
+fn make_record(
     store: &mut OverflowStore<'_>,
     heap: &mut TriggerHeap<'_>,
     seat: &Seat,
@@ -1678,7 +1785,6 @@ fn arm(
         }
     };
     let below = exit.spec.fires_below(exit.long);
-    let region = exit_region(below);
     let tie = heap.take_tie()?;
     let first = match exit.room {
         Room::Place => {
@@ -1694,12 +1800,6 @@ fn arm(
             0
         }
     };
-    let owner = HeapOwner {
-        seat: seat_index,
-        slot: stored_slot(handle)?,
-        generation: handle.generation,
-    };
-    let id = heap.insert(region, exit.spec.trigger, tie, owner)?;
     let parent = exit.parent;
     let bound = parent.share != 0;
     let whole = if exit.spec.is_whole() && !bound {
@@ -1712,12 +1812,13 @@ fn arm(
     } else {
         0
     };
-    let record = ExitRecord {
+    let parked = ExitRecord {
         trigger: exit.spec.trigger,
         worst: exit.worst,
         expiry: exit.spec.expiry,
         next_attempt: 0,
         parent_seq: parent.seq,
+        parent_price: parent.price,
         tie,
         secret: exit.spec.secret,
         next,
@@ -1726,12 +1827,17 @@ fn arm(
         executed: 0,
         economic_gen: exit.economic_gen,
         key_epoch: seat.seat_epoch(),
-        ent_id: id.checked_add(1).ok_or(EngineError::MathOverflow)?,
+        ent_id: 0,
         share_bps: parent.share,
         exit_kind: exit.spec.kind,
         flags: whole | place | first | done | if below { RECORD_BELOW } else { 0 },
-        region: region.number(),
+        region: 0,
         market: exit.market,
+    };
+    let record = if parked.has_lots() {
+        parked.armed_in(heap, seat_index, handle)?
+    } else {
+        parked
     };
     let body = store
         .home_mut(seat_index)?
@@ -1898,11 +2004,177 @@ fn listed(
     Ok(None)
 }
 
-/// Removes a record: its heap entry and its heap record, then its slot. A record that
-/// holds its kind's place (`RECORD_PLACE`) becomes that place's placeholder again, where
-/// it is on the list; any other gives back its best-effort record, leaves its list and
-/// gives its slot back. A position that is then no longer in use gives back its places,
-/// and an overflow position its pool slot as well (`give_back_unused`).
+/// One node of a list as a `Cursor` meets it: its handle, and its record when it is an
+/// exit (`None` for a placeholder).
+struct Node {
+    handle: ExitHandle,
+    record: Option<ExitRecord>,
+}
+
+/// A forward walk over one of a seat's lists that may change the list behind it: a node is
+/// read only once the walk reaches it, and the link to the node after it is taken then, so
+/// releasing or rewriting the node just met never moves the walk. It meets at most the
+/// nodes the list counted when the walk began, and `MAX_LIST`; each placeholder must hold
+/// a place the list's `held` named then, no two the same, and a list that ends early or a
+/// link that names no exit of the seat is `ChainIncomplete`. It keeps the node before the
+/// one it meets next, as the walker says each node stays (`stays`) or goes (`released`),
+/// and stops once the list holds no exit, as the list's places or its pool body may then be
+/// given back.
+struct Cursor {
+    seat: u32,
+    list: ExitList,
+    at: Option<ExitHandle>,
+    before: Option<ExitHandle>,
+    left: usize,
+    held: u8,
+    exits: u8,
+}
+
+impl Cursor {
+    fn new(store: &OverflowStore<'_>, seat: u32, list: ExitList) -> EngineResult<Cursor> {
+        let listed = store.exit_list(seat, list)?;
+        Ok(Cursor {
+            seat,
+            list,
+            at: listed.head,
+            before: None,
+            left: nodes_of(listed.count, listed.held).min(MAX_LIST),
+            held: listed.held,
+            exits: listed.count,
+        })
+    }
+
+    /// The next node, or `None` once the walk has met every node it may or the list holds
+    /// no exit.
+    fn next(&mut self, store: &OverflowStore<'_>) -> EngineResult<Option<Node>> {
+        if self.left == 0 || self.exits == 0 {
+            return Ok(None);
+        }
+        let handle = self.at.ok_or(EngineError::ChainIncomplete)?;
+        let body = store
+            .home(self.seat)?
+            .resolve_owned(handle, self.seat)
+            .ok_or(EngineError::ChainIncomplete)?;
+        self.at = next_node(body)?;
+        self.left = self.left.saturating_sub(1);
+        let record = match placeholder_kind(body)? {
+            None => Some(ExitRecord::read(body)?),
+            Some(kind) => {
+                let bit = place_bit(kind)?;
+                if self.held & bit == 0 {
+                    return Err(EngineError::ChainIncomplete);
+                }
+                self.held &= !bit;
+                None
+            }
+        };
+        Ok(Some(Node { handle, record }))
+    }
+
+    /// Where the node just met sits: its list and the node before it.
+    fn listed(&self) -> Listed {
+        Listed {
+            list: self.list,
+            before: self.before,
+        }
+    }
+
+    /// The node just met stays on the list, under `handle`.
+    fn stays(&mut self, handle: ExitHandle) {
+        self.before = Some(handle);
+    }
+
+    /// The exit just met was released, leaving the placeholder `kept` where it was, or no
+    /// node at all.
+    fn released(&mut self, kept: Option<ExitHandle>) {
+        if let Some(kept) = kept {
+            self.before = Some(kept);
+        }
+        self.exits = self.exits.saturating_sub(1);
+    }
+}
+
+/// Releases, in one walk of the seat's list `list` (`Cursor`), the exits `stale` picks, at
+/// most `max` and in list order. `stale` is asked once of each exit the walk meets, with
+/// its position among the list's exits and its record as read then, which it may mark as
+/// it judges it. Returns how many went.
+fn release_where<F>(
+    seats: &mut [Seat],
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    seat: u32,
+    list: ExitList,
+    max: usize,
+    mut stale: F,
+) -> EngineResult<u32>
+where
+    F: FnMut(usize, &mut ExitRecord) -> bool,
+{
+    let mut cursor = Cursor::new(store, seat, list)?;
+    let mut released = 0usize;
+    let mut exits = 0usize;
+    while released < max {
+        let Some(node) = cursor.next(store)? else {
+            break;
+        };
+        let Some(mut record) = node.record else {
+            cursor.stays(node.handle);
+            continue;
+        };
+        let at = exits;
+        exits = exits.saturating_add(1);
+        if stale(at, &mut record) {
+            let kept = release(
+                seats,
+                store,
+                heap,
+                seat,
+                node.handle,
+                &record,
+                cursor.listed(),
+            )?;
+            cursor.released(kept);
+            released = released.saturating_add(1);
+        } else {
+            cursor.stays(node.handle);
+        }
+    }
+    u32::try_from(released).map_err(|_| EngineError::MathOverflow)
+}
+
+/// `release_where` on the seat's list `list` of `market`, then, as every reap ends, the
+/// places of the seat's inline slot of `market` given back once it is no longer in use.
+#[allow(clippy::too_many_arguments)]
+fn reap_list<F>(
+    seats: &mut [Seat],
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    seat: u32,
+    market: u8,
+    list: ExitList,
+    max: usize,
+    stale: F,
+) -> EngineResult<u32>
+where
+    F: FnMut(usize, &mut ExitRecord) -> bool,
+{
+    let released = release_where(seats, store, heap, seat, list, max, stale)?;
+    let owner = usize::try_from(seat)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .ok_or(EngineError::SeatOutOfRange)?;
+    if let Some(slot) = owner.slot_index(usize::from(market)) {
+        store.release_husk(seat, owner, slot)?;
+    }
+    Ok(released)
+}
+
+/// Removes a record: its heap entry, if it is armed, and its heap place, then its slot. A
+/// record that holds its kind's place (`RECORD_PLACE`) becomes that place's placeholder
+/// again, where it is on the list, and the placeholder's new handle is returned; any
+/// other gives back its best-effort place, leaves its list and gives its slot back. A
+/// position that is then no longer in use gives back its places, and an overflow position
+/// its pool slot as well (`give_back_unused`).
 fn release(
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
@@ -1911,7 +2183,7 @@ fn release(
     handle: ExitHandle,
     record: &ExitRecord,
     listed: Listed,
-) -> EngineResult<()> {
+) -> EngineResult<Option<ExitHandle>> {
     if let Some(region) = HeapRegion::from_where(record.region) {
         let id = record
             .ent_id
@@ -1929,7 +2201,7 @@ fn release(
         .count
         .checked_sub(1)
         .ok_or(EngineError::ChainIncomplete)?;
-    if record.flags & RECORD_PLACE != 0 {
+    let kept = if record.flags & RECORD_PLACE != 0 {
         let bit = place_bit(record.exit_kind)?;
         if list.held & bit != 0 {
             return Err(EngineError::ChainIncomplete);
@@ -1946,6 +2218,7 @@ fn release(
             held: list.held | bit,
         };
         store.set_exit_list(seat, listed.list, written)?;
+        Some(kept)
     } else {
         let head = match listed.before {
             None => record.next,
@@ -1965,8 +2238,10 @@ fn release(
         };
         store.set_exit_list(seat, listed.list, written)?;
         store.home_mut(seat)?.release(handle)?;
-    }
-    released_husks(seats, store, seat, listed.list, count)
+        None
+    };
+    released_husks(seats, store, seat, listed.list, count)?;
+    Ok(kept)
 }
 
 /// After a record of the seat's list `list` went, leaving `count` exits on it: gives back
@@ -2044,9 +2319,6 @@ pub struct ExitPass {
     pub retried: u32,
     /// Retried records the mark no longer crosses, moved back to their exit region.
     pub promoted: u32,
-    /// Due records that wait for their order's fills, moved to the retry region with no
-    /// step.
-    pub waited: u32,
     /// Due records whose close meets no resting order, moved to the retry region with no
     /// step and no order (`meets_no_order`).
     pub unmatched: u32,
@@ -2098,24 +2370,23 @@ fn lane_root(
     }
 }
 
-/// What a pass fires at: the market, its mark, the time and the time a record it tries
-/// is tried again.
+/// What a pass fires at: the market, its mark and the time.
 #[derive(Clone, Copy, Debug)]
 struct FireAt {
     market: u8,
     mark: u64,
     now: i64,
-    retry_at: i64,
 }
 
 /// The record `lane` gives the next fire step, once the stale roots in front of it are
-/// released (`STALE_POPS_PER_PASS` a pass in all, counted in `stale`), the retried roots
-/// the mark no longer crosses are moved back to their exit region (`PROMOTE_PER_PASS` a
-/// pass) and the roots that wait for their order's fills are moved to the retry region
-/// (`WAITING_POPS_PER_PASS` a pass, counted in `waiting`), all of them together at most
-/// `CHORES_PER_PASS` a pass, the orders their parent-bound records are looked for among
-/// counted in `read` (`PARENT_ORDERS_PER_PASS`). `None` when the lane has nothing due, or
-/// when its root needs a budget the pass has spent, which marks the pass saturated.
+/// released (`STALE_POPS_PER_PASS` a pass in all, counted in `stale`), a root that waits
+/// for its order's fills is parked out of the heap (which a heap kept by these rules never
+/// holds, as only a record with lots to close is armed), and the retried roots the mark no
+/// longer crosses are moved back to their exit region (`PROMOTE_PER_PASS` a pass), all of
+/// them together at most `CHORES_PER_PASS` a pass. A root is judged once, its order looked
+/// for by search only when it is parent-bound and the cheaper checks left it standing
+/// (`judge`). `None` when the lane has nothing due, or when its root needs a budget the
+/// pass has spent, which marks the pass saturated.
 #[allow(clippy::too_many_arguments)]
 fn next_due(
     lane: Lane,
@@ -2125,16 +2396,11 @@ fn next_due(
     market: &MarketMut<'_>,
     at: FireAt,
     budget: &mut PassBudget,
-    read: &Cell<usize>,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<Due>> {
     while let Some((region, entry)) = lane_root(heap, lane, at.mark, at.now)? {
-        let parents = Parents::of(market, at.now).within(read);
+        let parents = Parents::of(market, at.now);
         let due = due_record(seats, store, region, &entry, at, &parents)?;
-        if read.get() == LOOKS_SPENT {
-            pass.saturated = true;
-            return Ok(None);
-        }
         if due.judged == Judged::Stale {
             if budget.stale >= STALE_POPS_PER_PASS || !budget.has_chore(pass) {
                 pass.saturated = true;
@@ -2145,6 +2411,16 @@ fn next_due(
                 .checked_add(1)
                 .ok_or(EngineError::MathOverflow)?;
             retire_with_list(seats, store, heap, &due, &parents, budget, pass)?;
+        } else if due.judged == Judged::Waiting {
+            if !budget.has_chore(pass) {
+                pass.saturated = true;
+                return Ok(None);
+            }
+            park(store, heap, &due, &due.record)?;
+            budget.parked = budget
+                .parked
+                .checked_add(1)
+                .ok_or(EngineError::MathOverflow)?;
         } else if region == HeapRegion::Retry && !due.record.crossed_at(at.mark) {
             let promoted_all =
                 usize::try_from(pass.promoted).map_or(true, |done| done >= PROMOTE_PER_PASS);
@@ -2163,17 +2439,6 @@ fn next_due(
                 0,
             )?;
             pass.promoted = pass.promoted.saturating_add(1);
-        } else if due.judged == Judged::Waiting {
-            if budget.waiting >= WAITING_POPS_PER_PASS || !budget.has_chore(pass) {
-                pass.saturated = true;
-                return Ok(None);
-            }
-            to_retry(store, heap, &due, &due.record, at.retry_at)?;
-            budget.waiting = budget
-                .waiting
-                .checked_add(1)
-                .ok_or(EngineError::MathOverflow)?;
-            pass.waited = pass.waited.saturating_add(1);
         } else {
             return Ok(Some(due));
         }
@@ -2290,13 +2555,21 @@ enum Judged {
     Stale,
 }
 
-/// Judges `record`, on the seat's list `list`: stale when the seat is not open, the
-/// record expired, the seat's epoch moved, the seat's position on the record's market
-/// (`position`) keeps its list elsewhere, or the slot's generation is not the record's (the
-/// position it was set on, or the one its order was sent beside, ended or flipped), all
-/// before any look at the book; else when the position is not open on the side the record
-/// closes, or the record is spent. A parent-bound record whose order `parents` no longer
-/// holds resting (an order `parents` cannot tell of counts as resting) gets
+/// Whether `record` is stale by what its seat and position alone tell, with no look at the
+/// book: the seat is not open, the record expired at `now`, the seat's epoch moved, or the
+/// slot's generation in `held` is not the record's (the position it was set on, or the one
+/// its order was sent beside, ended or flipped).
+fn stale_by_seat(seat: &Seat, held: Held, record: &ExitRecord, now: i64) -> bool {
+    let expired = record.expiry != 0 && now > record.expiry;
+    let ended = record.economic_gen != held.generation;
+    !seat.is_open() || expired || record.key_epoch != seat.seat_epoch() || ended
+}
+
+/// Judges `record`, on the seat's list `list`: stale when the seat's position on the
+/// record's market (`position`) keeps its list elsewhere, or by its seat (`stale_by_seat`),
+/// both before any look at the book; else when the position is not open on the side the
+/// record closes, or the record is spent. A parent-bound record whose order `parents` no
+/// longer holds resting (with no `parents`, it counts as resting) gets
 /// `RECORD_PARENT_DONE`; while its order rests, one with nothing left to close waits, and
 /// so does one whose order has opened nothing yet on a flat slot of its generation.
 fn judge(
@@ -2311,15 +2584,11 @@ fn judge(
     let Some(held) = position.filter(|held| held.list == list) else {
         return Judged::Stale;
     };
-    let expired = record.expiry != 0 && now > record.expiry;
-    let ended = record.economic_gen != held.generation;
-    if !seat.is_open() || expired || record.key_epoch != seat.seat_epoch() || ended {
+    if stale_by_seat(seat, held, record, now) {
         return Judged::Stale;
     }
     if record.is_parent_bound() && !record.parent_done() {
-        let rests = parents.is_none_or(|parents| {
-            parents.rests(seat_index, record.closes_long(), record.parent_seq)
-        });
+        let rests = parents.is_none_or(|parents| parents.rests(seat_index, record));
         if !rests {
             record.flags |= RECORD_PARENT_DONE;
         }
@@ -2331,8 +2600,7 @@ fn judge(
             Judged::Stale
         };
     }
-    let same_side = (held.base > 0) == record.closes_long();
-    if !same_side || record.spent() {
+    if !record.closes_side_of(held.base) || record.spent() {
         return Judged::Stale;
     }
     if record.waiting() {
@@ -2343,61 +2611,13 @@ fn judge(
 
 /// The resting orders of one market as a call sees them, to tell whether the order a
 /// parent-bound record covers still rests: it does while the side it rests on holds an
-/// order of that sequence, of the record's seat, that has not expired. Each look is charged
-/// the whole side it reads, against `PARENT_ORDERS_PER_CALL`, or within a fire pass against
-/// the pass's own count (`within`), and each order is looked for once: a record judged
-/// again reads the answer its order got (`Looked`).
+/// order at the record's stored price of that sequence, of the record's seat, that has not
+/// expired, found by binary search on the side's price and time order, so a look reads a
+/// handful of orders whatever the book holds.
 pub struct Parents<'a> {
     bids: &'a [Order],
     asks: &'a [Order],
     now: i64,
-    read: Reads<'a>,
-    looked: Cell<Looked>,
-}
-
-/// The orders a `Parents` has read so far.
-enum Reads<'a> {
-    /// A call's own count, against `PARENT_ORDERS_PER_CALL`.
-    Call(Cell<usize>),
-    /// A fire pass's count, against `PARENT_ORDERS_PER_PASS`.
-    Pass(&'a Cell<usize>),
-}
-
-/// The orders looked for most, which is every order the records of one list ride on.
-const LOOKED_KEPT: usize = EXIT_LIMIT as usize;
-
-/// The orders a `Parents` has looked for, by sequence (one order of the market each), and
-/// whether each rests, one bit of `resting` an entry.
-#[derive(Clone, Copy, Default)]
-struct Looked {
-    seqs: [u64; LOOKED_KEPT],
-    resting: u8,
-    count: u8,
-}
-
-impl Looked {
-    fn answer(&self, seq: u64) -> Option<bool> {
-        self.seqs
-            .iter()
-            .take(usize::from(self.count))
-            .position(|kept| *kept == seq)
-            .map(|at| self.resting & (1 << at) != 0)
-    }
-
-    fn full(&self) -> bool {
-        usize::from(self.count) >= LOOKED_KEPT
-    }
-
-    fn keep(&mut self, seq: u64, rests: bool) {
-        let at = usize::from(self.count);
-        if let Some(kept) = self.seqs.get_mut(at) {
-            *kept = seq;
-            if rests {
-                self.resting |= 1 << at;
-            }
-            self.count = self.count.saturating_add(1);
-        }
-    }
 }
 
 impl<'a> Parents<'a> {
@@ -2422,47 +2642,30 @@ impl<'a> Parents<'a> {
             bids: live(bids, header.bid_count),
             asks: live(asks, header.ask_count),
             now,
-            read: Reads::Call(Cell::new(0)),
-            looked: Cell::new(Looked::default()),
         }
     }
 
-    /// The same orders, each look charged to a fire pass's count `read`.
-    fn within(self, read: &'a Cell<usize>) -> Parents<'a> {
-        Parents {
-            read: Reads::Pass(read),
-            ..self
-        }
-    }
-
-    /// Whether the order `seq` of `seat` still rests: a bid when the record closes a long.
-    /// An order already looked for reads its answer at no charge. A look the count cannot
-    /// pay for counts the order as resting, unkept, and spends the count (`LOOKS_SPENT`),
-    /// so every later look does the same and a pass stops before the next record that needs
-    /// one; so does an order past the `LOOKED_KEPT` already looked for, so every judgment
-    /// of a record in one call reads the same answer.
-    fn rests(&self, seat: u32, closes_long: bool, seq: u64) -> bool {
-        let mut looked = self.looked.get();
-        if let Some(rests) = looked.answer(seq) {
-            return rests;
-        }
-        let (read, most) = match &self.read {
-            Reads::Call(read) => (read, PARENT_ORDERS_PER_CALL),
-            Reads::Pass(read) => (*read, PARENT_ORDERS_PER_PASS),
-        };
-        let side = if closes_long { self.bids } else { self.asks };
-        let after = read.get().saturating_add(side.len());
-        if after > most || looked.full() {
-            read.set(LOOKS_SPENT);
+    /// Whether the order the parent-bound `record` of `seat` covers still rests: a bid
+    /// when the record closes a long, at the record's stored price. A record that stores no
+    /// price, made before records stored one, counts its order as resting, so a fill or the
+    /// order leaving the book settles it.
+    fn rests(&self, seat: u32, record: &ExitRecord) -> bool {
+        if record.parent_price == 0 {
             return true;
         }
-        read.set(after);
-        let rests = side.iter().rev().any(|order| {
-            order.sequence == seq && order.seat == seat && !order.is_expired(self.now)
-        });
-        looked.keep(seq, rests);
-        self.looked.set(looked);
-        rests
+        let (side, live) = if record.closes_long() {
+            (Side::Bid, self.bids)
+        } else {
+            (Side::Ask, self.asks)
+        };
+        parent_rests(
+            live,
+            side,
+            record.parent_price,
+            record.parent_seq,
+            seat,
+            self.now,
+        )
     }
 }
 
@@ -2789,7 +2992,7 @@ pub fn replace_exit(
         Err(EngineError::ExitInvalid) => return Ok(Err(EngineError::ExitInvalid)),
         Err(error) => return Err(error),
     };
-    let mut standing = standing(
+    let (mut standing, _) = standing(
         &seat,
         store,
         trader.seat,
@@ -2822,6 +3025,7 @@ pub fn replace_exit(
         expiry: spec.expiry,
         next_attempt: 0,
         parent_seq: 0,
+        parent_price: 0,
         tie,
         secret: spec.secret,
         next: old.next,
@@ -2845,47 +3049,18 @@ pub fn replace_exit(
     Ok(Ok(new))
 }
 
-/// The first record of the seat on `market` that can never close anything again
-/// (`judge`), and where it is listed. Only the list of the seat's slot of `market` is
-/// walked, which holds every record of the market, so neither the work nor the answer
-/// depends on the seat's other markets.
-fn first_stale(
-    seats: &[Seat],
-    store: &OverflowStore<'_>,
-    seat_index: u32,
-    market: u8,
-    now: i64,
-    parents: Option<&Parents<'_>>,
-) -> EngineResult<Option<(ExitHandle, ExitRecord, Listed)>> {
-    let seat = usize::try_from(seat_index)
-        .ok()
-        .and_then(|at| seats.get(at))
-        .ok_or(EngineError::SeatOutOfRange)?;
-    let position = held(seat, seat_index, store, market)?;
-    let Some(list) = position.map(|held| held.list) else {
-        return Ok(None);
-    };
-    for walked in Lists::one(store, seat_index, list) {
-        let (place, handle, body) = walked?;
-        let mut record = ExitRecord::read(body)?;
-        let judged = judge(seat, seat_index, position, &mut record, list, now, parents);
-        if record.market == market && judged == Judged::Stale {
-            return Ok(Some((handle, record, place)));
-        }
-    }
-    Ok(None)
-}
-
 /// Anyone releases up to `max` records of the seat on `market` that can never close
 /// anything again: its seat's epoch moved, it expired, its position ended, flipped or left
 /// the slot, or it covers an order's fills and that order left the book, judged against
 /// `parents` (none counts every order as resting), with no fill or with all its share
 /// closed. A record that still protects a position or waits for its order is left as it
-/// is. An overflow position whose last record goes gives its pool slot back once it is no
-/// longer in use, and the seat's inline slot of `market`, once no longer in use, its
-/// places; the seat's other markets are neither walked nor given back, so the work depends
-/// on the list of `market` alone. Returns how many records it released; an error means the
-/// bytes contradict each other or the seat is out of range.
+/// is. The list of the seat's slot of `market` is walked once from its head, each record
+/// judged once (`release_where`). An overflow position whose last record goes gives its
+/// pool slot back once it is no longer in use, and the seat's inline slot of `market`,
+/// once no longer in use, its places; the seat's other markets are neither walked nor
+/// given back, so the work depends on the list of `market` alone. Returns how many records
+/// it released; an error means the bytes contradict each other or the seat is out of
+/// range.
 #[allow(clippy::too_many_arguments)]
 pub fn reap_exits(
     seats: &mut [Seat],
@@ -2897,23 +3072,22 @@ pub fn reap_exits(
     max: usize,
     parents: Option<&Parents<'_>>,
 ) -> EngineResult<u32> {
-    let mut released: u32 = 0;
-    while usize::try_from(released).is_ok_and(|done| done < max) {
-        let Some((handle, record, listed)) = first_stale(seats, store, seat, market, now, parents)?
-        else {
-            break;
-        };
-        release(seats, store, heap, seat, handle, &record, listed)?;
-        released = released.checked_add(1).ok_or(EngineError::MathOverflow)?;
-    }
-    let owner = usize::try_from(seat)
+    let owner = *usize::try_from(seat)
         .ok()
         .and_then(|at| seats.get(at))
         .ok_or(EngineError::SeatOutOfRange)?;
-    if let Some(slot) = owner.slot_index(usize::from(market)) {
-        store.release_husk(seat, owner, slot)?;
-    }
-    Ok(released)
+    let position = held(&owner, seat, store, market)?;
+    let Some(list) = position.map(|held| held.list) else {
+        if let Some(slot) = owner.slot_index(usize::from(market)) {
+            store.release_husk(seat, &owner, slot)?;
+        }
+        return Ok(0);
+    };
+    let stale = |_: usize, record: &mut ExitRecord| {
+        record.market == market
+            && judge(&owner, seat, position, record, list, now, parents) == Judged::Stale
+    };
+    reap_list(seats, store, heap, seat, market, list, max, stale)
 }
 
 /// Whether the record still protects a position once its order ran: the position its list
@@ -2933,12 +3107,12 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// market order of the lots the record closes (`ExitRecord::armed`: the whole live
 /// position, or what is left of a fixed size, never more than the position) at the
 /// record's worst price clipped into the bands around the mark, with the record's secret,
-/// through `place_order_under` with the pool, taking at most `FIRED_ORDER_STEPS` steps, a
-/// fill a step and a half (`FIRED_ORDER_FILLS`, `WALKS_PER_STEP`), where under a stop one
-/// resting order whose maker a fill could only grow is held back at
-/// a quarter of a step (`HOLDS_PER_STEP`), and the first `FIRED_ORDER_REMOVALS` held back
-/// are removed once its budget ends on them, one under a shared budget as well, as for a
-/// trader's reduce-only order (`FIRED_BLOCKED`).
+/// through `place_order_under` with the pool and the market's heap, taking at most
+/// `FIRED_ORDER_STEPS` steps, metered by the unit table (`FIRED_ORDER_FILLS` fills, a fill
+/// costing `FILL_UNITS` of a step's `STEP_UNITS`), where under a stop one resting order
+/// whose maker a fill could only grow is held back at `HOLD_UNITS`, and the first
+/// `FIRED_ORDER_REMOVALS` held back are removed once its budget ends on them, one under a
+/// shared budget as well, as for a trader's reduce-only order.
 ///
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
 /// region's root once its retry time has come, first in first out, and the depth lane,
@@ -2948,17 +3122,22 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// whose position ended or flipped, whose seat's epoch moved, that expired, or that is no
 /// longer on its position's list is released with no order, at most `STALE_POPS_PER_PASS`
 /// a pass; a retried record whose trigger the mark no longer crosses goes back to its exit
-/// region, at most `PROMOTE_PER_PASS` a pass; a record that waits for fills of the order it
-/// rides on goes to the retry region, at most `WAITING_POPS_PER_PASS` a pass; none of these
-/// is a step. A record whose close meets no resting order (`meets_no_order`) goes to the
-/// retry region with no order and hands the lead to the other lane, as a chore while the
-/// pass has one left (`CHORES_PER_PASS`) and as a step once it has none. The pass says
-/// whether it may have left work (`ExitPass::saturated`).
+/// region, at most `PROMOTE_PER_PASS` a pass; none of these is a step. Only a record with
+/// lots to close is in the heap, so a record that waits for fills of the order it rides on
+/// is never due; one met all the same is parked out of the heap as a chore. A record whose
+/// close meets no resting order (`meets_no_order`) goes to the retry region with no order
+/// and hands the lead to the other lane, as a chore while the pass has one left
+/// (`CHORES_PER_PASS`) and as a step once it has none. The pass says whether it may have
+/// left work (`ExitPass::saturated`).
 ///
 /// The lots a fixed-size record's order fills are added to its `executed`. A record whose
 /// position is flat or of another generation after its order, or a fixed-size one that
 /// has closed all its lots, is spent and released; one refused for good (`is_permanent`, a
-/// band refusal, or no worst price inside the bands) is released. Whenever a record goes
+/// band refusal, or no worst price inside the bands) is released. A parent-bound record
+/// that closed every lot its order's fills gave it is judged on the book as its order left
+/// it: while its order rests, it is parked out of the heap, by the entry id and owner it
+/// saved, to be armed again by the order's next fill; once its order is gone, it is spent
+/// and released. Whenever a record goes
 /// because its position ended, the other records on that position's list that no longer
 /// protect a position go with it in the same step (`retire_with_list`), so a position's
 /// take profit dies with the position its stop loss closed. Any other outcome moves the
@@ -3009,10 +3188,8 @@ where
         market: market.params.market_id,
         mark,
         now: env.now,
-        retry_at,
     };
     let mut budget = PassBudget::default();
-    let read = Cell::new(0usize);
     while usize::try_from(pass.fired).is_ok_and(|fired| fired < rules.max) {
         let taken = take_due(
             heap,
@@ -3021,7 +3198,6 @@ where
             market,
             at,
             &mut budget,
-            &read,
             &mut pass,
         )?;
         let Some((lane, due)) = taken else {
@@ -3065,7 +3241,8 @@ where
             &order,
             MinimumNotional::ClosingExempt,
             trading,
-            FIRED_BLOCKED,
+            true,
+            Some(&mut *heap),
             fills,
         )?;
         let after = match placed {
@@ -3077,8 +3254,8 @@ where
             }
             Err(error) => after_refusal(error)?.map(|mark| marked(&due.record, mark)),
         };
+        let parents = Parents::of(market, env.now);
         if !still_live(ledger.seats, store, &due)? {
-            let parents = Parents::of(market, env.now).within(&read);
             retire_with_list(
                 ledger.seats,
                 store,
@@ -3091,6 +3268,13 @@ where
             continue;
         }
         match after {
+            Some(record) if record.waiting() => {
+                if parents.rests(due.seat, &record) {
+                    park(store, heap, &due, &record)?;
+                } else {
+                    retire(ledger.seats, store, heap, &due, &mut pass)?;
+                }
+            }
             Some(record) if !record.spent() => {
                 retry(store, heap, &due, &record, retry_at, &mut pass)?;
             }
@@ -3207,11 +3391,10 @@ fn take_due(
     market: &MarketMut<'_>,
     at: FireAt,
     budget: &mut PassBudget,
-    read: &Cell<usize>,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<(Lane, Due)>> {
     for lane in lanes(heap.depth_leads()?) {
-        if let Some(due) = next_due(lane, heap, seats, store, market, at, budget, read, pass)? {
+        if let Some(due) = next_due(lane, heap, seats, store, market, at, budget, pass)? {
             return Ok(Some((lane, due)));
         }
     }
@@ -3389,41 +3572,66 @@ fn retire(
     Ok(())
 }
 
+/// Parks the due record as `record`: its heap entry, found by the id and owner the record
+/// saved, is removed, and the record is written out of the heap (`ExitRecord::parked`),
+/// keeping its heap place and its tie.
+fn park(
+    store: &mut OverflowStore<'_>,
+    heap: &mut TriggerHeap<'_>,
+    due: &Due,
+    record: &ExitRecord,
+) -> EngineResult<()> {
+    let region = HeapRegion::from_where(due.record.region).ok_or(EngineError::HeapCorrupt)?;
+    let id = due
+        .record
+        .ent_id
+        .checked_sub(1)
+        .ok_or(EngineError::HeapCorrupt)?;
+    heap.remove(region, id, due.record.owner(due.seat, due.handle)?)?;
+    rewrite(store, due.seat, due.handle, &record.parked())
+}
+
 /// What a pass has spent of the work it does beside its steps: stale records popped, at
 /// most `STALE_POPS_PER_PASS`, records released with them, at most `COMPANIONS_PER_PASS`,
-/// and records that wait for their order's fills moved on, at most
-/// `WAITING_POPS_PER_PASS`; with the retried records moved back (`ExitPass::promoted`) and
-/// the records whose close meets no resting order moved on (`ExitPass::unmatched`), at
+/// and waiting records parked; with the retried records moved back (`ExitPass::promoted`)
+/// and the records whose close meets no resting order moved on (`ExitPass::unmatched`), at
 /// most `CHORES_PER_PASS` together.
 #[derive(Clone, Copy, Debug, Default)]
 struct PassBudget {
     stale: usize,
     companions: usize,
-    waiting: usize,
+    parked: usize,
 }
 
 impl PassBudget {
-    /// Whether the pass may still pop, move or release one more record beside its fires.
-    fn has_chore(&self, pass: &ExitPass) -> bool {
+    /// How many more records the pass may pop, move or release beside its fires.
+    fn chores_left(&self, pass: &ExitPass) -> usize {
         let promoted = usize::try_from(pass.promoted).unwrap_or(usize::MAX);
         let unmatched = usize::try_from(pass.unmatched).unwrap_or(usize::MAX);
-        self.stale
+        let spent = self
+            .stale
             .saturating_add(self.companions)
-            .saturating_add(self.waiting)
+            .saturating_add(self.parked)
             .saturating_add(promoted)
-            .saturating_add(unmatched)
-            < CHORES_PER_PASS
+            .saturating_add(unmatched);
+        CHORES_PER_PASS.saturating_sub(spent)
+    }
+
+    /// Whether the pass may still pop, move or release one more record beside its fires.
+    fn has_chore(&self, pass: &ExitPass) -> bool {
+        self.chores_left(pass) > 0
     }
 }
 
 /// Releases the due record, which no longer protects its position or whose position its
 /// order ended, and then the other records on its list that no longer protect a position
 /// either, so a position's exits go together in a call that names the heap, as many as
-/// the pass's `COMPANIONS_PER_PASS` still allows. Each is found by one walk of the list
-/// of the seat's slot of the market, at most `EXIT_LIMIT` exits and two placeholders; the
-/// ones beyond the budget stay, stale by their generation, for a reap or for a later pass
-/// that pops them. A list the due record was the last of is not walked again, as its pool
-/// body may be gone.
+/// the pass's `COMPANIONS_PER_PASS` and its chores still allow. They are found and
+/// released in one walk of the list of the seat's slot of the market (`release_where`),
+/// each judged once against `parents`, at most `EXIT_LIMIT` exits and two placeholders;
+/// the ones beyond the budget stay, stale by their generation, for a reap or for a later
+/// pass that pops them. A list the due record was the last of is not walked again, as its
+/// pool body may be gone.
 fn retire_with_list(
     seats: &mut [Seat],
     store: &mut OverflowStore<'_>,
@@ -3434,38 +3642,55 @@ fn retire_with_list(
     pass: &mut ExitPass,
 ) -> EngineResult<()> {
     retire(seats, store, heap, due, pass)?;
-    let market = due.record.market;
-    let mut walked = store.has_list(due.seat, due.listed.list)?;
-    while walked && budget.companions < COMPANIONS_PER_PASS && budget.has_chore(pass) {
-        let Some((handle, record, listed)) =
-            first_stale(seats, store, due.seat, market, parents.now, Some(parents))?
-        else {
-            break;
-        };
-        release(seats, store, heap, due.seat, handle, &record, listed)?;
-        pass.released = pass.released.saturating_add(1);
-        budget.companions = budget
-            .companions
-            .checked_add(1)
-            .ok_or(EngineError::MathOverflow)?;
-        walked = store.has_list(due.seat, listed.list)?;
+    let max = COMPANIONS_PER_PASS
+        .saturating_sub(budget.companions)
+        .min(budget.chores_left(pass));
+    if max == 0 || !store.has_list(due.seat, due.listed.list)? {
+        return Ok(());
     }
+    let market = due.record.market;
+    let owner = *usize::try_from(due.seat)
+        .ok()
+        .and_then(|at| seats.get(at))
+        .ok_or(EngineError::HeapCorrupt)?;
+    let position = held(&owner, due.seat, store, market)?;
+    let Some(list) = position.map(|held| held.list) else {
+        return Ok(());
+    };
+    let now = parents.now;
+    let stale = |_: usize, record: &mut ExitRecord| {
+        record.market == market
+            && judge(&owner, due.seat, position, record, list, now, Some(parents)) == Judged::Stale
+    };
+    let released = release_where(seats, store, heap, due.seat, list, max, stale)?;
+    pass.released = pass.released.saturating_add(released);
+    budget.companions = budget
+        .companions
+        .checked_add(usize::try_from(released).map_err(|_| EngineError::MathOverflow)?)
+        .ok_or(EngineError::MathOverflow)?;
     Ok(())
 }
 
 /// Checks that the heap and the records of the seats `seats` agree, writing nothing: the
-/// heap's own `audit`, every record on a list being in the heap where it says, under its
-/// trigger or in the retry region its retry time, the exit and retry regions holding
-/// exactly as many entries as records found, and the heap's `records` being that number.
-/// For tests and off-chain checks; it reads every list of every seat.
+/// heap's own `audit`; every armed record on a list being in the heap where it says, under
+/// its trigger or in the retry region its retry time, and every parked one holding no
+/// entry, no entry id and no retry time, and riding on an order; the exit and retry
+/// regions holding exactly as many entries as armed records, and the heap's `records`
+/// being every record found, armed or parked. Of the records that may still close
+/// something at `now` by their seat and position (`stale_by_seat`, and the side they
+/// close), an armed one must have lots to close and a parked one none
+/// (`ExitRecord::has_lots`). For tests and off-chain checks; it reads every list of every
+/// seat.
 pub fn audit_exits(
     heap: &TriggerHeap<'_>,
     store: &OverflowStore<'_>,
     seats: &[Seat],
     market: u8,
+    now: i64,
 ) -> EngineResult<()> {
     heap.audit()?;
     let mut found: u32 = 0;
+    let mut armed: u32 = 0;
     let mut best_effort: u32 = 0;
     for (at, seat) in seats.iter().enumerate() {
         let seat_index = u32::try_from(at).map_err(|_| EngineError::MathOverflow)?;
@@ -3473,32 +3698,53 @@ pub fn audit_exits(
             continue;
         }
         audit_places(store, seat_index)?;
+        let position = held(seat, seat_index, store, market)?;
         for walked in Lists::whole(store, seat_index)? {
-            let (_, handle, body) = walked?;
+            let (listed, handle, body) = walked?;
             let record = ExitRecord::read(body)?;
-            if record.market == market {
-                found = found.checked_add(1).ok_or(EngineError::MathOverflow)?;
-                if record.flags & (RECORD_PLACE | RECORD_GUARANTEED) == 0 {
-                    best_effort = best_effort
-                        .checked_add(1)
-                        .ok_or(EngineError::MathOverflow)?;
+            if record.market != market {
+                continue;
+            }
+            found = found.checked_add(1).ok_or(EngineError::MathOverflow)?;
+            if record.flags & (RECORD_PLACE | RECORD_GUARANTEED) == 0 {
+                best_effort = best_effort
+                    .checked_add(1)
+                    .ok_or(EngineError::MathOverflow)?;
+            }
+            let standing = position
+                .filter(|held| held.list == listed.list)
+                .is_some_and(|held| {
+                    !stale_by_seat(seat, held, &record, now)
+                        && (held.base == 0 || record.closes_side_of(held.base))
+                });
+            match HeapRegion::from_where(record.region) {
+                Some(region) => {
+                    armed = armed.checked_add(1).ok_or(EngineError::MathOverflow)?;
+                    let misplaced = !in_region(heap, region, &record, seat_index, handle)?;
+                    if misplaced || (standing && !record.has_lots()) {
+                        return Err(EngineError::HeapCorrupt);
+                    }
                 }
-                let region =
-                    HeapRegion::from_where(record.region).ok_or(EngineError::HeapCorrupt)?;
-                if !in_region(heap, region, &record, seat_index, handle)? {
-                    return Err(EngineError::HeapCorrupt);
+                None => {
+                    let cleared = record.region == 0
+                        && record.ent_id == 0
+                        && record.next_attempt == 0
+                        && record.is_parent_bound();
+                    if !cleared || (standing && record.has_lots()) {
+                        return Err(EngineError::HeapCorrupt);
+                    }
                 }
             }
         }
     }
-    let armed = heap
+    let entries = heap
         .len(HeapRegion::ExitAbove)?
         .checked_add(heap.len(HeapRegion::ExitBelow)?)
         .and_then(|exits| exits.checked_add(heap.len(HeapRegion::Retry).ok()?))
         .ok_or(EngineError::MathOverflow)?;
     let room = heap.best_effort_room(ledger_seats(seats)?);
     let counted = best_effort != heap.best_effort()? || best_effort > room;
-    if found != heap.records()? || armed != found || counted {
+    if found != heap.records()? || entries != armed || counted {
         return Err(EngineError::HeapCorrupt);
     }
     Ok(())
@@ -3621,4 +3867,67 @@ fn in_region(
         _ => record.trigger,
     };
     Ok(entry.key == region.key(value) && entry.tie == record.tie)
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    extern crate std;
+
+    use std::format;
+
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn a_default_worst_price_rounds_toward_its_trigger_onto_the_tick() {
+        assert_eq!(
+            default_worst(1_050, true, 10, 25),
+            Some(1_050),
+            "a sell 25 bps under 1,050 is 1,047.375: its floor rises to 1,050"
+        );
+        assert_eq!(
+            default_worst(950, false, 10, 25),
+            Some(950),
+            "a buy 25 bps over 950 is 952.375: its ceiling falls to 950"
+        );
+        assert_eq!(default_worst(950, true, 10, 1_000), Some(860));
+        assert_eq!(default_worst(1_050, false, 10, 1_000), Some(1_150));
+        assert_eq!(default_worst(1_050, true, 1, 25), Some(1_048));
+        assert_eq!(default_worst(950, false, 1, 25), Some(952));
+        assert_eq!(default_worst(1_000, true, 1, 1_000), Some(900));
+    }
+
+    proptest! {
+        #[test]
+        fn a_default_worst_price_never_lets_a_close_fill_past_its_share_of_the_trigger(
+            ticks in 1u64..=100_000,
+            tick in 1u64..=1_000,
+            bps in 0u64..BPS,
+            sells in any::<bool>(),
+        ) {
+            let trigger = ticks * tick;
+            let bound = if sells {
+                u128::from(trigger) * u128::from(BPS - bps)
+            } else {
+                u128::from(trigger) * u128::from(BPS + bps)
+            };
+            let Some(worst) = default_worst(trigger, sells, tick, bps) else {
+                prop_assert!(!sells);
+                prop_assert!(bound / u128::from(BPS) > u128::from(MAX_PRICE));
+                return Ok(());
+            };
+            prop_assert_eq!(worst % tick, 0);
+            let scaled = |price: u64| u128::from(price) * u128::from(BPS);
+            if sells {
+                prop_assert!(worst <= trigger);
+                prop_assert!(scaled(worst) >= bound, "past the floor");
+                prop_assert!(scaled(worst - tick) < bound, "a tick tighter than it must be");
+            } else {
+                prop_assert!(worst >= trigger);
+                prop_assert!(scaled(worst) <= bound, "past the ceiling");
+                prop_assert!(scaled(worst + tick) > bound, "a tick tighter than it must be");
+            }
+        }
+    }
 }

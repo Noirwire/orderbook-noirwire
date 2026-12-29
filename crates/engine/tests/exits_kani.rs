@@ -24,6 +24,7 @@ fn any_record(next: Option<ExitHandle>) -> ExitRecord {
         expiry: kani::any(),
         next_attempt: kani::any(),
         parent_seq: kani::any(),
+        parent_price: kani::any(),
         tie: kani::any(),
         secret: kani::any(),
         next,

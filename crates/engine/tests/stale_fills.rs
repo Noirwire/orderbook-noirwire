@@ -13,8 +13,8 @@ const LOTS: u64 = 10;
 const ORDER_STEPS: u32 = 13;
 const INSURANCE: u64 = 1_000_000;
 
-/// The seat's `order` as `place_order_v4` places it: `ORDER_STEPS` steps, its skips
-/// metered at `SKIPS_PER_STEP` a step (`place_order_within`).
+/// The seat's `order` as `place_order_v4` places it: `ORDER_STEPS` steps, metered
+/// (`place_order_within`).
 fn place_metered(w: &mut World, m: usize, seat: u32, order: NewOrder) -> PlaceOutcome {
     let key = w.key(seat);
     let risks = w.risks();
@@ -39,7 +39,8 @@ fn place_metered(w: &mut World, m: usize, seat: u32, order: NewOrder) -> PlaceOu
         &order,
         MinimumNotional::ClosingExempt,
         Trading::Open,
-        SKIPS_PER_STEP,
+        true,
+        None,
         &mut w.fills,
     )
     .unwrap();

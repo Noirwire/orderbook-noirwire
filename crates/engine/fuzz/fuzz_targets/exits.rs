@@ -10,16 +10,18 @@
 //! (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, section 12).
 //!
 //! Checked after every step: money is conserved; each heap passes its own audit and agrees
-//! with every list, holds as many entries as records, keeps two places for every seat, and
-//! every entry names a live exit of its market; each page counts exactly its live exit
+//! with every list, holds no more entries than records, keeps two places for every seat,
+//! and every entry names a live exit of its market; each page counts exactly its live exit
 //! slots, every one owned by an open seat homed there, and its records of a market are as
 //! many as that market's heap holds; a seat lists at most `EXIT_LIMIT` exits a position,
 //! only exits it was handed, with the fields they were set with, never one that expired or
-//! whose position ended, and every exit nothing has touched since it was set; an entry that
-//! left a heap never comes back. Every exit gets a receipt secret no other exit has, so
-//! each fired order that fills is traced to the one exit that placed it, for the whole run:
-//! one armed as its pass began and never gone from its heap, at most once a pass, and again
-//! only once its retry delay has run. A refused call changes nothing; a replacement leaves
+//! whose position ended, and every exit nothing has touched since it was set; an entry of a
+//! standalone exit that left a heap never comes back (one that rides on an order leaves the
+//! heap while it waits and is armed again by a fill). Every exit gets a receipt secret no
+//! other exit has, so each fired order that fills is traced to the one exit that placed it,
+//! for the whole run: one armed as its pass began or riding on an order, never a standalone
+//! one gone from its heap, at most once a pass, and again only once its retry delay has
+//! run. A refused call changes nothing; a replacement leaves
 //! exactly the new exit; a stranger lists nothing; a fired order fills at most
 //! `FIRED_ORDER_FILLS` makers and never grows its seat; a seat with an exit listed is never
 //! given back, and a seat given back keeps no exit.
@@ -205,6 +207,7 @@ impl Rig {
         if self.places {
             store.open_places();
         }
+        let mut heap = TriggerHeap::open(&mut self.heaps[m]).unwrap();
         let mut view = w.markets[m].view();
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         let mut journal = Journal::new(&mut w.journal);
@@ -218,7 +221,8 @@ impl Rig {
             order,
             MinimumNotional::ClosingExempt,
             Trading::Open,
-            SKIPS_PER_STEP,
+            true,
+            Some(&mut heap),
             &mut w.fills,
         )
     }
@@ -415,6 +419,8 @@ struct Tracked {
     market: usize,
     owner: HeapOwner,
     secret: [u8; 16],
+    /// Whether it rode on an order.
+    attached: bool,
     /// When an order it placed last filled.
     fired_at: Option<i64>,
 }
@@ -429,6 +435,7 @@ impl Tracked {
                 generation: (exit.handle >> 32) as u32,
             },
             secret: exit.secret,
+            attached: exit.attached,
             fired_at: None,
         }
     }
@@ -1205,7 +1212,7 @@ fn check_fired_once(
             "an exit fired for another market or seat"
         );
         assert!(
-            armed_before.contains(&exit.owner),
+            exit.attached || armed_before.contains(&exit.owner),
             "an exit fired that was not armed: {:?}",
             exit.owner
         );
@@ -1228,8 +1235,8 @@ fn check_fired_once(
 }
 
 /// Each heap's own audit and its agreement with every list, its room for two places a
-/// seat, and an entry for every record a page holds of its market and no other; and no
-/// entry that left it ever comes back.
+/// seat, and a reservation for every record a page holds of its market; and no entry of a
+/// standalone exit that left it ever comes back.
 fn check_heaps(st: &mut State) {
     let r = &st.r;
     let mut rows = r.rows.clone();
@@ -1240,7 +1247,7 @@ fn check_heaps(st: &mut State) {
     for m in 0..MARKETS_HERE {
         let mut bytes = r.heaps[m].clone();
         let heap = TriggerHeap::open(&mut bytes).unwrap();
-        audit_exits(&heap, &store, &r.w.seats, m as u8).unwrap();
+        audit_exits(&heap, &store, &r.w.seats, m as u8, r.w.now).unwrap();
         assert!(heap.holds_ledger_of(r.w.seats.len() as u32).unwrap());
         let reader = heap.reader();
         let mut entries = Vec::new();
@@ -1262,7 +1269,7 @@ fn check_heaps(st: &mut State) {
                 .unwrap();
         }
         assert!(
-            entries.len() as u32 == heap.records().unwrap(),
+            entries.len() as u32 <= heap.records().unwrap(),
             "heap records"
         );
         assert!(
@@ -1278,7 +1285,11 @@ fn check_heaps(st: &mut State) {
             assert!(!back, "an entry that left the heap came back: {owner:?}");
         }
         for owner in &st.armed[m] {
-            if !entries.contains(owner) {
+            let rides = st
+                .tracked
+                .iter()
+                .any(|exit| exit.attached && exit.market == m && exit.owner == *owner);
+            if !rides && !entries.contains(owner) {
                 st.gone.push((m, *owner));
             }
         }

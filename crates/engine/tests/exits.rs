@@ -188,10 +188,11 @@ impl Rig {
         if self.places {
             store.open_places();
         }
+        let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
         let mut view = w.markets[m].as_mut();
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         let mut journal = Journal::new(&mut w.journal);
-        let placed = place_order_under(
+        let placed = place_order_within(
             &mut ledger,
             &mut view,
             &mut journal,
@@ -201,6 +202,8 @@ impl Rig {
             &order,
             MinimumNotional::EveryOrderAtItsPrice,
             trading,
+            false,
+            Some(&mut heap),
             &mut w.fills,
         );
         self.check();
@@ -208,7 +211,7 @@ impl Rig {
     }
 
     /// The seat's `order` as a next-layout call places it: `max_steps` steps, which its
-    /// skips under a stop share at `SKIPS_PER_STEP` a step (`place_order_within`).
+    /// removals, fills and skips under a stop share (`place_order_within`).
     fn place_metered(
         &mut self,
         m: usize,
@@ -239,6 +242,7 @@ impl Rig {
         if self.places {
             store.open_places();
         }
+        let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
         let mut view = w.markets[m].as_mut();
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         let mut journal = Journal::new(&mut w.journal);
@@ -252,7 +256,8 @@ impl Rig {
             &order,
             MinimumNotional::EveryOrderAtItsPrice,
             trading,
-            SKIPS_PER_STEP,
+            true,
+            Some(&mut heap),
             &mut w.fills,
         );
         self.check();
@@ -878,7 +883,7 @@ impl Rig {
         let mut heap = self.heap.clone();
         let store = store(&mut rows, &mut pages, &mut undo);
         let heap = TriggerHeap::open(&mut heap).unwrap();
-        audit_exits(&heap, &store, &self.w.seats, 0).unwrap();
+        audit_exits(&heap, &store, &self.w.seats, 0, self.w.now).unwrap();
         let mut live = [0u32; HOME_PAGES];
         for at in 0..self.w.seats.len() as u32 {
             live[(home_page(at).unwrap() - 1) as usize] +=
@@ -981,8 +986,8 @@ fn a_stop_loss_takes_one_exit_slot_and_one_heap_entry_and_changes_no_seat_byte()
     let record = r.record(a, handle);
     assert_eq!(record.trigger, 950);
     assert_eq!(
-        record.worst, 850,
-        "the default is 10% past the trigger, on the tick"
+        record.worst, 860,
+        "the default is 10% past the trigger, rounded up onto the tick"
     );
     assert_eq!(
         record.flags,
@@ -1612,8 +1617,8 @@ fn a_short_stops_above_the_mark_and_buys_back() {
     let record = r.record(b, handle);
     assert_eq!(record.flags, RECORD_WHOLE | RECORD_GUARANTEED);
     assert_eq!(
-        record.worst, 1_160,
-        "10% past 1,050 rounded up onto the tick"
+        record.worst, 1_150,
+        "10% past 1,050 rounded down onto the tick"
     );
     assert_eq!(record.region, HeapRegion::ExitAbove.number());
     r.set_mark(0, 1_060);
@@ -1782,6 +1787,46 @@ fn a_heap_twice_the_ledger_never_refuses_a_pair_as_positions_end_and_open_again(
 }
 
 #[test]
+fn the_audit_judges_a_record_on_its_lots_until_its_expiry_has_passed() {
+    let (mut r, a, b, _) = long_with_room(8);
+    let created = r.w.now;
+    let expiry = created + 100;
+    let spec = ExitSpec {
+        expiry,
+        ..stop(850)
+    };
+    r.place_with_exits(0, a, limit(Side::Bid, 990, 4), &[spec])
+        .unwrap()
+        .unwrap();
+    r.w.now = created + 10;
+    r.place(0, b, ioc(Side::Ask, 990, 4)).unwrap();
+
+    let (handle, record) = r.walked(a, 0)[0];
+    assert_ne!(record.region, 0, "armed by its parent's fill");
+    let audit = |r: &Rig, now: i64| {
+        let mut rows = r.rows.clone();
+        let mut pages = r.pages.clone();
+        let mut undo = r.undo.clone();
+        let mut heap = r.heap.clone();
+        let store = store(&mut rows, &mut pages, &mut undo);
+        let heap = TriggerHeap::open(&mut heap).unwrap();
+        audit_exits(&heap, &store, &r.w.seats, 0, now)
+    };
+    assert_eq!(audit(&r, created + 10), Ok(()));
+
+    let page = &mut r.pages[(home_page(a).unwrap() - 1) as usize];
+    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(page)).unwrap();
+    let emptied = ExitRecord { cum: 0, ..record };
+    emptied
+        .write(pool.resolve_owned_mut(handle, a).unwrap())
+        .unwrap();
+    for now in [created + 10, expiry] {
+        assert_eq!(audit(&r, now), Err(EngineError::HeapCorrupt), "at {now}");
+    }
+    assert_eq!(audit(&r, expiry + 1), Ok(()));
+}
+
+#[test]
 fn an_expired_stop_is_released_by_a_reap_or_a_pass_without_an_order() {
     for by_pass in [false, true] {
         let (mut r, a, _, c) = long_on_one_market();
@@ -1886,11 +1931,11 @@ fn a_take_profit_fires_only_once_the_mark_reaches_its_trigger_from_its_own_side(
     );
     assert_eq!(record.region, HeapRegion::ExitAbove.number());
     assert_eq!(
-        record.worst, 1_040,
-        "25 bps under 1,050, rounded down onto the tick"
+        record.worst, 1_050,
+        "25 bps under 1,050, rounded up onto the tick"
     );
     r.set_mark(0, 1_040);
-    r.place(0, c, limit(Side::Bid, 1_040, 2 * LOTS)).unwrap();
+    r.place(0, c, limit(Side::Bid, 1_050, 2 * LOTS)).unwrap();
     assert_eq!(r.fire(4).0, ExitPass::default(), "not reached yet");
     r.set_mark(0, 900);
     assert_eq!(
@@ -1906,7 +1951,7 @@ fn a_take_profit_fires_only_once_the_mark_reaches_its_trigger_from_its_own_side(
     let fill = fills[0];
     assert_eq!(
         (fill.taker_seat, fill.taker_side, fill.price),
-        (a, Side::Ask, 1_040)
+        (a, Side::Ask, 1_050)
     );
     assert_eq!(r.base(a, 0), 0);
     assert_eq!(r.records(), 0);
@@ -1923,11 +1968,11 @@ fn a_shorts_take_profit_fires_only_once_the_mark_falls_to_its_trigger() {
     );
     assert_eq!(record.region, HeapRegion::ExitBelow.number());
     assert_eq!(
-        record.worst, 960,
-        "25 bps over 950, rounded up onto the tick"
+        record.worst, 950,
+        "25 bps over 950, rounded down onto the tick"
     );
     r.set_mark(0, 960);
-    r.place(0, c, limit(Side::Ask, 960, 2 * LOTS)).unwrap();
+    r.place(0, c, limit(Side::Ask, 950, 2 * LOTS)).unwrap();
     assert_eq!(r.fire(4).0, ExitPass::default());
     r.set_mark(0, 1_100);
     assert_eq!(
@@ -1942,7 +1987,7 @@ fn a_shorts_take_profit_fires_only_once_the_mark_falls_to_its_trigger() {
     let fill = fills[0];
     assert_eq!(
         (fill.taker_seat, fill.taker_side, fill.price),
-        (b, Side::Bid, 960)
+        (b, Side::Bid, 950)
     );
     assert_eq!(r.base(b, 0), 0);
     assert_eq!(r.base(a, 0), LOTS as i64);
@@ -2760,8 +2805,8 @@ fn a_fired_order_passes_every_order_two_seats_can_rest_and_fills_behind_them() {
     r.check();
     assert_eq!(
         (pass.placed, pass.filled_lots),
-        (1, 2),
-        "both reducing bids behind two seats' whole walls fill"
+        (1, 1),
+        "one reducing bid behind two seats' whole walls fills, and its two steps leave none for a second"
     );
     assert_eq!(
         bids_at(&r, 950),
@@ -2770,13 +2815,13 @@ fn a_fired_order_passes_every_order_two_seats_can_rest_and_fills_behind_them() {
     );
     assert_eq!(
         (r.base(a, 0), r.base(short, 0)),
-        (LOTS as i64 - 2, 2 - LOTS as i64)
+        (LOTS as i64 - 1, 1 - LOTS as i64)
     );
 }
 
 #[test]
 fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_fill() {
-    assert_eq!(FIRED_ORDER_PASSES, 82);
+    assert_eq!(FIRED_ORDER_PASSES, 76);
     let (mut r, a, _) = walled_stop(LOTS, FIRED_ORDER_PASSES, 2);
     let mut made = Vec::new();
     let pass = r.fire_as(1, stopped(), &mut made).unwrap();
@@ -2784,7 +2829,7 @@ fn a_fired_order_fills_behind_as_many_blocking_orders_as_leave_it_one_fill() {
     assert_eq!(
         (pass.filled_lots, made.len()),
         (1, 1),
-        "one fill's step and a half is left after the removals' quarter steps and the skips' twelfths"
+        "one fill's two steps are left after the removals' quarter steps and the skips' twelfths"
     );
     assert_eq!(
         bids_at(&r, 950).0,
@@ -3004,17 +3049,15 @@ fn makers_with_exits(
     bids
 }
 
-/// The units of a step of a metered call, and of a fill: its step and its walk.
-const FILL_UNITS: u32 = SKIPS_PER_STEP + SKIPS_PER_STEP / WALKS_PER_STEP;
 const FIRED_FILLS: usize = FIRED_ORDER_FILLS as usize;
 /// The steps the program gives an order on a market without an extension, whatever the
 /// order's class, and the fills they buy.
 const ORDER_STEPS: u32 = 13;
-const ORDER_FILLS: u32 = ORDER_STEPS * SKIPS_PER_STEP / FILL_UNITS;
+const ORDER_FILLS: u32 = ORDER_STEPS * STEP_UNITS / FILL_UNITS;
 
 #[test]
-fn a_fired_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_it_fills() {
-    assert_eq!((FILL_UNITS, FIRED_ORDER_FILLS), (18, 6));
+fn a_fired_order_pays_two_steps_for_every_fill_and_credits_every_maker_it_fills() {
+    assert_eq!((FILL_UNITS, FIRED_ORDER_FILLS), (24, 5));
     let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * FIRED_STEPS as u32, 16);
     let a = r.funded(10_000);
     let b = r.funded(COUNTERPARTY);
@@ -3032,7 +3075,7 @@ fn a_fired_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_i
     assert_eq!(
         (pass.filled_lots, made.len()),
         (FIRED_FILLS as u64, FIRED_FILLS),
-        "18 units a fill of the order's 120"
+        "24 units a fill of the order's 120"
     );
     for (at, (maker, handle)) in bids.iter().enumerate() {
         let filled = u32::from(at < FIRED_FILLS);
@@ -3047,10 +3090,10 @@ fn a_fired_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_i
 }
 
 #[test]
-fn an_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_it_fills() {
+fn an_order_pays_two_steps_for_every_fill_and_credits_every_maker_it_fills() {
     const STEPS: u32 = 15;
-    let fills = STEPS * SKIPS_PER_STEP / FILL_UNITS;
-    assert_eq!(fills, 10);
+    let fills = STEPS * STEP_UNITS / FILL_UNITS;
+    assert_eq!((ORDER_FILLS, fills), (6, 7));
     let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * STEPS, 16);
     let taker = r.funded(COUNTERPARTY);
     let bids = makers_with_exits(&mut r, STEPS as usize, 1, MARK);
@@ -3063,7 +3106,7 @@ fn an_order_pays_a_step_and_a_half_for_every_fill_and_credits_every_maker_it_fil
         assert_eq!(r.record(*maker, *handle).cum, filled, "maker {at}");
     }
 
-    for (steps, filled) in [(3, 2), (2, 1)] {
+    for (steps, filled) in [(4, 2), (3, 1)] {
         let mut r = Rig::with_book(1, 32, 2 * LEDGER_SEATS + 2 * STEPS, 16);
         let taker = r.funded(COUNTERPARTY);
         let bids = makers_with_exits(&mut r, 1, 2, MARK);
@@ -3189,7 +3232,7 @@ fn a_taker_fills_the_same_whether_or_not_its_makers_orders_carry_exits() {
     assert_eq!(
         (with.answer.filled, with.answer.truncated),
         (u64::from(ORDER_FILLS), true),
-        "8 fills of 13 steps, every maker's order carrying exits"
+        "6 fills of 13 steps, every maker's order carrying exits"
     );
     assert_eq!(
         with, without,
@@ -3222,7 +3265,7 @@ fn a_fired_order_fills_the_same_whether_or_not_its_makers_orders_carry_exits() {
     assert_eq!(
         (with.0.answer.filled_lots, with.0.answer.retried),
         (FIRED_FILLS as u64, 1),
-        "6 fills of 10 steps, every maker's order carrying exits, the rest retried"
+        "5 fills of 10 steps, every maker's order carrying exits, the rest retried"
     );
     assert_eq!(
         with, without,
@@ -5384,7 +5427,7 @@ fn exits_sent_with_an_order_that_never_fills_hold_nothing_once_the_order_is_gone
             .unwrap()
             .unwrap();
         assert_eq!(placed.filled, 0);
-        assert_eq!(r.records(), 2, "{way}: armed, waiting for a fill");
+        assert_eq!(r.records(), 2, "{way}: waiting for a fill");
         let seq = placed.resting_order_seq.unwrap();
         match way {
             "cancel" => r.cancel_resting(0, a, seq),
@@ -5449,27 +5492,41 @@ fn live_stop_behind_waiting(waiting: usize) -> (Rig, u32, u32) {
     (r, a, c)
 }
 
+/// The entries the heap holds in all its regions.
+fn entries(r: &mut Rig) -> u32 {
+    r.lengths().iter().sum()
+}
+
+/// The entries in `region`.
+fn entries_in(r: &mut Rig, region: HeapRegion) -> u32 {
+    let at = HeapRegion::ALL
+        .iter()
+        .position(|other| *other == region)
+        .unwrap();
+    r.lengths()[at]
+}
+
 #[test]
 fn exits_waiting_for_their_order_take_no_fire_step_from_a_live_stop_behind_them() {
     let (mut r, a, _) = live_stop_behind_waiting(3);
+    assert_eq!(
+        (entries(&mut r), r.records()),
+        (1, 4),
+        "only the live stop holds an entry"
+    );
     let (pass, fills) = r.fire(1);
     assert_eq!(
-        (pass.fired, pass.waited, pass.retried, r.base(a, 0)),
-        (1, 3, 0, 0),
-        "the waiting stops went to the retry region beside the one step, which closed the live stop"
+        (pass.fired, pass.retried, r.base(a, 0)),
+        (1, 0, 0),
+        "the one step closed the live stop"
     );
     assert_eq!(fills.len(), 1);
     assert!(pass.saturated, "the pass took every step it was given");
-    let (pass, _) = r.fire(4);
-    assert_eq!(
-        pass,
-        ExitPass::default(),
-        "nothing is due until the retry time"
-    );
+    assert_eq!((entries(&mut r), r.records()), (0, 3));
     r.later(RETRY, 940);
     let (pass, fills) = r.fire(4);
     assert!(fills.is_empty());
-    assert_eq!((pass.fired, pass.waited, pass.saturated), (0, 3, false));
+    assert_eq!(pass, ExitPass::default(), "a waiting record is never due");
 }
 
 #[test]
@@ -5482,21 +5539,25 @@ fn every_kind_of_work_beside_the_fires_shares_one_budget_a_pass() {
     let mut ladder = vec![stop(950), take_profit(1_050)];
     ladder.extend((0..6).map(|at| sized(take_profit(1_100 + 50 * at), 1)));
     r.set_all(x, &ladder);
-    for _ in 0..WAITING_POPS_PER_PASS {
-        let w = r.funded(10_000);
-        r.place_with_exits(0, w, limit(Side::Bid, 900, 1), &[stop(990)])
-            .unwrap()
-            .unwrap();
-    }
+    let gone: Vec<u32> = (0..STALE_POPS_PER_PASS)
+        .map(|_| {
+            let y = r.funded(10_000);
+            r.trade(0, y, b, MARK, 1);
+            r.set(0, y, stop(990)).unwrap().unwrap();
+            r.trade(0, b, y, MARK, 1);
+            y
+        })
+        .collect();
     crossed_with_bids(&mut r, c, LOTS);
     let (pass, _) = r.fire(4);
-    let companions = CHORES_PER_PASS - WAITING_POPS_PER_PASS;
+    let companions = CHORES_PER_PASS - STALE_POPS_PER_PASS;
     assert_eq!(
-        (pass.fired, pass.waited as usize, pass.released as usize),
-        (1, WAITING_POPS_PER_PASS, 1 + companions),
-        "the waiting pops leave room for only part of the closed position's other exits"
+        (pass.fired, pass.released as usize),
+        (1, STALE_POPS_PER_PASS + 1 + companions),
+        "the stale pops leave room for only part of the closed position's other exits"
     );
     assert_eq!(r.base(x, 0), 0);
+    assert!(gone.iter().all(|y| r.exits_of(*y) == 0));
     assert_eq!(
         r.reap(x, ladder.len()) as usize,
         ladder.len() - 1 - companions,
@@ -5505,30 +5566,389 @@ fn every_kind_of_work_beside_the_fires_shares_one_budget_a_pass() {
 }
 
 #[test]
-fn a_pass_looks_for_four_orders_on_a_full_side_and_the_next_record_keeps_its_place() {
-    const WAITING: usize = 5;
-    let mut r = full_book_rig();
-    for _ in 0..WAITING {
+fn a_crowd_of_waiting_exits_on_a_full_side_never_keeps_a_live_stop_from_firing() {
+    const CROWD: usize = 41;
+    let mut r = Rig::sized(96, 1, 32, 2 * 96 + 16, ORDERS_PER_SIDE);
+    r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
+    let v = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, v, b, MARK, LOTS);
+    r.set(0, v, stop(950)).unwrap().unwrap();
+    for _ in 0..CROWD {
         let w = r.funded(10_000);
         r.place_with_exits(0, w, limit(Side::Bid, 900, 1), &[stop(990)])
             .unwrap()
             .unwrap();
     }
+    crossed_with_bids(&mut r, c, LOTS);
     fill_the_bids(&mut r, 800);
-    r.set_mark(0, 940);
-    let looks = PARENT_ORDERS_PER_PASS / ORDERS_PER_SIDE;
+
     let (pass, _) = r.fire(4);
+
     assert_eq!(
-        (pass.waited as usize, pass.saturated),
-        (looks, true),
-        "each look reads the whole side, and the one the pass cannot pay for ends it"
+        (pass.fired, r.base(v, 0)),
+        (1, 0),
+        "the first pass fires the live stop, whatever waits beside it"
     );
+    assert_eq!(
+        entries(&mut r),
+        0,
+        "none of the waiting records holds an entry"
+    );
+    assert_eq!(r.records(), CROWD as u32);
+}
+
+/// Seat `a` long with a take profit share of `share_bps` riding on a bid of 4 lots at 990
+/// that filled nothing.
+fn carried_and_unfilled(share_bps: u16) -> (Rig, u32, u32, u32, u64, ExitHandle) {
+    let (mut r, a, b, c) = long_with_room(8);
+    let (placed, handles) = r
+        .place_with_exits(
+            0,
+            a,
+            limit(Side::Bid, 990, 4),
+            &[take_share(1_100, share_bps)],
+        )
+        .unwrap()
+        .unwrap();
+    let seq = placed.resting_order_seq.unwrap();
+    (r, a, b, c, seq, handles[0].unwrap())
+}
+
+fn resting_flags(r: &Rig, side: Side, seq: u64) -> u8 {
+    r.w.markets[0]
+        .resting(side)
+        .iter()
+        .find(|order| order.sequence == seq)
+        .expect("the order rests")
+        .flags
+}
+
+#[test]
+fn an_exit_on_an_order_that_filled_nothing_holds_no_heap_entry_but_marks_its_order() {
+    let (mut r, a, _, _, seq, handle) = carried_and_unfilled(5_000);
+    assert_ne!(resting_flags(&r, Side::Bid, seq) & ORDER_FLAG_ATTACHED, 0);
+    let record = r.record(a, handle);
+    assert_eq!((record.cum, record.parent_price), (0, 990));
+    assert_eq!(entries(&mut r), 0, "a waiting record holds no heap entry");
+    assert_eq!(record.region, 0);
+    assert_eq!(r.records(), 1, "and keeps its reservation");
+    assert_eq!(view_of(&r.views(a), handle).state, EXIT_VIEW_WAITING);
+}
+
+#[test]
+fn a_fill_of_its_order_arms_a_waiting_exit_and_the_next_pass_fires_it() {
+    let (mut r, a, b, c, _, handle) = carried_and_unfilled(5_000);
+    assert_eq!(entries(&mut r), 0, "nothing filled, nothing armed");
+    r.place(0, b, ioc(Side::Ask, 990, 4)).unwrap();
+    assert_eq!(r.record(a, handle).cum, 4);
+    assert_eq!(
+        (entries_in(&mut r, HeapRegion::ExitAbove), entries(&mut r)),
+        (1, 1)
+    );
+    let view = view_of(&r.views(a), handle);
+    assert_eq!((view.state, view.armed), (EXIT_VIEW_ARMED, 2));
+
+    r.set_mark(0, 1_100);
+    r.place(0, c, limit(Side::Bid, 1_100, 2)).unwrap();
     let (pass, _) = r.fire(4);
-    assert_eq!(
-        (pass.waited as usize, pass.saturated),
-        (WAITING - looks, false),
-        "the record the last pass could not look for is the next pass's first"
+    assert_eq!((pass.fired, pass.filled_lots), (1, 2));
+}
+
+#[test]
+fn a_take_profit_that_closed_what_its_order_filled_waits_out_of_the_heap_until_the_order_fills_again(
+) {
+    let (mut r, a, b, c) = long_with_room(8);
+    let (placed, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, 960, 4), &[take_share(1_050, 10_000)])
+        .unwrap()
+        .unwrap();
+    let seq = placed.resting_order_seq.unwrap();
+    let handle = handles[0].unwrap();
+    r.place(0, b, ioc(Side::Ask, 960, 2)).unwrap();
+    r.place(0, c, limit(Side::Bid, 1_050, 2)).unwrap();
+    r.set_mark(0, 1_050);
+    let (pass, _) = r.fire(1);
+    assert_eq!((pass.filled_lots, r.base(a, 0)), (2, LOTS as i64));
+    assert_ne!(
+        resting_flags(&r, Side::Bid, seq) & ORDER_FLAG_ATTACHED,
+        0,
+        "the order still rests"
     );
+    assert_eq!(entries(&mut r), 0, "the used up record left the heap");
+    assert_eq!(r.records(), 1);
+    assert_eq!(view_of(&r.views(a), handle).state, EXIT_VIEW_WAITING);
+
+    r.set_mark(0, MARK);
+    r.place(0, b, ioc(Side::Ask, 960, 2)).unwrap();
+    assert_eq!(entries(&mut r), 1, "the refill armed it again");
+    r.place(0, c, limit(Side::Bid, 1_050, 2)).unwrap();
+    r.set_mark(0, 1_050);
+    let (pass, _) = r.fire(1);
+    assert_eq!((pass.filled_lots, r.base(a, 0)), (2, LOTS as i64));
+    assert_eq!(
+        (r.records(), entries(&mut r)),
+        (0, 0),
+        "the order is used up, and so is its exit"
+    );
+}
+
+/// `spec` on `share_bps` of what its order fills.
+fn shared_of(spec: ExitSpec, share_bps: u16) -> ExitSpec {
+    ExitSpec {
+        flags: 0,
+        share_bps,
+        ..spec
+    }
+}
+
+#[test]
+fn a_replacement_of_a_waiting_exit_is_a_standalone_exit_armed_at_once() {
+    let (mut r, a, _, c) = long_with_room(8);
+    let (_, handles) = r
+        .place_with_exits(
+            0,
+            a,
+            limit(Side::Bid, 990, 4),
+            &[shared_of(stop(950), 10_000)],
+        )
+        .unwrap()
+        .unwrap();
+    let carried = handles[0].unwrap();
+    let replaced = r.replace(0, a, carried, stop(950)).unwrap().unwrap();
+    assert_eq!(
+        r.cancel(0, a, carried).unwrap(),
+        Err(EngineError::ExitNotFound)
+    );
+    assert_eq!(entries_in(&mut r, HeapRegion::ExitBelow), 1);
+    let record = r.record(a, replaced);
+    assert_eq!(
+        (record.parent_seq, record.share_bps, record.parent_price),
+        (0, 0, 0)
+    );
+    crossed_with_bids(&mut r, c, LOTS);
+    let (pass, fills) = r.fire(1);
+    assert_eq!((pass.filled_lots, r.base(a, 0)), (LOTS, 0));
+    assert!(fills.iter().all(|fill| fill.maker_seat == c));
+
+    let flat = r.funded(10_000);
+    let (_, handles) = r
+        .place_with_exits(
+            0,
+            flat,
+            limit(Side::Bid, 900, 1),
+            &[shared_of(stop(850), 10_000)],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.replace(0, flat, handles[0].unwrap(), stop(850)).unwrap(),
+        Err(EngineError::ExitInvalid)
+    );
+}
+
+#[test]
+fn a_waiting_exit_keeps_its_creation_order_among_equal_triggers() {
+    let mut r = Rig::new(1, 32, 2 * LEDGER_SEATS + 16);
+    let x = r.funded(10_000);
+    let y = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, x, b, MARK, LOTS);
+    r.trade(0, y, b, MARK, LOTS);
+    for (seat, price) in [(x, 960), (y, 970)] {
+        r.place_with_exits(
+            0,
+            seat,
+            limit(Side::Bid, price, 1),
+            &[shared_of(stop(950), 10_000)],
+        )
+        .unwrap()
+        .unwrap();
+    }
+    r.place(0, b, ioc(Side::Ask, 970, 1)).unwrap();
+    r.place(0, b, ioc(Side::Ask, 960, 1)).unwrap();
+    crossed_with_bids(&mut r, c, LOTS);
+    let (pass, fills) = r.fire(1);
+    assert_eq!(pass.fired, 1);
+    assert_eq!(
+        fills[0].taker_seat, x,
+        "the record made first fires first, however late it was armed"
+    );
+}
+
+#[test]
+fn an_exit_whose_order_was_cancelled_with_lots_left_lists_its_order_done() {
+    for cancelled in [true, false] {
+        let (mut r, a, b, _) = long_with_room(8);
+        let (placed, handles) = r
+            .place_with_exits(
+                0,
+                a,
+                limit(Side::Bid, 990, 4),
+                &[shared_of(stop(950), 10_000)],
+            )
+            .unwrap()
+            .unwrap();
+        let lots = if cancelled { 2 } else { 4 };
+        r.place(0, b, ioc(Side::Ask, 990, lots)).unwrap();
+        if cancelled {
+            r.cancel_resting(0, a, placed.resting_order_seq.unwrap());
+        }
+        let view = view_of(&r.views(a), handles[0].unwrap());
+        assert_eq!(view.state, EXIT_VIEW_ARMED, "cancelled {cancelled}");
+        assert_eq!(
+            view.flags & EXIT_VIEW_PARENT_DONE,
+            EXIT_VIEW_PARENT_DONE,
+            "cancelled {cancelled}"
+        );
+    }
+}
+
+#[test]
+fn a_fired_close_that_removes_its_own_parent_retires_its_exit() {
+    let (mut r, a, b, c) = long_with_room(8);
+    let take = ExitSpec {
+        worst: 900,
+        ..take_share(1_050, 10_000)
+    };
+    let (placed, _) = r
+        .place_with_exits(0, a, limit(Side::Bid, 1_020, 4), &[take])
+        .unwrap()
+        .unwrap();
+    let seq = placed.resting_order_seq.unwrap();
+    r.place(0, b, ioc(Side::Ask, 1_020, 2)).unwrap();
+    r.place(0, c, limit(Side::Bid, 1_010, 2)).unwrap();
+    r.set_mark(0, 1_050);
+    let (pass, fills) = r.fire(1);
+    assert_eq!((pass.filled_lots, r.base(a, 0)), (2, LOTS as i64));
+    assert!(fills.iter().all(|fill| fill.maker_seat == c), "{fills:?}");
+    assert!(
+        r.w.markets[0]
+            .resting(Side::Bid)
+            .iter()
+            .all(|order| order.sequence != seq),
+        "self-trade removed the parent"
+    );
+    assert_eq!((r.records(), r.exits_of(a), entries(&mut r)), (0, 0, 0));
+}
+
+#[test]
+fn a_reap_releases_adjacent_stale_exits_and_the_place_between_them() {
+    let mut r = with_places(1, 32, 2 * LEDGER_SEATS + 8);
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let c = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, LOTS);
+    r.set(0, a, stop(950)).unwrap().unwrap();
+    let expiry = r.w.now + 5;
+    for spec in [
+        take_profit(1_050),
+        sized(stop(930), 1),
+        sized(take_profit(1_100), 1),
+    ] {
+        r.set(0, a, ExitSpec { expiry, ..spec }).unwrap().unwrap();
+    }
+    r.later(10, MARK);
+    let walked = r.listed(a);
+    assert_eq!(walked.len(), 4);
+    assert_eq!(
+        walked.last().map(|record| record.expiry),
+        Some(0),
+        "the live stop is behind the stale ones"
+    );
+    assert!(
+        walked[..3]
+            .iter()
+            .any(|record| record.flags & RECORD_PLACE != 0),
+        "one of the stale records holds its place"
+    );
+    assert_eq!(r.reap(a, 8), 3);
+    assert_eq!((r.listed(a).len(), r.placeholders_of(a)), (1, 1));
+    crossed_with_bids(&mut r, c, LOTS);
+    let (pass, _) = r.fire(4);
+    assert_eq!((pass.filled_lots, r.base(a, 0)), (LOTS, 0));
+}
+
+#[test]
+fn a_later_fill_of_an_order_whose_position_ended_arms_nothing() {
+    let (mut r, a, b, _) = long_with_room(8);
+    let (_, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, 990, 4), &[stop(850)])
+        .unwrap()
+        .unwrap();
+    let handle = handles[0].unwrap();
+    r.place(0, b, limit(Side::Bid, MARK, LOTS)).unwrap();
+    r.place(0, a, ioc(Side::Ask, MARK, LOTS)).unwrap();
+    assert_eq!(r.base(a, 0), 0);
+    let d = r.funded(COUNTERPARTY);
+    r.place(0, d, ioc(Side::Ask, 990, 4)).unwrap();
+    assert_eq!(r.base(a, 0), 4);
+    assert_eq!(entries(&mut r), 0, "a stale record is never armed");
+    assert_eq!(r.record(a, handle).cum, 0, "nor credited");
+    assert_eq!(r.reap(a, 8), 1);
+}
+
+#[test]
+fn a_fill_that_arms_eight_exits_never_refuses_for_heap_room() {
+    // Every seat a trader can open beside the maker and the taker. The two reserved seats
+    // hold no exit, so the capacity the best-effort records need leaves their four places.
+    const OTHERS: usize = LEDGER_SEATS as usize - 4;
+    let cap = 2 * LEDGER_SEATS + 6;
+    let mut r = Rig::new(1, 32, cap);
+    let maker = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    for _ in 0..OTHERS {
+        let other = r.funded(10_000);
+        r.trade(0, other, b, MARK, 1);
+        r.set_pair(0, other, [take_profit(1_200), stop(800)])
+            .unwrap()
+            .unwrap();
+    }
+    r.set_pair(0, b, [take_profit(800), stop(1_200)])
+        .unwrap()
+        .unwrap();
+    r.place(0, b, limit(Side::Ask, MARK, 1)).unwrap();
+    let mut specs: Vec<ExitSpec> = (0..4)
+        .map(|at| take_share(1_100 + 10 * at, 2_500))
+        .collect();
+    specs.extend((0..4).map(|at| shared_of(stop(900 - 10 * at), 2_500)));
+    let (placed, handles) = r
+        .place_with_exits(0, maker, limit(Side::Bid, MARK, 4), &specs)
+        .unwrap()
+        .unwrap();
+    assert_eq!((placed.filled, placed.rested), (1, 3));
+    assert!(handles.iter().all(Option::is_some));
+    let others = 2 * (OTHERS as u32 + 1);
+    assert_eq!(
+        (r.records(), entries(&mut r)),
+        (cap - 4, others),
+        "the heap is as full as its seats can make it and the eight records wait"
+    );
+    r.place(0, b, ioc(Side::Ask, MARK, 3)).unwrap();
+    assert_eq!(entries(&mut r), cap - 4);
+}
+
+#[test]
+fn a_reap_releases_a_stale_exit_behind_one_whose_order_rests() {
+    let mut r = full_book_rig();
+    let a = r.funded(10_000);
+    for (price, spec) in [(900, take_profit(1_050)), (890, stop(850))] {
+        r.place_with_exits(0, a, limit(Side::Bid, price, 1), &[spec])
+            .unwrap()
+            .unwrap();
+    }
+    fill_the_bids(&mut r, 800);
+    let second = r.listed(a)[1].parent_seq;
+    r.cancel_resting(0, a, second);
+    assert_eq!(
+        r.reap(a, 8),
+        1,
+        "the gone order is found behind the resting one"
+    );
+    assert_eq!(r.reap(a, 8), 0);
+    assert_eq!(r.exits_of(a), 1);
 }
 
 /// Fills market 0's bid side with one-lot bids at `price` of seats that hold nothing else.
@@ -5570,29 +5990,17 @@ fn cancelled_with_exits(r: &mut Rig, seat: u32, exits: &[ExitSpec]) {
 }
 
 #[test]
-fn a_reap_reads_at_most_one_side_of_a_full_book_and_keeps_the_exits_it_cannot_look_for() {
+fn a_reap_on_a_full_side_releases_every_exit_whose_order_is_gone() {
     let mut r = full_book_rig();
     let a = r.funded(10_000);
     cancelled_with_exits(&mut r, a, &[stop(850), take_profit(1_050)]);
     fill_the_bids(&mut r, 800);
-    assert_eq!(PARENT_ORDERS_PER_CALL, ORDERS_PER_SIDE, "one look a call");
-    assert_eq!(
-        r.reap(a, 8),
-        1,
-        "one look reads the whole side, and the exit the call cannot look for is kept"
-    );
-    assert_eq!(r.exits_of(a), 1);
-    assert_eq!(
-        r.reap(a, 8),
-        1,
-        "the next call looks for its order and releases it"
-    );
+    assert_eq!(r.reap(a, 8), 2);
     assert_eq!(r.exits_of(a), 0);
 }
 
 #[test]
-fn an_order_with_exits_counts_the_exits_its_look_cannot_reach_and_never_lists_more_than_the_limit()
-{
+fn an_order_with_exits_releases_every_stale_exit_on_a_full_side_before_it_counts_the_limit() {
     let mut r = full_book_rig();
     let a = r.funded(100_000);
     let b = r.funded(COUNTERPARTY);
@@ -5603,26 +6011,14 @@ fn an_order_with_exits_counts_the_exits_its_look_cannot_reach_and_never_lists_mo
     let specs: Vec<ExitSpec> = (0..limit_of).map(|at| stop(880 - 10 * at as u64)).collect();
     r.place(0, b, limit(Side::Ask, MARK, 2)).unwrap();
 
-    let refused = r
-        .place_with_exits(0, a, ioc(Side::Bid, MARK, 1), &specs)
-        .unwrap();
-    assert_eq!(
-        refused.err(),
-        Some(EngineError::ExitLimit),
-        "the exit whose order the call cannot look for counts toward the limit"
-    );
-    r.place_with_exits(0, a, ioc(Side::Bid, MARK, 1), &specs[1..])
+    r.place_with_exits(0, a, ioc(Side::Bid, MARK, 1), &specs)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        r.exits_of(a) as usize,
-        limit_of,
-        "the exit the look found gone is released, the one it could not reach is kept and counted"
-    );
+    assert_eq!(r.exits_of(a) as usize, limit_of);
 }
 
 #[test]
-fn a_pass_spends_no_look_on_the_exits_a_close_left_stale() {
+fn a_close_leaves_its_positions_other_exits_stale_and_the_stop_behind_it_fires_in_the_same_pass() {
     let mut r = full_book_rig();
     let a = r.funded(10_000);
     let b = r.funded(COUNTERPARTY);
@@ -5643,40 +6039,15 @@ fn a_pass_spends_no_look_on_the_exits_a_close_left_stale() {
     r.set(0, y, stop(950)).unwrap().unwrap();
     fill_the_bids(&mut r, 970);
     r.set_mark(0, 940);
-    assert!(
-        specs.len() > PARENT_ORDERS_PER_PASS / ORDERS_PER_SIDE,
-        "more exits ride on the order than a pass may look for on a full side"
-    );
 
     let (pass, _) = r.fire(4);
 
     assert_eq!(
         (pass.fired, r.base(a, 0), r.base(y, 0)),
         (2, 0, 0),
-        "the stop that closes the position looks once, its other exits are stale by their generation, and the stop behind it fires in the same pass"
+        "the stop closes its position, its other exits are stale by their generation, and the stop behind it fires"
     );
     assert_eq!(r.exits_of(a), 0);
-}
-
-#[test]
-fn waiting_pops_have_their_own_budget_and_a_pass_that_spends_it_says_so() {
-    let (mut r, a, _) = live_stop_behind_waiting(WAITING_POPS_PER_PASS + 1);
-    let (pass, _) = r.fire(4);
-    assert_eq!(
-        (pass.fired, pass.waited as usize, r.base(a, 0)),
-        (0, WAITING_POPS_PER_PASS, LOTS as i64)
-    );
-    assert!(
-        pass.saturated,
-        "a waiting root was still due when the budget ran out"
-    );
-    let (pass, _) = r.fire(4);
-    assert_eq!(
-        (pass.fired, pass.waited, r.base(a, 0)),
-        (1, 1, 0),
-        "the pass that follows reaches the live stop"
-    );
-    assert!(!pass.saturated);
 }
 
 #[test]
@@ -5704,6 +6075,7 @@ fn an_order_that_rests_with_nothing_filled_holds_no_best_effort_room_for_its_exi
         "a record that waits for fills holds only its seat's own two heap entries"
     );
     assert_eq!((r.records(), r.heap_counts().1), (2, 0));
+    assert_eq!(entries(&mut r), 0, "and no entry at all");
 
     let d = r.funded(10_000);
     r.place(0, b, limit(Side::Ask, MARK, LOTS)).unwrap();
@@ -6428,6 +6800,15 @@ enum Listing {
         buy: bool,
         share: u16,
         away: u64,
+        /// Seconds the carrying order lives; zero never expires.
+        life: i64,
+    },
+    CancelOrder {
+        seat: usize,
+        at: usize,
+    },
+    Reap {
+        seat: usize,
     },
     Mark(u64),
     Bids(u64),
@@ -6451,14 +6832,24 @@ fn listing() -> impl Strategy<Value = Listing> {
         }),
         (0..3usize, 0..8usize).prop_map(|(seat, at)| Listing::Cancel { seat, at }),
         (0..3usize).prop_map(|seat| Listing::CancelAll { seat }),
-        (0..3usize, any::<bool>(), 1..=10_000u16, 1..20u64).prop_map(|(seat, buy, share, away)| {
-            Listing::Carried {
-                seat,
-                buy,
-                share,
-                away,
-            }
-        }),
+        (
+            0..3usize,
+            any::<bool>(),
+            1..=10_000u16,
+            1..20u64,
+            prop_oneof![Just(0i64), 1..3 * RETRY]
+        )
+            .prop_map(|(seat, buy, share, away, life)| {
+                Listing::Carried {
+                    seat,
+                    buy,
+                    share,
+                    away,
+                    life,
+                }
+            }),
+        (0..3usize, 0..8usize).prop_map(|(seat, at)| Listing::CancelOrder { seat, at }),
+        (0..3usize).prop_map(|seat| Listing::Reap { seat }),
         (90..110u64).prop_map(Listing::Mark),
         (1..30u64).prop_map(Listing::Bids),
         (1..30u64).prop_map(Listing::Asks),
@@ -6541,7 +6932,22 @@ proptest! {
                     prop_assert_eq!(r.cancel_all_exits(0, trader) as usize, listed);
                     prop_assert!(r.views(trader).is_empty());
                 }
-                Listing::Carried { seat, buy, share, away } => {
+                Listing::CancelOrder { seat, at } => {
+                    let trader = traders[seat];
+                    let resting: Vec<u64> = [Side::Bid, Side::Ask]
+                        .into_iter()
+                        .flat_map(|side| r.w.markets[0].resting(side))
+                        .filter(|order| order.seat == trader)
+                        .map(|order| order.sequence)
+                        .collect();
+                    if let Some(sequence) = resting.get(at % resting.len().max(1)) {
+                        r.cancel_resting(0, trader, *sequence);
+                    }
+                }
+                Listing::Reap { seat } => {
+                    let _ = r.reap(traders[seat], usize::from(EXIT_LIMIT));
+                }
+                Listing::Carried { seat, buy, share, away, life } => {
                     let trader = traders[seat];
                     let mark = r.mark(0).unwrap();
                     let (side, price, trigger) = if buy {
@@ -6550,7 +6956,11 @@ proptest! {
                         (Side::Ask, mark + 10, mark - away * 10)
                     };
                     let spec = take_share(trigger, share);
-                    let _ = r.place_with_exits(0, trader, limit(side, price, 2), &[spec]);
+                    let order = NewOrder {
+                        expiry: if life == 0 { 0 } else { r.w.now + life },
+                        ..limit(side, price, 2)
+                    };
+                    let _ = r.place_with_exits(0, trader, order, &[spec]);
                 }
                 Listing::Mark(tens) => r.set_mark(0, tens * 10),
                 Listing::Bids(lots) => {
@@ -6601,6 +7011,45 @@ proptest! {
                     }
                 }
             }
+            no_waiting_exit_sits_in_a_heap_region(&mut r, &traders)?;
         }
     }
+}
+
+/// Every heap entry belongs to a record that says it is armed; no live record that waits
+/// for its order's fills is armed; every armed share of an order protects some lots; and
+/// every record whose order may still rest knows that order's price.
+fn no_waiting_exit_sits_in_a_heap_region(
+    r: &mut Rig,
+    traders: &[u32],
+) -> Result<(), TestCaseError> {
+    let mut armed = 0u32;
+    for trader in traders {
+        for record in r.listed(*trader) {
+            armed += u32::from(record.region != 0);
+            if record.share_bps != 0 && record.flags & RECORD_PARENT_DONE == 0 {
+                prop_assert_ne!(record.parent_price, 0, "{:?}", record);
+            }
+        }
+        let views = r.views(*trader);
+        let walked = r.walked(*trader, 0);
+        for view in &views {
+            let record = walked
+                .iter()
+                .find(|(handle, _)| stored_handle(*handle) == Ok(view.handle))
+                .map(|(_, record)| *record)
+                .expect("a listed exit is on the list");
+            prop_assert_eq!(
+                view.state == EXIT_VIEW_WAITING,
+                record.region == 0,
+                "{:?}",
+                record
+            );
+            if record.share_bps != 0 && record.region != 0 {
+                prop_assert!(view.armed > 0, "{:?}", record);
+            }
+        }
+    }
+    prop_assert_eq!(entries(r), armed);
+    Ok(())
 }

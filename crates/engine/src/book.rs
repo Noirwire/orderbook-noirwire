@@ -142,6 +142,29 @@ fn move_run(live: &mut [Order], run: core::ops::Range<usize>, to: usize) -> usiz
     to.saturating_add(moved)
 }
 
+/// Whether the order of `seq` still rests for `seat` at `price` among `live`, the live
+/// orders of side `side`: it is there and has not expired at `now`. A side is sorted worst
+/// first and, within a price, newest first (`insert_index`), and no operation reprices an
+/// order, so its price and sequence find it by binary search.
+pub(crate) fn parent_rests(
+    live: &[Order],
+    side: Side,
+    price: u64,
+    seq: u64,
+    seat: u32,
+    now: i64,
+) -> bool {
+    let at = live.partition_point(|order| {
+        improves_on(side, price, order.price) || (order.price == price && order.sequence > seq)
+    });
+    live.get(at).is_some_and(|order| {
+        order.price == price
+            && order.sequence == seq
+            && order.seat == seat
+            && !order.is_expired(now)
+    })
+}
+
 pub(crate) fn find_by_sequence(live: &[Order], sequence: u64) -> Option<(usize, Order)> {
     live.iter()
         .position(|order| order.sequence == sequence)
@@ -231,4 +254,214 @@ pub(crate) fn release_seat_orders(
 pub(crate) struct SeatRelease {
     pub(crate) from: usize,
     pub(crate) released: usize,
+}
+
+/// The answer `parent_rests` must give, read from every order of the side.
+#[cfg(any(test, kani))]
+fn scan_rests(live: &[Order], price: u64, seq: u64, seat: u32, now: i64) -> bool {
+    live.iter().any(|order| {
+        order.price == price
+            && order.sequence == seq
+            && order.seat == seat
+            && !order.is_expired(now)
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    clippy::unwrap_used
+)]
+mod tests {
+    extern crate std;
+
+    use std::format;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::orders::Passed;
+
+    const CAPACITY: usize = 8;
+    const SEATS: u32 = 3;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Place { price: u64, expiry: i64, seat: u32 },
+        Cancel(usize),
+        CancelSeat(u32),
+        Fill(usize),
+        Match { met: u32, passed: u16 },
+        Wait(i64),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            6 => (1u64..6, prop_oneof![Just(0i64), 1i64..40], 0..SEATS)
+                .prop_map(|(price, expiry, seat)| Step::Place { price, expiry, seat }),
+            1 => (0..CAPACITY).prop_map(Step::Cancel),
+            1 => (0..SEATS).prop_map(Step::CancelSeat),
+            1 => (0..CAPACITY).prop_map(Step::Fill),
+            2 => (1u32..6, any::<u16>()).prop_map(|(met, passed)| Step::Match { met, passed }),
+            1 => (1i64..8).prop_map(Step::Wait),
+        ]
+    }
+
+    struct Held {
+        side: Side,
+        orders: [Order; CAPACITY],
+        len: usize,
+        now: i64,
+        next_seq: u64,
+    }
+
+    impl Held {
+        fn live(&self) -> &[Order] {
+            &self.orders[..self.len]
+        }
+
+        fn run(&mut self, step: &Step) {
+            match *step {
+                Step::Place {
+                    price,
+                    expiry,
+                    seat,
+                } => self.place(price, expiry, seat),
+                Step::Cancel(at) if at < self.len => {
+                    remove_at(&mut self.orders, self.len, at);
+                    self.len -= 1;
+                }
+                Step::CancelSeat(seat) => {
+                    let kept = self.live().iter().filter(|order| order.seat != seat);
+                    let kept = kept.count();
+                    remove_seat_orders(&mut self.orders, self.len, seat, 0);
+                    self.len = kept;
+                }
+                Step::Fill(at) if at < self.len => {
+                    self.orders[at].remaining = (self.orders[at].remaining / 2).max(1);
+                }
+                Step::Match { met, passed } => self.matched(met as usize, passed),
+                Step::Wait(seconds) => self.now += seconds,
+                Step::Cancel(_) | Step::Fill(_) => {}
+            }
+        }
+
+        fn place(&mut self, price: u64, expiry: i64, seat: u32) {
+            let order = Order {
+                price,
+                remaining: 8,
+                sequence: self.next_seq,
+                expiry: if expiry == 0 { 0 } else { self.now + expiry },
+                seat,
+                ..Order::zeroed()
+            };
+            self.next_seq += 1;
+            let index = insert_index(self.live(), self.side, price);
+            if self.len < CAPACITY {
+                insert_at(&mut self.orders, self.len, index, order);
+                self.len += 1;
+                return;
+            }
+            let now = self.now;
+            let evicted = eviction_index(self.live(), self.side, price, |resting| {
+                Ok(resting.is_expired(now))
+            })
+            .unwrap();
+            if let Some(removed) = evicted {
+                let index = if removed < index { index - 1 } else { index };
+                replace_at(&mut self.orders, removed, index, order);
+            }
+        }
+
+        /// A match that meets the best `met` orders, leaves those whose bit is set in
+        /// `passed` and removes the others.
+        fn matched(&mut self, met: usize, passed: u16) {
+            let met = met.min(self.len);
+            let unreached = self.len - met;
+            let mut kept = Passed::default();
+            let mut count = 0;
+            for depth in 0..met {
+                if passed & (1 << depth) != 0 {
+                    kept.keep(depth as u32).unwrap();
+                    count += 1;
+                }
+            }
+            kept.restore(&mut self.orders, self.len, unreached, &[])
+                .unwrap();
+            truncate(&mut self.orders, self.len, unreached + count);
+            self.len = unreached + count;
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn the_parent_search_answers_as_a_scan_of_the_side_does(
+            bid in any::<bool>(),
+            steps in prop::collection::vec(step(), 1..80),
+            queries in prop::collection::vec((0u64..7, 0u64..80, 0..SEATS), 8),
+        ) {
+            let mut held = Held {
+                side: if bid { Side::Bid } else { Side::Ask },
+                orders: [Order::zeroed(); CAPACITY],
+                len: 0,
+                now: 100,
+                next_seq: 1,
+            };
+            for step in &steps {
+                held.run(step);
+                let (live, side, now) = (held.live(), held.side, held.now);
+                for order in live {
+                    prop_assert_eq!(
+                        parent_rests(live, side, order.price, order.sequence, order.seat, now),
+                        !order.is_expired(now)
+                    );
+                }
+                for &(price, seq, seat) in &queries {
+                    prop_assert_eq!(
+                        parent_rests(live, side, price, seq, seat, now),
+                        scan_rests(live, price, seq, seat, now)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const ORDERS: usize = 4;
+
+    /// Any order, on any side sorted as `insert_index` keeps it: worst first and, within a
+    /// price, newest first.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn the_parent_search_finds_an_order_exactly_when_a_scan_does() {
+        let side = if kani::any() { Side::Bid } else { Side::Ask };
+        let len: usize = kani::any();
+        kani::assume(len <= ORDERS);
+        let mut orders = [Order::zeroed(); ORDERS];
+        for order in orders.iter_mut() {
+            order.price = kani::any();
+            order.sequence = kani::any();
+            order.seat = kani::any();
+            order.expiry = kani::any();
+        }
+        for at in 1..len {
+            let (worse, better) = (orders[at - 1], orders[at]);
+            kani::assume(
+                improves_on(side, better.price, worse.price)
+                    || (better.price == worse.price && worse.sequence > better.sequence),
+            );
+        }
+        let (price, seq, seat, now) = (kani::any(), kani::any(), kani::any(), kani::any());
+        let live = &orders[..len];
+        let rests = parent_rests(live, side, price, seq, seat, now);
+        assert_eq!(rests, scan_rests(live, price, seq, seat, now));
+        kani::cover!(rests);
+        kani::cover!(!rests);
+    }
 }

@@ -36,14 +36,12 @@ const TRADERS: u32 = 6;
 const STEPS: usize = 32;
 /// The steps the program gives every order: 13, or 12 on a market with an extension.
 const ORDER_STEPS: [u32; 2] = [13, 12];
-/// The units of one fill of a metered call: its step and the walk of its maker's exits.
-const FILL_UNITS: u32 = SKIPS_PER_STEP + SKIPS_PER_STEP / WALKS_PER_STEP;
 /// Every order fills at most this many makers, whatever its class and its market.
-const UNIFORM_FILLS: u32 = 8;
+const UNIFORM_FILLS: u32 = 6;
 
 /// The fills `max_steps` steps pay for, one at the least.
 const fn fills_within(max_steps: u32) -> u32 {
-    let fills = max_steps * SKIPS_PER_STEP / FILL_UNITS;
+    let fills = max_steps * STEP_UNITS / FILL_UNITS;
     if fills == 0 {
         1
     } else {
@@ -232,7 +230,8 @@ fn place(w: &mut World, market: usize, seat: u32, order: &NewOrder, call: Call) 
             order,
             MinimumNotional::ClosingExempt,
             call.trading,
-            SKIPS_PER_STEP,
+            true,
+            None,
             &mut w.fills,
         ),
     };
@@ -347,8 +346,8 @@ fn met(before: &[Order], after: &[Order], fills: &[Fill]) -> Vec<(Order, Met)> {
 }
 
 /// The least the call can have spent of its step budget on what it met, in units of
-/// `SKIPS_PER_STEP` to a step: a fill a step and a half, at most the whole budget; a
-/// removal a step; a passed order one unit, or a quarter of a step when it was held back.
+/// `STEP_UNITS` to a step: a fill two steps, at most the whole budget; a removal a step; a
+/// passed order one unit, or a quarter of a step when it was held back.
 /// Only an order under a stop holds back, the first `FIRED_ORDER_REMOVALS` it passes at
 /// most, and removes them only when its budget ends after its last fill. Where what is
 /// seen allows either reading, the cheaper is taken: an order left past the last fill of a
@@ -356,9 +355,9 @@ fn met(before: &[Order], after: &[Order], fills: &[Fill]) -> Vec<(Order, Met)> {
 /// reading leaves `FIRED_ORDER_REMOVALS` held back before it and it rests under no shared
 /// budget.
 fn least_spent(call: Call, truncated: bool, met: &[(Order, Met)]) -> u32 {
-    let budget = call.max_steps.max(1) * SKIPS_PER_STEP;
+    let budget = call.max_steps.max(1) * STEP_UNITS;
     let fill_cost = FILL_UNITS.min(budget);
-    let hold_cost = SKIPS_PER_STEP / HOLDS_PER_STEP;
+    let hold_cost = HOLD_UNITS;
     let stopped = call.trading == Trading::Stopped;
     let last_fill = met.iter().rposition(|(_, met)| *met == Met::Filled);
     let mut could_hold = 0usize;
@@ -372,7 +371,7 @@ fn least_spent(call: Call, truncated: bool, met: &[(Order, Met)]) -> u32 {
                 if held {
                     hold_cost
                 } else {
-                    1
+                    SKIP_UNITS
                 }
             }
             Met::Gone => {
@@ -381,7 +380,7 @@ fn least_spent(call: Call, truncated: bool, met: &[(Order, Met)]) -> u32 {
                     could_hold += 1;
                     hold_cost
                 } else {
-                    SKIPS_PER_STEP
+                    REMOVAL_UNITS
                 }
             }
         };
@@ -392,7 +391,7 @@ fn least_spent(call: Call, truncated: bool, met: &[(Order, Met)]) -> u32 {
 /// The order's fills, removals and passed orders stay within its step budget, and its
 /// fills within the uniform bound.
 fn check_budget(call: Call, truncated: bool, met: &[(Order, Met)], fills: u32) {
-    let budget = call.max_steps.max(1) * SKIPS_PER_STEP;
+    let budget = call.max_steps.max(1) * STEP_UNITS;
     let spent = least_spent(call, truncated, met);
     assert!(
         spent <= budget,

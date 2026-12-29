@@ -1075,6 +1075,41 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Records hold their reservations whether or not they hold an entry, so an insert
+    /// while fewer entries are in use than records are reserved never fails, and an entry
+    /// id comes back only once its entry is removed.
+    #[test]
+    fn an_insert_below_the_reservations_never_fails_and_an_id_is_reused_only_once_removed(
+        cap in 1u32..24,
+        steps in proptest::collection::vec((any::<bool>(), 0usize..24, 1u64..100), 1..120),
+    ) {
+        let mut bytes = bytes_for(cap);
+        let mut heap = heap_over(&mut bytes, cap);
+        heap.reserve(cap).unwrap();
+        let mut held: Vec<(u32, u32)> = Vec::new();
+        for (arm, at, price) in steps {
+            if arm && (held.len() as u32) < cap {
+                let tie = heap.take_tie().unwrap();
+                let name = at as u32 + 1;
+                let id = heap.insert(HeapRegion::ExitAbove, price, tie, owner(name));
+                prop_assert!(id.is_ok(), "{} of {cap} in use: {id:?}", held.len());
+                let id = id.unwrap();
+                prop_assert!(held.iter().all(|(other, _)| *other != id), "id {id} is in use");
+                held.push((id, name));
+            } else if !held.is_empty() {
+                let (id, name) = held.swap_remove(at % held.len());
+                heap.remove(HeapRegion::ExitAbove, id, owner(name)).unwrap();
+            }
+            prop_assert_eq!(heap.len(HeapRegion::ExitAbove).unwrap() as usize, held.len());
+            prop_assert_eq!(heap.records().unwrap(), cap);
+            prop_assert!(heap.audit().is_ok());
+        }
+    }
+}
+
 fn counts(heap: &TriggerHeap<'_>) -> (u32, u32) {
     (heap.records().unwrap(), heap.best_effort().unwrap())
 }

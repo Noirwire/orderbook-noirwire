@@ -236,13 +236,14 @@ fn walled(walled: usize) -> (World, usize, u32, u32) {
     (w, m, long, short)
 }
 
-/// `w.place`, but where every `per_step` skips also spend one step (`place_order_within`).
+/// `w.place`, but with `metered`, where removals, fills, skips and held-back orders all
+/// spend the units of the step limit (`place_order_within`).
 fn place_within(
     w: &mut World,
     m: usize,
     seat: u32,
     order: NewOrder,
-    per_step: u32,
+    metered: bool,
 ) -> EngineResult<PlaceOutcome> {
     let key = w.key(seat);
     let risks = w.risks();
@@ -267,24 +268,19 @@ fn place_within(
         &order,
         w.minimum,
         w.trading,
-        per_step,
+        metered,
+        None,
         &mut w.fills,
     )
 }
 
-const SKIPS_A_STEP: u32 = SKIPS_PER_STEP;
-/// What a fill costs of a metered call, in skips: its step and the walk of its maker's
-/// exits, a step and a half whether or not any ride on the order.
-const SKIPS_A_FILL: u32 = SKIPS_A_STEP + SKIPS_A_STEP / WALKS_PER_STEP;
-/// What a bid held back to be removed costs a metered call, in skips: a quarter of a step.
-const SKIPS_A_HOLD: u32 = SKIPS_A_STEP / HOLDS_PER_STEP;
 /// The steps a walk below shares with the fill behind it.
 const WALK_STEPS: u32 = 5;
-/// The bids `WALK_STEPS` steps pass and still leave a fill: the first
-/// `FIRED_ORDER_REMOVALS` held back at a quarter of a step each, the others at a twelfth.
+/// The bids `WALK_STEPS` steps pass and still leave a fill, which takes two steps whether or
+/// not exits ride on the order: the first `FIRED_ORDER_REMOVALS` held back at a quarter of
+/// a step each, the others at a twelfth.
 const WALLS_BEFORE_THE_FILL: usize = FIRED_ORDER_REMOVALS
-    + (WALK_STEPS * SKIPS_A_STEP - SKIPS_A_FILL - FIRED_ORDER_REMOVALS as u32 * SKIPS_A_HOLD)
-        as usize;
+    + (WALK_STEPS * STEP_UNITS - FILL_UNITS - FIRED_ORDER_REMOVALS as u32 * HOLD_UNITS) as usize;
 
 /// The makers of `removed`, bids an order took off the book as a cancel would: each keeps
 /// the money it had in `before`, and its open bid lots are those of its bids still resting.
@@ -311,17 +307,17 @@ fn removed_as_cancelled(w: &World, m: usize, before: &[Seat], removed: &[Order])
 
 #[test]
 fn a_walk_that_shares_the_step_limit_leaves_the_fill_behind_it_the_steps_it_has_left() {
-    assert_eq!(WALLS_BEFORE_THE_FILL, 22);
+    assert_eq!(WALLS_BEFORE_THE_FILL, 16);
     let walls = WALLS_BEFORE_THE_FILL;
     let (mut w, m, long, short) = walled(walls);
     w.max_steps = WALK_STEPS;
 
-    let sold = place_within(&mut w, m, long, sale(MARK - 10, 10), SKIPS_A_STEP).unwrap();
+    let sold = place_within(&mut w, m, long, sale(MARK - 10, 10), true).unwrap();
 
     assert_eq!(
         sold.status,
         PlaceStatus::Filled,
-        "ten bids held back at a quarter of a step, twelve walked at a twelfth, a step and a half filled"
+        "ten bids held back at a quarter of a step, six walked at a twelfth, two steps filled"
     );
     assert_eq!(fills(&w), vec![(short, MARK - 10, 10)]);
     assert_eq!(
@@ -340,7 +336,7 @@ fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_removes
     let bids = w.markets[m].resting(Side::Bid);
     let seats = w.seats.clone();
 
-    let stopped = place_within(&mut w, m, long, sale(MARK - 10, 10), SKIPS_A_STEP).unwrap();
+    let stopped = place_within(&mut w, m, long, sale(MARK - 10, 10), true).unwrap();
 
     assert_eq!(stopped.status, PlaceStatus::RemainderCancelledStepLimit);
     assert!(stopped.truncated);
@@ -356,7 +352,7 @@ fn a_walk_that_shares_the_step_limit_stops_at_it_with_nothing_filled_and_removes
         assert_eq!(w.seats[seat as usize], seats[seat as usize], "seat {seat}");
     }
 
-    let free = place_within(&mut w, m, long, sale(MARK - 10, 10), 0).unwrap();
+    let free = place_within(&mut w, m, long, sale(MARK - 10, 10), false).unwrap();
     assert_eq!(
         free.status,
         PlaceStatus::Filled,

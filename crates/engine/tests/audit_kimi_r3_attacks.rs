@@ -126,9 +126,10 @@ fn r3_02_a_bankrupt_self_deal_pays_the_liquidator_nothing() {
 /// R3-03. The cap at its tightest: a target whose whole equity is smaller
 /// than the full penalty on its whole position. The liquidation must take the
 /// position at a penalty of `equity / lots` per lot, leave the target flat
-/// with the remainder, and never touch insurance.
+/// with nothing, send the remainder to the insurance seat, and never draw on
+/// insurance.
 #[test]
-fn r3_03_a_tight_cap_leaves_the_target_flat_with_its_remainder() {
+fn r3_03_a_tight_cap_leaves_the_target_flat_and_its_remainder_to_insurance() {
     let mut w = World::new(16, 8);
     let m = w.add_market(perp_params(0));
 
@@ -151,13 +152,18 @@ fn r3_03_a_tight_cap_leaves_the_target_flat_with_its_remainder() {
     assert_eq!(out.price, 897, "capped at 3 per lot, not 9");
     assert_eq!(
         w.collateral(target),
-        50,
-        "the target keeps the rounding down"
+        0,
+        "the rounding down is not the target's"
     );
+    assert_eq!(out.penalty_to_insurance, 50);
     assert_eq!(out.insurance_paid, 0);
     assert_eq!(out.uncovered, 0);
     assert_eq!(w.equity(liquidator), liquidator_before + 300);
-    assert_eq!(w.collateral(INSURANCE_SEAT), 0, "insurance untouched");
+    assert_eq!(
+        w.collateral(INSURANCE_SEAT),
+        50,
+        "insurance receives the remainder and pays nothing"
+    );
 }
 
 /// R3-04. PR-4: a liquidator holding a position on a market whose feed is

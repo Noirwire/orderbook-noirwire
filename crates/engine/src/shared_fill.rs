@@ -10,8 +10,7 @@ use crate::margin::{
 };
 use crate::math::{add, mul, notional, sub, BPS_DENOMINATOR_SIGNED};
 use crate::orders::{
-    attempt_place_with, Blocked, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome,
-    Trading, SKIPS_PER_STEP,
+    attempt_place_with, Fills, MinimumNotional, NewOrder, OrderType, PlaceOutcome, Trading,
 };
 use crate::overflow::{OverflowStore, Wide};
 use crate::seats::Env;
@@ -34,7 +33,8 @@ pub struct SharedLimits {
 /// order. Every other check of `place_order_under` applies as it does to a post-only
 /// order, which this is: one that would match is refused and changes nothing. Each fill is
 /// margined then, strictly, and the order ends at its first fill. Its walk past barred
-/// makers is metered as `place_order_v4`'s, every `SKIPS_PER_STEP` skips a step.
+/// makers is metered as `place_order_v4`'s, by the same units (`STEP_UNITS`). It fills
+/// nothing when placed, so it takes no trigger heap.
 #[allow(clippy::too_many_arguments)]
 pub fn place_shared_order(
     ledger: &mut LedgerMut<'_>,
@@ -68,10 +68,9 @@ pub fn place_shared_order(
         order,
         minimum,
         trading,
-        Blocked {
-            per_step: SKIPS_PER_STEP,
-        },
+        true,
         Some(limits),
+        None,
         fills,
     )?
 }
