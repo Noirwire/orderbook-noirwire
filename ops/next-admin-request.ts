@@ -53,6 +53,13 @@ import {
   statusRequest,
   type StatusName,
 } from "./administering";
+import {
+  CALENDAR,
+  scheduleOf,
+  sessionAt,
+  shortestFullSession,
+  type ScheduleName,
+} from "./session-calendar";
 
 type Settings = Record<string, string | undefined>;
 
@@ -80,6 +87,8 @@ export const NEXT_ADMIN_ACTIONS = [
   "inbox-sweep-seen",
   "inbox-mode",
   "inbox-refund",
+  "claim-book",
+  "legacy-claims",
   "wind-down",
 ] as const;
 export type NextAdminAction = (typeof NEXT_ADMIN_ACTIONS)[number];
@@ -151,6 +160,9 @@ export type NextAdminRequest = { apply: boolean } & (
   | { action: "inbox-mode"; mode: number }
   /** `to`: the depositor's token account the refund pays, in place of its associated one. */
   | { action: "inbox-refund"; seq: bigint; to: string | null }
+  /** `close`: the decommissioning close in place of creating and growing. */
+  | { action: "claim-book"; close: boolean }
+  | { action: "legacy-claims" }
   | { action: "wind-down"; marketId: number; price: bigint }
 );
 
@@ -201,6 +213,10 @@ export const NEXT_ADMIN_HELP: { [K in NextAdminAction]: string } = {
     "ACTION=inbox-mode MODE=1|0: opens the deposit route, the rollup reading the inbox, or closes it (set_inbox_mode_v4)",
   "inbox-refund":
     "ACTION=inbox-refund SEQ=<seq> [TO=<token account>]: pays a deposit marked refundable to another token account of the inbox's mint its depositor owns, with no delegate, the admin paying only the fee (refund_deposit); with TO left out, to one the depositor already holds, and it refuses when there is none, so no account is made for a depositor who already has one",
+  "claim-book":
+    "ACTION=claim-book [CLOSE=yes]: creates the claim book and grows it to its most, one call a transaction, taking up a run stopped half way; with CLOSE=yes closes an empty book once the route and the intake are closed and every deposit is reconciled (add_claim_book_v4, grow_claim_book_v4, close_claim_book_v4)",
+  "legacy-claims":
+    "ACTION=legacy-claims: prints every deposit claim account left from before the claim book, and sends nothing",
   "wind-down":
     "ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>: ends a perp market whose feed has been silent for the dead-feed age (start_wind_down_v4)",
 };
@@ -290,6 +306,8 @@ export type CreditRead = {
   seats: Pick<Seat, "owner" | "status">[] | null;
   /** The seats on the free list, or null where the ledger is sealed. */
   free: number | null;
+  /** The records that may still be bound for credit, one slot of the claim book each (`claimSlots`); no limit where it is left out. */
+  claimSlots?: number;
 };
 
 /** The meter's `booked` with the amounts of the records bound for credit from the cursor's next record on, which a credit books before any record marked now. */
@@ -329,6 +347,7 @@ function seatHeld(record: PendingRecord, seats: CreditRead["seats"]) {
 function marked(records: PendingRecord[], credit: CreditRead): Mark[] {
   let booked = credit.booked;
   let taken = 0;
+  let slotted = 0;
   const credited = new Set<string>();
   const refundable = (waitsOn: string | null): Mark => ({
     mark: RECORD_STATE.refundable,
@@ -354,6 +373,12 @@ function marked(records: PendingRecord[], credit: CreditRead): Mark[] {
         "a free seat: the depositor holds no seat, and the seat table has none left for it",
       );
     }
+    if (credit.claimSlots !== undefined && slotted >= credit.claimSlots) {
+      return refundable(
+        "a slot in the claim book: the claim book has none for it",
+      );
+    }
+    slotted += 1;
     booked += record.amount;
     if (held === false) taken += 1;
     credited.add(key);
@@ -476,6 +501,20 @@ export function inboxModeRefusal(
     return "The custody meter is not ready, and every credit books in it: the route stays closed until the move's meter step has run.";
   }
   return null;
+}
+
+/**
+ * Why the route (`mode` 1) or the intake is not opened for want of a claim book,
+ * or null: a record bound for credit that cannot be credited leaves the queue
+ * only for the book. Closing needs none.
+ */
+export function claimBookRefusal(
+  mode: number,
+  book: object | null,
+): string | null {
+  return mode === INBOX_MODE.closed || book !== null
+    ? null
+    : "There is no claim book here, and a record no credit can pass would hold the queue: ACTION=claim-book APPLY=yes first.";
 }
 
 /** Why no skip is built, in the dry run too: no cursor, or the route open (docs/next-layout/03-deposits.md, 5.5). */
@@ -913,14 +952,17 @@ export type WindDownFound = {
   woundDownAt: bigint;
   mark: bigint;
   maxMoveBps: number;
+  assetClass: number;
+  /** The wall clock the trading calendar is read at, in milliseconds. */
+  nowMs: number;
 };
 
 /**
  * Why market `marketId` is not wound down at `price`, or null: it must be a
- * perp market with an extension, not wound down already, with a mark, and
- * `price` within the market's own move band of that mark, as the program
- * checks it. The program alone checks that the feed has been silent long
- * enough.
+ * perp market with an extension, not wound down already, inside its hours by
+ * the trading calendar, with a mark, and `price` within the market's own move
+ * band of that mark, as the program checks it. The program alone checks that
+ * the feed has been silent long enough, and it has no calendar.
  */
 export function windDownRefusal(
   marketId: number,
@@ -933,6 +975,13 @@ export function windDownRefusal(
   }
   if (found.woundDownAt !== 0n) {
     return `Market ${marketId} is wound down already, at ${found.woundDownAt}.`;
+  }
+  const schedule = scheduleOf(found.assetClass);
+  if (
+    schedule !== null &&
+    sessionAt(CALENDAR[schedule], found.nowMs) !== "open"
+  ) {
+    return `Market ${marketId} is outside its hours by its calendar: a feed is silent outside its hours by nature, so this proves no dead feed.`;
   }
   const band = windDownBand(found.mark, found);
   if (band === null) {
@@ -982,6 +1031,28 @@ function lossSettingsFrom(settings: Settings): LossSettings {
     );
   }
   return loss;
+}
+
+/** How long before a session's end a dead feed found at its open may still be wound down. */
+const WIND_DOWN_LEAD = 3_600;
+
+/**
+ * Why `deadAfter` is too long for markets on `schedules`, or null: every close
+ * is recorded and a closed session is never silent, so a dead feed on such a
+ * market is wound down only inside one session, `deadAfter` after its open.
+ */
+export function deadAfterRefusal(
+  deadAfter: number,
+  schedules: ScheduleName[],
+): string | null {
+  const sessions = schedules.map((schedule) => ({
+    schedule,
+    session: shortestFullSession(CALENDAR[schedule]),
+  }));
+  const [shortest] = sessions.sort((a, b) => a.session - b.session);
+  if (!shortest || deadAfter <= shortest.session - WIND_DOWN_LEAD) return null;
+  const { schedule, session } = shortest;
+  return `DEAD_AFTER ${deadAfter} s is above ${session - WIND_DOWN_LEAD} s: a closed session is never silent and every close is recorded, so a dead feed on a ${schedule} market can be wound down only between DEAD_AFTER after an open and the close, and a full session is ${session} s, with an hour left to act. Nothing was sent.`;
 }
 
 /**
@@ -1316,6 +1387,14 @@ export function nextAdminRequest(settings: Settings): NextAdminRequest {
                 "a token account of the depositor's",
               ),
       };
+    case "claim-book":
+      return {
+        action,
+        apply,
+        close: eitherOf("CLOSE", settings.CLOSE ?? "no", "yes", "no"),
+      };
+    case "legacy-claims":
+      return { action, apply };
     case "sizing":
       return { action, apply, settings: sizingOf(settings) };
     case "loss-settings":

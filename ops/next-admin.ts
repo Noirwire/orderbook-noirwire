@@ -27,6 +27,8 @@
  *   ACTION=inbox-sweep-seen
  *   ACTION=inbox-mode MODE=1|0
  *   ACTION=inbox-refund SEQ=<seq> [TO=<token account>]
+ *   ACTION=claim-book [CLOSE=yes]
+ *   ACTION=legacy-claims
  *   ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units>
  *   [APPLY=yes]
  *
@@ -105,6 +107,16 @@
  * no extension or no mark, one wound down already, and a price outside the
  * market's move band of its last mark; it prints what users are told, and its
  * read-back gives the price, the short lots and the seats left to settle.
+ * `claim-book` creates the claim book, the one account that holds what records
+ * that left the deposit queue are owed (`add_claim_book_v4`), and grows it to
+ * its most (`grow_claim_book_v4`), one call a transaction, reading its length
+ * back after each, so a run stopped half way is sent again; the route's mode 1
+ * and the intake open only once the book is there, and `inbox-mark` binds a
+ * record for credit only while the book has a slot for it. With `CLOSE=yes` it
+ * closes the book (`close_claim_book_v4`), refusing first one that holds a
+ * claim, an open route or intake, and a deposit not yet marked, decided, swept
+ * and acknowledged. `legacy-claims` prints every deposit claim account left from
+ * before the book, and sends nothing.
  *
  * The command shows the instructions it would send, and without APPLY=yes it
  * loads no key and sends nothing. With it, it loads the admin key, simulates the

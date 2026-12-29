@@ -1,14 +1,21 @@
 /**
  * What the next-layout command decides, apart from the network so it can be
  * checked without one: what the operator asked for, which step of the move
- * comes next from the record the program keeps, and what a refusal means.
+ * comes next from the record the program keeps, which addresses its steps
+ * still create and whether anything already holds one, and what a refusal
+ * means.
  */
 import {
   Keypair,
   PublicKey,
+  type AccountInfo,
   type BlockhashWithExpiryBlockHeight,
   type TransactionInstruction,
 } from "@solana/web3.js";
+import {
+  PERMISSION_PROGRAM_ID,
+  permissionPdaFromAccount,
+} from "@magicblock-labs/ephemeral-rollups-sdk";
 import {
   ACCOUNT_TAG,
   ASSET_CLASS,
@@ -211,6 +218,124 @@ export const movedAccounts = (perps: number[]): [MovedKind, number][] => [
   ]),
 ];
 
+/** The kinds the move creates sealed: the permission program creates each one's permission in the same call. */
+const SEALED_KINDS: MovedKind[] = [
+  MOVED_KIND.census,
+  MOVED_KIND.sidecar,
+  MOVED_KIND.poolPage,
+  MOVED_KIND.heap,
+];
+
+/** An account the move's steps create, as the command names it: its kind, then its page or market id. */
+export const movedName = ([kind, id]: [MovedKind, number]) =>
+  `${Object.keys(MOVED_KIND)[kind]} ${id}`;
+
+/** What an address holds as a read returns it, as far as the reads before a create look at it. */
+export type Holding = Pick<AccountInfo<Buffer>, "owner" | "lamports" | "data">;
+
+/** One chain's account reads, as a `Connection` serves them: null where there is no account. */
+export type AccountReads = {
+  getAccountInfo(address: PublicKey): Promise<Holding | null>;
+};
+
+/** An address a step of the move creates an account at, and the program that owns that account. */
+export type Created = { name: string; address: PublicKey; owner: PublicKey };
+
+/** Whether `state`, the move's record, shows the step that creates `kind` `id` done. */
+function stepDone(state: MigrationState, kind: MovedKind, id: number): boolean {
+  const has = (mask: number) => (mask & (1 << id)) !== 0;
+  switch (kind) {
+    case MOVED_KIND.record:
+    case MOVED_KIND.census:
+      return true;
+    case MOVED_KIND.root4:
+    case MOVED_KIND.stats4:
+      return (state.steps & MIGRATION_STEP.root4) !== 0;
+    case MOVED_KIND.riskPage:
+      return has(state.riskPages);
+    case MOVED_KIND.meter:
+    case MOVED_KIND.cursor:
+      return (state.steps & MIGRATION_STEP.meter) !== 0;
+    case MOVED_KIND.sidecar:
+      return (state.steps & MIGRATION_STEP.sidecar) !== 0;
+    case MOVED_KIND.poolPage:
+      return has(state.poolPages);
+    case MOVED_KIND.heap:
+      return has(state.heaps);
+    case MOVED_KIND.marketExt:
+      return has(state.exts);
+  }
+}
+
+/**
+ * Every address the move's remaining steps create an account at, on an exchange whose
+ * perp markets are `perps`: each account `movedAccounts` lists whose step `state` does
+ * not show done, or all of them before the freeze (`state` null), and beside each sealed
+ * one its permission.
+ */
+export function toCreate(
+  moves: MigrationInstructionsV4,
+  perps: number[],
+  state: MigrationState | null,
+): Created[] {
+  return movedAccounts(perps)
+    .filter(([kind, id]) => state === null || !stepDone(state, kind, id))
+    .flatMap((moved): Created[] => {
+      const address = moves.movedAccount(...moved);
+      const account = {
+        name: movedName(moved),
+        address,
+        owner: moves.programId,
+      };
+      if (!SEALED_KINDS.includes(moved[0])) return [account];
+      return [
+        account,
+        {
+          name: `${account.name}'s permission`,
+          address: permissionPdaFromAccount(address),
+          owner: PERMISSION_PROGRAM_ID,
+        },
+      ];
+    });
+}
+
+/**
+ * Each address of `created` that already holds lamports or data on Solana or in the
+ * rollup, as a line naming it, what it holds and its owner. The rollup refuses to create
+ * an account at an address anything was sent to on Solana, and nothing in the rollup
+ * clears it, so the step that creates there would fail. An address where the rollup
+ * holds the step's own account, owned by `created`'s owner, is not created again and
+ * passes.
+ */
+export async function squatted(
+  created: Created[],
+  solana: AccountReads,
+  rollup: AccountReads,
+): Promise<string[]> {
+  const held: string[] = [];
+  for (const { name, address, owner } of created) {
+    const [onSolana, inRollup] = await Promise.all([
+      solana.getAccountInfo(address),
+      rollup.getAccountInfo(address),
+    ]);
+    if (inRollup?.owner.equals(owner) && inRollup.data.length > 0) continue;
+    for (const [where, account] of [
+      ["on Solana", onSolana],
+      ["in the rollup", inRollup],
+    ] as const) {
+      if (
+        account !== null &&
+        (account.lamports > 0 || account.data.length > 0)
+      ) {
+        held.push(
+          `${name} at ${address.toBase58()} holds ${account.lamports} lamports and ${account.data.length} bytes ${where}, owned by ${account.owner.toBase58()}`,
+        );
+      }
+    }
+  }
+  return held;
+}
+
 /** The ids whose bit `mask` sets, rising. */
 export const idsOf = (mask: number): number[] =>
   Array.from({ length: MARKET_IDS_BELOW }, (_, id) => id).filter(
@@ -221,17 +346,17 @@ const missing = (mask: number, ids: number[]) =>
   ids.find((id) => (mask & (1 << id)) === 0);
 
 /**
- * The step the record says comes next, in the program's order: every perp's
- * take profits and stop losses dropped, the root record, the risk pages, the
+ * The step the record says comes next: the root record, the risk pages, the
  * pool pages, the sidecar (whose last call needs every page), each perp's heap
- * and extension, the census, the meter, then the switch.
+ * and extension, then every perp's take profits and stop losses dropped, the
+ * census (which the program refuses until every perp is cleared), the meter,
+ * then the switch. Every step that creates an account but the meter's comes
+ * before the first take profit or stop loss is dropped, so a create step the
+ * rollup refuses is aborted with every one of them still in place. No create
+ * step reads a trigger book or the clearing's progress.
  */
 export function nextMove(state: MigrationState): Move {
   const perps = idsOf(state.perps);
-  const uncleared = missing(state.cleared, perps);
-  if (uncleared !== undefined) {
-    return { step: "clear_triggers_v4", marketId: uncleared };
-  }
   if ((state.steps & MIGRATION_STEP.root4) === 0) {
     return { step: "migrate_root_v4" };
   }
@@ -251,6 +376,10 @@ export function nextMove(state: MigrationState): Move {
   const ext = missing(state.exts, perps);
   if (ext !== undefined) {
     return { step: "migrate_market_ext_v4", marketId: ext };
+  }
+  const uncleared = missing(state.cleared, perps);
+  if (uncleared !== undefined) {
+    return { step: "clear_triggers_v4", marketId: uncleared };
   }
   if (!state.finished) return { step: "count_seats_v4" };
   if ((state.steps & MIGRATION_STEP.meter) === 0) {

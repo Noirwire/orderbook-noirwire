@@ -20,6 +20,9 @@ import {
   nextMove,
   recordShows,
   refusalText,
+  squatted,
+  toCreate,
+  type AccountReads,
   type Move,
   type NextLayoutRequest,
 } from "./next-layouting";
@@ -46,6 +49,8 @@ export type StepsIo = {
   showInbox(): Promise<void>;
   /** The collateral custody balance as the rollup serves it now, for the decide step. */
   custodyNow(): Promise<string>;
+  /** Solana and the rollup, read before the meter step at every address it creates. */
+  chains: { solana: AccountReads; rollup: AccountReads };
 };
 
 /** One run of the loop: the admin, the move's builders, the request, what the move reads, and how it sends. */
@@ -92,10 +97,31 @@ export function built(
 }
 
 /**
+ * Refuses the meter step, before it is sent, while an address it creates already
+ * holds lamports or data on Solana or in the rollup (`squatted`). It is the one
+ * step that creates accounts after the take profits and stop losses are dropped.
+ */
+async function meterCanCreate(
+  { moves, io }: StepsRun,
+  state: MigrationState,
+): Promise<void> {
+  const held = await squatted(
+    toCreate(moves, idsOf(state.perps), state),
+    io.chains.solana,
+    io.chains.rollup,
+  );
+  if (held.length === 0) return;
+  throw new Error(
+    `${held.join("; ")}: the meter step would be refused, since the rollup creates no account where anything is held and nothing in it clears one. Nothing more was sent. The move cannot end while it stands; the abort (ABORT=yes) gives back the current layout, still paused, and the take profits and stop losses already dropped stay dropped.`,
+  );
+}
+
+/**
  * Sends every step the record says is next, up to the switch: it stops at the
  * decide step without ACTIVATE=yes, and with it sends the switch. A census call
  * that is refused is narrowed to one seat to name it; a switch refused for a
- * moved cursor sends the meter step again and then the switch.
+ * moved cursor sends the meter step again and then the switch. Before the meter
+ * step it reads every address that step creates (`meterCanCreate`).
  */
 export async function stepsToSwitch(
   run: StepsRun,
@@ -135,6 +161,7 @@ export async function stepsToSwitch(
       );
       return;
     }
+    if (move.step === "migrate_meter_v4") await meterCanCreate(run, state);
     const census = censusCallSize(
       state.counted,
       request.countPerCall,

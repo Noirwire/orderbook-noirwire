@@ -29,6 +29,7 @@ const TEST_NETWORK_ONLY = [
   "dev_pool_reserve_v4",
   "dev_meter_v4",
   "dev_cursor_v4",
+  "dev_claim_book_v4",
 ];
 const PRICE_SYNCS = ["sync_price", "sync_quote", "sync_price_v4"];
 

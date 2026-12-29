@@ -1,8 +1,12 @@
 /**
  * Moves the exchange from the current layout to the next one, under a pause:
- * freezes it, drops every take profit and stop loss of the current layout,
- * creates and sizes every account the next layout reads, counts every seat,
- * writes the custody meter from the count, then switches.
+ * freezes it, creates and sizes every account the next layout reads, drops
+ * every take profit and stop loss of the current layout, counts every seat,
+ * writes the custody meter from the count, then switches. Before it asks for
+ * the pause or sends the freeze, and again before the meter step, it reads
+ * every address the move still creates, on Solana and in the rollup, the
+ * permission of each sealed account included, and stops, naming each, while
+ * any already holds lamports or data: the rollup would refuse to create there.
  *
  *   [APPLY=yes] [ACTIVATE=yes | ABORT=yes | CLOSE=yes] [CAP=<atoms>]
  *   [COUNT_SEATS=<seats a census call, 1024>]
@@ -45,7 +49,6 @@ import {
   EXCHANGE_LAYOUT_NEXT,
   InboxInstructionsV4,
   LAYOUT_FROZEN,
-  MOVED_KIND,
   MigrationInstructionsV4,
   decodeInbox,
   decodeMigration,
@@ -73,8 +76,11 @@ import {
   instructionLines,
   moveText,
   movedAccounts,
+  movedName,
   nextLayoutRequest,
   nextMove,
+  squatted,
+  toCreate,
   type NextLayoutRequest,
 } from "./next-layouting";
 import {
@@ -163,6 +169,30 @@ async function freezeWouldPass(on: Target, exchange: Exchange): Promise<void> {
 }
 
 /**
+ * Refuses while an address the move creates already holds lamports or data on Solana or
+ * in the rollup (`squatted`): the step that creates there would be refused after the
+ * freeze, with the exchange paused until an abort. Read on the current layout, before
+ * the pause is asked for and before the freeze is sent.
+ */
+async function nothingHeld(
+  on: Target,
+  moves: MigrationInstructionsV4,
+  exchange: Exchange,
+): Promise<void> {
+  const created = toCreate(moves, perpMarketIdsOf(exchange), null);
+  const held = await squatted(created, on.solana, on.rollup);
+  if (held.length > 0) {
+    throw new Error(
+      `${held.join("; ")}: the step that creates there would be refused after the freeze, since the rollup creates no account where anything is held and nothing in it clears one. Do not pause for the move, and unpause if it was paused for it. Nothing was sent.`,
+    );
+  }
+  shown(
+    "addresses",
+    `the ${created.length} the move creates, read on Solana and in the rollup: none holds anything but the move's own account`,
+  );
+}
+
+/**
  * After an abort, on the current layout: lists every account the move created that the
  * rollup still holds, and with `apply` closes each, its rent back to the exchange.
  */
@@ -178,11 +208,11 @@ async function closeMoved(
       held.push([kind, id]);
     }
   }
-  const named = ([kind, id]: [MovedKind, number]) =>
-    `${Object.keys(MOVED_KIND)[kind]} ${id}`;
   shown(
     "moved accounts",
-    held.length === 0 ? "none: nothing to close" : held.map(named).join(", "),
+    held.length === 0
+      ? "none: nothing to close"
+      : held.map(movedName).join(", "),
   );
   if (held.length === 0) return;
   if (!apply) {
@@ -193,7 +223,7 @@ async function closeMoved(
   const connection = await sendingAs(on, admin);
   for (const account of held) {
     shown(
-      `close ${named(account)}`,
+      `close ${movedName(account)}`,
       await send(
         connection,
         moves.closeMovedAccount(admin.publicKey, ...account),
@@ -234,6 +264,7 @@ const sendingIo = ({
     (await exchangeInRollup(on)).layout === EXCHANGE_LAYOUT_NEXT,
   showInbox: () => showInbox(on),
   custodyNow: () => custodyNow(on, context.token),
+  chains: { solana: on.solana, rollup: on.rollup },
 });
 
 /**
@@ -257,6 +288,7 @@ async function onCurrentLayout(
     );
   }
   if (request.activate) throw new Error(activateRefusal(false, null) ?? "");
+  await nothingHeld(on, moves, exchange);
   await freezeWouldPass(on, exchange);
   shown("layout", "current, paused");
   await showInbox(on);

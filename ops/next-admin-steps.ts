@@ -22,10 +22,12 @@ import {
 } from "@solana/web3.js";
 import {
   ACCOUNT_LEN,
+  ASSET_CLASS,
   AddressesV4,
   GROW_KIND,
   INBOX_MODE,
   INSURANCE_SEAT,
+  CLAIM_BOOK_MAX_ENTRIES,
   InboxInstructionsV4,
   InstructionsV4,
   LAUNCH_MARKETS,
@@ -39,7 +41,9 @@ import {
   SIZING,
   SIZING_GROUPS,
   VaultInstructionsV4,
+  claimOf,
   clockOf,
+  decodeClaimBook,
   decodeCursor,
   decodeDepositClaim,
   decodeInbox,
@@ -90,6 +94,7 @@ import {
   type Quote,
 } from "../sdk/dist/operator/index.js";
 import { statusCode } from "./administering";
+import { schedulesOf } from "./session-calendar";
 import { depositingAs, sendingAs, type Target } from "./deployment";
 import { riskPagesOf } from "./keeper-layout";
 import { shown } from "./leaving";
@@ -103,6 +108,8 @@ import {
   NEXT_ADMIN_ACTIONS,
   NEXT_ADMIN_HELP,
   bookedAhead,
+  claimBookRefusal,
+  deadAfterRefusal,
   gateNames,
   gatesAfter,
   inboxModeRefusal,
@@ -138,8 +145,16 @@ import {
   type ResumeFacts,
   type ViewRead,
 } from "./next-admin-request";
+import {
+  claimBookCloseRefusal,
+  claimBookSteps,
+  claimSlots,
+  legacyClaims,
+  readClaimBook,
+  type ClaimBookStep,
+} from "./claim-book";
 import { deployedProgram } from "./program";
-import { send, simulatedError, withFullBudget } from "./sending";
+import { send, simulatedError, until, withFullBudget } from "./sending";
 import { heldInRollup } from "./tokens";
 
 /** What every step reads before it sends, so its read-back compares with it. */
@@ -392,6 +407,25 @@ async function cursorNow(
 
 /** The cursor as a sweep is held to it: read at finalized commitment, or no sweep. */
 const cursorFinalized = (ctx: AdminContext) => cursorNow(ctx, "finalized");
+
+/** The claim book in the rollup at `commitment`, or null before it is created. */
+async function claimBookNow(ctx: AdminContext, commitment?: Commitment) {
+  const account = await ctx.on.rollup.getAccountInfo(
+    inboxesOf(ctx).claimBook,
+    commitment,
+  );
+  return account === null ? null : decodeClaimBook(account.data);
+}
+
+/** The slots a mark may spend: the book and the cursor read at one slot, against the inbox `found`. */
+async function claimSlotsNow(ctx: AdminContext, found: InboxState) {
+  const { book, cursor } = await readClaimBook(
+    ctx.on.rollup,
+    inboxesOf(ctx),
+    "finalized",
+  );
+  return claimSlots(book, found.records, cursor.nextSeq);
+}
 
 /** How `depositor`'s view reads in the rollup at finalized commitment, its permission read where the view is sealed from this reader. */
 async function viewRead(
@@ -774,6 +808,9 @@ const createMarket: AdminStep<RequestOf<"create-market">> = {
     }
     const market = LAUNCH_MARKETS.find(({ id }) => id === request.marketId);
     if (!market) throw new Error("Not a launch market. Nothing was sent.");
+    refuseDeadAfter(lossSettingsOf(ctx.rootData).deadAfter, [
+      market.assetClass,
+    ]);
     const base = limitsOf(await paramsOf(ctx, 0));
     shown(
       "market",
@@ -932,6 +969,14 @@ const inboxSkip: AdminStep<RequestOf<"inbox-skip">> = {
     const before = ctx.cursor?.nextSeq ?? 0n;
     const { nextSeq } = await cursorNow(ctx);
     if (nextSeq <= before) return null;
+    const book = await claimBookNow(ctx);
+    const held = book && claimOf(book, new PublicKey(request.depositor));
+    if (held) {
+      shown(
+        "claim book",
+        `${request.depositor}'s entry holds ${held.amount} atoms`,
+      );
+    }
     const claim = await ctx.on.rollup.getAccountInfo(
       inboxesOf(ctx).depositClaim(new PublicKey(request.depositor)),
     );
@@ -954,8 +999,32 @@ const sizing: AdminStep<RequestOf<"sizing">> = {
   },
 };
 
+/** Refuses a dead-feed age too long for a market of one of `assetClasses`. */
+function refuseDeadAfter(deadAfter: number, assetClasses: number[]): void {
+  const refusal = deadAfterRefusal(deadAfter, schedulesOf(assetClasses));
+  if (refusal) throw new Error(refusal);
+}
+
+/** The asset class of every listed perp market, from its risk row. */
+async function listedClasses(ctx: AdminContext): Promise<number[]> {
+  const classes: number[] = [];
+  for (const id of ctx.perps) {
+    const { rows } = decodeRiskPage(
+      await accountData(
+        ctx.on,
+        ctx.addresses.riskPageOf(id),
+        `The risk page of ${id}`,
+      ),
+    );
+    const row = rows[id % RISK_ROWS_PER_PAGE];
+    if (row) classes.push(row.assetClass);
+  }
+  return classes;
+}
+
 const lossSettings: AdminStep<RequestOf<"loss-settings">> = {
   async build(ctx, request) {
+    refuseDeadAfter(request.settings.deadAfter, await listedClasses(ctx));
     const before = lossSettingsOf(ctx.rootData);
     shown(
       "loss settings",
@@ -1183,6 +1252,10 @@ const inbox: AdminStep<RequestOf<"inbox">> = {
   signedOnSolanaBy: "the inbox admin",
   async build(ctx, request) {
     const found = await inboxSetUp(ctx);
+    const unready = request.open
+      ? claimBookRefusal(INBOX_MODE.readsInbox, await claimBookNow(ctx))
+      : null;
+    if (unready) throw new Error(`${unready} Nothing was sent.`);
     shown(
       "inbox",
       `${found.open ? "open" : "closed"} to ${request.open ? "open" : "closed"}, smallest deposit ${found.minDeposit} to ${request.minDeposit} atoms, signed by its admin ${found.admin.toBase58()}`,
@@ -1275,6 +1348,7 @@ async function creditRead(
     minSeatDeposit: ctx.exchange.minSeatDeposit,
     seats: decoded?.seats ?? null,
     free: decoded === null ? null : freeSeats(decoded).length,
+    claimSlots: await claimSlotsNow(ctx, found),
   };
 }
 
@@ -1350,6 +1424,11 @@ const inboxMode: AdminStep<RequestOf<"inbox-mode">> = {
   async build(ctx, request) {
     const refusal = inboxModeRefusal(request.mode, ctx.cursor, ctx.meter);
     if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+    const unready =
+      request.mode === INBOX_MODE.closed
+        ? null
+        : claimBookRefusal(request.mode, await claimBookNow(ctx));
+    if (unready) throw new Error(`${unready} Nothing was sent.`);
     shown("inbox mode", `${ctx.cursor?.mode} to ${request.mode}`);
     return [inboxesOf(ctx).setInboxMode(ctx.signer, request.mode)];
   },
@@ -1469,12 +1548,15 @@ const windDown: AdminStep<RequestOf<"wind-down">> = {
         `The price of market ${marketId}`,
       ),
     );
+    const ext = hasExt ? await extOf(ctx, marketId) : null;
     const found = {
       perp: ctx.perps.includes(marketId),
       hasExt,
-      woundDownAt: hasExt ? (await extOf(ctx, marketId)).windDown.price : 0n,
+      woundDownAt: ext?.windDown.price ?? 0n,
       mark: feed.price,
       maxMoveBps: (await paramsOf(ctx, marketId)).maxMoveBps,
+      assetClass: ext?.settings.assetClass ?? ASSET_CLASS.crypto,
+      nowMs: Date.now(),
     };
     const refusal = windDownRefusal(marketId, price, found);
     if (refusal) throw new Error(`${refusal} Nothing was sent.`);
@@ -1513,6 +1595,108 @@ const windDown: AdminStep<RequestOf<"wind-down">> = {
   },
 };
 
+const claimBookCall = (ctx: AdminContext, step: ClaimBookStep) =>
+  step.kind === "add"
+    ? inboxesOf(ctx).addClaimBook(ctx.signer)
+    : inboxesOf(ctx).growClaimBook(ctx.signer, step.entries);
+
+async function claimBookClosing(ctx: AdminContext) {
+  const { book, cursor } = await readClaimBook(
+    ctx.on.rollup,
+    inboxesOf(ctx),
+    "finalized",
+  );
+  const found = await inboxSetUp(ctx, "finalized");
+  const refusal = claimBookCloseRefusal(book, cursor, found);
+  if (refusal) throw new Error(`${refusal} Nothing was sent.`);
+  shown("claim book", "empty and reconciled: closing it");
+  return [inboxesOf(ctx).closeClaimBook(ctx.signer)];
+}
+
+/** Sends the next call the book still needs, reading its length back after each. */
+async function claimBookGrown(ctx: AdminContext, admin: Keypair) {
+  const connection = await sendingWith(ctx, admin);
+  for (;;) {
+    const before = (await claimBookNow(ctx))?.capacity ?? null;
+    const [step] = claimBookSteps(before);
+    if (!step) return;
+    await simulatedAndSent(
+      connection,
+      [claimBookCall(ctx, step)],
+      admin,
+      "claim-book",
+    );
+    await until(async () => {
+      const after = (await claimBookNow(ctx))?.capacity ?? null;
+      return after !== null && after > (before ?? 0) ? after : null;
+    }, "the claim book to read back grown");
+  }
+}
+
+const claimBook: AdminStep<RequestOf<"claim-book">> = {
+  async build(ctx, request) {
+    if (request.close) return claimBookClosing(ctx);
+    const capacity = (await claimBookNow(ctx))?.capacity ?? null;
+    const steps = claimBookSteps(capacity);
+    if (steps.length === 0) {
+      throw new Error(
+        `The claim book holds ${capacity} entries, its most, already. Nothing was sent.`,
+      );
+    }
+    shown(
+      "claim book",
+      `${capacity === null ? "none" : `${capacity} entries`} to ${CLAIM_BOOK_MAX_ENTRIES} entries in ${steps.length} transactions, paid by the exchange; the first is shown`,
+    );
+    return [claimBookCall(ctx, steps[0])];
+  },
+  async send(ctx, request, admin, instructions) {
+    if (!request.close) return claimBookGrown(ctx, admin);
+    await simulatedAndSent(
+      await sendingWith(ctx, admin),
+      instructions,
+      admin,
+      request.action,
+    );
+  },
+  async readBack(ctx, request) {
+    const book = await claimBookNow(ctx);
+    if (request.close) {
+      return book === null ? "closed, its rent back to the exchange" : null;
+    }
+    return book?.capacity === CLAIM_BOOK_MAX_ENTRIES
+      ? `${book.capacity} entries, ${book.count} live`
+      : null;
+  },
+};
+
+const legacyClaimsNow = (ctx: AdminContext) =>
+  legacyClaims(
+    ctx.on.rollup,
+    ctx.on.instructions.programId,
+    inboxesOf(ctx).cursor,
+  );
+
+const legacyClaimsStep: AdminStep<RequestOf<"legacy-claims">> = {
+  async build(ctx) {
+    const { by, claims } = await legacyClaimsNow(ctx);
+    for (const { address, claim } of claims) {
+      shown(
+        "legacy claim",
+        `${address.toBase58()}: ${claim.depositor.toBase58()}, ${claim.amount} atoms, ${claim.records} records`,
+      );
+    }
+    shown(
+      "legacy claims",
+      `${claims.length} found by ${by === "scan" ? "a scan of the program's accounts" : "the cursor's transaction history, which the rollup must hold whole for this to show every claim"}`,
+    );
+    return [];
+  },
+  async send() {},
+  async readBack(ctx) {
+    return `${(await legacyClaimsNow(ctx)).claims.length} legacy claims, nothing sent`;
+  },
+};
+
 export const NEXT_ADMIN_STEPS: {
   [K in NextAdminAction]: AdminStep<RequestOf<K>>;
 } = {
@@ -1539,6 +1723,8 @@ export const NEXT_ADMIN_STEPS: {
   "inbox-sweep-seen": inboxSweepSeen,
   "inbox-mode": inboxMode,
   "inbox-refund": inboxRefund,
+  "claim-book": claimBook,
+  "legacy-claims": legacyClaimsStep,
   "wind-down": windDown,
 };
 

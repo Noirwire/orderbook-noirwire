@@ -6,6 +6,7 @@ import { expect } from "chai";
 import {
   Keypair,
   PublicKey,
+  SystemProgram,
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
@@ -19,7 +20,12 @@ import {
   type Seat,
 } from "../sdk/dist/index.js";
 import { launchMarket } from "../sdk/dist/operator/index.js";
-import { moveInstruction, nextMove, type Move } from "../ops/next-layouting";
+import {
+  moveInstruction,
+  nextMove,
+  type Holding,
+  type Move,
+} from "../ops/next-layouting";
 import {
   stepsToSwitch,
   type StepsIo,
@@ -553,6 +559,8 @@ class FakeMove {
   cursorMoved = false;
   /** Stops the run before the call after this many calls, as a run that is stopped. */
   stopAfter = Number.MAX_SAFE_INTEGER;
+  /** What Solana holds, by address; it holds nothing anywhere else, and the rollup nothing at all. */
+  readonly onSolana = new Map<string, Holding>();
   state: MigrationState;
 
   constructor(
@@ -591,6 +599,13 @@ class FakeMove {
         this.lines.push("inbox");
       },
       custodyNow: async () => "4210000000 atoms, read now",
+      chains: {
+        solana: {
+          getAccountInfo: async (address) =>
+            this.onSolana.get(address.toBase58()) ?? null,
+        },
+        rollup: { getAccountInfo: async () => null },
+      },
     };
   }
 
@@ -688,7 +703,18 @@ describe("the move's step loop", () => {
     await stepsToSwitch(move.run(request(false)), move.state);
     const count = (step: string) =>
       move.sent.filter((sent) => sent === step).length;
-    expect(move.sent[0]).to.equal("clear_triggers_v4");
+    expect(move.sent[0]).to.equal("migrate_root_v4");
+    expect(
+      move.sent.slice(move.sent.indexOf("clear_triggers_v4")),
+      "nothing created after the first clear but the meter step's two",
+    ).to.deep.equal([
+      "clear_triggers_v4",
+      "clear_triggers_v4",
+      "clear_triggers_v4",
+      "count_seats_v4",
+      "count_seats_v4",
+      "migrate_meter_v4",
+    ]);
     expect(move.sent.at(-1)).to.equal("migrate_meter_v4");
     expect(count("clear_triggers_v4")).to.equal(3);
     expect(count("migrate_heap_v4")).to.equal(3);
@@ -740,6 +766,31 @@ describe("the move's step loop", () => {
       "migrate_meter_v4",
       "activate_layout_v4",
     ]);
+  });
+
+  it("reads the addresses the meter step creates before it sends it, and stops naming one that holds lamports on Solana", async () => {
+    const move = new FakeMove([0], 1_024);
+    move.onSolana.set(move.moves.cursor.toBase58(), {
+      owner: SystemProgram.programId,
+      lamports: 890_880,
+      data: Buffer.alloc(0),
+    });
+    let refused: unknown;
+    await stepsToSwitch(move.run(request(false)), move.state).catch(
+      (error) => (refused = error),
+    );
+    expect(String(refused)).to.include(
+      `cursor 0 at ${move.moves.cursor.toBase58()} holds 890880 lamports and 0 bytes on Solana`,
+    );
+    expect(String(refused)).to.match(
+      /the meter step would be refused.*Nothing more was sent/,
+    );
+    expect(move.sent.at(-1)).to.equal("count_seats_v4");
+    expect(move.sent).to.not.include("migrate_meter_v4");
+
+    move.onSolana.clear();
+    await stepsToSwitch(move.run(request(false)), move.state);
+    expect(move.sent.at(-1)).to.equal("migrate_meter_v4");
   });
 
   it("narrows a refused census call to one seat a call and names the seat it stops on", async () => {

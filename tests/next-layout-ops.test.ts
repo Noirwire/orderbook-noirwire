@@ -1,12 +1,21 @@
+import { rejects } from "node:assert/strict";
 import { expect } from "chai";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
+import {
+  PERMISSION_PROGRAM_ID,
+  permissionPdaFromAccount,
+} from "@magicblock-labs/ephemeral-rollups-sdk";
 import {
   ACCOUNT_LEN,
   ACCOUNT_TAG,
+  ASSET_CLASS,
   ATTACHED_EXITS,
+  LAUNCH_MARKETS,
+  RISK_PAGE_LEN,
+  RISK_PAGE_TAG,
   CORE4,
   COUNT_SEATS_PER_CALL,
   EXCHANGE_LAYOUT,
@@ -29,6 +38,7 @@ import {
   MigrationInstructionsV4,
   NEW_CLAIMS,
   ORACLE_HEALTH,
+  POOL_PAGE_NUMBERS,
   PROFIT_WAIT,
   PROGRAM_ID,
   RECORD_STATE,
@@ -60,8 +70,13 @@ import {
   recordShows,
   refusalText,
   rollupTransaction,
+  squatted,
+  toCreate,
   unpauseRefusal,
+  type AccountReads,
+  type Created,
   type FreezeFacts,
+  type Holding,
   type LedgerFacts,
   type Move,
 } from "../ops/next-layouting";
@@ -95,10 +110,12 @@ import {
   windDownNotice,
   windDownOpenRefusal,
   windDownRefusal,
+  deadAfterRefusal,
   type CreditRead,
   type PendingRecord,
   type ResumeFacts,
 } from "../ops/next-admin-request";
+import { CALENDAR, shortestFullSession } from "../ops/session-calendar";
 import {
   NEXT_ADMIN_STEPS,
   finishingInstructions,
@@ -180,19 +197,106 @@ describe("the root record's heap capacities", () => {
   });
 });
 
+/** The record after `move` has landed, every growth call of its step included. */
+function landedWhole(state: MigrationState, move: Move): MigrationState {
+  const bit = (id: number) => 1 << id;
+  switch (move.step) {
+    case "clear_triggers_v4":
+      return { ...state, cleared: state.cleared | bit(move.marketId) };
+    case "migrate_root_v4":
+      return {
+        ...state,
+        steps: state.steps | MIGRATION_STEP.root4 | MIGRATION_STEP.stats4,
+        riskPages: state.riskPages | 1,
+      };
+    case "migrate_risk_page_v4":
+      return { ...state, riskPages: state.riskPages | bit(move.page) };
+    case "migrate_pool_page_v4":
+      return { ...state, poolPages: state.poolPages | bit(move.page) };
+    case "migrate_sidecar_v4":
+      return { ...state, steps: state.steps | MIGRATION_STEP.sidecar };
+    case "migrate_heap_v4":
+      return { ...state, heaps: state.heaps | bit(move.marketId) };
+    case "migrate_market_ext_v4":
+      return { ...state, exts: state.exts | bit(move.marketId) };
+    case "count_seats_v4":
+      return { ...state, counted: state.seats, finished: true };
+    case "migrate_meter_v4":
+      return {
+        ...state,
+        steps: state.steps | MIGRATION_STEP.meter | MIGRATION_STEP.cursor,
+      };
+    case "activate_layout_v4":
+      return state;
+  }
+}
+
+/** Every step `nextMove` names from `state` up to the switch, each landed whole. */
+function stepsFrom(state: MigrationState): Move["step"][] {
+  const steps: Move["step"][] = [];
+  for (
+    let move = nextMove(state);
+    move.step !== "activate_layout_v4";
+    move = nextMove(state)
+  ) {
+    steps.push(move.step);
+    state = landedWhole(state, move);
+    if (steps.length > 100) throw new Error("the move does not end");
+  }
+  return steps;
+}
+
+const CREATE_STEPS: Move["step"][] = [
+  "migrate_root_v4",
+  "migrate_risk_page_v4",
+  "migrate_pool_page_v4",
+  "migrate_sidecar_v4",
+  "migrate_heap_v4",
+  "migrate_market_ext_v4",
+];
+
 describe("the next-layout command", () => {
-  it("drops every perp market's take profits and stop losses before any other step", () => {
-    expect(nextMove(frozen())).to.deep.equal({
+  it("creates every account before it drops any take profit or stop loss, and counts only once every perp market is cleared", () => {
+    const steps = stepsFrom(frozen());
+    expect(steps[0]).to.equal("migrate_root_v4");
+    for (const step of CREATE_STEPS) {
+      expect(steps.lastIndexOf(step), step).to.be.below(
+        steps.indexOf("clear_triggers_v4"),
+      );
+    }
+    expect(steps.filter((step) => step === "clear_triggers_v4")).to.have.length(
+      2,
+    );
+    expect(steps.lastIndexOf("clear_triggers_v4")).to.be.below(
+      steps.indexOf("count_seats_v4"),
+    );
+    expect(steps.slice(-2)).to.deep.equal([
+      "count_seats_v4",
+      "migrate_meter_v4",
+    ]);
+  });
+
+  it("drops each perp market's take profits and stop losses once every account is built, then counts", () => {
+    const building = frozen(built);
+    expect(
+      nextMove({ ...building, exts: 0b01 }),
+      "an extension still to create",
+    ).to.deep.equal({ step: "migrate_market_ext_v4", marketId: 1 });
+    expect(nextMove(building)).to.deep.equal({
       step: "clear_triggers_v4",
       marketId: 0,
     });
-    expect(nextMove(frozen({ cleared: 0b01 }))).to.deep.equal({
+    expect(nextMove({ ...building, cleared: 0b01 })).to.deep.equal({
       step: "clear_triggers_v4",
       marketId: 1,
     });
-    expect(nextMove(frozen({ cleared: 0b11 }))).to.deep.equal({
-      step: "migrate_root_v4",
+    expect(nextMove({ ...building, cleared: 0b11 })).to.deep.equal({
+      step: "count_seats_v4",
     });
+    expect(
+      nextMove(frozen({ cleared: 0b11 })),
+      "a record cleared before its accounts were built",
+    ).to.deep.equal({ step: "migrate_root_v4" });
   });
 
   it("counts once every account is built, then the meter, then the switch", () => {
@@ -329,6 +433,161 @@ describe("the next-layout command", () => {
       steps: MIGRATION_STEPS_ALL & ~MIGRATION_STEP.meter,
     };
     expect(activateRefusal(true, nextMove(metered))).to.not.equal(null);
+  });
+});
+
+/** A chain that holds `held` at their addresses and nothing anywhere else, read as `getAccountInfo` reads it. */
+const chainHolding = (...held: [PublicKey, Holding][]): AccountReads => {
+  const byAddress = new Map(
+    held.map(([address, account]) => [address.toBase58(), account]),
+  );
+  return {
+    getAccountInfo: async (address) =>
+      byAddress.get(address.toBase58()) ?? null,
+  };
+};
+/** What one transfer from any wallet leaves at an address that holds nothing. */
+const sentLamports = (lamports: number): Holding => ({
+  owner: SystemProgram.programId,
+  lamports,
+  data: Buffer.alloc(0),
+});
+
+describe("the addresses the move creates, read before the pause and before the meter step", () => {
+  const moves = new MigrationInstructionsV4(PROGRAM_ID);
+  const nothing = chainHolding();
+  const beforeTheFreeze = toCreate(moves, [0, 3], null);
+  const addressesOf = (created: Created[]) =>
+    created.map(({ address }) => address.toBase58());
+
+  it("names before the freeze every account the move creates, and the permission of each sealed one", () => {
+    const accounts = movedAccounts([0, 3]).map(([kind, id]) =>
+      moves.movedAccount(kind, id),
+    );
+    const sealed = [
+      moves.census,
+      moves.next.sidecar,
+      ...POOL_PAGE_NUMBERS.map((page) => moves.next.poolPage(page)),
+      moves.next.heap(0),
+      moves.next.heap(3),
+    ];
+    expect(addressesOf(beforeTheFreeze)).to.have.members(
+      [...accounts, ...sealed.map(permissionPdaFromAccount)].map(String),
+    );
+    expect(
+      beforeTheFreeze.find(({ address }) =>
+        address.equals(permissionPdaFromAccount(moves.next.heap(3))),
+      ),
+    ).to.deep.equal({
+      name: "heap 3's permission",
+      address: permissionPdaFromAccount(moves.next.heap(3)),
+      owner: PERMISSION_PROGRAM_ID,
+    });
+  });
+
+  it("takes a kind as sealed exactly where the program's close names its permission writable", () => {
+    const admin = Keypair.generate().publicKey;
+    const named = addressesOf(toCreate(moves, [0], null));
+    for (const [kind, id] of movedAccounts([0])) {
+      const permission = permissionPdaFromAccount(moves.movedAccount(kind, id));
+      const writable = moves
+        .closeMovedAccount(admin, kind, id)
+        .keys.find(({ pubkey }) => pubkey.equals(permission))?.isWritable;
+      expect(named.includes(permission.toBase58()), `kind ${kind}`).to.equal(
+        writable,
+      );
+    }
+  });
+
+  it("names after the freeze only what the record shows still to create, and before the meter step the meter and the deposit cursor alone", () => {
+    const fresh = addressesOf(toCreate(moves, [0, 1], frozen()));
+    expect(fresh).to.include(moves.next.root4.toBase58());
+    expect(fresh).to.include(moves.cursor.toBase58());
+    expect(fresh, "the freeze made the record").to.not.include(
+      moves.migration.toBase58(),
+    );
+    expect(fresh, "the freeze made the census").to.not.include(
+      permissionPdaFromAccount(moves.census).toBase58(),
+    );
+    const counted = frozen({
+      ...built,
+      cleared: 0b11,
+      counted: 2_048,
+      finished: true,
+    });
+    expect(toCreate(moves, [0, 1], counted)).to.deep.equal([
+      { name: "meter 0", address: moves.meter, owner: PROGRAM_ID },
+      { name: "cursor 0", address: moves.cursor, owner: PROGRAM_ID },
+    ]);
+    expect(
+      toCreate(moves, [0, 1], { ...counted, steps: MIGRATION_STEPS_ALL }),
+    ).to.deep.equal([]);
+  });
+
+  it("stops on an address that holds lamports or data on Solana or in the rollup, a sealed account's permission included, naming each", async () => {
+    expect(
+      await squatted(
+        beforeTheFreeze,
+        chainHolding([moves.meter, sentLamports(890_880)]),
+        nothing,
+      ),
+    ).to.deep.equal([
+      `meter 0 at ${moves.meter.toBase58()} holds 890880 lamports and 0 bytes on Solana, owned by ${SystemProgram.programId.toBase58()}`,
+    ]);
+    const heapPermission = permissionPdaFromAccount(moves.next.heap(3));
+    const inRollup = await squatted(
+      beforeTheFreeze,
+      nothing,
+      chainHolding(
+        [heapPermission, sentLamports(1_000_000)],
+        [
+          moves.next.root4,
+          {
+            owner: Keypair.generate().publicKey,
+            lamports: 0,
+            data: Buffer.alloc(8),
+          },
+        ],
+      ),
+    );
+    expect(inRollup).to.have.length(2);
+    expect(inRollup.join("\n")).to.include(
+      `heap 3's permission at ${heapPermission.toBase58()} holds 1000000 lamports and 0 bytes in the rollup`,
+    );
+    expect(inRollup.join("\n")).to.include(
+      `root4 0 at ${moves.next.root4.toBase58()} holds 0 lamports and 8 bytes in the rollup`,
+    );
+  });
+
+  it("passes addresses that hold nothing, and an account a step already created, which it does not create again", async () => {
+    expect(await squatted(beforeTheFreeze, nothing, nothing)).to.deep.equal([]);
+    const heap = moves.next.heap(0);
+    const created = chainHolding(
+      [heap, { owner: PROGRAM_ID, lamports: 0, data: Buffer.alloc(3_736) }],
+      [
+        permissionPdaFromAccount(heap),
+        { owner: PERMISSION_PROGRAM_ID, lamports: 0, data: Buffer.alloc(101) },
+      ],
+    );
+    expect(await squatted(beforeTheFreeze, nothing, created)).to.deep.equal([]);
+    expect(
+      await squatted(
+        beforeTheFreeze,
+        chainHolding([heap, sentLamports(890_880)]),
+        created,
+      ),
+      "lamports on Solana at an account the rollup holds already",
+    ).to.deep.equal([]);
+  });
+
+  it("is read by the move's run before it asks for the pause or sends the freeze", () => {
+    const move = readFileSync("ops/next-layout.ts", "utf8");
+    const current = move.slice(move.indexOf("async function onCurrentLayout("));
+    const read = current.indexOf("await nothingHeld(on, moves, exchange)");
+    expect(read).to.be.above(0);
+    expect(read).to.be.below(current.indexOf("await freezeWouldPass("));
+    const steps = readFileSync("ops/next-layout-steps.ts", "utf8");
+    expect(steps).to.include("toCreate(moves, idsOf(state.perps), state)");
   });
 });
 
@@ -1541,7 +1800,43 @@ describe("the admin command's wind-down", () => {
     woundDownAt: 0n,
     mark: 100_000n,
     maxMoveBps: 500,
+    assetClass: ASSET_CLASS.crypto,
+    nowMs: 0,
   };
+
+  const newYorkWinter = (date: string, time: string) =>
+    Date.parse(`${date}T${time}:00-05:00`);
+
+  it("the wind-down dry run refuses a stock market its calendar has closed", () => {
+    const saturday = newYorkWinter("2027-02-13", "12:00");
+    const holiday = newYorkWinter("2027-01-18", "12:00");
+    const atTheClose = newYorkWinter("2027-02-10", "16:00");
+    const atTheOpen = newYorkWinter("2027-02-10", "09:30");
+    const beforeTheClose = newYorkWinter("2027-02-10", "15:59");
+    const stockAt = (nowMs: number) =>
+      windDownRefusal(5, 99_999n, {
+        ...found,
+        assetClass: ASSET_CLASS.stock,
+        nowMs,
+      });
+    for (const nowMs of [saturday, holiday, atTheClose]) {
+      expect(stockAt(nowMs), `${new Date(nowMs).toISOString()}`).to.equal(
+        "Market 5 is outside its hours by its calendar: a feed is silent outside its hours by nature, so this proves no dead feed.",
+      );
+    }
+    for (const nowMs of [atTheOpen, beforeTheClose]) {
+      expect(stockAt(nowMs)).to.equal(null);
+    }
+    for (const nowMs of [
+      saturday,
+      holiday,
+      atTheClose,
+      atTheOpen,
+      beforeTheClose,
+    ]) {
+      expect(windDownRefusal(5, 99_999n, { ...found, nowMs })).to.equal(null);
+    }
+  });
 
   it("reads the market and the settlement price, refusing a price that is not plainly above zero, and opens the gate by its name", () => {
     expect(
@@ -1638,6 +1933,105 @@ describe("the admin command's wind-down", () => {
     expect(step).to.include("short lots to settle");
     expect(step).to.include("seats still hold a position or an order on it");
     expect(NEXT_ADMIN_STEPS["wind-down"].readBack).to.be.a("function");
+  });
+});
+
+describe("the admin command's dead-feed age", () => {
+  const stockMarket = LAUNCH_MARKETS.find(
+    ({ assetClass }) => assetClass === ASSET_CLASS.stock,
+  )!;
+  const metalMarket = LAUNCH_MARKETS.find(
+    ({ assetClass }) => assetClass === ASSET_CLASS.metal,
+  )!;
+
+  const rootStoring = (deadAfter: number) => {
+    const data = new Uint8Array(ROOT4_LEN);
+    new DataView(data.buffer).setUint32(92, deadAfter, true);
+    return data;
+  };
+
+  const pageListing = (marketId: number, assetClass: number) => {
+    const data = Buffer.alloc(RISK_PAGE_LEN);
+    data.set(new TextEncoder().encode(RISK_PAGE_TAG));
+    data[8] = 1;
+    data[16] = Math.floor(marketId / 8);
+    data[17] = 1 << (marketId % 8);
+    data[32 + 96 * (marketId % 8) + 63] = assetClass;
+    return data;
+  };
+
+  const context = (deadAfter: number, perps: number[], page?: Buffer) =>
+    ({
+      perps,
+      rootData: rootStoring(deadAfter),
+      signer: Keypair.generate().publicKey,
+      next: new InstructionsV4(PROGRAM_ID),
+      addresses: new InstructionsV4(PROGRAM_ID).next,
+      on: {
+        instructions: new InstructionsV4(PROGRAM_ID),
+        rollup: {
+          getAccountInfo: async () =>
+            page === undefined ? null : { data: page },
+        },
+      },
+    }) as unknown as Parameters<
+      (typeof NEXT_ADMIN_STEPS)["create-market"]["build"]
+    >[0];
+
+  it("finds the shortest full session of each schedule", () => {
+    expect(shortestFullSession(CALENDAR.usEquity)).to.equal(23_400);
+    expect(shortestFullSession(CALENDAR.metals)).to.equal(82_800);
+  });
+
+  it("caps it an hour inside the shortest full session of the schedules listed", () => {
+    expect(deadAfterRefusal(19_800, ["usEquity"])).to.equal(null);
+    expect(deadAfterRefusal(19_801, ["usEquity"])).to.match(
+      /DEAD_AFTER 19801 s is above 19800 s: .* on a usEquity market .* a full session is 23400 s/,
+    );
+    expect(deadAfterRefusal(79_200, ["metals"])).to.equal(null);
+    expect(deadAfterRefusal(79_201, ["metals"])).to.match(/above 79200 s/);
+    expect(deadAfterRefusal(79_200, ["metals", "usEquity"])).to.match(
+      /above 19800 s: .* usEquity/,
+    );
+    expect(deadAfterRefusal(604_800, [])).to.equal(null);
+  });
+
+  it("refuses to create a stock or metal market while the stored figure is above its cap, before anything is sent", async () => {
+    for (const [market, deadAfter] of [
+      [stockMarket, 43_200],
+      [metalMarket, 79_201],
+    ] as const) {
+      await rejects(
+        NEXT_ADMIN_STEPS["create-market"].build(context(deadAfter, []), {
+          action: "create-market",
+          apply: true,
+          marketId: market.id,
+          openInterestCap: 1n,
+        }),
+        new RegExp(`DEAD_AFTER ${deadAfter} s is above`),
+      );
+    }
+  });
+
+  it("refuses to store a figure above the cap of a listed stock market", async () => {
+    const settings = (deadAfter: number) => ({
+      action: "loss-settings" as const,
+      apply: true,
+      settings: { profitWait: 3_600, deadAfter },
+    });
+    const listed = () =>
+      context(
+        3_600,
+        [stockMarket.id],
+        pageListing(stockMarket.id, stockMarket.assetClass),
+      );
+    await rejects(
+      NEXT_ADMIN_STEPS["loss-settings"].build(listed(), settings(19_801)),
+      /DEAD_AFTER 19801 s is above 19800 s/,
+    );
+    expect(
+      await NEXT_ADMIN_STEPS["loss-settings"].build(listed(), settings(19_800)),
+    ).to.have.length(1);
   });
 });
 

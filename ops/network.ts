@@ -1,7 +1,8 @@
 /**
  * Operates one deployment of the order book on a network: `setup` sets it up
  * and prints a JSON description other services read; `status` shows what is
- * there.
+ * there, and with `HEAP_RECORDS=yes` also the records each perp market's
+ * trigger heap holds, failing unless every published heap is read as empty.
  *
  * `PROFILE` says what `setup` sets up. The test profile is the test networks'
  * exchange: two test mints, custody, a faucet and three markets priced by the
@@ -34,7 +35,11 @@ import {
 } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
+  AddressesV4,
   EXCHANGE_LAYOUT,
+  EXCHANGE_LAYOUT_NEXT,
+  decodeHeap,
+  decodeRoot4,
   MARKET_KIND,
   MARKET_STATUS,
   OrderKeyManager,
@@ -129,7 +134,7 @@ import {
   quoteToken,
 } from "./market";
 import { deployedAsBuilt } from "./program";
-import { U32_MAX, nameIn, positiveInteger } from "./upkeep";
+import { U32_MAX, heapRecordReport, nameIn, positiveInteger } from "./upkeep";
 import { airdropped, send, until } from "./sending";
 import {
   createMint,
@@ -1447,6 +1452,32 @@ async function status(on: Target): Promise<void> {
       triggerBookStatus(await triggerBookRead(on, id)),
     );
   }
+  if (process.env.HEAP_RECORDS === "yes") await requireEmptyHeaps(on, exchange);
+}
+
+/**
+ * Prints the records each perp market's trigger heap holds and throws unless every
+ * published heap is read as empty. Only the next layout has heaps, and a heap is sealed,
+ * so it is read from the rollup's own port.
+ */
+async function requireEmptyHeaps(on: Target, exchange: Exchange) {
+  if (exchange.layout !== EXCHANGE_LAYOUT_NEXT) {
+    return shown("trigger heaps", "none on this layout");
+  }
+  const addresses = new AddressesV4(on.instructions.programId);
+  const rootAccount = await on.rollup.getAccountInfo(addresses.root4);
+  if (!rootAccount) throw new Error("The root record is not readable here.");
+  const root = decodeRoot4(rootAccount.data);
+  const records = await Promise.all(
+    root.heapCapacities.map(async (capacity, id) => {
+      if (capacity === 0) return [id, null] as const;
+      const heap = await on.rollup.getAccountInfo(addresses.heap(id));
+      return [id, heap ? decodeHeap(heap.data).records : null] as const;
+    }),
+  );
+  const { lines, refusal } = heapRecordReport(root, new Map(records));
+  for (const line of lines) console.log(line);
+  if (refusal) throw new Error(refusal);
 }
 
 /**
