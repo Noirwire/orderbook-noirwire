@@ -739,8 +739,10 @@ lean:
 # four slots sound, so every sequence of any length does, and arbitrary bytes
 # never panic or let a claim take a live slot. Needs cargo-kani and its
 # toolchain (`cargo kani setup`, once).
-# Also the exit record round trip and the trigger heap order (tests/exits_kani.rs).
-# Two harnesses at a time: the largest proofs take close to 4 GB each. A harness
+# Also the exit record round trip and the trigger heap order (tests/exits_kani.rs),
+# and the supply calls a pool page rests on (tests/pool_supply_kani.rs).
+# Two harnesses at a time: the largest proof, the open supply one, peaked at
+# 6.1 GB and the next at 4.3 GB, so a run needs about 11 GB free. A harness
 # with a `kani::cover!` it never reaches still reports success, so the log is read
 # back and the run fails unless every harness has covers and reached every one.
 kani:
