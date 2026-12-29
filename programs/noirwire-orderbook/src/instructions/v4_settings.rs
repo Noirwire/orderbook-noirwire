@@ -35,7 +35,8 @@ pub(crate) const MARGIN_RISE_NOTICE: i64 = 86_400;
 /// pass the margin rule and the group rule (`docs/next-layout/08-loss-bounds.md`, 2.4),
 /// read from the ledger and the risk pages of every perp market named after the fixed
 /// accounts; with it off no account is named there. A rise of maintenance is announced by
-/// one call and lands when the same call is sent a day later (`margin_rise`).
+/// one call and lands when the same call is sent a day later, and a call that raises none
+/// takes the announcement back (`margin_rise`).
 pub fn update_market_v4(
     ctx: Context<AdministerMarketV4>,
     market_id: u8,
@@ -67,7 +68,8 @@ pub fn update_market_v4(
 /// What `update_market_v4` writes to the market at `now`, its clock settled: the limits
 /// of `limits`, checked against the market's and, with the sizing check on, against the
 /// ledger and the pages in `sizing`. A call that announces a rise of maintenance passes the
-/// same checks and writes only the announcement, in the market's extension.
+/// same checks and writes only the announcement, in the market's extension; a call that
+/// raises no maintenance takes a standing announcement back.
 pub(crate) fn update_market(
     accounts: &AdministerMarketV4,
     sizing: &[AccountInfo],
@@ -116,7 +118,7 @@ pub(crate) fn update_market(
 /// What a call does with the maintenance margin it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rise {
-    /// No rise: the call lands at once.
+    /// No rise: the call lands at once and takes back a standing announcement.
     None,
     /// A rise not announced at this figure: the call records it and lands nothing.
     Announced,
@@ -126,15 +128,16 @@ enum Rise {
 
 impl Rise {
     /// Writes the rise in the market's extension: the announcement of `mm_bps` at `now`,
-    /// or none once it has landed.
+    /// or none once the call lands. So a call that raises no maintenance takes back a rise
+    /// announced before it, and that figure sent again is a new announcement with a new
+    /// day of notice.
     fn record(self, ext: &mut MarketExtData, mm_bps: u16, now: i64) {
         match self {
-            Rise::None => {}
             Rise::Announced => {
                 ext.margin_rise_bps = mm_bps;
                 ext.margin_rise_at = now;
             }
-            Rise::Due => {
+            Rise::None | Rise::Due => {
                 ext.margin_rise_bps = 0;
                 ext.margin_rise_at = 0;
             }
@@ -143,9 +146,10 @@ impl Rise {
 }
 
 /// What a call at `now` that moves maintenance from `mm.0` to `mm.1` does, on a market
-/// with `status` and extension `ext`. A fall, or no change, lands at once. A rise is
-/// refused while the exchange is paused (`MarginRiseWhilePaused`) or the market is
-/// (`MarketPaused`), and on a market with no extension to record it (`MarginRiseNeedsExt`).
+/// with `status` and extension `ext`. A fall, or no change, lands at once and takes back
+/// a standing announcement (`Rise::record`). A rise is refused while the exchange is
+/// paused (`MarginRiseWhilePaused`) or the market is (`MarketPaused`), and on a market
+/// with no extension to record it (`MarginRiseNeedsExt`).
 /// A figure other than the one announced is announced. The announced figure lands once
 /// `MARGIN_RISE_NOTICE` has passed since the latest of its announcement, the exchange's
 /// last pause change and the market's (`MarginRiseNotDue` before), so a pause inside the
@@ -521,20 +525,94 @@ mod tests {
     }
 
     #[test]
-    fn a_fall_or_a_change_of_initial_margin_lands_at_once_and_leaves_the_announcement() {
+    fn a_call_that_raises_no_maintenance_lands_at_once_and_takes_back_the_announcement() {
+        let wider = MarketLimits {
+            open_interest_cap: 12_000_000,
+            ..limits(MM)
+        };
+        for (call, what) in [
+            (limits(MM - 50), "a fall"),
+            (limits(MM), "maintenance as it stands"),
+            (
+                MarketLimits {
+                    im_bps: 1_600,
+                    ..limits(MM)
+                },
+                "a change of initial margin alone",
+            ),
+            (wider, "a change of another limit alone"),
+        ] {
+            let market = Market::new(true);
+            assert_eq!(market.margin(RISEN, T0), None);
+            assert_eq!(code(market.update(call, T0 + 1)), None, "{what}");
+            let params = market.params();
+            assert_eq!(
+                (params.im_bps, params.mm_bps, params.open_interest_cap),
+                (call.im_bps, call.mm_bps, call.open_interest_cap),
+                "{what} lands at once"
+            );
+            assert_eq!(market.announced(), (0, 0), "{what} takes it back");
+        }
+
         let mut market = Market::new(true);
         assert_eq!(market.margin(RISEN, T0), None);
-        assert_eq!(market.margin(MM - 50, T0 + 1), None);
-        assert_eq!(market.mm(), MM - 50, "a fall at once");
-        market.exchange.set_paused_at(true, T0 + 2).unwrap();
-        assert_eq!(market.margin(MM - 60, T0 + 3), None, "and while paused");
-        let higher_initial = MarketLimits {
-            im_bps: 1_600,
-            ..limits(MM - 60)
-        };
-        assert_eq!(code(market.update(higher_initial, T0 + 4)), None);
-        assert_eq!((market.params().im_bps, market.mm()), (1_600, MM - 60));
-        assert_eq!(market.announced(), (RISEN, T0));
+        market.exchange.set_paused_at(true, T0 + 1).unwrap();
+        assert_eq!(market.margin(MM - 50, T0 + 2), None);
+        assert_eq!(
+            (market.mm(), market.announced()),
+            (MM - 50, (0, 0)),
+            "while the exchange is paused"
+        );
+
+        let market = Market::new(true);
+        assert_eq!(market.margin(RISEN, T0), None);
+        market.status_at(STATUS_ACTIVE, T0 + 1);
+        assert_eq!(code(market.update(wider, T0 + 2)), None);
+        assert_eq!(
+            (market.params().open_interest_cap, market.announced()),
+            (12_000_000, (0, 0)),
+            "on an active market"
+        );
+    }
+
+    #[test]
+    fn a_figure_sent_again_after_its_announcement_was_taken_back_needs_a_fresh_day() {
+        let market = Market::new(true);
+        assert_eq!(market.margin(RISEN, T0), None);
+        assert_eq!(market.margin(MM, T0 + HOUR), None, "taken back");
+        market.status_at(STATUS_ACTIVE, T0 + 2 * HOUR);
+        let later = T0 + 90 * DAY;
+        market.status_at(STATUS_REDUCE_ONLY, later);
+        assert_eq!(market.margin(RISEN, later), None);
+        assert_eq!(
+            (market.mm(), market.announced()),
+            (MM, (RISEN, later)),
+            "announced again, not applied"
+        );
+        assert_eq!(
+            market.margin(RISEN, later + DAY - 1),
+            refused(OrderbookError::MarginRiseNotDue)
+        );
+        assert_eq!(market.margin(RISEN, later + DAY), None);
+        assert_eq!((market.mm(), market.announced()), (RISEN, (0, 0)));
+    }
+
+    #[test]
+    fn a_refused_call_that_raises_no_maintenance_keeps_the_announcement() {
+        let market = Market::new(true);
+        assert_eq!(market.margin(RISEN, T0), None);
+        assert_eq!(
+            market.margin(0, T0 + 1),
+            refused(OrderbookError::InvalidMarketParams),
+            "maintenance 0"
+        );
+        market.status_at(STATUS_ACTIVE, T0 + 2);
+        assert_eq!(
+            market.margin(MM - 50, T0 + 3),
+            refused(OrderbookError::LeverageChangeUnsafe),
+            "a fall on an active market"
+        );
+        assert_eq!((market.mm(), market.announced()), (MM, (RISEN, T0)));
     }
 
     #[test]
@@ -631,6 +709,26 @@ mod tests {
                 .unwrap_or_else(|| panic!("{handler} records no pause change"));
             assert!(changed < recorded, "{handler}");
         }
+    }
+
+    #[test]
+    fn a_listed_market_refuses_an_update_that_names_its_extension_read_only() {
+        let market = Market::new(true);
+        assert_eq!(market.margin(RISEN, T0), None);
+        let mut read_only = market.ext.clone();
+        read_only.is_writable = false;
+        let accounts = AdministerMarketV4 {
+            market_ext: unchecked(&read_only),
+            ..market.accounts()
+        };
+        for (mm_bps, what) in [(RISEN, "the application"), (MM, "a take-back")] {
+            assert_eq!(
+                code(update_market(&accounts, &[], 0, limits(mm_bps), T0 + DAY)),
+                refused(OrderbookError::MarketExtMissing),
+                "{what}"
+            );
+        }
+        assert_eq!((market.mm(), market.announced()), (MM, (RISEN, T0)));
     }
 
     #[test]
