@@ -2,7 +2,9 @@
 //! makes or loses a fraction of an atom. A step's units plus the carry before it equal the
 //! index's move in units plus the carry after it; the carry stays under one atom and
 //! rounds toward zero; a total cut into parts leaves what the whole leaves; and what the
-//! longs pay the short receives, however often each of them settles.
+//! longs pay the short receives, however often each of them settles. On the funding clock,
+//! the users' average position is rounded toward zero to whole lots, which leaves the
+//! remainder with the side the users are net on, whatever the schedule of settles.
 
 mod common;
 
@@ -217,6 +219,19 @@ proptest! {
     }
 }
 
+/// A runner for `cases` cases from a fixed seed, which keeps no failures on disk.
+fn runner(seed: u8, cases: u32) -> TestRunner {
+    let config = Config {
+        cases,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new_with_rng(
+        config,
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[seed; 32]),
+    )
+}
+
 const HOUR: i64 = 3_600;
 const FUNDING_MARK: u64 = 100_000;
 
@@ -271,13 +286,7 @@ fn step() -> impl Strategy<Value = Step> {
 fn what_the_longs_pay_the_short_receives_however_often_each_settles() {
     let case = ((1u64..=40, 1u64..=40), prop::collection::vec(step(), 1..40));
     let moved_runs = Cell::new(0u32);
-    let config = Config {
-        cases: 128,
-        failure_persistence: None,
-        ..Config::default()
-    };
-    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[11; 32]);
-    TestRunner::new_with_rng(config, rng)
+    runner(11, 128)
         .run(&case, |(longs, steps)| {
             let (mut settled, seats) = holders(longs);
             let mut untouched = settled.clone();
@@ -333,5 +342,225 @@ fn what_the_longs_pay_the_short_receives_however_often_each_settles() {
         moved_runs.get() > 64,
         "only {} runs moved the index",
         moved_runs.get()
+    );
+}
+
+/// A funding clock started at 0, with its book and its step inputs: a mark published at 0
+/// that stays fresh through the first step, and a session that stays open.
+struct Clock {
+    clock: FundingClock,
+    book: BookHeader,
+    inputs: StepInputs,
+}
+
+impl Clock {
+    fn new(interval: i64, mark: u64, rate: FundingRateParams) -> Clock {
+        let mut clock: FundingClock = bytemuck::Zeroable::zeroed();
+        start_clock(&mut clock, interval, 0).unwrap();
+        Clock {
+            clock,
+            book: bytemuck::Zeroable::zeroed(),
+            inputs: StepInputs {
+                interval,
+                mark,
+                publish_time: 0,
+                max_price_age: interval,
+                healthy: true,
+                market_paused: false,
+                exchange_paused: false,
+                pauses: PauseRecord::default(),
+                rate,
+            },
+        }
+    }
+
+    fn settle(&mut self, now: i64) {
+        touch_clock(&mut self.clock, &mut self.book, &self.inputs, now, true).unwrap();
+    }
+
+    /// The users' net position moves by `lots` at `now`, the house seat's by the opposite.
+    fn users_move(&mut self, now: i64, lots: i64) {
+        house_moved(
+            &mut self.clock,
+            &mut self.book,
+            &self.inputs,
+            now,
+            true,
+            -lots,
+        )
+        .unwrap();
+    }
+
+    /// What the steps so far charged a long lot, in carry units.
+    fn charged(&self) -> i128 {
+        units((self.book.funding_index, self.book.funding_carry))
+    }
+}
+
+const CLOCK_MARK: u64 = 150_000_000;
+
+/// A base rate of 1 basis point per eight hours and an imbalance term of up to 10 more,
+/// saturating at 10,000,000,000 atoms of net position.
+fn base_and_skew() -> FundingRateParams {
+    FundingRateParams {
+        base_micro_bp: 1_000_000,
+        skew_max_micro_bp: 10_000_000,
+        scale_atoms: 10_000_000_000,
+        mult_ppm: 1_000_000,
+        cap_bps: 50,
+    }
+}
+
+/// Users net long one lot for the second half of an hour average half a lot, which rounds
+/// toward zero to none, so the step charges the base rate alone: 1,875 atoms a lot at a
+/// mark of 150,000,000, against the 2,015.625 the half lot would add. Users net short the
+/// same way are charged the same 1,875, against 1,734.375. Either way the side the users
+/// are net on keeps the remainder, and the house seat, which holds the other side, bears
+/// it: short, it receives 140.625 atoms a lot less; long, it pays 140.625 more.
+#[test]
+fn rounding_the_users_average_position_toward_zero_leaves_the_remainder_with_their_net_side() {
+    for (users, exact_rate, exact_units) in [
+        (1i64, 1_075_000i64, 132_096_000i128),
+        (-1, 925_000, 113_664_000),
+    ] {
+        let mut market = Clock::new(HOUR, CLOCK_MARK, base_and_skew());
+        market.users_move(HOUR / 2, users);
+        market.settle(HOUR);
+        assert_eq!(market.clock.rate, 1_000_000);
+        assert_eq!(
+            (market.book.funding_index, market.book.funding_carry),
+            (1_875, 0)
+        );
+        let half_a_lot = i128::from(users) * i128::from(CLOCK_MARK) / 2;
+        assert_eq!(
+            funding_rate_micro_bp(&base_and_skew(), half_a_lot, false),
+            Ok(exact_rate)
+        );
+        assert_eq!(step_units(CLOCK_MARK, exact_rate, 3_600), Some(exact_units));
+        if users > 0 {
+            assert!(market.charged() < exact_units);
+        } else {
+            assert!(market.charged() > exact_units);
+        }
+    }
+}
+
+/// A mark, and rate settings whose imbalance term saturates at a net position of 1 to
+/// 1,000 lots at that mark, so a fraction of a lot moves the rate.
+fn mark_and_rate() -> impl Strategy<Value = (u64, FundingRateParams)> {
+    (
+        1_000u64..=10_000_000,
+        1u64..=1_000,
+        0u32..=3_000_000,
+        0u32..=30_000_000,
+        1u32..=1_000_000,
+        1u16..=120,
+    )
+        .prop_map(
+            |(mark, saturating_lots, base_micro_bp, skew_max_micro_bp, mult_ppm, cap_bps)| {
+                let rate = FundingRateParams {
+                    base_micro_bp,
+                    skew_max_micro_bp,
+                    scale_atoms: mark * saturating_lots,
+                    mult_ppm,
+                    cap_bps,
+                };
+                (mark, rate)
+            },
+        )
+}
+
+/// The first step of a clock started at 0, the users' net position moved at each of
+/// `moves` (time, lots) and the clock settled at each of `settles` besides, a settle at a
+/// move's time landing before it.
+fn first_step(
+    interval: i64,
+    mark: u64,
+    rate: FundingRateParams,
+    moves: &[(i64, i64)],
+    settles: &[i64],
+) -> Clock {
+    let mut market = Clock::new(interval, mark, rate);
+    let mut settles = settles.iter().peekable();
+    for (at, lots) in moves {
+        while let Some(settle) = settles.next_if(|settle| **settle <= *at) {
+            market.settle(*settle);
+        }
+        market.users_move(*at, *lots);
+    }
+    for settle in settles {
+        market.settle(*settle);
+    }
+    market.settle(interval);
+    market
+}
+
+/// The users' lot-seconds over the first step: each net position held from its move to
+/// the next, or to the step's end.
+fn lot_seconds(interval: i64, moves: &[(i64, i64)]) -> i128 {
+    let (mut held, mut since, mut total) = (0i128, 0i64, 0i128);
+    for (at, lots) in moves {
+        total += held * i128::from(at - since);
+        held += i128::from(*lots);
+        since = *at;
+    }
+    total + held * i128::from(interval - since)
+}
+
+/// A step charges the rate of the users' net position averaged over its seconds, the
+/// average rounded toward zero to whole lots. Against the rate of the average taken to the
+/// atom, that never charges the users' net side more nor pays it less: net long, the
+/// step's units are no higher; net short, no lower; and the two skews differ by under one
+/// lot at the mark. So the remainder stays with the users' net side and the house seat on
+/// the other side bears it, and since no schedule of settles changes the index, its carry,
+/// the rate or the clock, whoever picks the schedule gains nothing by it.
+#[test]
+fn the_users_net_side_keeps_the_average_positions_remainder_whatever_the_schedule_of_settles() {
+    let case = (prop::sample::select(vec![7i64, 60, 3_600]), mark_and_rate()).prop_flat_map(
+        |(interval, (mark, rate))| {
+            (
+                Just((interval, mark, rate)),
+                prop::collection::vec((0..interval, -50i64..=50), 0..6),
+                prop::collection::vec(0..=interval, 0..12),
+            )
+        },
+    );
+    let rounded_runs = Cell::new(0u32);
+    runner(23, 256)
+        .run(&case, |((interval, mark, rate), mut moves, mut settles)| {
+            moves.sort_by_key(|(at, _)| *at);
+            settles.sort_unstable();
+            let settled = first_step(interval, mark, rate, &moves, &settles);
+            let untouched = first_step(interval, mark, rate, &moves, &[]);
+            prop_assert_eq!(
+                (settled.charged(), settled.clock),
+                (untouched.charged(), untouched.clock),
+                "the settles changed the step"
+            );
+            let integral = lot_seconds(interval, &moves);
+            let seconds = i128::from(interval);
+            let skew = integral / seconds * i128::from(mark);
+            let exact_skew = integral * i128::from(mark) / seconds;
+            prop_assert!((exact_skew - skew).abs() < i128::from(mark));
+            let rate_of = |skew: i128| funding_rate_micro_bp(&rate, skew, false).unwrap();
+            let open_seconds = u32::try_from(interval).unwrap();
+            let units_of = |charged: i64| step_units(mark, charged, open_seconds).unwrap();
+            prop_assert_eq!(settled.clock.rate, rate_of(skew));
+            let charged = settled.charged();
+            prop_assert_eq!(charged, units_of(rate_of(skew)));
+            let exact = units_of(rate_of(exact_skew));
+            match integral.signum() {
+                1 => prop_assert!(charged <= exact, "{} over {}", charged, exact),
+                -1 => prop_assert!(charged >= exact, "{} under {}", charged, exact),
+                _ => prop_assert_eq!(charged, exact),
+            }
+            rounded_runs.set(rounded_runs.get() + u32::from(charged != exact));
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        rounded_runs.get() > 32,
+        "only {} runs had a remainder",
+        rounded_runs.get()
     );
 }

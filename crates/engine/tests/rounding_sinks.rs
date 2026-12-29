@@ -525,6 +525,139 @@ proptest! {
     }
 }
 
+/// A target that bought, when `long`, or sold `lots` lots to the house seat at `MARK`
+/// with `collateral` atoms, the mark then moved to `mark`; the insurance seat holds 1,000.
+/// Returns (world, target, house, keeper).
+fn bankrupt_against_the_house(
+    long: bool,
+    lots: u64,
+    collateral: u64,
+    mark: u64,
+) -> (World, u32, u32, u32) {
+    let (mut w, m) = perp_world(free_perp());
+    let target = funded(&mut w, collateral);
+    let house = funded(&mut w, 1_000_000);
+    let keeper = funded(&mut w, 1_000_000);
+    w.deposit(INSURANCE_SEAT, Asset::Collateral, 1_000).unwrap();
+    if long {
+        buy_from(&mut w, m, target, house, MARK, lots);
+    } else {
+        buy_from(&mut w, m, house, target, MARK, lots);
+    }
+    w.set_price(m, mark);
+    (w, target, house, keeper)
+}
+
+/// The keeper liquidates `target` on market 0, the house seat taking first.
+fn liquidate_with_the_house(
+    w: &mut World,
+    keeper: u32,
+    target: u32,
+    house: u32,
+) -> (LiquidationOutcome, LossTally) {
+    let risks = w.risks();
+    let env = Env {
+        now: w.now,
+        exchange_paused: false,
+        quote_ok: true,
+        max_steps: w.max_steps,
+        markets: &risks,
+        hash: sha,
+    };
+    let key = w.key(keeper);
+    let request = LiquidationRequest {
+        target,
+        size: u64::MAX,
+        worst_price: if w.slot(target, 0).base > 0 {
+            u64::MAX
+        } else {
+            0
+        },
+    };
+    let rules = LossRules {
+        house: Some(house),
+        ..LossRules::default()
+    };
+    let done = {
+        let mut view = w.markets[0].as_mut();
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        let mut journal = Journal::new(&mut w.journal);
+        liquidate_with(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            None,
+            &env,
+            Trader {
+                seat: keeper,
+                owner: &key,
+            },
+            &request,
+            &rules,
+        )
+        .unwrap()
+    };
+    w.check_invariants();
+    done
+}
+
+/// A deficit of 13 atoms over 50 lots is under one atom a lot: the house takes the lots at
+/// the mark itself and pays none of it, the insurance seat pays the 13, the target ends at
+/// exactly zero and the keeper gains nothing. Rounded up instead, the house would pay 50
+/// and the target would keep 37.
+#[test]
+fn a_deficit_under_one_atom_a_lot_is_taken_by_the_house_at_the_mark_and_paid_by_insurance() {
+    for (long, mark) in [(true, 899), (false, 1_101)] {
+        let (mut w, target, house, keeper) = bankrupt_against_the_house(long, 50, 5_037, mark);
+        assert_eq!(w.equity(target), -13);
+        let (house_before, keeper_before) = (w.equity(house), w.equity(keeper));
+        let (outcome, tally) = liquidate_with_the_house(&mut w, keeper, target, house);
+        assert_eq!((tally.house_lots, tally.house_price), (50, mark));
+        assert_eq!((outcome.liquidated, outcome.insurance_paid), (0, 13));
+        assert_eq!(w.equity(house), house_before);
+        assert_eq!(w.equity(keeper), keeper_before);
+        assert_eq!((w.slot(target, 0).base, w.collateral(target)), (0, 0));
+        assert_eq!(w.collateral(INSURANCE_SEAT), 1_000 - 13);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// However a bankrupt target's deficit divides over its lots, the house takes them at
+    /// the mark moved by the deficit per lot rounded down: the house pays at most the
+    /// deficit and less than one atom a lot short of it, the insurance seat pays the rest,
+    /// the target ends flat at exactly zero and the keeper gains nothing. No atom of the
+    /// rounding stays with the target or the keeper, and the house and the insurance seat
+    /// together pay exactly the deficit.
+    #[test]
+    fn the_house_and_insurance_pay_exactly_a_bankrupt_targets_deficit_and_its_rounding_leaves_the_target_nothing(
+        long in any::<bool>(),
+        lots in 1u64..=60,
+        spare in 0u64..6_000,
+        past_zero in 0u64..=300,
+    ) {
+        let collateral = lots * 100 + spare % (lots * 100);
+        let drop = collateral.div_ceil(lots) + past_zero;
+        let mark = if long { MARK - drop } else { MARK + drop };
+        let (mut w, target, house, keeper) = bankrupt_against_the_house(long, lots, collateral, mark);
+        let deficit = i128::from(lots * drop) - i128::from(collateral);
+        prop_assert_eq!(w.equity(target), -deficit);
+        let (house_before, keeper_before) = (w.equity(house), w.equity(keeper));
+        let (outcome, tally) = liquidate_with_the_house(&mut w, keeper, target, house);
+        let per_lot = (deficit / i128::from(lots)) as u64;
+        let price = if long { mark + per_lot } else { mark - per_lot };
+        prop_assert_eq!((tally.house_lots, tally.house_price), (lots, price));
+        let house_paid = house_before - w.equity(house);
+        prop_assert_eq!(house_paid, i128::from(lots * per_lot));
+        prop_assert!(house_paid <= deficit && deficit - house_paid < i128::from(lots));
+        prop_assert_eq!(i128::from(outcome.insurance_paid), deficit - house_paid);
+        prop_assert_eq!(outcome.liquidated, 0);
+        prop_assert_eq!(w.equity(keeper), keeper_before);
+        prop_assert_eq!((w.slot(target, 0).base, w.collateral(target)), (0, 0));
+    }
+}
+
 const EXIT_SEATS: usize = 12;
 const EXIT_BID: u64 = 990;
 const EXIT_TRIGGER: u64 = 1_100;
