@@ -2649,6 +2649,20 @@ fn walled_stop(lots: u64, flat: usize, behind: usize) -> (Rig, u32, u32) {
 
 /// `walled_stop` on a book of `book` orders a side.
 fn walled_stop_in(book: usize, lots: u64, flat: usize, behind: usize) -> (Rig, u32, u32) {
+    walled_stop_by(book, lots, flat, behind, Rig::place)
+}
+
+/// How a flat seat rests a bid of the wall: an ordinary order or one under a shared budget.
+type Rest = fn(&mut Rig, usize, u32, NewOrder) -> EngineResult<PlaceOutcome>;
+
+/// `walled_stop_in` with the flat seats' bids rested by `rest`.
+fn walled_stop_by(
+    book: usize,
+    lots: u64,
+    flat: usize,
+    behind: usize,
+    rest: Rest,
+) -> (Rig, u32, u32) {
     let mut r = Rig::with_book(1, 64, HEAP_CAP, book);
     r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
     let a = r.funded(10_000);
@@ -2659,8 +2673,13 @@ fn walled_stop_in(book: usize, lots: u64, flat: usize, behind: usize) -> (Rig, u
         .map(|_| r.funded(COUNTERPARTY))
         .collect();
     for bid in 0..flat {
-        r.place(0, walls[bid / MAX_OPEN_ORDERS], limit(Side::Bid, 950, 1))
-            .unwrap();
+        let rested = rest(
+            &mut r,
+            0,
+            walls[bid / MAX_OPEN_ORDERS],
+            limit(Side::Bid, 950, 1),
+        );
+        assert_eq!(rested.unwrap().rested, 1);
     }
     for _ in 0..behind {
         r.place(0, short, limit(Side::Bid, 940, 1)).unwrap();
@@ -2884,6 +2903,75 @@ fn under_a_stop_flat_seats_that_rest_every_bid_they_may_hold_a_fired_stop_back_f
             assert_eq!(r.base(wall, 0), 0, "{seats} seats: no flat seat was opened");
         }
     }
+}
+
+/// A stop of `LOTS` at 950 behind `MAX_SKIPS + 1` one-lot bids that flat seats rest under
+/// their shared budgets, more than one call may pass, and one reducing bid of `short` at
+/// 940 behind them. A fill never reads a budget, so the wall is the same whether the budgets
+/// are still open or were closed after the bids rested.
+fn shared_wall() -> (Rig, u32, u32, usize) {
+    let quotes = MAX_SKIPS + 1;
+    let (r, a, short) = walled_stop_by(quotes + 1, LOTS, quotes, 1, Rig::place_shared);
+    let shared = r.w.markets[0]
+        .resting(Side::Bid)
+        .iter()
+        .filter(|bid| bid.price == 950 && bid.flags & ORDER_FLAG_SHARED != 0)
+        .count();
+    assert_eq!(
+        shared, quotes,
+        "every bid of the wall rests under a shared budget"
+    );
+    (r, a, short, quotes)
+}
+
+#[test]
+fn under_a_stop_the_shared_quotes_of_flat_seats_hold_a_fired_stop_back_for_a_few_retries_only() {
+    let (mut r, a, short, quotes) = shared_wall();
+    let fills = fired_under_a_stop(&mut r, 20);
+    let landed: Vec<(u64, u64, u32)> = fills
+        .iter()
+        .map(|(_, fill)| (fill.price, fill.size, fill.maker_seat))
+        .collect();
+    assert_eq!(
+        landed,
+        vec![(940, 1, short)],
+        "the reducing bid behind the shared quotes fills, at its own price"
+    );
+    assert_eq!(
+        fills[0].0,
+        (quotes - FIRED_ORDER_PASSES).div_ceil(FIRED_ORDER_REMOVALS),
+        "each attempt the wall stops removes the first ten it held back"
+    );
+    assert_eq!(r.base(a, 0), LOTS as i64 - 1);
+    for bid in r.w.markets[0].resting(Side::Bid) {
+        assert_eq!(r.base(bid.seat, 0), 0, "no flat seat was opened");
+    }
+}
+
+#[test]
+fn under_a_stop_the_owners_reduce_only_order_thins_a_wall_of_shared_quotes_and_fills_behind_it() {
+    let (mut r, a, short, quotes) = shared_wall();
+    let sale = reduce_only(market(Side::Ask, 940, LOTS));
+    let first = r
+        .place_metered_under(0, a, sale, ORDER_STEPS, Trading::Stopped)
+        .unwrap();
+    assert_eq!(
+        (first.filled, first.status),
+        (0, PlaceStatus::RemainderCancelledWalkLimit)
+    );
+    assert_eq!(
+        bids_at(&r, 950).0,
+        quotes - FIRED_ORDER_REMOVALS,
+        "the walk ends on the wall and removes the first ten it held back"
+    );
+    let second = r
+        .place_metered_under(0, a, sale, ORDER_STEPS, Trading::Stopped)
+        .unwrap();
+    assert_eq!(second.filled, 1, "the next order reaches the reducing bid");
+    assert_eq!(
+        (r.base(a, 0), r.base(short, 0)),
+        (LOTS as i64 - 1, 1 - LOTS as i64)
+    );
 }
 
 /// `makers` flat seats, each with one-lot bids at `price` on market 0, `per_maker` of them,
@@ -3296,7 +3384,8 @@ fn a_pass_whose_chores_are_spent_fires_a_stop_no_resting_order_meets_as_a_step()
 }
 
 #[test]
-fn a_fired_order_walks_past_a_shared_budget_order_it_cannot_fill_and_never_removes_it() {
+fn a_fired_order_walks_past_a_shared_budget_order_it_cannot_fill_and_leaves_it_once_it_fills_behind(
+) {
     let (mut r, a, short) = walled_stop(2, 0, 2);
     let house = r.funded(COUNTERPARTY);
     let shared = r.place_shared(0, house, limit(Side::Bid, 950, 1)).unwrap();
@@ -5418,23 +5507,14 @@ fn every_kind_of_work_beside_the_fires_shares_one_budget_a_pass() {
 #[test]
 fn a_pass_looks_for_four_orders_on_a_full_side_and_the_next_record_keeps_its_place() {
     const WAITING: usize = 5;
-    let mut r = Rig::sized(48, 1, 32, 2 * 48 + 16, ORDERS_PER_SIDE);
-    r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
+    let mut r = full_book_rig();
     for _ in 0..WAITING {
         let w = r.funded(10_000);
         r.place_with_exits(0, w, limit(Side::Bid, 900, 1), &[stop(990)])
             .unwrap()
             .unwrap();
     }
-    let fillers = ORDERS_PER_SIDE - WAITING;
-    let makers: Vec<u32> = (0..fillers.div_ceil(MAX_OPEN_ORDERS))
-        .map(|_| r.funded(COUNTERPARTY))
-        .collect();
-    for bid in 0..fillers {
-        r.place(0, makers[bid / MAX_OPEN_ORDERS], limit(Side::Bid, 800, 1))
-            .unwrap();
-    }
-    assert_eq!(r.w.markets[0].resting(Side::Bid).len(), ORDERS_PER_SIDE);
+    fill_the_bids(&mut r, 800);
     r.set_mark(0, 940);
     let looks = PARENT_ORDERS_PER_PASS / ORDERS_PER_SIDE;
     let (pass, _) = r.fire(4);
@@ -5449,6 +5529,133 @@ fn a_pass_looks_for_four_orders_on_a_full_side_and_the_next_record_keeps_its_pla
         (WAITING - looks, false),
         "the record the last pass could not look for is the next pass's first"
     );
+}
+
+/// Fills market 0's bid side with one-lot bids at `price` of seats that hold nothing else.
+fn fill_the_bids(r: &mut Rig, price: u64) {
+    let fillers = ORDERS_PER_SIDE - r.w.markets[0].resting(Side::Bid).len();
+    let makers: Vec<u32> = (0..fillers.div_ceil(MAX_OPEN_ORDERS))
+        .map(|_| r.funded(COUNTERPARTY))
+        .collect();
+    for bid in 0..fillers {
+        r.place(0, makers[bid / MAX_OPEN_ORDERS], limit(Side::Bid, price, 1))
+            .unwrap();
+    }
+    assert_eq!(r.w.markets[0].resting(Side::Bid).len(), ORDERS_PER_SIDE);
+}
+
+/// A rig whose book holds a whole side of `ORDERS_PER_SIDE` orders, with room for the
+/// seats that fill it.
+fn full_book_rig() -> Rig {
+    let mut r = Rig::sized(48, 1, 32, 2 * 48 + 16, ORDERS_PER_SIDE);
+    r.w.markets[0].params.max_open_orders = MAX_OPEN_ORDERS as u16;
+    r
+}
+
+/// Rests a bid of `seat` on market 0 for each exit of `exits`, carrying it, then cancels
+/// them all, so each exit waits for an order that is gone.
+fn cancelled_with_exits(r: &mut Rig, seat: u32, exits: &[ExitSpec]) {
+    let mut rested = Vec::new();
+    for spec in exits {
+        let (placed, handles) = r
+            .place_with_exits(0, seat, limit(Side::Bid, 900, 1), &[*spec])
+            .unwrap()
+            .unwrap();
+        assert!(handles[0].is_some(), "the exit rides on its order");
+        rested.push(placed.resting_order_seq.unwrap());
+    }
+    for seq in rested {
+        r.cancel_resting(0, seat, seq);
+    }
+}
+
+#[test]
+fn a_reap_reads_at_most_one_side_of_a_full_book_and_keeps_the_exits_it_cannot_look_for() {
+    let mut r = full_book_rig();
+    let a = r.funded(10_000);
+    cancelled_with_exits(&mut r, a, &[stop(850), take_profit(1_050)]);
+    fill_the_bids(&mut r, 800);
+    assert_eq!(PARENT_ORDERS_PER_CALL, ORDERS_PER_SIDE, "one look a call");
+    assert_eq!(
+        r.reap(a, 8),
+        1,
+        "one look reads the whole side, and the exit the call cannot look for is kept"
+    );
+    assert_eq!(r.exits_of(a), 1);
+    assert_eq!(
+        r.reap(a, 8),
+        1,
+        "the next call looks for its order and releases it"
+    );
+    assert_eq!(r.exits_of(a), 0);
+}
+
+#[test]
+fn an_order_with_exits_counts_the_exits_its_look_cannot_reach_and_never_lists_more_than_the_limit()
+{
+    let mut r = full_book_rig();
+    let a = r.funded(100_000);
+    let b = r.funded(COUNTERPARTY);
+    r.trade(0, a, b, MARK, 1);
+    cancelled_with_exits(&mut r, a, &[stop(850), take_profit(1_050)]);
+    fill_the_bids(&mut r, 800);
+    let limit_of = usize::from(EXIT_LIMIT);
+    let specs: Vec<ExitSpec> = (0..limit_of).map(|at| stop(880 - 10 * at as u64)).collect();
+    r.place(0, b, limit(Side::Ask, MARK, 2)).unwrap();
+
+    let refused = r
+        .place_with_exits(0, a, ioc(Side::Bid, MARK, 1), &specs)
+        .unwrap();
+    assert_eq!(
+        refused.err(),
+        Some(EngineError::ExitLimit),
+        "the exit whose order the call cannot look for counts toward the limit"
+    );
+    r.place_with_exits(0, a, ioc(Side::Bid, MARK, 1), &specs[1..])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.exits_of(a) as usize,
+        limit_of,
+        "the exit the look found gone is released, the one it could not reach is kept and counted"
+    );
+}
+
+#[test]
+fn a_pass_spends_no_look_on_the_exits_a_close_left_stale() {
+    let mut r = full_book_rig();
+    let a = r.funded(10_000);
+    let b = r.funded(COUNTERPARTY);
+    let mut specs = vec![stop(950)];
+    specs.extend((0..5).map(|at| take_share(1_010 + 10 * at, 1_000)));
+    r.place(0, b, limit(Side::Ask, 960, 1)).unwrap();
+    let (_, handles) = r
+        .place_with_exits(0, a, limit(Side::Bid, 960, 2), &specs)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.base(a, 0), 1, "the order filled in part and still rests");
+    assert!(
+        handles[..specs.len()].iter().all(Option::is_some),
+        "every exit rides on the order"
+    );
+    let y = r.funded(10_000);
+    r.trade(0, y, b, MARK, 1);
+    r.set(0, y, stop(950)).unwrap().unwrap();
+    fill_the_bids(&mut r, 970);
+    r.set_mark(0, 940);
+    assert!(
+        specs.len() > PARENT_ORDERS_PER_PASS / ORDERS_PER_SIDE,
+        "more exits ride on the order than a pass may look for on a full side"
+    );
+
+    let (pass, _) = r.fire(4);
+
+    assert_eq!(
+        (pass.fired, r.base(a, 0), r.base(y, 0)),
+        (2, 0, 0),
+        "the stop that closes the position looks once, its other exits are stale by their generation, and the stop behind it fires in the same pass"
+    );
+    assert_eq!(r.exits_of(a), 0);
 }
 
 #[test]

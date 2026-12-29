@@ -208,6 +208,38 @@ pub fn margins(seat: &Seat, risks: &[MarketRisk]) -> (i128, i128, i128) {
     try_margins(seat, risks).unwrap()
 }
 
+/// Equity as a liquidation counts it, RULES 8 written a second time: a leg whose mark may
+/// act (`MarketRisk::usable_mark`) at that mark; a wound-down leg at its mark, and any other
+/// leg at its mark moved against it by its planned gap, never less than `MIN_GAP_BPS`,
+/// rounded against it; both adding their loss there and never their profit. Maintenance is
+/// `try_margins`' own, at the stored marks.
+pub fn try_counted_equity(seat: &Seat, risks: &[MarketRisk], now: i64) -> Option<i128> {
+    let mut equity = i128::from(seat.collateral);
+    for (slot, risk) in seat.perp().iter().zip(risks) {
+        let base = i128::from(slot.base);
+        let live = base == 0 || (!risk.wound_down && risk.usable_mark(now).is_some());
+        let mark = i128::from(risk.mark);
+        let gap_bps = i128::from(risk.gap_bps.max(MIN_GAP_BPS));
+        let gap = if live || risk.wound_down {
+            0
+        } else {
+            (mark.checked_mul(gap_bps)? + BPS - 1) / BPS
+        };
+        let at = if base > 0 {
+            (mark - gap).max(0)
+        } else {
+            mark + gap
+        };
+        let moved = i128::from(risk.funding_index) - i128::from(slot.funding_checkpoint);
+        let value = base
+            .checked_mul(at)?
+            .checked_add(i128::from(slot.quote))?
+            .checked_sub(base.checked_mul(moved)?)?;
+        equity = equity.checked_add(if live { value } else { value.min(0) })?;
+    }
+    Some(equity)
+}
+
 fn grows(base_before: i64, base_after: i64) -> bool {
     let reduced = base_before.signum() == base_after.signum()
         && base_after.unsigned_abs() < base_before.unsigned_abs();
@@ -1012,11 +1044,14 @@ impl World {
         self.liquidate_with(market, liquidator, key, request)
     }
 
-    /// RULES 8.3 written a second time: the most lots a liquidation may take.
+    /// RULES 8.3 written a second time: the most lots a liquidation may take, with equity
+    /// as a liquidation counts it (`try_counted_equity`).
     fn liquidation_cap(&self, market: usize, target: u32, requested: u64) -> Option<u64> {
         let seat = self.seats.get(target as usize)?;
         let params = &self.markets[market].params;
-        let (equity, _, maintenance) = try_margins(seat, &self.risks())?;
+        let risks = self.risks();
+        let (_, _, maintenance) = try_margins(seat, &risks)?;
+        let equity = try_counted_equity(seat, &risks, self.now)?;
         let position = seat.slot(market).unwrap().base.unsigned_abs();
         let mark = i128::from(self.markets[market].price.price);
         let buffer = i128::from(params.liq_buffer_bps);

@@ -34,6 +34,7 @@ fn sample(n: u8) -> RiskRow {
         liq_penalty_bps: 100 + u16::from(n),
         loss_capped: n % 2,
         debt_waits: u8::from(n % 4 == 1),
+        wound_down: u8::from(n % 5 == 0),
         insurance_spent: 9 * n64,
         settled_at: 1_600_000_000 + i64::from(n),
     }
@@ -99,7 +100,8 @@ fn a_row_sits_at_the_fixed_offsets_and_widths() {
     assert_eq!(le16(&page, at + 72), row.liq_penalty_bps);
     assert_eq!(page[at + 74], row.loss_capped);
     assert_eq!(page[at + 75], row.debt_waits);
-    assert!(page[at + 76..at + 80].iter().all(|b| *b == 0));
+    assert_eq!((row.wound_down, page[at + 76]), (1, 1));
+    assert!(page[at + 77..at + 80].iter().all(|b| *b == 0));
     assert_eq!(le64(&page, at + 80), row.insurance_spent);
     assert_eq!(le64(&page, at + 88) as i64, row.settled_at);
 }
@@ -274,7 +276,8 @@ fn a_stored_row_that_breaks_the_layout_is_corrupt() {
         (62, 0),
         (74, 2),
         (75, 2),
-        (76, 1),
+        (76, 2),
+        (77, 1),
         (79, 1),
     ] {
         let mut broken = page.clone();
@@ -347,9 +350,151 @@ fn a_row_that_is_not_96_bytes_does_not_decode_or_encode() {
 fn rewriting_a_row_replaces_it_and_clears_the_reserved_tail() {
     let mut page = empty_page(0);
     write_risk_row(&mut page, 5, &sample(1), 1).unwrap();
-    page[32 + 96 * 5 + 76] = 0xFF;
+    page[32 + 96 * 5 + 77] = 0xFF;
     write_risk_row(&mut page, 5, &sample(2), 2).unwrap();
     assert_eq!(risk_row(&page, 5).unwrap(), sample(2));
+}
+
+#[test]
+fn a_row_with_wound_down_above_one_is_corrupt() {
+    let mut page = empty_page(0);
+    let before = page.clone();
+    let row = RiskRow {
+        wound_down: 2,
+        ..sample(1)
+    };
+    assert_eq!(
+        write_risk_row(&mut page, 0, &row, 4),
+        Err(E::RiskPageCorrupt)
+    );
+    assert_eq!(page, before);
+    let wound = RiskRow {
+        wound_down: 1,
+        ..sample(1)
+    };
+    write_risk_row(&mut page, 0, &wound, 4).unwrap();
+    assert_eq!(risk_row(&page, 0), Ok(wound));
+    assert!(wound.market_risk().wound_down);
+    page[32 + 76] = 2;
+    assert_eq!(risk_row(&page, 0), Err(E::RiskPageCorrupt));
+}
+
+/// A perp market's settings, price and book header, as a mirror reads them.
+fn market_accounts(mark: u64, publish_time: i64) -> (MarketParams, Price, BookHeader) {
+    use bytemuck::Zeroable;
+    let mut params = MarketParams::zeroed();
+    params.kind = KIND_PERP;
+    params.max_price_age = 60;
+    params.status = STATUS_PAUSED;
+    params.oracle_health = ORACLE_SETTLING;
+    params.uncovered_shortfall = 3;
+    let price = Price {
+        price: mark,
+        publish_time,
+        accepted_at: publish_time,
+    };
+    let mut book = BookHeader::zeroed();
+    book.funding_index = 4;
+    (params, price, book)
+}
+
+#[test]
+fn a_later_mirror_keeps_the_settlement_price() {
+    let settled = RiskRow {
+        kind: 2,
+        mark: 950,
+        publish_time: 1_000,
+        wound_down: 1,
+        oracle_health: ORACLE_SETTLING,
+        incident_open: 1,
+        ..RiskRow::default()
+    };
+    let (params, price, book) = market_accounts(1_200, 9_000);
+    let row = settled.mirrored(&params, &price, &book).unwrap();
+    assert_eq!((row.mark, row.publish_time), (950, 1_000));
+    assert_eq!(row.wound_down, 1);
+    assert_eq!(
+        (row.status, row.uncovered_shortfall, row.funding_index),
+        (STATUS_PAUSED, 3, 4),
+        "everything else is mirrored as for any market"
+    );
+
+    let open = RiskRow {
+        wound_down: 0,
+        ..settled
+    };
+    let row = open.mirrored(&params, &price, &book).unwrap();
+    assert_eq!((row.mark, row.publish_time), (1_200, 9_000));
+}
+
+/// A perp row at a fresh mark, open, active and healthy, whose debt waits on its open.
+fn marked_row(now: i64) -> RiskRow {
+    RiskRow {
+        kind: 2,
+        mark: 1_000,
+        publish_time: now,
+        max_price_age: 60,
+        debt_waits: 1,
+        settled_at: 7,
+        ..RiskRow::default()
+    }
+}
+
+#[test]
+fn a_marked_paused_row_clears_only_when_resumed_at_a_fresh_mark() {
+    let now = 5_000;
+    let marked = marked_row(now);
+    let paused = RiskRow {
+        status: STATUS_PAUSED,
+        ..marked
+    };
+    let kept = paused.stamped(&paused, now);
+    assert_eq!((kept.debt_waits, kept.settled_at), (1, now));
+
+    for (row, why) in [
+        (
+            RiskRow {
+                oracle_health: ORACLE_SETTLING,
+                incident_open: 1,
+                ..marked
+            },
+            "settling",
+        ),
+        (
+            RiskRow {
+                oracle_health: ORACLE_DISLOCATED,
+                incident_open: 1,
+                ..marked
+            },
+            "dislocated",
+        ),
+        (
+            RiskRow {
+                wound_down: 1,
+                ..marked
+            },
+            "wound down",
+        ),
+        (
+            RiskRow {
+                session: SESSION_CLOSED,
+                ..marked
+            },
+            "closed",
+        ),
+        (
+            RiskRow {
+                publish_time: now - 61,
+                ..marked
+            },
+            "stale",
+        ),
+    ] {
+        assert_eq!(row.stamped(&paused, now).debt_waits, 1, "{why}");
+    }
+
+    let resumed = marked.stamped(&kept, now + 1);
+    assert_eq!((resumed.debt_waits, resumed.settled_at), (0, now + 1));
 }
 
 fn full_set() -> [Option<RiskRow>; 56] {
@@ -630,6 +775,7 @@ fn row_strategy() -> impl Strategy<Value = RiskRow> {
             liq_penalty_bps: e.1,
             loss_capped: u8::from(e.2 % 2 == 1),
             debt_waits: u8::from(e.3 % 2 == 1),
+            wound_down: u8::from(e.0 % 2 == 1),
             insurance_spent: e.2,
             settled_at: e.3,
         })

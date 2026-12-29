@@ -125,8 +125,7 @@ fn withdraw_under(
     done
 }
 
-/// The rule of 7.5 on, with no wound-down market named, the stocks group planned to gap
-/// `gap` basis points.
+/// The rule of 7.5 on, the stocks group planned to gap `gap` basis points.
 fn valued_across(gap: u16) -> Hold<'static> {
     let mut gap_bps = [0; GROUPS];
     gap_bps[usize::from(STOCKS)] = gap;
@@ -145,14 +144,13 @@ fn valued() -> Hold<'static> {
 
 /// The profit wait with nothing above the seat's collateral held, so a test reaches the
 /// valuation while a market is unsettled.
-fn waiting(now: i64, prices: &[u64]) -> Hold<'_> {
+fn waiting(now: i64) -> Hold<'static> {
     Hold {
         profit_wait: Some(ProfitWait {
             principal: u64::MAX,
             wait: 0,
             last_unsettled: now,
         }),
-        settlement_prices: prices,
         ..valued()
     }
 }
@@ -393,7 +391,7 @@ fn a_leg_with_no_frozen_mark_refuses_every_withdrawal_as_stale() {
     );
     let now = settling.w.now;
     assert_eq!(
-        settling.withdraw(&rows, 1, &waiting(now, &[])),
+        settling.withdraw(&rows, 1, &waiting(now)),
         Err(EngineError::StalePrice),
         "a frozen mark never values a market that is not healthy"
     );
@@ -408,20 +406,21 @@ fn with_the_valuation_marks_off_a_closed_leg_whose_feed_is_silent_blocks_every_w
         off.withdraw(&rows, 1, &Hold::default()),
         Err(EngineError::StalePrice)
     );
-    let prices = [1_100];
-    let named_but_off = Hold {
-        settlement_prices: &prices,
-        ..Hold::default()
+    let (mut wound, rows) = wound_down(1_100);
+    let off_while_waiting = Hold {
+        valuation_marks: false,
+        ..waiting(wound.w.now)
     };
     assert_eq!(
-        off.withdraw(&rows, 1, &named_but_off),
-        Err(EngineError::StalePrice)
+        wound.withdraw(&rows, 1, &off_while_waiting),
+        Err(EngineError::StalePrice),
+        "a wound-down leg is valued only with the valuation marks on"
     );
 }
 
-/// The long of the vector on a market wound down at `price` after its feed died: the row
-/// is settling, and its mark the entry, long stale.
-fn wound_down() -> (Desk, Vec<MarketRisk>) {
+/// The long of the vector on a market whose feed died: the row settling, its mark the
+/// entry, long stale, and its market not wound down.
+fn dead_feed() -> (Desk, Vec<MarketRisk>) {
     let mut d = long_at(1_000, 1_000);
     d.w.now += DEAD;
     let mut rows = d.w.risks();
@@ -429,35 +428,42 @@ fn wound_down() -> (Desk, Vec<MarketRisk>) {
     (d, rows)
 }
 
+/// The long of the vector on a market wound down at `price` after its feed died: the row
+/// settling, flagged wound down and holding the settlement price as its mark.
+fn wound_down(price: u64) -> (Desk, Vec<MarketRisk>) {
+    let (d, mut rows) = dead_feed();
+    rows[d.m].wound_down = true;
+    rows[d.m].mark = price;
+    (d, rows)
+}
+
 #[test]
 fn a_wound_down_leg_is_valued_at_its_settlement_price_with_the_profit_counted_as_zero() {
-    let (mut gain, rows) = wound_down();
+    let (mut gain, rows) = wound_down(1_020);
     let now = gain.w.now;
-    let prices = [1_020];
     assert_eq!(
         gain.withdraw(&rows, 1, &valued()),
         Err(EngineError::OracleIncident),
         "while it settles every collateral withdrawal is held"
     );
     assert_eq!(
-        gain.withdraw(&rows, 7_961, &waiting(now, &prices)),
+        gain.withdraw(&rows, 7_961, &waiting(now)),
         Err(EngineError::InsufficientMargin)
     );
-    assert_eq!(gain.withdraw(&rows, 7_960, &waiting(now, &prices)), Ok(()));
+    assert_eq!(gain.withdraw(&rows, 7_960, &waiting(now)), Ok(()));
 
-    let (mut loss, rows) = wound_down();
-    let prices = [980];
+    let (mut loss, rows) = wound_down(980);
     assert_eq!(
-        loss.withdraw(&rows, 7_841, &waiting(now, &prices)),
+        loss.withdraw(&rows, 7_841, &waiting(now)),
         Err(EngineError::InsufficientMargin)
     );
-    assert_eq!(loss.withdraw(&rows, 7_840, &waiting(now, &prices)), Ok(()));
+    assert_eq!(loss.withdraw(&rows, 7_840, &waiting(now)), Ok(()));
 
-    let (mut unnamed, rows) = wound_down();
+    let (mut unflagged, rows) = dead_feed();
     assert_eq!(
-        unnamed.withdraw(&rows, 1, &waiting(now, &[])),
+        unflagged.withdraw(&rows, 1, &waiting(now)),
         Err(EngineError::StalePrice),
-        "without the settlement price the dead feed values nothing"
+        "a dead feed on a market not wound down values nothing"
     );
 }
 
@@ -501,6 +507,26 @@ fn fresh_world(funds: u64, legs: [(i64, u64, u64); 2], index: i64) -> (World, u3
 }
 
 proptest! {
+    /// A close is accepted only at a mark fresh at that moment (`require_closable`), so every
+    /// accepted close leaves a frozen mark that values the leg for `CLOSED_VALUATION_MAX`
+    /// after it while the market is healthy.
+    #[test]
+    fn every_close_records_a_frozen_mark(
+        close_after in 0i64..=120,
+        read_after in prop_oneof![Just(0i64), Just(CLOSED_VALUATION_MAX), 0..=CLOSED_VALUATION_MAX],
+    ) {
+        let mut d = long_at(1_000, 1_100);
+        let closes_at = d.printed_at + close_after;
+        let market = &d.w.markets[d.m];
+        let closable = require_closable(&market.params, &market.price, closes_at);
+        prop_assert_eq!(closable.is_ok(), close_after <= 60);
+        if closable.is_ok() {
+            d.w.now = closes_at + read_after;
+            let rows = d.closed_after(close_after);
+            prop_assert_eq!(d.withdraw(&rows, 1, &valued()), Ok(()));
+        }
+    }
+
     /// With every held market's mark fresh, turning the valuation of 7.5 on changes no
     /// verdict and no byte, whatever the positions, the resting orders, the funding, the
     /// amount and whether a row reads closed.

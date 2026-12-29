@@ -4,9 +4,10 @@ use crate::isolated::settle_bucket_shortfall;
 use crate::journal::{Journal, Tx, LIQUIDATION_JOURNAL_ENTRIES};
 use crate::loss::{debt_waits_on, LossRules, LossTally};
 use crate::margin::{
-    apply_trade, below_maintenance, equity_of, liquidator_markets_are_usable, margin_times_bps,
-    meets_initial_margin, positions_are_usable_for_liquidation, positions_may_act, settle_in_focus,
-    settle_positions, settle_slot, signed_lots, MarginKind, MarketRisk, Risk,
+    apply_trade, below_maintenance, counted_below_maintenance, counted_equity, counted_maintenance,
+    equity_of, liquidator_markets_are_usable, margin_times_bps, meets_initial_margin,
+    positions_may_act, settle_in_focus, settle_positions, settle_slot, signed_lots, MarginKind,
+    MarketRisk, Risk,
 };
 use crate::math::{
     add, bps_ceil, count, credit_signed, index, mul, notional, signed, sub, u64_from,
@@ -139,19 +140,24 @@ impl LiquidationPlan {
 }
 
 /// RULES 8.3: `liq_penalty_bps` of the mark per lot, rounded up against the target
-/// (RULES 1), but never more than the target can pay: its equity at the mark before
-/// the takeover, shared over the lots taken and rounded down, and nothing when that
-/// equity is not positive. So at the prices this liquidation uses, the insurance seat
-/// pays no part of a liquidator's bonus.
+/// (RULES 1), but never more than the target can pay: its equity as the liquidation
+/// counts it before the takeover (`counted_equity`), shared over the lots taken and
+/// rounded down, and nothing when that equity is not positive. So at the prices this
+/// liquidation uses, the insurance seat pays no part of a liquidator's bonus, and no
+/// penalty comes out of a profit no live mark confirms.
 fn penalty_per_lot(
     seat: &Wide,
     params: &MarketParams,
     risk: &Risk<'_>,
     mark: u64,
     lots: u64,
+    now: i64,
+    settling: bool,
 ) -> EngineResult<u64> {
     let full = u64_from(bps_ceil(u128::from(mark), params.liq_penalty_bps)?)?;
-    let payable = equity_of(seat, risk)?.max(0).unsigned_abs();
+    let payable = counted_equity(seat, risk, now, settling)?
+        .max(0)
+        .unsigned_abs();
     let per_lot = payable
         .checked_div(u128::from(lots))
         .ok_or(EngineError::MathOverflow)?;
@@ -269,9 +275,10 @@ struct Takeover {
 }
 
 /// RULES 8.3: the fewest lots whose takeover brings the target back to maintenance
-/// margin plus the buffer. Closing one lot costs the target the full penalty, rounded
-/// up to a whole atom, and frees the lot's maintenance margin and buffer, so with
-/// margin linear in size the answer is
+/// margin plus the buffer, both as the liquidation counts them (`counted_maintenance`,
+/// `counted_equity`). Closing one lot of the market liquidated, whose mark may act,
+/// costs the target the full penalty, rounded up to a whole atom, and frees the lot's
+/// maintenance margin and buffer, so with margin linear in size the answer is
 /// `ceil(shortage / (mark * (mm_bps + buffer_bps) - 10000 * penalty_per_lot))`, both
 /// sides already multiplied by 10,000. A divisor that is not positive takes the whole
 /// position. A target that keeps part of its position after this size can pay the full
@@ -280,16 +287,18 @@ fn lots_that_restore_margin(
     seat: &Wide,
     params: &MarketParams,
     risk: &Risk<'_>,
+    now: i64,
+    settling: bool,
 ) -> EngineResult<u64> {
     let market_index = usize::from(params.market_id);
     let mark = i128::from(risk.priced(market_index)?.mark);
     let position = i128::from(seat.slot(market_index)?.base.unsigned_abs());
     let buffer = mul(mul(position, mark)?, i128::from(params.liq_buffer_bps))?;
-    let wanted = add(
-        margin_times_bps(seat, risk, MarginKind::Maintenance, None)?,
-        buffer,
+    let wanted = add(counted_maintenance(seat, risk)?, buffer)?;
+    let held = mul(
+        counted_equity(seat, risk, now, settling)?,
+        BPS_DENOMINATOR_SIGNED,
     )?;
-    let held = mul(equity_of(seat, risk)?, BPS_DENOMINATOR_SIGNED)?;
     let shortage = sub(wanted, held)?.max(0);
     let freed_bps = add(i128::from(params.mm_bps), i128::from(params.liq_buffer_bps))?;
     let penalty_per_lot = signed(bps_ceil(mark.unsigned_abs(), params.liq_penalty_bps)?)?;
@@ -315,14 +324,15 @@ fn liquidation_size(
     params: &MarketParams,
     risk: &Risk<'_>,
     requested: u64,
+    now: i64,
+    settling: bool,
 ) -> EngineResult<u64> {
     let position = seat
         .slot(usize::from(params.market_id))?
         .base
         .unsigned_abs();
-    let size = requested
-        .min(position)
-        .min(lots_that_restore_margin(seat, params, risk)?);
+    let restores = lots_that_restore_margin(seat, params, risk, now, settling)?;
+    let size = requested.min(position).min(restores);
     let left = position
         .checked_sub(size)
         .ok_or(EngineError::InvariantBroken)?;
@@ -335,10 +345,11 @@ fn liquidation_size(
 
 /// RULES 8.1 and 8.2, the one decision of whether a seat is to be liquidated on a market:
 /// the account that carries the market, its bucket or the cross account, is brought into
-/// focus and its funding settled; it must hold a position on the market, every market it
-/// holds must have a mark a liquidation may value it at, and its equity must be below
-/// maintenance. Returns the position, or the status a single call ends with. A single
-/// liquidation and the account-wide sweep both decide here, so they cannot differ.
+/// focus and its funding settled; it must hold a position on the market, and its equity
+/// as a liquidation counts it must be below maintenance (`counted_below_maintenance`), so
+/// a leg whose mark may not act counts at its edge and never shields the seat. Returns
+/// the position, or the status a single call ends with. A single liquidation and the
+/// account-wide sweep both decide here, so they cannot differ.
 ///
 /// Under a group cap, `rules.insurance_room` set, the leg `held_back` names waits as not
 /// liquidatable while another leg of its account may be taken now
@@ -364,7 +375,7 @@ fn liquidatable_in_focus(
 }
 
 /// `liquidatable_in_focus` before any leg is held back: the account in focus and its
-/// funding settled, a position on the market, every mark usable, equity under maintenance.
+/// funding settled, a position on the market, counted equity under maintenance.
 fn under_maintenance_in_focus(
     seat: &mut Wide,
     risk: &Risk<'_>,
@@ -378,18 +389,15 @@ fn under_maintenance_in_focus(
     if position == 0 {
         return Ok(Err(LiquidationStatus::NoPosition));
     }
-    if !positions_are_usable_for_liquidation(seat, risk, now, settling)? {
-        return Ok(Err(LiquidationStatus::NotLiquidatable));
-    }
-    if !below_maintenance(seat, risk)? {
+    if !counted_below_maintenance(seat, risk, now, settling)? {
         return Ok(Err(LiquidationStatus::NotLiquidatable));
     }
     Ok(Ok(position))
 }
 
-/// The leg of a cross account in focus, below zero equity, that is taken last: its leg
-/// of the lowest value at the mark, the highest market id on a tie, while any other of its
-/// legs may be taken now, on a market whose mark may act and that is not in
+/// The leg of a cross account in focus, below zero counted equity, that is taken last: its
+/// leg of the lowest value at its stored mark, the highest market id on a tie, while any
+/// other of its legs may be taken now, on a market whose mark may act and that is not in
 /// `rules.paused`. So a takeover that leaves the account flat with a debt is the one of
 /// its largest loss, and the insurance seat pays that loss from its own group's room
 /// (`settle_shortfall`). None for a bucket, an account with one leg or not below zero, or
@@ -401,7 +409,7 @@ fn held_back(
     now: i64,
     rules: &LossRules,
 ) -> EngineResult<Option<usize>> {
-    if seat.holds_isolated(market_index) || equity_of(seat, risk)? >= 0 {
+    if seat.holds_isolated(market_index) || counted_equity(seat, risk, now, rules.settling)? >= 0 {
         return Ok(None);
     }
     let mut legs = 0usize;
@@ -411,7 +419,7 @@ fn held_back(
             continue;
         }
         legs = legs.saturating_add(1);
-        let mark = i128::from(risk.priced(market)?.mark);
+        let mark = i128::from(risk.leg(market)?.mark);
         let value = add(mul(i128::from(slot.base), mark)?, i128::from(slot.quote))?;
         if lowest.is_none_or(|(least, _)| value <= least) {
             lowest = Some((value, market));
@@ -501,8 +509,9 @@ fn take_from_target(
     };
     let target_is_long = position > 0;
     let mark = risk.priced(market_index)?.mark;
-    let liquidated = liquidation_size(seat, params, risk, request.size)?;
-    let penalty = penalty_per_lot(seat, params, risk, mark, liquidated)?;
+    let settling = rules.settling;
+    let liquidated = liquidation_size(seat, params, risk, request.size, now, settling)?;
+    let penalty = penalty_per_lot(seat, params, risk, mark, liquidated, now, settling)?;
     let price = liquidation_price(mark, penalty, target_is_long)?;
     let too_expensive = if target_is_long {
         price > request.worst_price
@@ -721,13 +730,13 @@ fn house_first(
     if base == 0
         || other_legs
         || taker.holds_isolated(market_index)
-        || !positions_are_usable_for_liquidation(&seat, risk, now, settling)?
+        || !positions_may_act(&seat, risk, now, settling)?
         || !positions_may_act(&taker, risk, now, settling)?
-        || !below_maintenance(&seat, risk)?
+        || !counted_below_maintenance(&seat, risk, now, settling)?
     {
         return Ok(none);
     }
-    let equity = equity_of(&seat, risk)?;
+    let equity = counted_equity(&seat, risk, now, settling)?;
     taker.focus(market_index)?;
     settle_in_focus(&mut taker, risk)?;
     let house_base = taker.slot(market_index)?.base;
@@ -944,9 +953,10 @@ fn plan_liquidation(
 /// orders on this market are cancelled, the liquidator takes over the size of RULES 8.3
 /// at the liquidation price, the penalty is split with the insurance seat, and a flat
 /// target with negative equity is covered by the insurance seat, then the fee seat, and
-/// what is left recorded on the market. The same condition holds for every market the
-/// target holds a position on: one that is dislocated, settling or stale reads as not
-/// liquidatable, so the status does not show whether the target holds it.
+/// what is left recorded on the market. Every other leg of the target's account whose
+/// mark may not act, closed, dislocated, settling, stale or wound down, is counted at its
+/// edge (`counted_below_maintenance`): its loss in full and its profit as zero, so it
+/// never shields the target and is never taken over itself.
 ///
 /// An `Err` comes from: a liquidator that is not the seat's owner, whose seat is not
 /// open or is reserved, a paused exchange or market, invalid arguments, or a takeover

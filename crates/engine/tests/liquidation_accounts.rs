@@ -614,7 +614,7 @@ fn a_closed_leg_counts_at_its_frozen_mark_whichever_market_the_call_acts_on() {
 }
 
 #[test]
-fn a_silent_leg_on_an_open_market_still_shields_the_seat_from_the_sweep() {
+fn a_silent_leg_on_an_open_market_never_shields_the_seat_from_the_sweep() {
     let (mut s, long, mut rows) = long_beside_a_closed_market();
     rows[1].session = SESSION_OPEN;
     let outcome = call_metered(
@@ -626,9 +626,10 @@ fn a_silent_leg_on_an_open_market_still_shields_the_seat_from_the_sweep() {
         &mut |_| true,
     )
     .unwrap();
-    assert_eq!(outcome.range.taken, 0);
-    assert!(!outcome.named);
-    assert_eq!(base(&s.w, long, 0), 50);
+    assert_eq!(outcome.range.taken, 1);
+    assert!(!outcome.named, "the silent market is no candidate");
+    assert_eq!(base(&s.w, long, 0), 0);
+    assert_eq!(base(&s.w, long, 1), 2, "the silent leg is left as it was");
 }
 
 /// What a trader holds before the marks move: collateral above its initial margin and a

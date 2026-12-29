@@ -764,6 +764,49 @@ fn a_seat_its_own_numbers_refuse_is_left_as_it_was_and_the_call_goes_on() {
     assert_eq!(desk.wind_down.short_lots, 10, "the short still waits");
 }
 
+/// A refusal that is no seat's own, a broken invariant or a pool that does not read,
+/// refuses the call, so a range never passes over it as one seat's numbers, and nothing
+/// of the call stands.
+#[test]
+fn a_broken_invariant_or_an_unread_pool_refuses_the_call_not_the_seat() {
+    let (mut desk, long, short) = pair();
+    desk.start(900).unwrap();
+    let broken = EngineError::InvariantBroken;
+    let mut no_interest = desk.clone();
+    no_interest.w.markets[WOUND].book.open_interest = 0;
+    assert_eq!(
+        no_interest.settle_or_pass(long, None),
+        Err(broken),
+        "a long of 10 lots on an open interest of none"
+    );
+    let mut no_shorts = desk.clone();
+    no_shorts.wind_down.short_lots = 0;
+    assert_eq!(no_shorts.settle_or_pass(short, None), Err(broken));
+
+    let (mut desk, isolated, _) = bucket_in_debt(0);
+    let before = desk.snapshot();
+    let unread = {
+        let mut view = desk.w.markets[WOUND].as_mut();
+        let mut ledger = ledger(&mut desk.w.header, &mut desk.w.seats);
+        let mut journal = Journal::new(&mut desk.w.journal);
+        settle_wound_down(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            None,
+            &mut desk.wind_down,
+            isolated,
+            None,
+        )
+    };
+    assert_eq!(
+        unread,
+        Err(EngineError::ChainIncomplete),
+        "a bucket read without the pool"
+    );
+    assert!(before == desk.snapshot());
+}
+
 #[test]
 fn resting_orders_are_released_by_a_settlement_even_without_a_position() {
     let (mut desk, long, short) = pair();
@@ -857,14 +900,10 @@ impl Desk {
     }
 }
 
-/// A cross seat long on market `WOUND` and on market `OTHER`, which closed with its feed
-/// silent, settles a loss on `WOUND` that leaves it only the closed leg. Below zero once
-/// that leg is valued at its group's planned gap, it owes a debt no takeover can record
-/// before `OTHER` opens: the settlement marks `OTHER`, as a takeover would, and records no
-/// amount anywhere. Nothing is marked when the leg survives the gap, when its mark may
-/// act, with bit 12 clear, or for a seat the settlement left nothing on.
-#[test]
-fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
+/// A cross seat of 2,500 long 10 lots bought at 1,000 on market `WOUND` and on market
+/// `OTHER`, whose feed is silent since, settled on `WOUND` at 980: it keeps 2,300 and the
+/// leg on `OTHER`. Returns (desk, seat).
+fn settled_beside_other() -> (Desk, u32) {
     let mut desk = Desk::new(0);
     let long = desk.funded(2_500);
     let short = desk.funded(20_000);
@@ -877,6 +916,18 @@ fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
     assert_eq!((settled.base, settled.uncovered), (10, 0));
     assert_eq!(desk.collateral(long), 2_500 - 200);
     assert_eq!(desk.wide(long).slot(OTHER).unwrap().base, 10);
+    (desk, long)
+}
+
+/// A cross seat long on market `WOUND` and on market `OTHER`, which closed with its feed
+/// silent, settles a loss on `WOUND` that leaves it only the closed leg. Below zero once
+/// that leg is valued at its group's planned gap, it owes a debt no takeover can record
+/// before `OTHER` opens: the settlement marks `OTHER`, as a takeover would, and records no
+/// amount anywhere. Nothing is marked when the leg survives the gap, when its mark may
+/// act, with bit 12 clear, or for a seat the settlement left nothing on.
+#[test]
+fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
+    let (mut desk, long) = settled_beside_other();
     let closed = desk.other_closed();
     assert_eq!(
         desk.debt_marks(long, &closed, &marking(2_500)),
@@ -905,6 +956,120 @@ fn a_settlement_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
 
     let flat = desk.funded(1_000);
     assert_eq!(desk.debt_marks(flat, &closed, &marking(2_500)), 0);
+}
+
+/// A settlement that leaves its seat a leg on a dislocated market never fails for it,
+/// with bit 12 set: the leg counts as equity that cannot be computed, so its market is
+/// marked, open and in another group, and the seat stays settled.
+#[test]
+fn a_dislocated_other_leg_never_fails_a_settlement() {
+    let (mut desk, long) = settled_beside_other();
+    desk.set_mark(OTHER, 1_000);
+    let mut dislocated = risks_of(&desk.w);
+    dislocated[OTHER].oracle_health = ORACLE_DISLOCATED;
+    assert_eq!(
+        desk.debt_marks(long, &dislocated, &marking(2_500)),
+        1 << OTHER
+    );
+}
+
+/// A settlement that leaves its seat below zero on a leg that may not act marks that
+/// leg's market, open and in another group: a feed silent past `max_price_age`, or a
+/// market paused on a healthy, fresh feed. Unpaused at a fresh mark the leg may act, and
+/// nothing is marked.
+#[test]
+fn a_settlement_that_leaves_a_debt_on_a_stale_or_paused_leg_marks_that_market() {
+    let (mut desk, long) = settled_beside_other();
+    let stale = risks_of(&desk.w);
+    assert_eq!(desk.debt_marks(long, &stale, &marking(2_500)), 1 << OTHER);
+
+    desk.set_mark(OTHER, 760);
+    let fresh = risks_of(&desk.w);
+    let paused = LossRules {
+        paused: 1 << OTHER,
+        ..marking(2_500)
+    };
+    assert_eq!(
+        desk.debt_marks(long, &fresh, &paused),
+        1 << OTHER,
+        "valued at 760, the leg leaves 2,300 - 2,400 below zero"
+    );
+    assert_eq!(desk.debt_marks(long, &fresh, &marking(2_500)), 0);
+}
+
+impl Desk {
+    /// `keeper` takes over every lot of `target` on market `m` it may, under `rules`, with
+    /// the markets as `risks` holds them.
+    fn liquidate(
+        &mut self,
+        m: usize,
+        risks: &[MarketRisk],
+        keeper: u32,
+        target: u32,
+        rules: &LossRules,
+    ) -> (LiquidationOutcome, LossTally) {
+        let key = self.w.key(keeper);
+        let env = env_of(self.w.now, risks);
+        let long = self.wide(target).slot(m).unwrap().base > 0;
+        let request = LiquidationRequest {
+            target,
+            size: u64::MAX,
+            worst_price: if long { u64::MAX } else { 0 },
+        };
+        let done = {
+            let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            let mut view = self.w.markets[m].as_mut();
+            let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
+            let mut journal = Journal::new(&mut self.w.journal);
+            liquidate_with(
+                &mut ledger,
+                &mut view,
+                &mut journal,
+                Some(&mut store),
+                &env,
+                Trader {
+                    seat: keeper,
+                    owner: &key,
+                },
+                &request,
+                rules,
+            )
+            .unwrap()
+        };
+        self.check_money();
+        done
+    }
+}
+
+/// A seat holding a leg on a wound-down market, whose row carries the settlement price as
+/// its mark, is liquidated on another market: the wound-down leg counts its loss at that
+/// price and shields nothing, is never taken over, and is never marked under bit 12, since
+/// its own settlement books its debt.
+#[test]
+fn a_wound_down_leg_never_shields_the_seat() {
+    let mut desk = Desk::new(0);
+    let long = desk.funded(2_100);
+    let short = desk.funded(50_000);
+    let keeper = desk.funded(50_000);
+    assert_eq!(desk.trade(WOUND, long, short, 1_000, 10), 10);
+    assert_eq!(desk.trade(OTHER, long, short, 1_000, 10), 10);
+    desk.w.now += i64::from(DEAD_AFTER);
+    desk.start(980).unwrap();
+    desk.set_mark(OTHER, 800);
+    let mut rows = risks_of(&desk.w);
+    rows[WOUND].wound_down = true;
+    rows[WOUND].mark = 980;
+
+    let (outcome, tally) = desk.liquidate(OTHER, &rows, keeper, long, &marking(2_500));
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    let wide = desk.wide(long);
+    let left = |m: usize| wide.slot(m).unwrap().base;
+    assert_eq!((left(WOUND), left(OTHER)), (10, 0));
+    assert!(
+        desk.collateral(long) < 200,
+        "the leg's loss of 200 at 980 leaves the account below zero"
+    );
+    assert_eq!(tally.debt_waits, 0, "the wound-down leg is never marked");
 }
 
 #[derive(Clone, Debug)]

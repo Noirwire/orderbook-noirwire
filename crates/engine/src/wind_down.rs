@@ -261,6 +261,15 @@ fn plan_settlement(
     }))
 }
 
+/// Whether a settlement's refusal is the seat's own numbers (05, 7.9): its money beyond
+/// the balance cap, or beyond 64 bits on the way.
+fn is_seats_own(error: EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::BalanceCapExceeded | EngineError::MathOverflow
+    )
+}
+
 /// Settles `seat` on the wound-down `market` at `wind_down.price`, for anyone. Every
 /// resting order of the seat on the market is released, shared quotes included; the
 /// position's funding is settled at the market's index, which no longer moves; and the
@@ -281,9 +290,10 @@ fn plan_settlement(
 /// settled once however often it is named.
 ///
 /// Two kinds of refusal. The outer error refuses the call: `WindDownState` on a market
-/// that is not a wound-down perp, a journal too short, or a write that did not land once
-/// the seat's settlement was planned, after which nothing of the call may stand. The
-/// inner error refuses the seat alone, such as a profit beyond the balance cap: it comes
+/// that is not a wound-down perp, a journal too short, a refusal that is no seat's own
+/// (a broken invariant, a pool that does not read), or a write that did not land once the
+/// seat's settlement was planned, after which nothing of the call may stand. The inner
+/// error refuses the seat alone, for its own numbers only (`is_seats_own`): it comes
 /// before anything is written, every seat and pool position is as it was, and another
 /// seat may still be settled in the same call.
 pub fn settle_wound_down(
@@ -316,7 +326,11 @@ pub fn settle_wound_down(
         }
         Err(error) => {
             journal.undo(ledger.seats, overflow);
-            return Ok(Err(error));
+            return if is_seats_own(error) {
+                Ok(Err(error))
+            } else {
+                Err(error)
+            };
         }
     };
     let plan = journal.conclude(ledger.seats, overflow, Ok(plan))?;

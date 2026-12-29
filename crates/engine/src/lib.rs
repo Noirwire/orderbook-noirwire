@@ -53,6 +53,7 @@ mod wind_down;
 pub use claims::order_may_claim;
 pub use error::{EngineError, EngineResult};
 pub use exits::FIRED_ORDER_FILLS;
+pub use exits::PARENT_ORDERS_PER_CALL;
 pub use exits::{
     attach_exits, audit_heap_range, check_attached, check_attached_specs, exit_body_of, AttachPlan,
     AttachedExit, Parents, COMPANIONS_PER_PASS, EXIT_LIMIT, ORDER_FLAG_ATTACHED, RECORD_GUARANTEED,
@@ -77,10 +78,10 @@ pub use exits::{
 pub use funding::update_funding;
 pub use funding_clock::{
     apply_steps, change_session, check_rate_settings, check_settings_change, holds_house_position,
-    house_lots, house_moved, may_close, saw_last_pause_change, session_trading, settle_clock,
-    start_clock, step_units, stop_clock, touch_clock, FundingClock, HouseSeat, PauseRecord,
-    StepInputs, ASSET_INDEX, CLOCK_IDLE, CLOCK_RUNNING, HOUSE_OWNER_PREFIX, MULT_PPM_MAX,
-    STEP_DENOMINATOR,
+    house_lots, house_moved, may_close, require_closable, saw_last_pause_change, session_trading,
+    settle_clock, start_clock, step_units, stop_clock, touch_clock, FundingClock, HouseSeat,
+    PauseRecord, StepInputs, ASSET_INDEX, CLOCK_IDLE, CLOCK_RUNNING, HOUSE_OWNER_PREFIX,
+    MULT_PPM_MAX, STEP_DENOMINATOR,
 };
 pub use funding_rate::{
     funding_rate_micro_bp, hourly_index_step, hourly_rate_micro_bp, FundingRateParams,

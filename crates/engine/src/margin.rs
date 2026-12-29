@@ -5,6 +5,7 @@ use crate::math::{
 };
 use crate::overflow::{Wide, MAX_POSITIONS};
 use crate::session::{PriceFields, SessionFields, SESSION_CLOSED, SESSION_OPEN};
+use crate::sizing::MIN_GAP_BPS;
 use crate::state::{
     BookHeader, MarketKind, MarketParams, PerpSlot, Price, Side, EMPTY_SLOT, ORACLE_DISLOCATED,
     ORACLE_HEALTHY, ORACLE_SETTLING,
@@ -30,6 +31,12 @@ pub struct MarketRisk {
     /// own accounts hold neither, so `new` reads the market open.
     pub session: u8,
     pub session_changed_at: i64,
+    /// The planned gap of the market's group in basis points, as the root's sizing
+    /// settings hold it, 0 for a market of no group or a table built without them.
+    pub gap_bps: u16,
+    /// The row's wound-down flag: the market is wound down and `mark` is the price it
+    /// settles at (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.9).
+    pub wound_down: bool,
 }
 
 impl MarketRisk {
@@ -45,6 +52,8 @@ impl MarketRisk {
         oracle_health: ORACLE_HEALTHY,
         session: SESSION_OPEN,
         session_changed_at: 0,
+        gap_bps: 0,
+        wound_down: false,
     };
 
     pub fn new(params: &MarketParams, price: &Price, book: &BookHeader) -> MarketRisk {
@@ -60,6 +69,8 @@ impl MarketRisk {
             oracle_health: params.oracle_health,
             session: SESSION_OPEN,
             session_changed_at: 0,
+            gap_bps: 0,
+            wound_down: false,
         }
     }
 
@@ -86,14 +97,21 @@ impl MarketRisk {
         usable.or_else(|| (confirmed && self.is_fresh(now)).then_some(self.mark))
     }
 
-    /// The price a liquidation values a target's leg on this market at, when this is not
-    /// the market liquidated: `liquidation_mark`, or while the row's session is closed its
-    /// frozen mark (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5 and
-    /// 7.8). Never a price a fill or a takeover acts at; a withdrawal reads the frozen mark
-    /// through `withdrawal_price`, with the profit counted as zero.
-    pub(crate) fn valuation_mark(&self, now: i64, settling: bool) -> Option<u64> {
-        self.liquidation_mark(now, settling)
-            .or_else(|| self.frozen_mark(now))
+    /// The price a liquidation counts a target's leg on this market at
+    /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5, "Liquidations, as
+    /// built"): on a wound-down market the mark, its settlement price, with the profit
+    /// counted as zero; a mark that may act (`liquidation_mark`), in full; anything else,
+    /// closed, silent, dislocated or not healthy, the stored mark moved against the leg
+    /// across its group's planned gap, never less than `MIN_GAP_BPS`, with the profit
+    /// counted as zero. A valuation only: never a price a fill or a takeover acts at.
+    fn counted_price(&self, now: i64, settling: bool) -> WithdrawalPrice {
+        if self.wound_down {
+            return WithdrawalPrice::unconfirmed(self.mark, 0);
+        }
+        match self.liquidation_mark(now, settling) {
+            Some(mark) => WithdrawalPrice::live(mark),
+            None => WithdrawalPrice::unconfirmed(self.mark, self.gap_bps.max(MIN_GAP_BPS)),
+        }
     }
 
     /// A closed market's frozen mark: healthy, not zero, stamped no later than `now`, no
@@ -125,13 +143,13 @@ impl MarketRisk {
     }
 
     /// The price a withdrawal values a position on this market at
-    /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5): `settlement`,
-    /// the price a wound-down market settles at, when it is not zero; else a fresh mark;
-    /// else the frozen mark of a closed market, across `gap_bps`, its group's planned
-    /// gap, when that is not zero. None when there is none of them.
-    fn withdrawal_price(&self, now: i64, settlement: u64, gap_bps: u16) -> Option<WithdrawalPrice> {
-        if settlement != 0 {
-            return Some(WithdrawalPrice::unconfirmed(settlement, 0));
+    /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5): on a wound-down
+    /// market the mark, which is then its settlement price; else a fresh mark; else the
+    /// frozen mark of a closed market, across `gap_bps`, its group's planned gap, when that
+    /// is not zero. None when there is none of them.
+    fn withdrawal_price(&self, now: i64, gap_bps: u16) -> Option<WithdrawalPrice> {
+        if self.wound_down {
+            return Some(WithdrawalPrice::unconfirmed(self.mark, 0));
         }
         if self.is_fresh(now) {
             return Some(WithdrawalPrice::live(self.mark));
@@ -158,16 +176,17 @@ pub(crate) fn is_fresh(publish_time: i64, max_age: i64, now: i64) -> bool {
         .is_some_and(|age| age >= 0 && age <= max_age)
 }
 
-/// What a withdrawal values one position at (`MarketRisk::withdrawal_price`).
+/// What a withdrawal values one position at (`MarketRisk::withdrawal_price`), and a
+/// liquidation counts one at (`MarketRisk::counted_price`).
 #[derive(Clone, Copy)]
 struct WithdrawalPrice {
-    /// The price the position's initial margin is taken at.
+    /// The price the position's margin is taken at.
     price: u64,
     /// The planned gap the position is valued across, 0 at a fresh mark or a settlement
     /// price.
     gap_bps: u16,
-    /// True at a fresh mark. At a frozen mark or a settlement price the position's loss
-    /// counts in full and its profit as zero.
+    /// True at a fresh mark. At any other price the position's loss counts in full and its
+    /// profit as zero.
     profit_counts: bool,
 }
 
@@ -180,8 +199,8 @@ impl WithdrawalPrice {
         }
     }
 
-    /// A price no live mark has confirmed: a settlement price, or a frozen mark valued
-    /// across `gap_bps`.
+    /// A price no live mark has confirmed: a settlement price, or a frozen or stored mark
+    /// valued across `gap_bps`.
     fn unconfirmed(price: u64, gap_bps: u16) -> Self {
         WithdrawalPrice {
             price,
@@ -236,18 +255,27 @@ impl<'a> Risk<'a> {
     }
 
     pub(crate) fn priced(&self, market: usize) -> EngineResult<MarketRisk> {
+        let risk = self.leg(market)?;
+        if risk.oracle_health == ORACLE_DISLOCATED {
+            Err(EngineError::OracleDislocated)
+        } else if risk.mark > 0 {
+            Ok(risk)
+        } else {
+            Err(EngineError::PriceUnavailable)
+        }
+    }
+
+    /// The perp market `market` whatever its price: a dislocated feed or a zero mark is
+    /// read too, for a caller that values such a leg without acting on it.
+    /// `MarketDataMissing` for a market that is not a perp or not in the table.
+    pub(crate) fn leg(&self, market: usize) -> EngineResult<MarketRisk> {
         let found = match self.active {
             Some((active, risk)) if active == market => Some(risk),
             _ => self.markets.get(market).copied(),
         };
-        match found {
-            Some(risk) if risk.is_perp && risk.oracle_health == ORACLE_DISLOCATED => {
-                Err(EngineError::OracleDislocated)
-            }
-            Some(risk) if risk.is_perp && risk.mark > 0 => Ok(risk),
-            Some(risk) if risk.is_perp => Err(EngineError::PriceUnavailable),
-            _ => Err(EngineError::MarketDataMissing),
-        }
+        found
+            .filter(|risk| risk.is_perp)
+            .ok_or(EngineError::MarketDataMissing)
     }
 }
 
@@ -304,8 +332,9 @@ pub(crate) fn settle_positions(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult
 }
 
 /// `settle_positions` over the account the seat is focused on alone (`Wide::focus`): one
-/// bucket's slot, or every slot in cross margin. A market outside it is never read, so one
-/// that cannot be priced never stops a call judged on the other account.
+/// bucket's slot, or every slot in cross margin. A market outside it is never read, and a
+/// market in it is read for its funding index alone (`Risk::leg`), so a leg that cannot be
+/// priced never stops a call.
 pub(crate) fn settle_in_focus(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult<()> {
     let mut held = [None; MAX_POSITIONS];
     let live = seat.in_focus().filter(|(_, slot)| slot.base != 0);
@@ -313,7 +342,7 @@ pub(crate) fn settle_in_focus(seat: &mut Wide, risk: &Risk<'_>) -> EngineResult<
         *at = Some(market);
     }
     for market in held.into_iter().flatten() {
-        let funding_index = risk.priced(market)?.funding_index;
+        let funding_index = risk.leg(market)?.funding_index;
         settle_slot(seat.slot_mut(market)?, funding_index)?;
     }
     Ok(())
@@ -369,13 +398,44 @@ pub(crate) fn worst_case_lots(
 /// the account the seat is focused on (`Wide::focus`): collateral and the slots in cross
 /// margin, or one isolated slot and its bucket's cash.
 pub(crate) fn equity_of(seat: &Wide, risk: &Risk<'_>) -> EngineResult<i128> {
+    equity_by(seat, |market, slot| {
+        let priced = risk.priced(market)?;
+        slot_value(slot, priced.mark, priced.funding_index)
+    })
+}
+
+/// RULES 8: equity as a liquidation counts it, of the account the seat is focused on: each
+/// leg read whatever its price (`Risk::leg`) and valued at its `MarketRisk::counted_price`,
+/// so a leg whose mark may not act adds its loss there and never its profit. A slot with
+/// no position counts in full, as `equity_of` counts it.
+pub(crate) fn counted_equity(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    now: i64,
+    settling: bool,
+) -> EngineResult<i128> {
+    equity_by(seat, |market, slot| {
+        let leg = risk.leg(market)?;
+        let at = match slot.base {
+            0 => WithdrawalPrice::live(leg.mark),
+            _ => leg.counted_price(now, settling),
+        };
+        withdrawal_value(slot, &leg, at)
+    })
+}
+
+/// Collateral, or the bucket's cash, plus `value` of each slot of the account in focus that
+/// holds a position or a quote.
+fn equity_by(
+    seat: &Wide,
+    mut value: impl FnMut(usize, &PerpSlot) -> EngineResult<i128>,
+) -> EngineResult<i128> {
     let mut total = i128::from(seat.money()?);
     for (market, slot) in seat.in_focus() {
         if slot.base == 0 && slot.quote == 0 {
             continue;
         }
-        let priced = risk.priced(market)?;
-        total = add(total, slot_value(slot, priced.mark, priced.funding_index)?)?;
+        total = add(total, value(market, slot)?)?;
     }
     Ok(total)
 }
@@ -396,12 +456,34 @@ pub(crate) fn margin_times_bps(
     kind: MarginKind,
     pending: Option<&PendingOrder>,
 ) -> EngineResult<i128> {
+    margin_times_bps_by(seat, |market| risk.priced(market), kind, pending)
+}
+
+/// RULES 8: maintenance margin as a liquidation counts it, multiplied by 10,000: each leg
+/// read whatever its price (`Risk::leg`) and taken at its stored mark, so no leg ever
+/// lowers the requirement.
+pub(crate) fn counted_maintenance(seat: &Wide, risk: &Risk<'_>) -> EngineResult<i128> {
+    margin_times_bps_by(
+        seat,
+        |market| risk.leg(market),
+        MarginKind::Maintenance,
+        None,
+    )
+}
+
+/// `margin_times_bps` with each market read by `read`.
+fn margin_times_bps_by(
+    seat: &Wide,
+    read: impl Fn(usize) -> EngineResult<MarketRisk>,
+    kind: MarginKind,
+    pending: Option<&PendingOrder>,
+) -> EngineResult<i128> {
     let mut total: i128 = 0;
     for (market, slot) in seat.in_focus() {
         let on_this_market = pending.filter(|order| order.market == market);
         total = add(
             total,
-            slot_requirement(slot, market, risk, kind, on_this_market)?,
+            slot_requirement(slot, market, &read, kind, on_this_market)?,
         )?;
     }
     let unheld = match pending {
@@ -411,7 +493,7 @@ pub(crate) fn margin_times_bps(
     if let Some(order) = unheld {
         total = add(
             total,
-            slot_requirement(&EMPTY_SLOT, order.market, risk, kind, Some(order))?,
+            slot_requirement(&EMPTY_SLOT, order.market, &read, kind, Some(order))?,
         )?;
     }
     Ok(total)
@@ -421,7 +503,7 @@ pub(crate) fn margin_times_bps(
 fn slot_requirement(
     slot: &PerpSlot,
     market: usize,
-    risk: &Risk<'_>,
+    read: &impl Fn(usize) -> EngineResult<MarketRisk>,
     kind: MarginKind,
     pending: Option<&PendingOrder>,
 ) -> EngineResult<i128> {
@@ -432,7 +514,7 @@ fn slot_requirement(
     if size == 0 {
         return Ok(0);
     }
-    let priced = risk.priced(market)?;
+    let priced = read(market)?;
     let bps = match kind {
         MarginKind::Initial => priced.im_bps,
         MarginKind::Maintenance => priced.mm_bps,
@@ -461,9 +543,9 @@ pub(crate) fn meets_initial_margin(
 }
 
 /// RULES 6 for a withdrawal: `meets_initial_margin`, or with `valuation`, the hold that
-/// names each wound-down market's settlement price and each group's planned gap, each
-/// position of the account at its `MarketRisk::withdrawal_price`: at a fresh mark as
-/// `meets_initial_margin` counts it; at a settlement price, or at a frozen mark moved
+/// names each group's planned gap, each position of the account at its
+/// `MarketRisk::withdrawal_price`: at a fresh mark as `meets_initial_margin` counts it; at
+/// the settlement price a wound-down market's row holds, or at a frozen mark moved
 /// against it across its group's planned gap, with its loss there in full and its profit
 /// as zero; and its initial margin at the fresh mark, the settlement price or the frozen
 /// mark (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5). A slot with
@@ -503,16 +585,11 @@ pub(crate) fn withdrawal_equity(
     now: i64,
     hold: &Hold<'_>,
 ) -> EngineResult<i128> {
-    let mut equity = i128::from(seat.money()?);
-    for (market, slot) in seat.in_focus() {
-        if slot.base == 0 && slot.quote == 0 {
-            continue;
-        }
+    equity_by(seat, |market, slot| {
         let priced = risk.priced(market)?;
         let at = slot_withdrawal_price(slot, &priced, now, hold, market)?;
-        equity = add(equity, withdrawal_value(slot, &priced, at)?)?;
-    }
-    Ok(equity)
+        withdrawal_value(slot, &priced, at)
+    })
 }
 
 /// What a withdrawal under `hold` values `slot` on `market` at: its mark for a slot with
@@ -547,13 +624,27 @@ fn withdrawal_price_of(
     hold: &Hold<'_>,
     market: usize,
 ) -> Option<WithdrawalPrice> {
-    priced.withdrawal_price(now, hold.settlement_of(market), hold.planned_gap(market))
+    priced.withdrawal_price(now, hold.planned_gap(market))
 }
 
 /// RULES 8: liquidatable when equity is below maintenance margin.
 pub(crate) fn below_maintenance(seat: &Wide, risk: &Risk<'_>) -> EngineResult<bool> {
     let equity = equity_of(seat, risk)?;
     let required = margin_times_bps(seat, risk, MarginKind::Maintenance, None)?;
+    Ok(mul(equity, BPS_DENOMINATOR_SIGNED)? < required)
+}
+
+/// RULES 8 as a liquidation judges a target: `counted_equity` below `counted_maintenance`.
+/// A leg whose mark may not act only ever lowers the one and raises the other, so it never
+/// makes a seat harder to liquidate.
+pub(crate) fn counted_below_maintenance(
+    seat: &Wide,
+    risk: &Risk<'_>,
+    now: i64,
+    settling: bool,
+) -> EngineResult<bool> {
+    let equity = counted_equity(seat, risk, now, settling)?;
+    let required = counted_maintenance(seat, risk)?;
     Ok(mul(equity, BPS_DENOMINATOR_SIGNED)? < required)
 }
 
@@ -575,9 +666,8 @@ pub(crate) fn positions_are_fresh(seat: &Wide, risk: &Risk<'_>, now: i64) -> Eng
 }
 
 /// RULES 9 for a withdrawal: `require_fresh_positions`, or with `valuation`, the hold that
-/// names each wound-down market's settlement price and each group's planned gap, every
-/// market where the account holds a position needs a `MarketRisk::withdrawal_price`
-/// (`StalePrice`).
+/// names each group's planned gap, every market where the account holds a position needs a
+/// `MarketRisk::withdrawal_price` (`StalePrice`).
 pub(crate) fn require_withdrawal_prices(
     seat: &Wide,
     risk: &Risk<'_>,
@@ -597,23 +687,8 @@ pub(crate) fn require_withdrawal_prices(
     }
 }
 
-/// RULES 8: a liquidation values every market where the target holds a position, and
-/// needs each of them healthy with a mark no older than that market's `max_price_age`,
-/// or closed with a frozen mark (`MarketRisk::valuation_mark`). The market liquidated is
-/// read from its own accounts, open, so its leg always needs a mark that may act.
-pub(crate) fn positions_are_usable_for_liquidation(
-    seat: &Wide,
-    risk: &Risk<'_>,
-    now: i64,
-    settling: bool,
-) -> EngineResult<bool> {
-    positions_fresh_by(seat, risk, |_, market| {
-        market.valuation_mark(now, settling).is_some()
-    })
-}
-
-/// The same test for a seat that takes a position over: every market where it holds a
-/// position needs a mark that may act, never a frozen one.
+/// RULES 8 for a seat that takes a position over: every market where it holds a position
+/// needs a mark that may act, never a frozen one.
 pub(crate) fn positions_may_act(
     seat: &Wide,
     risk: &Risk<'_>,
@@ -712,12 +787,11 @@ impl Wide {
         )?)
     }
 
-    /// RULES 8: equity below maintenance margin and a usable mark, healthy and no older
-    /// than `max_price_age`, on `market`, the one to be liquidated, and on every market
-    /// the seat holds a position on, as `liquidate` requires. A seat holding an unusable
-    /// market reads as not liquidatable, which is what `liquidate` reports for it. A
-    /// market held in isolated margin is judged on its bucket alone, every other on the
-    /// cross account.
+    /// RULES 8: a usable mark, healthy and no older than `max_price_age`, on `market`, the
+    /// one to be liquidated, and equity below maintenance margin as `liquidate` counts
+    /// them (`counted_below_maintenance`): every other leg whose mark may not act at its
+    /// edge, never shielding the seat. A market held in isolated margin is judged on its
+    /// bucket alone, every other on the cross account.
     pub fn is_liquidatable(
         &self,
         markets: &[MarketRisk],
@@ -728,12 +802,8 @@ impl Wide {
         let priced = risk.priced(market)?;
         let mut account = *self;
         account.focus(market)?;
-        let usable = priced.usable_mark(now).is_some()
-            && matches!(
-                positions_are_usable_for_liquidation(&account, &risk, now, false),
-                Ok(true)
-            );
-        Ok(usable && below_maintenance(&account, &risk)?)
+        Ok(priced.usable_mark(now).is_some()
+            && counted_below_maintenance(&account, &risk, now, false)?)
     }
 }
 

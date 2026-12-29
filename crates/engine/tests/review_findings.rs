@@ -350,7 +350,7 @@ fn finding_6_only_the_liquidators_own_state_produces_an_error() {
 }
 
 #[test]
-fn finding_7_a_stale_feed_on_another_market_the_target_holds_stops_its_liquidation() {
+fn finding_7_a_stale_feed_on_another_market_the_target_holds_never_shields_it() {
     let mut w = World::new(10, 8);
     let m0 = w.add_market(perp_params(0));
     let m1 = w.add_market(perp_params(1));
@@ -364,10 +364,13 @@ fn finding_7_a_stale_feed_on_another_market_the_target_holds_stops_its_liquidati
     w.now += 301;
     w.set_price(m0, 900);
     assert!(
-        !w.is_liquidatable(target, m0),
-        "the target holds the stale market m1"
+        w.is_liquidatable(target, m0),
+        "the stale leg on m1 counts at its edge, so it never shields the target"
     );
-    assert!(!w.is_liquidatable(target, m1));
+    assert!(
+        !w.is_liquidatable(target, m1),
+        "a stale market is never taken"
+    );
 
     let by_a_stale_holder = w
         .liquidate(m0, holder_on_the_stale_market, target, 10)
@@ -382,10 +385,13 @@ fn finding_7_a_stale_feed_on_another_market_the_target_holds_stops_its_liquidati
 
     assert_eq!(
         on_the_fresh_market.status,
-        LiquidationStatus::NotLiquidatable,
-        "RULES 8: every market the target holds must have a usable mark"
+        LiquidationStatus::Liquidated,
+        "RULES 8: the target's stale leg counts for its loss and never for a profit"
     );
-    assert_eq!(on_the_fresh_market.liquidated, 0);
+    assert_eq!(
+        (on_the_fresh_market.liquidated, on_the_fresh_market.price),
+        (10, 891)
+    );
     assert_eq!(on_the_stale_market.status, LiquidationStatus::StalePrice);
     assert_eq!(w.slot(target, m1).base, 1);
 }

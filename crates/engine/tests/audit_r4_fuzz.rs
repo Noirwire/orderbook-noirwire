@@ -261,7 +261,7 @@ fn any_op() -> impl Strategy<Value = Op> {
         (any_asset(), 1u64..400).prop_map(|(asset, amount)| Op::CollectFees { asset, amount });
     let caps = (
         (any_market(), 1u64..120, 1u64..60),
-        (1u16..700, 1u16..4, 1i64..120),
+        (1u16..700, 1u16..4, MIN_SETTLE_WINDOW..120),
     )
         .prop_map(
             |((market, open_interest_cap, position_cap), (max_move_bps, gap, window))| {
@@ -365,7 +365,7 @@ impl Fuzz {
         tight.max_open_orders = 4;
         tight.open_interest_cap = 60;
         tight.position_cap = 20;
-        tight.settle_window = 30;
+        tight.settle_window = MIN_SETTLE_WINDOW;
         tight.funding_interval = 60;
         tight.liq_buffer_bps = 100;
         tight.liq_insurance_share_bps = 5_000;
@@ -388,7 +388,7 @@ impl Fuzz {
         loose.max_open_orders = 4;
         let mut spot = spot_params(2);
         spot.max_open_orders = 3;
-        spot.settle_window = 45;
+        spot.settle_window = MIN_SETTLE_WINDOW;
         for params in [tight, loose, spot] {
             assert!(params.check().is_ok(), "{params:?}");
             w.add_market(params);
@@ -468,6 +468,19 @@ impl Fuzz {
         self.positions(seat)
             .iter()
             .any(|(_, health)| *health == ORACLE_DISLOCATED)
+    }
+
+    /// Each market where `seat` holds a position and the feed is dislocated, with the
+    /// position's size.
+    fn dislocated_legs(&self, seat: u32) -> Vec<(usize, i64)> {
+        let Some(state) = self.w.seats.get(seat as usize) else {
+            return Vec::new();
+        };
+        PERPS
+            .iter()
+            .filter(|&&m| state.perp()[m].base != 0 && self.health(m) == ORACLE_DISLOCATED)
+            .map(|&m| (m, state.perp()[m].base))
+            .collect()
     }
 
     fn order_price(&self, market: usize, level: i64) -> u64 {
@@ -964,7 +977,7 @@ fn liquidate(
 ) {
     let health = f.health(market);
     let liquidator_on_dislocated = f.holds_on_dislocated(liquidator);
-    let target_on_dislocated = f.holds_on_dislocated(target);
+    let dislocated_legs = f.dislocated_legs(target);
     let result = f.w.liquidate(market, liquidator, target, size);
     seen.note(&result);
     let Ok(outcome) = result else {
@@ -982,9 +995,10 @@ fn liquidate(
         !liquidator_on_dislocated,
         "RULES 8 a liquidator on a dislocated market"
     );
-    assert!(
-        !target_on_dislocated,
-        "RULES 8 a target that cannot be valued"
+    assert_eq!(
+        f.dislocated_legs(target),
+        dislocated_legs,
+        "RULES 8 a target's dislocated leg counts at its edge and is never taken"
     );
     assert_eq!(
         health, ORACLE_HEALTHY,
@@ -1205,15 +1219,15 @@ fn a_liquidator_on_a_stale_feed_reads_stale_price_before_its_worst_price() {
 
 #[test]
 fn every_global_invariant_holds_across_price_source_caps_funding_and_liquidation_seed_41() {
-    assert_exercised(&run(41, 1_500));
+    assert_exercised(&run(41, 2_000));
 }
 
 #[test]
 fn every_global_invariant_holds_across_price_source_caps_funding_and_liquidation_seed_42() {
-    assert_exercised(&run(42, 1_500));
+    assert_exercised(&run(42, 2_000));
 }
 
 #[test]
 fn every_global_invariant_holds_across_price_source_caps_funding_and_liquidation_seed_44() {
-    assert_exercised(&run(44, 1_500));
+    assert_exercised(&run(44, 2_000));
 }

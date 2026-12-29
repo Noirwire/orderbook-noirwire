@@ -314,7 +314,10 @@ fn an_observation_that_is_not_newer_or_from_the_future_or_too_old_is_refused() {
     feed.after(5);
     assert_eq!(feed.sync(1_000, START), Err(E::PriceTimeWentBackwards));
     assert_eq!(feed.sync(1_000, START - 1), Err(E::PriceTimeWentBackwards));
-    assert_eq!(feed.sync(1_000, feed.now + 1), Err(E::PriceFromTheFuture));
+    assert_eq!(
+        feed.sync(1_000, feed.now + MAX_CLOCK_LEAD + 1),
+        Err(E::PriceFromTheFuture)
+    );
     let max_age = feed.params.max_price_age;
     feed.after(max_age);
     assert_eq!(feed.sync(1_000, START + 4), Err(E::PriceTooOld));
@@ -325,6 +328,74 @@ fn an_observation_that_is_not_newer_or_from_the_future_or_too_old_is_refused() {
     );
     assert_eq!(feed.sync(0, feed.now), Err(E::ZeroPrice));
     assert_eq!(feed.sync(-1_000, feed.now), Err(E::ZeroPrice));
+}
+
+#[test]
+fn a_print_one_second_ahead_of_the_clock_keeps_the_market_fresh() {
+    let mut feed = Feed::at(1_000);
+    feed.after(1);
+    feed.sync(1_010, feed.now + 1).unwrap();
+    assert_eq!(feed.mark(), 1_010);
+    assert_eq!(feed.feed.price.publish_time, feed.now);
+    assert_eq!(feed.feed.price.accepted_at, feed.now);
+    assert_eq!(
+        feed.feed.source.publish_time,
+        feed.now + 1,
+        "the source record keeps the stamp as published"
+    );
+    assert!(is_fresh_mark(&feed));
+}
+
+fn is_fresh_mark(feed: &Feed) -> bool {
+    let age = feed.now - feed.feed.price.publish_time;
+    age >= 0 && age <= feed.params.max_price_age
+}
+
+#[test]
+fn a_print_three_seconds_ahead_is_refused() {
+    let mut feed = Feed::at(1_000);
+    feed.after(1);
+    assert_eq!(feed.sync(1_010, feed.now + 3), Err(E::PriceFromTheFuture));
+    assert_eq!(feed.sync(1_010, feed.now + 2), Ok(()));
+}
+
+#[test]
+fn a_print_ahead_of_the_clock_then_an_older_one_is_refused_as_going_backwards() {
+    let mut feed = Feed::at(1_000);
+    feed.after(1);
+    feed.sync(1_005, feed.now + 2).unwrap();
+    feed.after(1);
+    assert_eq!(
+        feed.sync(1_010, feed.now),
+        Err(E::PriceTimeWentBackwards),
+        "stamped one second ahead of the clock a second ago, so it is older than the last"
+    );
+}
+
+#[test]
+fn the_print_after_a_clamped_one_meets_the_gap_rule() {
+    let mut feed = Feed::at(1_000);
+    feed.params.min_publish_gap = 1;
+    feed.after(1);
+    feed.sync(1_005, feed.now + 2).unwrap();
+    let first = feed.now;
+    feed.after(1);
+    feed.sync(1_010, feed.now + 2).unwrap();
+    assert_eq!(feed.mark(), 1_010);
+    assert_eq!(feed.feed.price.publish_time, first + 1);
+}
+
+#[test]
+fn a_stored_settle_window_below_the_floor_settles_for_the_floor() {
+    let mut feed = Feed::at(1_000);
+    feed.params.settle_window = 0;
+    feed.after(1).next(800).unwrap();
+    feed.after(1).next(790).unwrap();
+    assert_eq!(feed.health(), ORACLE_SETTLING);
+    assert_eq!(
+        feed.feed.incident.settle_until,
+        feed.now + MIN_SETTLE_WINDOW
+    );
 }
 
 #[test]
@@ -557,7 +628,7 @@ fn settling_again_keeps_the_later_end() {
     assert_eq!((feed.mark(), feed.health()), (600, ORACLE_SETTLING));
     assert_eq!(feed.feed.incident.settle_until, feed.now + WINDOW);
     let later = feed.feed.incident.settle_until;
-    feed.params.settle_window = 10;
+    feed.params.settle_window = MIN_SETTLE_WINDOW;
     feed.after(1).next(400).unwrap();
     feed.after(1).next(400).unwrap();
     assert_eq!(feed.feed.incident.settle_until, later, "never shortened");
@@ -781,7 +852,7 @@ fn a_resting_order_of_a_seat_holding_a_dislocated_market_is_cancelled_when_reach
 }
 
 #[test]
-fn a_seat_holding_a_dislocated_market_cannot_trade_be_liquidated_or_liquidate_elsewhere() {
+fn a_seat_holding_a_dislocated_market_cannot_trade_or_liquidate_and_its_leg_never_shields_it() {
     let mut w = two_perps();
     let holder = funded(&mut w, 2_000);
     let other = funded(&mut w, 10_000);
@@ -806,9 +877,19 @@ fn a_seat_holding_a_dislocated_market_cannot_trade_be_liquidated_or_liquidate_el
         "refused up front, not by the fill checks"
     );
     let as_target = w.liquidate(1, maker, target, 10).unwrap();
-    assert_eq!(as_target.status, LiquidationStatus::NotLiquidatable);
+    assert_eq!(
+        (as_target.status, as_target.liquidated, as_target.price),
+        (LiquidationStatus::Liquidated, 5, 91),
+        "the dislocated leg counts at its edge from the last accepted mark"
+    );
     let as_liquidator = w.liquidate(1, holder, target, 10).unwrap();
     assert_eq!(as_liquidator.status, LiquidationStatus::StalePrice);
+    let on_the_dislocated_market = w.liquidate(0, maker, target, 1).unwrap();
+    assert_eq!(
+        on_the_dislocated_market.status,
+        LiquidationStatus::StalePrice
+    );
+    assert_eq!(w.slot(target, 0).base, 1);
     w.cancel_all(1, maker, 8).unwrap();
 }
 

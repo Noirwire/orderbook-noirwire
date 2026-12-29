@@ -18,6 +18,8 @@
 //! reports privately; only a spec that contradicts itself, or bytes that contradict each
 //! other, are errors.
 
+use core::cell::Cell;
+
 use crate::book::crosses;
 use crate::bytes::{get_array, put};
 use crate::error::{EngineError, EngineResult};
@@ -83,6 +85,14 @@ pub const CHORES_PER_PASS: usize = 12;
 /// their turns, and none waits behind others looked for in every pass. Four whole sides
 /// of 1,024.
 pub const PARENT_ORDERS_PER_PASS: usize = 4_096;
+/// The resting orders any other call reads at most to find the orders parent-bound records
+/// cover (`Parents::of`), each look charged a whole side of the book as in a pass, and each
+/// order looked for once a call however often its records are judged. The look that would
+/// pass this counts its order as resting, as a judgment with no book does, so the record
+/// is kept, counted and listed as waiting, never released on a guess, and a later call or
+/// pass looks again. One whole side of 1,024, so a call always pays for one look, about
+/// 25,600 compute units.
+pub const PARENT_ORDERS_PER_CALL: usize = 1_024;
 /// The count of orders read once a look was refused.
 const LOOKS_SPENT: usize = usize::MAX;
 /// `Order.flags` bit 1: exits name the resting order as the parent whose fills they
@@ -110,8 +120,8 @@ pub const FIRED_ORDER_STEPS: u32 = 10;
 /// quarter of one. The first `FIRED_ORDER_REMOVALS` it holds back are removed once its
 /// budget ends on them, so an attempt removes only what stood between it and the rest of
 /// the book: one that fills behind them leaves them, one that walks every order it crosses
-/// and fills nothing removes nothing, and an order resting under a shared budget is never
-/// held back. A wall of such orders deeper than `FIRED_ORDER_PASSES` thus loses
+/// and fills nothing removes nothing, and one resting under a shared budget is held back
+/// as any other. A wall of such orders deeper than `FIRED_ORDER_PASSES` thus loses
 /// `FIRED_ORDER_REMOVALS` at each attempt, and nobody can rest it again while the stop
 /// holds; a shallower one leaves the attempt at least one fill. Every other such order the
 /// attempt passes it leaves, as an ordinary order skips one, at `SKIPS_PER_STEP` a step.
@@ -2115,7 +2125,7 @@ fn next_due(
     market: &MarketMut<'_>,
     at: FireAt,
     budget: &mut PassBudget,
-    read: &core::cell::Cell<usize>,
+    read: &Cell<usize>,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<Due>> {
     while let Some((region, entry)) = lane_root(heap, lane, at.mark, at.now)? {
@@ -2282,13 +2292,13 @@ enum Judged {
 
 /// Judges `record`, on the seat's list `list`: stale when the seat is not open, the
 /// record expired, the seat's epoch moved, the seat's position on the record's market
-/// (`position`) keeps its list elsewhere, the slot's generation is not the record's (the
-/// position it was set on, or the one its order was sent beside, ended or flipped), the
-/// position is not open on the side the record closes, or the record is spent. A
-/// parent-bound record whose order `parents` no longer holds resting (an order `parents`
-/// cannot tell of counts as resting) gets `RECORD_PARENT_DONE`; while its order rests, one
-/// with nothing left to close waits, and so does one whose order has opened nothing yet on
-/// a flat slot of its generation.
+/// (`position`) keeps its list elsewhere, or the slot's generation is not the record's (the
+/// position it was set on, or the one its order was sent beside, ended or flipped), all
+/// before any look at the book; else when the position is not open on the side the record
+/// closes, or the record is spent. A parent-bound record whose order `parents` no longer
+/// holds resting (an order `parents` cannot tell of counts as resting) gets
+/// `RECORD_PARENT_DONE`; while its order rests, one with nothing left to close waits, and
+/// so does one whose order has opened nothing yet on a flat slot of its generation.
 fn judge(
     seat: &Seat,
     seat_index: u32,
@@ -2302,7 +2312,8 @@ fn judge(
         return Judged::Stale;
     };
     let expired = record.expiry != 0 && now > record.expiry;
-    if !seat.is_open() || expired || record.key_epoch != seat.seat_epoch() {
+    let ended = record.economic_gen != held.generation;
+    if !seat.is_open() || expired || record.key_epoch != seat.seat_epoch() || ended {
         return Judged::Stale;
     }
     if record.is_parent_bound() && !record.parent_done() {
@@ -2312,9 +2323,6 @@ fn judge(
         if !rests {
             record.flags |= RECORD_PARENT_DONE;
         }
-    }
-    if record.economic_gen != held.generation {
-        return Judged::Stale;
     }
     if held.base == 0 {
         return if record.is_parent_bound() && !record.parent_done() {
@@ -2335,15 +2343,61 @@ fn judge(
 
 /// The resting orders of one market as a call sees them, to tell whether the order a
 /// parent-bound record covers still rests: it does while the side it rests on holds an
-/// order of that sequence, of the record's seat, that has not expired.
-#[derive(Clone, Copy)]
+/// order of that sequence, of the record's seat, that has not expired. Each look is charged
+/// the whole side it reads, against `PARENT_ORDERS_PER_CALL`, or within a fire pass against
+/// the pass's own count (`within`), and each order is looked for once: a record judged
+/// again reads the answer its order got (`Looked`).
 pub struct Parents<'a> {
     bids: &'a [Order],
     asks: &'a [Order],
     now: i64,
-    /// The orders a fire pass has read so far, against `PARENT_ORDERS_PER_PASS`; `None`
-    /// reads without a bound.
-    read: Option<&'a core::cell::Cell<usize>>,
+    read: Reads<'a>,
+    looked: Cell<Looked>,
+}
+
+/// The orders a `Parents` has read so far.
+enum Reads<'a> {
+    /// A call's own count, against `PARENT_ORDERS_PER_CALL`.
+    Call(Cell<usize>),
+    /// A fire pass's count, against `PARENT_ORDERS_PER_PASS`.
+    Pass(&'a Cell<usize>),
+}
+
+/// The orders looked for most, which is every order the records of one list ride on.
+const LOOKED_KEPT: usize = EXIT_LIMIT as usize;
+
+/// The orders a `Parents` has looked for, by sequence (one order of the market each), and
+/// whether each rests, one bit of `resting` an entry.
+#[derive(Clone, Copy, Default)]
+struct Looked {
+    seqs: [u64; LOOKED_KEPT],
+    resting: u8,
+    count: u8,
+}
+
+impl Looked {
+    fn answer(&self, seq: u64) -> Option<bool> {
+        self.seqs
+            .iter()
+            .take(usize::from(self.count))
+            .position(|kept| *kept == seq)
+            .map(|at| self.resting & (1 << at) != 0)
+    }
+
+    fn full(&self) -> bool {
+        usize::from(self.count) >= LOOKED_KEPT
+    }
+
+    fn keep(&mut self, seq: u64, rests: bool) {
+        let at = usize::from(self.count);
+        if let Some(kept) = self.seqs.get_mut(at) {
+            *kept = seq;
+            if rests {
+                self.resting |= 1 << at;
+            }
+            self.count = self.count.saturating_add(1);
+        }
+    }
 }
 
 impl<'a> Parents<'a> {
@@ -2368,35 +2422,47 @@ impl<'a> Parents<'a> {
             bids: live(bids, header.bid_count),
             asks: live(asks, header.ask_count),
             now,
-            read: None,
+            read: Reads::Call(Cell::new(0)),
+            looked: Cell::new(Looked::default()),
         }
     }
 
     /// The same orders, each look charged to a fire pass's count `read`.
-    fn within(self, read: &'a core::cell::Cell<usize>) -> Parents<'a> {
+    fn within(self, read: &'a Cell<usize>) -> Parents<'a> {
         Parents {
-            read: Some(read),
+            read: Reads::Pass(read),
             ..self
         }
     }
 
     /// Whether the order `seq` of `seat` still rests: a bid when the record closes a long.
-    /// A look the pass's `PARENT_ORDERS_PER_PASS` cannot pay for counts it as resting and
-    /// spends the count (`LOOKS_SPENT`), so the pass stops before the next record that
-    /// needs one.
+    /// An order already looked for reads its answer at no charge. A look the count cannot
+    /// pay for counts the order as resting, unkept, and spends the count (`LOOKS_SPENT`),
+    /// so every later look does the same and a pass stops before the next record that needs
+    /// one; so does an order past the `LOOKED_KEPT` already looked for, so every judgment
+    /// of a record in one call reads the same answer.
     fn rests(&self, seat: u32, closes_long: bool, seq: u64) -> bool {
-        let side = if closes_long { self.bids } else { self.asks };
-        if let Some(read) = self.read {
-            let after = read.get().saturating_add(side.len());
-            if after > PARENT_ORDERS_PER_PASS {
-                read.set(LOOKS_SPENT);
-                return true;
-            }
-            read.set(after);
+        let mut looked = self.looked.get();
+        if let Some(rests) = looked.answer(seq) {
+            return rests;
         }
-        side.iter()
-            .rev()
-            .any(|order| order.sequence == seq && order.seat == seat && !order.is_expired(self.now))
+        let (read, most) = match &self.read {
+            Reads::Call(read) => (read, PARENT_ORDERS_PER_CALL),
+            Reads::Pass(read) => (*read, PARENT_ORDERS_PER_PASS),
+        };
+        let side = if closes_long { self.bids } else { self.asks };
+        let after = read.get().saturating_add(side.len());
+        if after > most || looked.full() {
+            read.set(LOOKS_SPENT);
+            return true;
+        }
+        read.set(after);
+        let rests = side.iter().rev().any(|order| {
+            order.sequence == seq && order.seat == seat && !order.is_expired(self.now)
+        });
+        looked.keep(seq, rests);
+        self.looked.set(looked);
+        rests
     }
 }
 
@@ -2871,7 +2937,7 @@ fn still_live(seats: &[Seat], store: &OverflowStore<'_>, due: &Due) -> EngineRes
 /// fill a step and a half (`FIRED_ORDER_FILLS`, `WALKS_PER_STEP`), where under a stop one
 /// resting order whose maker a fill could only grow is held back at
 /// a quarter of a step (`HOLDS_PER_STEP`), and the first `FIRED_ORDER_REMOVALS` held back
-/// are removed once its budget ends on them, never one under a shared budget, as for a
+/// are removed once its budget ends on them, one under a shared budget as well, as for a
 /// trader's reduce-only order (`FIRED_BLOCKED`).
 ///
 /// A step takes its record from one of two lanes (`lanes`): the retry lane, the retry
@@ -2946,7 +3012,7 @@ where
         retry_at,
     };
     let mut budget = PassBudget::default();
-    let read = core::cell::Cell::new(0usize);
+    let read = Cell::new(0usize);
     while usize::try_from(pass.fired).is_ok_and(|fired| fired < rules.max) {
         let taken = take_due(
             heap,
@@ -3141,7 +3207,7 @@ fn take_due(
     market: &MarketMut<'_>,
     at: FireAt,
     budget: &mut PassBudget,
-    read: &core::cell::Cell<usize>,
+    read: &Cell<usize>,
     pass: &mut ExitPass,
 ) -> EngineResult<Option<(Lane, Due)>> {
     for lane in lanes(heap.depth_leads()?) {

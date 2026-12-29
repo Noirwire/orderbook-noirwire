@@ -900,7 +900,7 @@ fn s9_liquidation_holds_the_mark_to_the_same_age_as_orders() {
 
 #[test]
 fn s9_no_liquidation_while_the_market_is_dislocated_or_settling_and_it_resumes_when_healthy() {
-    const SETTLE_WINDOW: i64 = 30;
+    const SETTLE_WINDOW: i64 = MIN_SETTLE_WINDOW;
     let mut params = perp_params(0);
     params.settle_window = SETTLE_WINDOW;
     let Perp { mut w, m, b, c, .. } = perp_with(params);

@@ -99,6 +99,15 @@ pub const BALANCE_CAP: u64 = 1 << 62;
 /// atoms is about 34,000 nUSD at 6 decimals; a dearer asset takes a smaller lot.
 pub const MAX_PRICE: u64 = 1 << 35;
 
+/// RULES 9: the shortest `settle_window` a market uses, in seconds. A shorter stored
+/// value is read as this one, so a settled gap always holds the market settling for
+/// long enough for liquidations at the new mark to run.
+pub const MIN_SETTLE_WINDOW: i64 = 60;
+
+/// RULES 9: how far ahead of the rollup's clock a price source's stamp may be, in
+/// seconds, before the print is refused.
+pub const MAX_CLOCK_LEAD: i64 = 2;
+
 /// RULES 12: the highest `open_interest_cap` a market may have, in lots. A position is
 /// at most its market's open interest, so a seat holding the cap in every one of its
 /// slots, at the highest price, holds `BALANCE_CAP` of notional and no more.

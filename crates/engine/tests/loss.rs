@@ -774,15 +774,14 @@ fn a_seat_given_back_has_its_principal_set_to_zero() {
 
 /// A seat holding `crypto_lots` of a crypto market (0) and `stock_lots` of a stock market
 /// (1), both bought at 1,000 from a seller, with `collateral`; then the stock's feed goes
-/// silent for ten minutes and its market closes thirty seconds into the silence, and the
-/// crypto mark falls to `crash`. Returns (world, crypto, stock, seat, keeper, rows), the
-/// rows reading the stock market closed.
-fn a_closed_leg_beside_a_crypto_leg(
+/// silent for ten minutes and the crypto mark falls to `crash`. Returns (world, crypto,
+/// stock, seat, keeper).
+fn a_silent_leg_beside_a_crypto_leg(
     collateral: u64,
     crypto_lots: u64,
     stock_lots: u64,
     crash: u64,
-) -> (World, usize, usize, u32, u32, Vec<MarketRisk>) {
+) -> (World, usize, usize, u32, u32) {
     let (mut w, crypto) = perp_world(free_perp());
     let mut params = free_perp();
     params.market_id = 1;
@@ -792,12 +791,25 @@ fn a_closed_leg_beside_a_crypto_leg(
     let keeper = funded(&mut w, 1_000_000);
     buy_from(&mut w, crypto, seat, seller, MARK, crypto_lots);
     buy_from(&mut w, stock, seat, seller, MARK, stock_lots);
-    let silent_since = w.markets[stock].price.publish_time;
     w.now += 600;
     w.set_price(crypto, crash);
+    (w, crypto, stock, seat, keeper)
+}
+
+/// `a_silent_leg_beside_a_crypto_leg` with the stock market closed thirty seconds into
+/// the silence. Returns (world, crypto, stock, seat, keeper, rows), the rows reading the
+/// stock market closed.
+fn a_closed_leg_beside_a_crypto_leg(
+    collateral: u64,
+    crypto_lots: u64,
+    stock_lots: u64,
+    crash: u64,
+) -> (World, usize, usize, u32, u32, Vec<MarketRisk>) {
+    let (w, crypto, stock, seat, keeper) =
+        a_silent_leg_beside_a_crypto_leg(collateral, crypto_lots, stock_lots, crash);
     let mut risks = w.risks();
     risks[stock].session = SESSION_CLOSED;
-    risks[stock].session_changed_at = silent_since + 30;
+    risks[stock].session_changed_at = w.markets[stock].price.publish_time + 30;
     (w, crypto, stock, seat, keeper, risks)
 }
 
@@ -854,6 +866,69 @@ fn a_takeover_that_leaves_a_debt_on_a_closed_leg_marks_that_market() {
     assert_eq!(outcome.status, LiquidationStatus::Liquidated);
     assert!(base(&w, seat, crypto) > 0, "a crypto leg is left to take");
     assert_eq!(tally.debt_waits, 0);
+}
+
+/// What the takeover of the crypto leg of `a_silent_leg_beside_a_crypto_leg(6,000, 50, 2,
+/// 870)` marks under `rules`, with the markets as `rows` reads the world given the stock
+/// market: the seat is left holding only its stock leg, below zero.
+fn marked_beside(
+    rules: &LossRules,
+    rows: impl FnOnce(&mut World, usize) -> Vec<MarketRisk>,
+) -> u64 {
+    let (mut w, crypto, stock, seat, keeper) = a_silent_leg_beside_a_crypto_leg(6_000, 50, 2, 870);
+    let risks = rows(&mut w, stock);
+    let (outcome, tally) = liquidate_on_rows(&mut w, &risks, crypto, keeper, seat, rules);
+    assert_eq!(outcome.status, LiquidationStatus::Liquidated);
+    assert_eq!((base(&w, seat, crypto), base(&w, seat, stock)), (0, 2));
+    assert!(w.seat(seat).collateral < 0, "the seat owes what it lost");
+    tally.debt_waits
+}
+
+/// The stock market priced afresh at 1,000.
+fn fresh_stock(w: &mut World, stock: usize) -> Vec<MarketRisk> {
+    w.set_price(stock, MARK);
+    w.risks()
+}
+
+/// A takeover that leaves its target a debt on a leg whose market is paused marks that
+/// market, though its mark is healthy and fresh: no liquidation takes a paused leg, so no
+/// next takeover settles the debt before the market resumes. Unpaused, the leg may act
+/// and nothing is marked.
+#[test]
+fn a_takeover_that_leaves_a_debt_on_a_paused_leg_marks_that_market() {
+    for (paused, marked) in [(1 << 1, 1 << 1), (0, 0)] {
+        let rules = LossRules {
+            paused,
+            ..marking(2_500)
+        };
+        assert_eq!(
+            marked_beside(&rules, fresh_stock),
+            marked,
+            "paused {paused}"
+        );
+    }
+}
+
+/// A takeover that leaves its target a debt on a leg whose market is open, its feed
+/// silent past `max_price_age`, marks that market as a closed one is marked: the leg has
+/// no mark to be taken at before its next fresh print.
+#[test]
+fn a_takeover_that_leaves_a_debt_on_an_open_stale_leg_marks_that_market() {
+    let marked = marked_beside(&marking(2_500), |w, _| w.risks());
+    assert_eq!(marked, 1 << 1);
+}
+
+/// A takeover that leaves its target a debt on a leg whose market is dislocated marks
+/// that market and never fails for it: a leg no price values counts as equity that cannot
+/// be computed.
+#[test]
+fn a_takeover_that_leaves_a_debt_on_a_dislocated_leg_marks_that_market_and_never_fails() {
+    let marked = marked_beside(&marking(2_500), |w, stock| {
+        let mut risks = fresh_stock(w, stock);
+        risks[stock].oracle_health = ORACLE_DISLOCATED;
+        risks
+    });
+    assert_eq!(marked, 1 << 1);
 }
 
 /// A marked row reads unsettled, keeps its mark through every write while its market is

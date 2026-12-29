@@ -95,12 +95,12 @@ impl Trading {
 /// of a step, `per_step` of them to one step of the call's step limit, so the steps and the
 /// passed orders of one call share one budget; `per_step` 0 passes them free of the step
 /// limit. A call passes at most `MAX_SKIPS` in all. A reduce-only order (`holds_back`)
-/// holds back the first `FIRED_ORDER_REMOVALS` it passes, none resting under a shared
-/// budget (`ORDER_FLAG_SHARED`), at a quarter of a step each (`HOLDS_PER_STEP`), and once
-/// its budget ends with them still held back removes them, as an expired order is removed,
-/// the open lots back to their maker; an order that fills behind them leaves them, and one
-/// that walks every order it crosses and fills nothing removes nothing. The rule is the
-/// same whatever placed the order, a trader or a fire.
+/// holds back the first `FIRED_ORDER_REMOVALS` it passes, one resting under a shared
+/// budget (`ORDER_FLAG_SHARED`) as well, at a quarter of a step each (`HOLDS_PER_STEP`),
+/// and once its budget ends with them still held back removes them, as an expired order
+/// is removed, the open lots back to their maker; an order that fills behind them leaves
+/// them, and one that walks every order it crosses and fills nothing removes nothing. The
+/// rule is the same whatever placed the order, a trader or a fire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Blocked {
     pub(crate) per_step: u32,
@@ -1419,13 +1419,14 @@ fn plan_place(
     let mut held = 0usize;
     let mut walks = 0u32;
     let metered = blocked.per_step != 0;
-    let shrink_only = trading == Trading::Stopped && kind == MarketKind::Perp;
+    let fresh = is_fresh(market.price.publish_time, params.max_price_age, env.now);
+    let shrink_only =
+        kind == MarketKind::Perp && (trading == Trading::Stopped || (metered && !fresh));
     let mut next_fill_seq = market.book.next_fill_seq;
     let mut open_interest = market.book.open_interest;
     let mark = market.price.price;
-    let counts_for_funding = kind == MarketKind::Perp
-        && params.oracle_health == ORACLE_HEALTHY
-        && is_fresh(market.price.publish_time, params.max_price_age, env.now);
+    let counts_for_funding =
+        kind == MarketKind::Perp && params.oracle_health == ORACLE_HEALTHY && fresh;
     let mut premium = Some(0i128);
     let mut counted = Some(0u64);
     let mut taker_moved = order.reduce_only;
@@ -1465,10 +1466,8 @@ fn plan_place(
             None
         };
         let unfillable = room == Some(0);
-        let removable = unfillable
-            && !maker.is_shared()
-            && holds_back(trading, order.reduce_only)
-            && held < FIRED_ORDER_REMOVALS;
+        let removable =
+            unfillable && holds_back(trading, order.reduce_only) && held < FIRED_ORDER_REMOVALS;
         let next = if unfillable {
             blocked.pass_cost(removable)
         } else if removed {
@@ -1749,7 +1748,8 @@ pub fn place_order(
 }
 
 /// `place_order` with the order held to its market's minimum by `minimum`, while the
-/// exchange takes new risk or, under `Trading::Stopped`, only fills that shrink their
+/// exchange takes new risk or, under `Trading::Stopped` or, for a call that meters its
+/// passes, on a perp whose mark is not fresh (file 07 R8), only fills that shrink their
 /// maker: each perp fill is capped where its maker is flat, and a resting order whose
 /// maker it would grow is skipped and stays on the book as it was, while matching goes on
 /// within the price and step limits. A skip writes nothing and is not a step: it spends

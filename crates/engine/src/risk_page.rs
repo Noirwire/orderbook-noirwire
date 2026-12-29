@@ -16,8 +16,8 @@ use crate::bytes::{get_array, put as put_bytes};
 use crate::error::{EngineError, EngineResult};
 use crate::margin::MarketRisk;
 use crate::session::SESSION_CLOSED;
-use crate::sizing::{group_of, Exposure};
-use crate::state::{BookHeader, MarketParams, Price, MARKET_IDS};
+use crate::sizing::{group_of, Exposure, GROUPS};
+use crate::state::{BookHeader, MarketParams, Price, MARKET_IDS, STATUS_PAUSED};
 
 /// Pages that together cover every market id.
 pub const RISK_PAGES: usize = 7;
@@ -55,7 +55,8 @@ const OPEN_INTEREST_CAP_AT: usize = 64;
 const LIQ_PENALTY_AT: usize = 72;
 const LOSS_CAPPED_AT: usize = 74;
 const DEBT_WAITS_AT: usize = 75;
-const RESERVED_AT: usize = 76;
+const WOUND_DOWN_AT: usize = 76;
+const RESERVED_AT: usize = 77;
 const RESERVED_END: usize = 80;
 const INSURANCE_SPENT_AT: usize = 80;
 const SETTLED_AT: usize = 88;
@@ -104,11 +105,14 @@ pub struct RiskRow {
     /// cap, which a cover then pays from the fee seat alone until the admin clears it
     /// (`docs/next-layout/08-loss-bounds.md`, 3.1); else 0.
     pub loss_capped: u8,
-    /// 1 from when a takeover or a wind-down's settlement left an account, while this market
-    /// was closed, a debt only legs on closed markets carry, this one among them, until a
-    /// write finds the market open at a fresh mark, which profit waits on
+    /// 1 from when a takeover or a wind-down's settlement left an account a debt only legs
+    /// whose mark may not act carry, one of them on this market, until a write finds this
+    /// market's mark may act (`stamped`), which profit waits on
     /// (`docs/next-layout/08-loss-bounds.md`, 4.5); else 0.
     pub debt_waits: u8,
+    /// 1 once the market is wound down, its mark then the price it settles at, which
+    /// `mirrored` keeps (`docs/next-layout/08-loss-bounds.md`, 2.5); else 0.
+    pub wound_down: u8,
     /// What the insurance seat has paid toward this market's shortfalls since the admin
     /// last cleared it (08, 3.1). No market account holds it or `loss_capped`, so
     /// `mirrored` keeps both.
@@ -161,6 +165,7 @@ impl RiskTable {
             liq_penalty_bps: 0,
             loss_capped: 0,
             debt_waits: 0,
+            wound_down: 0,
             insurance_spent: 0,
             settled_at: 0,
         }; RISK_MARKETS],
@@ -281,17 +286,23 @@ impl RiskRow {
     /// This row with every field a market account holds set from that market's own
     /// accounts: its settings, its price and its book's header. The fields only an
     /// extension record holds (reopening, session, close guard, asset class) keep the
-    /// values the row had. Refused when a value does not fit a row or the market's kind
-    /// is neither spot nor perp.
+    /// values the row had, and a wound-down row keeps its mark and publish time, which
+    /// pin its settlement price whatever the feed holds. Refused when a value does not fit
+    /// a row or the market's kind is neither spot nor perp.
     pub fn mirrored(
         self,
         params: &MarketParams,
         price: &Price,
         book: &BookHeader,
     ) -> EngineResult<RiskRow> {
+        let (mark, publish_time) = if self.wound_down == 1 {
+            (self.mark, self.publish_time)
+        } else {
+            (price.price, price.publish_time)
+        };
         let row = RiskRow {
-            mark: price.price,
-            publish_time: price.publish_time,
+            mark,
+            publish_time,
             uncovered_shortfall: params.uncovered_shortfall,
             funding_index: book.funding_index,
             max_price_age: u32::try_from(params.max_price_age)
@@ -334,11 +345,15 @@ impl RiskRow {
     /// This row, about to replace `stored`, with `settled_at` at `now` when the market is
     /// unsettled in either, and else `stored`'s: the last moment a write saw the market
     /// unsettled, which every later write keeps (`docs/next-layout/08-loss-bounds.md`, 4.2).
-    /// A row whose session is no longer closed and whose mark is fresh at `now` loses its
-    /// `debt_waits` (4.5).
+    /// A row whose mark may act at `now` loses its `debt_waits` (4.5): its session open, its
+    /// status not paused, its health healthy, its market not wound down and its mark fresh.
     pub fn stamped(self, stored: &RiskRow, now: i64) -> RiskRow {
-        let open_and_fresh = self.session != SESSION_CLOSED && self.market_risk().is_fresh(now);
-        let debt_waits = if open_and_fresh { 0 } else { self.debt_waits };
+        let may_act = self.session != SESSION_CLOSED
+            && self.status != STATUS_PAUSED
+            && self.oracle_health == HEALTHY
+            && self.wound_down == 0
+            && self.market_risk().is_fresh(now);
+        let debt_waits = if may_act { 0 } else { self.debt_waits };
         let row = RiskRow { debt_waits, ..self };
         let settled_at = if stored.is_unsettled() || row.is_unsettled() {
             now
@@ -348,7 +363,7 @@ impl RiskRow {
         RiskRow { settled_at, ..row }
     }
 
-    /// What margin reads of this row.
+    /// What margin reads of this row, with no planned gap.
     pub fn market_risk(&self) -> MarketRisk {
         MarketRisk {
             is_perp: self.kind == KIND_PERP_BYTE,
@@ -362,16 +377,34 @@ impl RiskRow {
             oracle_health: self.oracle_health,
             session: self.session,
             session_changed_at: self.session_changed_at,
+            gap_bps: 0,
+            wound_down: self.wound_down == 1,
         }
     }
 
-    /// The values a row may hold: a known kind, a stored session of 0 to 2, and an
-    /// incident flag that agrees with the health.
+    /// `market_risk` with the planned gap of the row's group taken from `gaps`, each
+    /// group's gap in basis points; 0 for a row of no group.
+    pub fn market_risk_gapped(&self, gaps: &[u16; GROUPS]) -> MarketRisk {
+        let gap_bps = group_of(self.asset_class)
+            .ok()
+            .and_then(|group| gaps.get(group))
+            .copied()
+            .unwrap_or(0);
+        MarketRisk {
+            gap_bps,
+            ..self.market_risk()
+        }
+    }
+
+    /// The values a row may hold: a known kind, a stored session of 0 to 2, flags of 0 or
+    /// 1, and an incident flag that agrees with the health.
     fn check(&self) -> EngineResult<()> {
         let kind_known = self.kind == KIND_SPOT_BYTE || self.kind == KIND_PERP_BYTE;
         let incident = u8::from(self.oracle_health != HEALTHY);
-        let flags_known =
-            self.session <= SESSION_MAX && self.loss_capped <= 1 && self.debt_waits <= 1;
+        let flags_known = self.session <= SESSION_MAX
+            && self.loss_capped <= 1
+            && self.debt_waits <= 1
+            && self.wound_down <= 1;
         if kind_known && flags_known && self.incident_open == incident {
             Ok(())
         } else {
@@ -406,6 +439,7 @@ impl RiskRow {
             liq_penalty_bps: read_u16(bytes, LIQ_PENALTY_AT)?,
             loss_capped: read_u8(bytes, LOSS_CAPPED_AT)?,
             debt_waits: read_u8(bytes, DEBT_WAITS_AT)?,
+            wound_down: read_u8(bytes, WOUND_DOWN_AT)?,
             insurance_spent: read_u64(bytes, INSURANCE_SPENT_AT)?,
             settled_at: read_i64(bytes, SETTLED_AT)?,
         };
@@ -454,6 +488,7 @@ impl RiskRow {
         put(bytes, LIQ_PENALTY_AT, &self.liq_penalty_bps.to_le_bytes())?;
         put(bytes, LOSS_CAPPED_AT, &[self.loss_capped])?;
         put(bytes, DEBT_WAITS_AT, &[self.debt_waits])?;
+        put(bytes, WOUND_DOWN_AT, &[self.wound_down])?;
         bytes
             .get_mut(RESERVED_AT..RESERVED_END)
             .ok_or(EngineError::RiskPageCorrupt)?

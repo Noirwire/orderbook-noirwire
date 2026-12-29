@@ -2,8 +2,9 @@ use crate::error::{EngineError, EngineResult};
 use crate::math::{notional, BPS_DENOMINATOR};
 use crate::state::{
     Incident, MarketParams, Price, PriceFeed, Side, SourceBinding, SourceRecord,
-    INCIDENT_MOVE_BEYOND_LIMIT, INCIDENT_SETTLED_GAP, MAX_PRICE, ORACLE_DISLOCATED, ORACLE_HEALTHY,
-    ORACLE_SETTLING, OUTER_BAND_BPS, STATUS_PAUSED, STATUS_REDUCE_ONLY,
+    INCIDENT_MOVE_BEYOND_LIMIT, INCIDENT_SETTLED_GAP, MAX_CLOCK_LEAD, MAX_PRICE, MIN_SETTLE_WINDOW,
+    ORACLE_DISLOCATED, ORACLE_HEALTHY, ORACLE_SETTLING, OUTER_BAND_BPS, STATUS_PAUSED,
+    STATUS_REDUCE_ONLY,
 };
 
 /// RULES 9: the furthest `expo + quote_decimals - base_decimals` may be from zero.
@@ -117,8 +118,16 @@ pub fn reset_price(
     Ok(())
 }
 
-/// RULES 9, checks 8 to 11: a positive price, a publish time not after `now`, not older
-/// than `max_age` and later than the last one taken from this source. Returns the price.
+/// RULES 9: the time a mark is dated by, the earlier of the observation's stamp and
+/// `now`, so a stamp a little ahead of the rollup's clock never dates a mark after its
+/// own acceptance.
+fn dated(observed: &Observation, now: i64) -> i64 {
+    observed.publish_time.min(now)
+}
+
+/// RULES 9, checks 8 to 11: a positive price, a publish time at most `MAX_CLOCK_LEAD`
+/// after `now`, not older than `max_age` and later than the last one taken from this
+/// source. Returns the price.
 fn accepted(
     observed: &Observation,
     max_age: i64,
@@ -129,11 +138,14 @@ fn accepted(
         .ok()
         .filter(|price| *price > 0)
         .ok_or(EngineError::ZeroPrice)?;
-    if observed.publish_time > now {
+    let latest = now
+        .checked_add(MAX_CLOCK_LEAD)
+        .ok_or(EngineError::MathOverflow)?;
+    if observed.publish_time > latest {
         return Err(EngineError::PriceFromTheFuture);
     }
     let age = now
-        .checked_sub(observed.publish_time)
+        .checked_sub(dated(observed, now))
         .ok_or(EngineError::MathOverflow)?;
     if age > max_age {
         return Err(EngineError::PriceTooOld);
@@ -247,9 +259,10 @@ fn advance(
         observed_at: now,
         ..feed.source
     };
+    let stamped = dated(observed, now);
     let follow = Price {
         price: target,
-        publish_time: observed.publish_time,
+        publish_time: stamped,
         accepted_at: now,
     };
     let mark = feed.price.price;
@@ -257,7 +270,7 @@ fn advance(
         next.price = follow;
         restrict_unless_paused(&mut market);
     } else {
-        require_gap(&feed.price, params, observed.publish_time, now)?;
+        require_gap(&feed.price, params, stamped, now)?;
         let gap_bps = gap_bps(mark, target)?;
         if !further_than(target, mark, params.max_move_bps)? {
             next.price = follow;
@@ -278,7 +291,7 @@ fn advance(
                 return Err(EngineError::PricePublishedTooSoon);
             }
             let window_end = now
-                .checked_add(params.settle_window)
+                .checked_add(params.settle_window.max(MIN_SETTLE_WINDOW))
                 .ok_or(EngineError::MathOverflow)?;
             next.price = follow;
             next.incident = Incident {
@@ -359,8 +372,7 @@ pub fn check_quote(
     if further_than(price, one, rules.depeg_bps)? {
         return Ok(QuoteVerdict::Depegged);
     }
-    let ok_until = observed
-        .publish_time
+    let ok_until = dated(observed, now)
         .checked_add(rules.max_age)
         .ok_or(EngineError::MathOverflow)?;
     Ok(QuoteVerdict::Healthy { ok_until })

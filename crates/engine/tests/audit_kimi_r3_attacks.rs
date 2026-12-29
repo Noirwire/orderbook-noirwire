@@ -164,11 +164,11 @@ fn r3_03_a_tight_cap_leaves_the_target_flat_with_its_remainder() {
 /// older than that market's `max_price_age` is refused as StalePrice and
 /// changes nothing, even though the market being liquidated is fresh and the
 /// target is genuinely below maintenance. At exactly `max_price_age`
-/// seconds the same call succeeds. A TARGET whose other-market feed is stale
-/// blocks too, as "not liquidatable", so the status does not show it holds that
-/// position.
+/// seconds the same call succeeds. A TARGET whose other-market feed is stale is
+/// liquidated on its fresh market, the stale leg counted at its edge for its loss
+/// and never for a profit, and the stale market itself is never taken.
 #[test]
-fn r3_04_a_stale_liquidator_is_refused_and_a_stale_target_market_reads_not_liquidatable() {
+fn r3_04_a_stale_liquidator_is_refused_and_a_targets_stale_market_never_shields_it_nor_is_taken() {
     let mut w = World::new(16, 8);
     let a = w.add_market(perp_params(0));
     let b = w.add_market(perp_params(1));
@@ -217,12 +217,19 @@ fn r3_04_a_stale_liquidator_is_refused_and_a_stale_target_market_reads_not_liqui
     open_long(&mut w, b, target, counter, 10);
     w.now += 61;
     w.set_price(a, 900);
+    assert!(
+        !w.is_liquidatable(target, b),
+        "a stale market is never taken"
+    );
     let out = w.liquidate(a, liquidator, target, 100).unwrap();
     assert_eq!(
-        out.status,
-        LiquidationStatus::NotLiquidatable,
-        "the target's stale market B feed stops the liquidation"
+        (out.status, out.liquidated, out.price),
+        (LiquidationStatus::Liquidated, 100, 891),
+        "the target's stale market B leg counts at its edge and never shields it"
     );
+    let on_b = w.liquidate(b, liquidator, target, 10).unwrap();
+    assert_eq!(on_b.status, LiquidationStatus::StalePrice);
+    assert_eq!(w.slot(target, b).base, 10);
 }
 
 /// R3-05. The open-interest cap at its edge: a fill may land exactly on the

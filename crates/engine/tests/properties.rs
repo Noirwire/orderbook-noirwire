@@ -803,9 +803,11 @@ fn place_at_the_mark(market: usize, seat: u32, side: Side, order_type: OrderType
 }
 
 /// RULES 8: the history long runs found. Seat 2 holds a position on market 2, whose feed
-/// is then older than `max_price_age`, while seat 3 is underwater on market 1. Seat
-/// 2 liquidating seat 3 with a worst price that refuses any price reads "stale price",
-/// decided before the target or the worst price is looked at, and the oracle expects it.
+/// is then older than `max_price_age`, while seat 3 is underwater on market 1, its own
+/// leg on market 2 counted at its edge, so it reads as liquidatable there and never on
+/// the stale market. Seat 2 liquidating seat 3 with a worst price that refuses any price
+/// reads "stale price", decided before the target or the worst price is looked at, and
+/// the oracle expects it.
 #[test]
 fn a_liquidator_on_a_stale_feed_reads_stale_price_and_the_oracle_expects_it() {
     let mut w = world();
@@ -827,8 +829,13 @@ fn a_liquidator_on_a_stale_feed_reads_stale_price_and_the_oracle_expects_it() {
     assert_ne!(w.seat(2).perp()[2].base, 0);
     assert_eq!(
         first_underwater(&w, 1),
+        Some(3),
+        "seat 3's leg on the stale market 2 counts at its edge and never shields it"
+    );
+    assert_eq!(
+        first_underwater(&w, 2),
         None,
-        "seat 3 holds the stale market 2, so it reads as not liquidatable"
+        "a stale market is never taken"
     );
     assert!(liquidation_reads_stale(&w, 1, 2));
     assert!(!liquidation_reads_stale(&w, 1, 5));
