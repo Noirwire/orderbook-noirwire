@@ -229,7 +229,9 @@ impl Sidecar {
             .iter_mut()
             .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page)));
         let pages = core::array::from_fn(|_| supplied.next().flatten());
-        OverflowStore::new(&mut self.rows, pages, &mut self.undo).unwrap()
+        let mut store = OverflowStore::new(&mut self.rows, pages, &mut self.undo).unwrap();
+        store.set_group_waits(GroupWaits::known(0));
+        store
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -489,8 +491,8 @@ impl World {
                 let mut copy = sidecar.clone();
                 let overflow = copy.store().load(seat, &stored).unwrap();
                 Wide {
-                    seat: stored,
                     overflow,
+                    ..Wide::inline(stored)
                 }
             }
         }

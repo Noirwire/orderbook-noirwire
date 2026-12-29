@@ -12,6 +12,9 @@ pub struct Rig {
     pub rows: Vec<u8>,
     pub pages: Vec<Vec<u64>>,
     pub undo: Vec<BodyUndo>,
+    /// The wait bits every call writes into the seats it touches; none leaves the store
+    /// without them.
+    pub waits: Option<GroupWaits>,
 }
 
 fn page(slots: u32) -> Vec<u64> {
@@ -67,6 +70,7 @@ impl Rig {
             rows: vec![0; seats * SIDECAR_ROW_LEN],
             pages: (0..HOME_PAGES).map(|_| page(64)).collect(),
             undo: vec![BodyUndo::zeroed(); OVERFLOW_UNDO_ENTRIES],
+            waits: Some(GroupWaits::known(0)),
         }
     }
 
@@ -111,6 +115,9 @@ impl Rig {
         let before = self.snapshot();
         let result = {
             let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+            if let Some(waits) = self.waits {
+                store.set_group_waits(waits);
+            }
             call(&mut self.w, &mut store)
         };
         if result.is_err() {
@@ -277,6 +284,88 @@ impl Rig {
         })
     }
 
+    /// A collateral withdrawal under `hold`.
+    pub fn withdraw_held(&mut self, seat: u32, amount: u64, hold: &Hold<'_>) -> EngineResult<()> {
+        let key = self.w.key(seat);
+        self.guarded(|w, store| {
+            let risks = risks_of(w);
+            let env = env_of(w.now, &risks);
+            let mut ledger = ledger(&mut w.header, &mut w.seats);
+            withdraw_held(
+                &mut ledger,
+                Some(store),
+                &env,
+                Trader { seat, owner: &key },
+                Asset::Collateral,
+                amount,
+                hold,
+            )?;
+            w.custody_collateral -= i128::from(amount);
+            Ok(())
+        })
+    }
+
+    /// A sweep of `count` seats from `start` on `market` by `liquidator`, any size at any
+    /// price.
+    pub fn liquidate_range(
+        &mut self,
+        market: usize,
+        liquidator: u32,
+        start: u32,
+        count: u16,
+    ) -> EngineResult<RangeOutcome> {
+        let key = self.w.key(liquidator);
+        let request = RangeRequest {
+            start,
+            count,
+            size: u64::MAX,
+            worst_price: u64::MAX,
+            max_takeovers: u8::MAX,
+        };
+        self.guarded(|w, store| {
+            let risks = risks_of(w);
+            let env = env_of(w.now, &risks);
+            let mut view = w.markets[market].as_mut();
+            let mut ledger = ledger(&mut w.header, &mut w.seats);
+            let mut journal = Journal::new(&mut w.journal);
+            liquidate_range(
+                &mut ledger,
+                &mut view,
+                &mut journal,
+                Some(store),
+                &env,
+                Trader {
+                    seat: liquidator,
+                    owner: &key,
+                },
+                &request,
+            )
+        })
+    }
+
+    /// Settles `seat` on the wound-down `market` at `wind_down.price`.
+    pub fn settle(
+        &mut self,
+        market: usize,
+        wind_down: &mut WindDown,
+        seat: u32,
+    ) -> EngineResult<WindDownSettlement> {
+        self.guarded(|w, store| {
+            let mut view = w.markets[market].as_mut();
+            let mut ledger = ledger(&mut w.header, &mut w.seats);
+            let mut journal = Journal::new(&mut w.journal);
+            settle_wound_down(
+                &mut ledger,
+                &mut view,
+                &mut journal,
+                Some(store),
+                wind_down,
+                seat,
+                None,
+            )?
+        })
+    }
+
     pub fn cover(&mut self, market: usize, seat: u32) -> EngineResult<u64> {
         self.guarded(|w, store| {
             let mut ledger = ledger(&mut w.header, &mut w.seats);
@@ -301,8 +390,8 @@ impl Rig {
         let store = store(&mut rows, &mut pages, &mut undo);
         let stored = self.w.seats[seat as usize];
         Wide {
-            seat: stored,
             overflow: store.load(seat, &stored).unwrap(),
+            ..Wide::inline(stored)
         }
     }
 

@@ -150,6 +150,7 @@ fn waiting(now: i64) -> Hold<'static> {
             principal: u64::MAX,
             wait: 0,
             last_unsettled: now,
+            scope: None,
         }),
         ..valued()
     }

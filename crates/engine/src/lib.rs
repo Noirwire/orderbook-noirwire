@@ -114,6 +114,7 @@ pub use loss::{
     CoverTally, Hold, LossRules, LossTally, ProfitWait, NO_GROUP, PRINCIPAL_HIGH_AT,
     PRINCIPAL_LOW_AT,
 };
+pub use loss::{set_wait_bits, wait_bits_of, wait_scope, GroupWaits, RowWait, WaitScope};
 pub use loss::{settlement_debt_marks, DebtMarks};
 pub use margin::MarketRisk;
 pub use meter::{
@@ -155,6 +156,7 @@ pub use risk_page::{
     write_row as write_risk_row, RiskPageHeader, RiskRow, RiskTable, RISK_MARKETS, RISK_PAGES,
     RISK_PAGE_SIZE, RISK_ROWS_PER_PAGE, RISK_ROW_SIZE,
 };
+pub use risk_page::{each_row_wait, PageStamp};
 pub use seats::close_seat_pooled;
 pub use seats::{
     close_seat, close_seat_listing, collect_fees, cover_shortfall, cover_shortfall_range, deposit,
@@ -203,5 +205,6 @@ pub use vault_account::{
     VAULT_STATE_LEN, VAULT_WINDOW_MAX,
 };
 pub use wind_down::{
-    settle_wound_down, start_wind_down, wound_down_value, DeadFeed, WindDown, WindDownSettlement,
+    settle_wound_down, start_wind_down, wound_down_value, DeadFeed, Starter, WindDown,
+    WindDownSettlement,
 };

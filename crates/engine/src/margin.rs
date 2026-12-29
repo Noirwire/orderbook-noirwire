@@ -374,6 +374,7 @@ pub(crate) fn apply_trade(
     if position_ended {
         seat.position_ended(market)?;
     }
+    seat.traded = true;
     Ok(())
 }
 

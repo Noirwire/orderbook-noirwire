@@ -14,6 +14,7 @@
 
 use crate::bytes::{get_array, put as put_bytes};
 use crate::error::{EngineError, EngineResult};
+use crate::loss::RowWait;
 use crate::margin::MarketRisk;
 use crate::session::SESSION_CLOSED;
 use crate::sizing::{group_of, Exposure, GROUPS};
@@ -30,7 +31,8 @@ pub const RISK_ROW_SIZE: usize = 96;
 
 const PAGE_AT: usize = 16;
 const PRESENT_AT: usize = 17;
-const PAD_AT: usize = 18;
+const WIDE_AT: usize = 18;
+const PAD_AT: usize = 22;
 const PAD_END: usize = 24;
 const WRITTEN_AT: usize = 24;
 const ROWS_AT: usize = 32;
@@ -141,8 +143,22 @@ pub struct RiskPageHeader {
     pub page: u8,
     /// Bit `r` is set when row `r` holds a created market.
     pub present: u8,
+    /// The last time a write of one of the page's rows found a record on it or left one, or
+    /// armed an `owing` mark or wrote it again in the arming's second (`RiskRow::stamps_page`),
+    /// in Unix seconds, written only while the group wait is on (`PageStamp`); 0 when never
+    /// (`docs/next-layout/08-loss-bounds.md`, 4.2).
+    pub wide_at: u32,
     /// Rollup time of the last write to any row.
     pub written_at: i64,
+}
+
+/// Whether a row write stamps its page's `wide_at`: the group wait's gate as the call
+/// reads it. Off, no page byte moves, so an earlier build still reads every page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageStamp {
+    #[default]
+    Off,
+    On,
 }
 
 /// Up to 56 rows indexed by market id, filled by `read_risk_rows`. A row is readable
@@ -349,10 +365,40 @@ impl RiskRow {
         self.kind == KIND_PERP_BYTE
     }
 
-    /// Whether the market is unsettled by what the row stores: its incident is open, it
-    /// records a shortfall or a debt waits on its open.
+    /// Whether the market is unsettled by what the row stores: its incident is open or it
+    /// holds a record (`has_record`).
     pub const fn is_unsettled(&self) -> bool {
-        self.incident_open != 0 || self.uncovered_shortfall != 0 || self.debt_waits != 0
+        self.incident_open != 0 || self.has_record()
+    }
+
+    /// Whether the row stores a record: a shortfall, or a debt that waits on its open.
+    pub const fn has_record(&self) -> bool {
+        self.uncovered_shortfall != 0 || self.debt_waits != 0
+    }
+
+    /// Whether the market holds a record at `now`, read at that moment: `has_record`, or an
+    /// `owing` mark while the mark may not act, whose debt is then as unbooked as a debt
+    /// mark's (`docs/next-layout/08-loss-bounds.md`, 4.2).
+    pub fn has_record_at(&self, now: i64) -> bool {
+        self.has_record() || (self.owing == 1 && !self.may_act(now))
+    }
+
+    /// Whether this row, written over `stored` at `now` before `stamped` runs, stamps its
+    /// page's `wide_at` (`docs/next-layout/08-loss-bounds.md`, 4.2): `stored` holds a record
+    /// at `now`, or this row does once stamped against `stored`, or this row carries an
+    /// `owing` mark stamped at `now`, as the arming (`owed`) and every write in its second
+    /// do. So every seat waits from the moment an unbooked debt is known.
+    ///
+    /// Each of these writes leaves `settled_at` at `now`, so a page is stamped no later than
+    /// the `settled_at` of the row that stamped it, and the group wait never holds a seat
+    /// the exchange-wide wait lets out. The record is read on the stamped row because a
+    /// pausing write past the lapse holds a record before `stamped` runs and none after:
+    /// `stamped` ends the mark there, as the lapse does, and leaves `settled_at` where it
+    /// was, so that write does not stamp.
+    pub fn stamps_page(&self, stored: &RiskRow, now: i64) -> bool {
+        stored.has_record_at(now)
+            || self.stamped(stored, now).has_record_at(now)
+            || (self.owing == 1 && self.settled_at >= now)
     }
 
     /// Whether the market's mark may act at `now`: its session open, its status not paused,
@@ -551,8 +597,8 @@ impl RiskRow {
     }
 }
 
-/// Reads and checks the page header: the length, the zero pad, a page number below 7
-/// and a present byte whose bits are all rows of the page.
+/// Reads and checks the page header: the length, the zero pad after `wide_at` (bytes 22
+/// and 23), a page number below 7 and a present byte whose bits are all rows of the page.
 pub fn page_header(page_bytes: &[u8]) -> EngineResult<RiskPageHeader> {
     if page_bytes.len() != RISK_PAGE_SIZE || !all_zero(page_bytes, PAD_AT, PAD_END)? {
         return corrupt();
@@ -564,8 +610,30 @@ pub fn page_header(page_bytes: &[u8]) -> EngineResult<RiskPageHeader> {
     Ok(RiskPageHeader {
         page,
         present: read_u8(page_bytes, PRESENT_AT)?,
+        wide_at: read_u32(page_bytes, WIDE_AT)?,
         written_at: read_i64(page_bytes, WRITTEN_AT)?,
     })
+}
+
+impl PageStamp {
+    /// After a call wrote `written` over `stored`, a row of the page in `page_bytes`, at
+    /// `now`: when the stamp is on and the write stamps its page (`RiskRow::stamps_page`,
+    /// `written` read before `stamped`), raises the page's `wide_at` to `now`; else no byte
+    /// moves.
+    pub fn apply(
+        self,
+        page_bytes: &mut [u8],
+        stored: &RiskRow,
+        written: &RiskRow,
+        now: i64,
+    ) -> EngineResult<()> {
+        if self == PageStamp::Off || !written.stamps_page(stored, now) {
+            return Ok(());
+        }
+        let at = u32::try_from(now.max(0)).unwrap_or(u32::MAX);
+        let wide_at = page_header(page_bytes)?.wide_at.max(at);
+        put(page_bytes, WIDE_AT, &wide_at.to_le_bytes())
+    }
 }
 
 /// Turns `page_bytes` into the empty page `page`: no row present, every row zero. The
@@ -669,6 +737,36 @@ pub fn each_risk_row(
     needed: u64,
     mut take: impl FnMut(u8, RiskRow) -> EngineResult<()>,
 ) -> EngineResult<()> {
+    each_paged_row(pages, created_mask, needed, |market, row, _| {
+        take(market, row)
+    })
+}
+
+/// `each_risk_row` that hands each row with its page's `wide_at`, as the profit wait reads
+/// them (`RowWait`, `wait_scope`).
+pub fn each_row_wait(
+    pages: &[Option<&[u8]>],
+    created_mask: u64,
+    needed: u64,
+    mut take: impl FnMut(u8, RowWait) -> EngineResult<()>,
+) -> EngineResult<()> {
+    each_paged_row(pages, created_mask, needed, |market, row, header| {
+        take(
+            market,
+            RowWait {
+                row,
+                wide_at: header.wide_at,
+            },
+        )
+    })
+}
+
+fn each_paged_row(
+    pages: &[Option<&[u8]>],
+    created_mask: u64,
+    needed: u64,
+    mut take: impl FnMut(u8, RiskRow, &RiskPageHeader) -> EngineResult<()>,
+) -> EngineResult<()> {
     if pages.len() > RISK_PAGES || created_mask >> RISK_MARKETS != 0 {
         return Err(EngineError::RiskPageMismatch);
     }
@@ -700,7 +798,7 @@ pub fn each_risk_row(
             }
             let market =
                 u8::try_from((page << 3) | row_index).map_err(|_| EngineError::RiskPageMismatch)?;
-            take(market, row(bytes, market)?)?;
+            take(market, row(bytes, market)?, &header)?;
         }
     }
     Ok(())

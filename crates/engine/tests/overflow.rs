@@ -49,7 +49,9 @@ fn store<'a>(
     });
     let pages: [Option<&mut [u8]>; HOME_PAGES] =
         core::array::from_fn(|_| supplied.next().flatten());
-    OverflowStore::new(rows, pages, undo).unwrap()
+    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
+    store.set_group_waits(GroupWaits::known(0));
+    store
 }
 
 fn risks_of(w: &World) -> Vec<MarketRisk> {
@@ -268,8 +270,8 @@ impl Pooled {
         let stored = self.w.seats[seat as usize];
         let overflow = store.load(seat, &stored)?;
         Ok(Wide {
-            seat: stored,
             overflow,
+            ..Wide::inline(stored)
         })
     }
 
@@ -986,7 +988,48 @@ fn arranged(collateral: i64, held: &[(usize, Held)], inline: &[bool]) -> Wide {
             o += 1;
         }
     }
-    Wide { seat, overflow }
+    Wide {
+        overflow,
+        ..Wide::inline(seat)
+    }
+}
+
+/// The wait bits are bits 5 to 7 of a seat's flags byte, row byte 122: writing them keeps
+/// the house, vault, shared-budget and escrow flags, and a seat whose only flags are wait
+/// bits is still given back by a blind release.
+#[test]
+fn the_wait_bits_keep_every_other_flag_and_never_keep_a_seat_from_release() {
+    let mut rows = vec![0u8; 4 * SIDECAR_ROW_LEN];
+    let flags = SIDECAR_ROW_LEN + 122;
+    rows[flags] = 0b1_0111;
+    set_wait_bits(&mut rows, 1, 0b101).unwrap();
+    assert_eq!(rows[flags], 0b1011_0111);
+    assert_eq!(wait_bits_of(&rows, 1), Ok(0b101));
+    assert_eq!(
+        set_wait_bits(&mut rows, 1, 0b1000),
+        Err(EngineError::InvariantBroken)
+    );
+    assert_eq!(rows[flags], 0b1011_0111, "a refused write changes nothing");
+    set_wait_bits(&mut rows, 1, 0).unwrap();
+    assert_eq!(rows[flags], 0b1_0111);
+    assert_eq!(wait_bits_of(&rows, 1), Ok(0));
+    assert_eq!(release_listing(&rows, 1), Ok(None), "its own flags keep it");
+
+    set_wait_bits(&mut rows, 2, 0b111).unwrap();
+    assert_eq!(rows[2 * SIDECAR_ROW_LEN + 122], 0b1110_0000);
+    assert_eq!(wait_bits_of(&rows, 2), Ok(0b111));
+    assert_eq!(release_listing(&rows, 2), Ok(Some([false; SEAT_SLOTS])));
+    let others = rows
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != flags && *at != 2 * SIDECAR_ROW_LEN + 122)
+        .all(|(_, byte)| *byte == 0);
+    assert!(others, "no other byte moves");
+    assert_eq!(wait_bits_of(&rows, 4), Err(EngineError::ChainIncomplete));
+    assert_eq!(
+        set_wait_bits(&mut rows, 4, 1),
+        Err(EngineError::ChainIncomplete)
+    );
 }
 
 proptest! {

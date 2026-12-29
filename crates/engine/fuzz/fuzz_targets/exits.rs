@@ -59,7 +59,9 @@ fn store<'a>(
         .iter_mut()
         .map(|page| bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice()));
     let pages: [Option<&mut [u8]>; HOME_PAGES] = core::array::from_fn(|_| supplied.next());
-    OverflowStore::new(rows, pages, undo).unwrap()
+    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
+    store.set_group_waits(GroupWaits::known(0));
+    store
 }
 
 /// The ledger, the markets, the sidecar, the pages and one heap a market. Positions stay

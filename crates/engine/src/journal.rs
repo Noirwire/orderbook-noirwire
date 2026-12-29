@@ -14,12 +14,18 @@ use crate::state::{Seat, SEAT_SLOTS};
 pub struct JournalEntry {
     pub seat: Seat,
     pub index: u32,
-    /// Nonzero once the call changed one of the seat's overflow positions, so its
-    /// `version` rises even when no byte of the seat itself changed.
-    pub overflow_changed: u32,
+    /// What the call did to the seat beyond its own bytes: `OVERFLOW_CHANGED` once it
+    /// changed one of the seat's overflow positions, so its `version` rises even when no
+    /// byte of the seat itself changed, and `TRADED` once a position of the seat changed
+    /// (`Wide::traded`), which binds it to the groups that wait when the call succeeds
+    /// (`OverflowStore::set_group_waits`).
+    pub marks: u32,
 }
 
 const _: () = assert!(size_of::<JournalEntry>() == 312);
+
+const OVERFLOW_CHANGED: u32 = 1;
+const TRADED: u32 = 2;
 
 /// Entries one `liquidate` can need: target, liquidator, insurance seat, fee seat.
 pub const LIQUIDATION_JOURNAL_ENTRIES: usize = 4;
@@ -70,7 +76,7 @@ impl<'a> Journal<'a> {
         *entry = JournalEntry {
             seat: *seat,
             index: seat_index,
-            overflow_changed: 0,
+            marks: 0,
         };
         self.len = self.len.checked_add(1).ok_or(EngineError::MathOverflow)?;
         Ok(())
@@ -88,15 +94,15 @@ impl<'a> Journal<'a> {
         self.len = 0;
     }
 
-    /// Records that the call changed an overflow position of a seat it already remembers.
-    fn mark_overflow_changed(&mut self, seat_index: u32) -> EngineResult<()> {
+    /// Adds `marks` to the marks of a seat the call already remembers.
+    fn mark(&mut self, seat_index: u32, marks: u32) -> EngineResult<()> {
         let entry = self
             .entries
             .iter_mut()
             .take(self.len)
             .find(|entry| entry.index == seat_index)
             .ok_or(EngineError::InvariantBroken)?;
-        entry.overflow_changed = 1;
+        entry.marks |= marks;
         Ok(())
     }
 
@@ -105,7 +111,7 @@ impl<'a> Journal<'a> {
             let seat = seats
                 .get_mut(index(entry.index)?)
                 .ok_or(EngineError::InvariantBroken)?;
-            if *seat != entry.seat || entry.overflow_changed != 0 {
+            if *seat != entry.seat || entry.marks & OVERFLOW_CHANGED != 0 {
                 seat.version = increment(entry.seat.version)?;
             }
         }
@@ -114,7 +120,8 @@ impl<'a> Journal<'a> {
 
     /// RULES 13.2: a refused call restores every seat it touched, byte for byte, and
     /// every overflow position; a call that succeeds settles the pool slots of the
-    /// overflow positions it opened and emptied.
+    /// overflow positions it opened and emptied and writes the wait bits of every seat it
+    /// touched, so a refused part of a call writes none.
     pub(crate) fn conclude<T>(
         &mut self,
         seats: &mut [Seat],
@@ -141,8 +148,13 @@ impl<'a> Journal<'a> {
     /// The call succeeded: the places of every inline slot of a seat it touched that is no
     /// longer in use are released, the overflow positions are settled
     /// (`OverflowStore::commit`, which releases the places of an overflow position with
-    /// its slot), and the slots that came into use claim their places.
+    /// its slot), the slots that came into use claim their places, and each seat it
+    /// touched gets its wait bits (`OverflowStore::wait_bits_after`). A trade without the
+    /// groups that wait is refused before anything is settled.
     fn settle_slots(&self, seats: &[Seat], store: &mut OverflowStore<'_>) -> EngineResult<()> {
+        for entry in self.entries.iter().take(self.len) {
+            store.wait_bits_after(entry.index, entry.marks & TRADED != 0)?;
+        }
         for entry in self.entries.iter().take(self.len) {
             let seat = seats
                 .get(index(entry.index)?)
@@ -150,7 +162,12 @@ impl<'a> Journal<'a> {
             store.release_husks(entry.index, seat)?;
         }
         store.commit()?;
-        store.settle_places(seats)
+        store.settle_places(seats)?;
+        for entry in self.entries.iter().take(self.len) {
+            let bits = store.wait_bits_after(entry.index, entry.marks & TRADED != 0)?;
+            store.put_wait_bits(entry.index, bits)?;
+        }
+        Ok(())
     }
 
     /// Restores every seat and overflow position the call touched.
@@ -200,8 +217,10 @@ impl Tx<'_, '_, '_, '_> {
             None if wide.overflow == NO_OVERFLOW => false,
             None => return Err(EngineError::InvariantBroken),
         };
-        if changed {
-            self.journal.mark_overflow_changed(seat_index)?;
+        let marks =
+            (if changed { OVERFLOW_CHANGED } else { 0 }) | if wide.traded { TRADED } else { 0 };
+        if marks != 0 {
+            self.journal.mark(seat_index, marks)?;
         }
         Ok(())
     }
@@ -307,7 +326,8 @@ pub(crate) fn commit_seat(stored: &mut Seat, mut working: Seat) -> EngineResult<
 }
 
 /// `commit_seat` for a seat with its overflow positions: the positions are written and
-/// their slots settled first, and nothing is written when that fails.
+/// their slots settled first, then the seat's wait bits (`OverflowStore::wait_bits_after`),
+/// and nothing is written when any of it fails.
 pub(crate) fn commit_wide(
     stored: &mut Seat,
     seat_index: u32,
@@ -320,10 +340,13 @@ pub(crate) fn commit_wide(
     let changed = match overflow {
         Some(store) => {
             let written = store
-                .write(seat_index, &working.overflow)
-                .and_then(|changed| {
+                .wait_bits_after(seat_index, working.traded)
+                .and_then(|bits| {
+                    let changed = store.write(seat_index, &working.overflow)?;
                     store.release_husks(seat_index, &working.seat)?;
-                    store.commit().map(|()| changed)
+                    store.commit()?;
+                    store.put_wait_bits(seat_index, bits)?;
+                    Ok(changed)
                 });
             if written.is_err() {
                 store.rollback();

@@ -3,9 +3,11 @@
 //! the house's offset of a bankrupt position and liquidation on a settling mark.
 
 mod common;
+mod pooled_rig;
 
 use common::*;
 use noirwire_orderbook_engine::*;
+use pooled_rig::Rig;
 use proptest::prelude::*;
 
 const NO_ROOM: LossRules = LossRules {
@@ -476,6 +478,7 @@ fn two_seats_across_a_gap_cost_the_fund_no_more_than_the_group_cap() {
             principal: 5_000,
             wait: 3_600,
             last_unsettled: w.now,
+            scope: None,
         }),
         ..Hold::default()
     };
@@ -728,6 +731,7 @@ fn profit_waits_its_time_after_the_last_market_settles_and_then_leaves() {
             principal: 5_000,
             wait: 3_600,
             last_unsettled: now_settled,
+            scope: None,
         }),
         ..Hold::default()
     };
@@ -1417,6 +1421,7 @@ impl Life {
                         principal: self.principal,
                         wait: WAIT,
                         last_unsettled: self.last_unsettled,
+                        scope: None,
                     }),
                     ..Hold::default()
                 };
@@ -1541,4 +1546,584 @@ proptest! {
             prop_assert_eq!(i128::from(insurance) + i128::from(total), i128::from(fund));
         }
     }
+}
+
+/// The group wait (08, 4.2): the markets of `Rows`, crypto (0), stocks (1) and metals (2),
+/// one of each group.
+const CRYPTO: u8 = 0;
+const STOCK: u8 = 1;
+const METAL: u8 = 2;
+/// Each market's asset class, so `group_of` gives it the group of its own id.
+const CLASSES: [u8; 3] = [0, 1, 3];
+/// Bit `g` of a seat's wait bits, for group `g`, and of the groups that wait.
+const CRYPTO_BIT: u8 = 0b001;
+const STOCK_BIT: u8 = 0b010;
+const METAL_BIT: u8 = 0b100;
+
+/// The risk page of the three markets as the group wait reads it. A write goes as a
+/// call's: the row stamped against the one it replaces, and the page's `wide_at` stamped
+/// (`PageStamp::On`). Every mark is good for far longer than a test runs, so a row stops
+/// acting only when a test closes, pauses or dislocates it.
+struct Rows {
+    page: Vec<u8>,
+}
+
+impl Rows {
+    fn new(now: i64) -> Rows {
+        let mut page = vec![0; RISK_PAGE_SIZE];
+        init_risk_page(&mut page, 0).unwrap();
+        for (market, class) in CLASSES.into_iter().enumerate() {
+            let row = RiskRow {
+                kind: 2,
+                mark: MARK,
+                publish_time: now,
+                max_price_age: 1_000_000,
+                session: SESSION_OPEN,
+                asset_class: class,
+                ..RiskRow::default()
+            };
+            write_risk_row(&mut page, market as u8, &row, now).unwrap();
+        }
+        Rows { page }
+    }
+
+    fn get(&self, market: u8) -> RiskRow {
+        risk_row(&self.page, market).unwrap()
+    }
+
+    /// Writes `edit` of the stored row at `now`, its mark published at `now`.
+    fn write(&mut self, market: u8, now: i64, edit: impl FnOnce(RiskRow) -> RiskRow) {
+        let stored = self.get(market);
+        let written = edit(RiskRow {
+            publish_time: now,
+            ..stored
+        });
+        write_risk_row(&mut self.page, market, &written.stamped(&stored, now), now).unwrap();
+        PageStamp::On
+            .apply(&mut self.page, &stored, &written, now)
+            .unwrap();
+    }
+
+    fn dislocate(&mut self, market: u8, now: i64) {
+        self.write(market, now, |row| RiskRow {
+            oracle_health: ORACLE_DISLOCATED,
+            incident_open: 1,
+            ..row
+        });
+    }
+
+    fn heal(&mut self, market: u8, now: i64) {
+        self.write(market, now, |row| RiskRow {
+            oracle_health: ORACLE_HEALTHY,
+            incident_open: 0,
+            ..row
+        });
+    }
+
+    fn wide_at(&self) -> u32 {
+        risk_page_header(&self.page).unwrap().wide_at
+    }
+
+    /// Whether every seat's profit waits at `now`, and the groups that wait.
+    fn scope(&self, now: i64) -> (bool, u8) {
+        let mut rows = Vec::new();
+        each_row_wait(&[Some(&self.page)], 0b111, 0b111, |_, row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+        wait_scope(rows, now, WAIT).unwrap()
+    }
+
+    /// The exchange-wide wait's last unsettled moment: the latest `settled_at`.
+    fn last_unsettled(&self) -> i64 {
+        (0..3)
+            .map(|market| self.get(market).settled_at)
+            .max()
+            .unwrap()
+    }
+}
+
+/// A rig of a crypto perp (market 0) and a stock perp (market 1), fee free, and the rows of
+/// the three groups, all settled long before the start.
+fn waiting_rig() -> (Rig, Rows) {
+    let crypto = free_perp();
+    let stock = MarketParams {
+        market_id: 1,
+        ..free_perp()
+    };
+    let rig = Rig::new(16, 8, &[crypto, stock]);
+    let rows = Rows::new(rig.w.now);
+    (rig, rows)
+}
+
+/// The wait bits the rig's calls write while `rows` hold, read at the rig's `now`.
+fn bind(rig: &mut Rig, rows: &Rows) {
+    rig.waits = Some(GroupWaits::known(rows.scope(rig.w.now).1));
+}
+
+/// `seller` rests an ask of `lots` at `price` on `market` and `buyer` takes it.
+fn fill(rig: &mut Rig, market: usize, buyer: u32, seller: u32, price: u64, lots: u64) {
+    rig.place(market, seller, limit(Side::Ask, price, lots))
+        .unwrap();
+    let outcome = rig
+        .place(market, buyer, ioc(Side::Bid, price, lots))
+        .unwrap();
+    assert_eq!(outcome.filled, lots);
+}
+
+/// `winner` buys `lots` of crypto from `loser` at 1,000 and sells them back at 1,100, so
+/// both end flat and `winner` holds `100 * lots` more collateral.
+fn wins(rig: &mut Rig, winner: u32, loser: u32, lots: u64) {
+    rig.set_mark(0, MARK);
+    fill(rig, 0, winner, loser, MARK, lots);
+    rig.set_mark(0, 1_100);
+    fill(rig, 0, loser, winner, 1_100, lots);
+    assert!(rig.wide(winner).is_flat() && rig.wide(loser).is_flat());
+}
+
+/// A collateral withdrawal of `amount` under the profit wait of `principal`: with the group
+/// wait, read from `rows` and the seat's own bits at the rig's `now`, when `grouped`, else
+/// the exchange-wide wait. The call writes the bits `rows` give (`bind`).
+fn withdraw_waiting(
+    rig: &mut Rig,
+    rows: &Rows,
+    seat: u32,
+    amount: u64,
+    principal: u64,
+    grouped: bool,
+) -> EngineResult<()> {
+    let (wide, waiting) = rows.scope(rig.w.now);
+    let scope = WaitScope {
+        wide,
+        waiting,
+        bits: wait_bits_of(&rig.rows, seat).unwrap(),
+    };
+    let hold = Hold {
+        profit_wait: Some(ProfitWait {
+            principal,
+            wait: WAIT,
+            last_unsettled: rows.last_unsettled(),
+            scope: grouped.then_some(scope),
+        }),
+        ..Hold::default()
+    };
+    bind(rig, rows);
+    rig.withdraw_held(seat, amount, &hold)
+}
+
+fn withdraw_grouped(
+    rig: &mut Rig,
+    rows: &Rows,
+    seat: u32,
+    amount: u64,
+    principal: u64,
+) -> EngineResult<()> {
+    withdraw_waiting(rig, rows, seat, amount, principal, true)
+}
+
+/// Test 1. Profit realized before the stock group's wait began leaves at once from a seat
+/// that has not traded since, while that wait still runs.
+#[test]
+fn a_seat_that_has_not_traded_during_a_stock_wait_takes_its_old_profit_out() {
+    let (mut rig, mut rows) = waiting_rig();
+    let seat = rig.funded(1_000);
+    let other = rig.funded(100_000);
+    wins(&mut rig, seat, other, 2);
+    assert_eq!(rig.w.seat(seat).collateral, 1_200);
+    rig.w.now += 60;
+    rows.dislocate(STOCK, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(STOCK, rig.w.now);
+    rig.w.now += 600;
+    assert_eq!(rows.scope(rig.w.now), (false, STOCK_BIT));
+    assert_eq!(
+        withdraw_waiting(&mut rig, &rows, seat, 1_150, 1_000, false),
+        Err(EngineError::ProfitWaiting),
+        "the exchange-wide wait holds every seat"
+    );
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, seat, 1_150, 1_000),
+        Ok(())
+    );
+}
+
+/// Test 2. Closing a crypto position at a profit while the stock group waits binds the seat
+/// to stocks: its profit waits until the stock wait ends, its principal does not.
+#[test]
+fn a_close_during_a_wait_binds_the_seat_until_that_wait_ends() {
+    let (mut rig, mut rows) = waiting_rig();
+    let seat = rig.funded(1_000);
+    let other = rig.funded(100_000);
+    rig.set_mark(0, MARK);
+    fill(&mut rig, 0, seat, other, MARK, 2);
+    rig.w.now += 60;
+    rows.dislocate(STOCK, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(STOCK, rig.w.now);
+    let stock_settled = rows.get(STOCK).settled_at;
+    rig.w.now += 60;
+    rig.set_mark(0, 1_100);
+    bind(&mut rig, &rows);
+    fill(&mut rig, 0, other, seat, 1_100, 2);
+    assert!(rig.wide(seat).is_flat());
+    assert_eq!(wait_bits_of(&rig.rows, seat), Ok(STOCK_BIT));
+    assert_eq!(
+        wait_bits_of(&rig.rows, other),
+        Ok(STOCK_BIT),
+        "the taker too"
+    );
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, seat, 1_100, 1_000),
+        Err(EngineError::ProfitWaiting)
+    );
+    rig.w.now = stock_settled + i64::from(WAIT) - 1;
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, seat, 1_100, 1_000),
+        Err(EngineError::ProfitWaiting)
+    );
+    rig.w.now += 1;
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, seat, 1_100, 1_000),
+        Ok(())
+    );
+}
+
+/// Test 3. The wash: during a stock incident whose row was last written longer than the
+/// wait ago, a seat that trades crypto alone is bound to stocks (byte 122, bit 6), so once
+/// the incident closes its profit still waits while an idle seat's leaves.
+#[test]
+fn a_trade_on_another_groups_market_binds_the_seat() {
+    let (mut rig, mut rows) = waiting_rig();
+    let winner = rig.funded(1_000);
+    let loser = rig.funded(100_000);
+    let idle = rig.funded(1_000);
+    rows.dislocate(STOCK, rig.w.now);
+    rig.w.now += 2 * i64::from(WAIT);
+    assert_eq!(rows.scope(rig.w.now), (true, STOCK_BIT));
+    bind(&mut rig, &rows);
+    wins(&mut rig, winner, loser, 2);
+    let flags = rig.rows[winner as usize * SIDECAR_ROW_LEN + 122];
+    assert_eq!(flags & 0b1110_0000, 0b0100_0000);
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, idle, 600, 500),
+        Err(EngineError::ProfitWaiting),
+        "an open incident holds every seat"
+    );
+    rig.w.now += 60;
+    rows.heal(STOCK, rig.w.now);
+    assert_eq!(rows.scope(rig.w.now), (false, STOCK_BIT));
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, winner, 1_100, 1_000),
+        Err(EngineError::ProfitWaiting)
+    );
+    assert_eq!(withdraw_grouped(&mut rig, &rows, idle, 600, 500), Ok(()));
+}
+
+/// Test 4. A seat bound to stocks is let out when the stock wait ends, and a crypto wait
+/// that follows holds only the seats that trade during it.
+#[test]
+fn a_bound_seat_is_released_when_its_wait_ends_and_not_held_by_a_later_wait_elsewhere() {
+    let (mut rig, mut rows) = waiting_rig();
+    let seat = rig.funded(1_000);
+    let other = rig.funded(100_000);
+    let later = rig.funded(1_000);
+    rows.dislocate(STOCK, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(STOCK, rig.w.now);
+    bind(&mut rig, &rows);
+    wins(&mut rig, seat, other, 2);
+    assert_eq!(wait_bits_of(&rig.rows, seat), Ok(STOCK_BIT));
+    rig.w.now = rows.get(STOCK).settled_at + i64::from(WAIT);
+    rows.dislocate(CRYPTO, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(CRYPTO, rig.w.now);
+    rig.w.now += 60;
+    assert_eq!(rows.scope(rig.w.now), (false, CRYPTO_BIT));
+    bind(&mut rig, &rows);
+    wins(&mut rig, later, other, 2);
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, later, 1_100, 1_000),
+        Err(EngineError::ProfitWaiting),
+        "bound to the crypto wait"
+    );
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, seat, 1_100, 1_000),
+        Ok(())
+    );
+}
+
+/// Test 5. A shortfall a metals market records holds the profit of every seat, whatever
+/// groups it is bound to, however long ago the row was written.
+#[test]
+fn a_recorded_shortfall_holds_every_seat_whatever_its_bits() {
+    let (mut rig, mut rows) = waiting_rig();
+    let idle = rig.funded(1_000);
+    let bound = rig.funded(1_000);
+    rows.write(METAL, rig.w.now, |row| RiskRow {
+        uncovered_shortfall: 5,
+        ..row
+    });
+    rig.w.now += 2 * i64::from(WAIT);
+    let (wide, waiting) = rows.scope(rig.w.now);
+    assert!(wide);
+    assert_eq!(waiting, METAL_BIT);
+    set_wait_bits(&mut rig.rows, bound, CRYPTO_BIT | STOCK_BIT).unwrap();
+    for seat in [idle, bound] {
+        assert_eq!(
+            withdraw_grouped(&mut rig, &rows, seat, 600, 500),
+            Err(EngineError::ProfitWaiting),
+            "seat {seat}"
+        );
+        assert_eq!(withdraw_grouped(&mut rig, &rows, seat, 500, 500), Ok(()));
+    }
+}
+
+/// Test 6. A stock market's debt mark holds every seat, and when a write finds the market
+/// acting and clears it, every seat still waits `wait` from that write (the page's
+/// `wide_at`), not from a later incident on another market.
+#[test]
+fn a_debt_mark_holds_every_seat_for_the_wait_after_it_clears() {
+    let (mut rig, mut rows) = waiting_rig();
+    let idle = rig.funded(1_000);
+    rows.write(STOCK, rig.w.now, |row| RiskRow {
+        session: SESSION_CLOSED,
+        debt_waits: 1,
+        ..row
+    });
+    rig.w.now += 2 * i64::from(WAIT);
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, idle, 600, 500),
+        Err(EngineError::ProfitWaiting)
+    );
+    let cleared = rig.w.now;
+    rows.write(STOCK, cleared, |row| RiskRow {
+        session: SESSION_OPEN,
+        ..row
+    });
+    assert_eq!(rows.get(STOCK).debt_waits, 0);
+    assert_eq!(i64::from(rows.wide_at()), cleared);
+    rows.dislocate(CRYPTO, cleared + 100);
+    rows.heal(CRYPTO, cleared + 200);
+    assert_eq!(
+        i64::from(rows.wide_at()),
+        cleared,
+        "an incident stamps no page"
+    );
+    rig.w.now = cleared + i64::from(WAIT) - 1;
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, idle, 600, 500),
+        Err(EngineError::ProfitWaiting)
+    );
+    rig.w.now += 1;
+    assert_eq!(rows.scope(rig.w.now), (false, CRYPTO_BIT));
+    assert_eq!(withdraw_grouped(&mut rig, &rows, idle, 600, 500), Ok(()));
+}
+
+/// Test 7. Without the group wait the profit wait is the exchange-wide one, as before: an
+/// idle seat waits out a stock wait that the group wait lets it leave.
+#[test]
+fn with_group_wait_clear_the_wait_is_exchange_wide() {
+    let (mut rig, mut rows) = waiting_rig();
+    let idle = rig.funded(1_000);
+    rows.dislocate(STOCK, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(STOCK, rig.w.now);
+    let settled = rows.last_unsettled();
+    rig.w.now = settled + i64::from(WAIT) - 1;
+    assert_eq!(
+        withdraw_waiting(&mut rig, &rows, idle, 600, 500, false),
+        Err(EngineError::ProfitWaiting)
+    );
+    assert_eq!(withdraw_grouped(&mut rig, &rows, idle, 600, 500), Ok(()));
+    rig.w.now += 1;
+    assert_eq!(
+        withdraw_waiting(&mut rig, &rows, idle, 300, 0, false),
+        Ok(())
+    );
+}
+
+/// Test 8. A call that changes a position through the pool without the wait bits to write
+/// is refused, and changes nothing; one that changes no position goes on.
+#[test]
+fn a_put_after_a_trade_without_group_waits_fails_closed() {
+    let (mut rig, _) = waiting_rig();
+    let buyer = rig.funded(10_000);
+    let seller = rig.funded(10_000);
+    rig.waits = None;
+    rig.set_mark(0, MARK);
+    let rested = rig
+        .place(0, seller, limit(Side::Ask, MARK, 2))
+        .unwrap()
+        .resting_order_seq
+        .unwrap();
+    assert_eq!(
+        rig.place(0, buyer, ioc(Side::Bid, MARK, 2)),
+        Err(EngineError::InvariantBroken)
+    );
+    assert_eq!(rig.cancel(0, seller, rested), Ok(()));
+}
+
+/// Test 9. A sweep binds the seat it takes over, and a seat it passes over keeps the bits
+/// it held, even those of a group that no longer waits.
+#[test]
+fn a_seat_passed_over_in_a_range_keeps_at_least_its_bits() {
+    let (mut rig, mut rows) = waiting_rig();
+    let healthy = rig.funded(10_000);
+    let underwater = rig.funded(1_100);
+    let seller = rig.funded(1_000_000);
+    let keeper = rig.funded(1_000_000);
+    rig.set_mark(0, MARK);
+    fill(&mut rig, 0, healthy, seller, MARK, 1);
+    fill(&mut rig, 0, underwater, seller, MARK, 10);
+    set_wait_bits(&mut rig.rows, healthy, STOCK_BIT).unwrap();
+    rows.dislocate(CRYPTO, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(CRYPTO, rig.w.now);
+    rig.set_mark(0, 900);
+    bind(&mut rig, &rows);
+    assert_eq!(rig.waits, Some(GroupWaits::known(CRYPTO_BIT)));
+    assert_eq!((underwater, seller), (healthy + 1, healthy + 2));
+    let swept = rig.liquidate_range(0, keeper, healthy, 3).unwrap();
+    assert_eq!(swept.taken, 1);
+    assert!(rig.wide(underwater).is_flat());
+    assert_eq!(wait_bits_of(&rig.rows, underwater), Ok(CRYPTO_BIT));
+    assert_eq!(wait_bits_of(&rig.rows, keeper), Ok(CRYPTO_BIT));
+    assert_eq!(wait_bits_of(&rig.rows, healthy), Ok(STOCK_BIT));
+    assert_eq!(wait_bits_of(&rig.rows, seller), Ok(0));
+}
+
+/// Test 10. A wind-down's settlement changes the settled seat's position, so it binds that
+/// seat to every group then waiting.
+#[test]
+fn a_wind_down_settlement_binds_the_settled_seat() {
+    let (mut rig, mut rows) = waiting_rig();
+    let long = rig.funded(10_000);
+    let short = rig.funded(10_000);
+    rig.set_mark(0, MARK);
+    fill(&mut rig, 0, long, short, MARK, 3);
+    rows.dislocate(METAL, rig.w.now);
+    rig.w.now += 60;
+    rows.heal(METAL, rig.w.now);
+    bind(&mut rig, &rows);
+    assert_eq!(rig.waits, Some(GroupWaits::known(METAL_BIT)));
+    let mut wind_down = WindDown {
+        price: MARK,
+        short_lots: rig.w.markets[0].book.open_interest,
+    };
+    rig.settle(0, &mut wind_down, long).unwrap();
+    assert!(rig.wide(long).is_flat());
+    assert_eq!(wait_bits_of(&rig.rows, long), Ok(METAL_BIT));
+    assert_eq!(wait_bits_of(&rig.rows, short), Ok(0), "not settled yet");
+}
+
+/// Test 11. A seat given back by a close or by the sweep has its wait bits cleared with its
+/// principal, so its next owner is bound to nothing; a seat kept keeps them.
+#[test]
+fn a_seat_given_back_has_no_wait_bits() {
+    let mut w = World::new(12, 8);
+    let [closed, swept, kept, funded] = [(); 4].map(|_| w.open());
+    w.deposit(funded, Asset::Collateral, 5).unwrap();
+    let mut rows = vec![0u8; SIDECAR_ROW_LEN * w.seats.len()];
+    for seat in [closed, swept, kept, funded] {
+        set_wait_bits(&mut rows, seat, CRYPTO_BIT | METAL_BIT).unwrap();
+    }
+    let closing = w.key(closed);
+    {
+        let mut ledger = ledger(&mut w.header, &mut w.seats);
+        close_seat_pooled(
+            &mut ledger,
+            Trader {
+                seat: closed,
+                owner: &closing,
+            },
+            &mut rows,
+        )
+        .unwrap();
+        release_empty_seats_listing(&mut ledger, 0, 64, Some(&mut rows), |seat, _| seat == kept)
+            .unwrap();
+    }
+    for given_back in [closed, swept] {
+        assert!(!w.seat(given_back).is_open(), "seat {given_back}");
+        assert_eq!(wait_bits_of(&rows, given_back), Ok(0), "seat {given_back}");
+    }
+    for stays in [kept, funded] {
+        assert!(w.seat(stays).is_open(), "seat {stays}");
+        assert_eq!(
+            wait_bits_of(&rows, stays),
+            Ok(CRYPTO_BIT | METAL_BIT),
+            "seat {stays}"
+        );
+    }
+    w.check_free_list();
+}
+
+/// An `owing` mark on a stock market whose session closes holds every seat at the moment it
+/// is read, with no write since the close; a crypto fill made then binds both seats to
+/// stocks; the opening write stamps the page, and once the mark has lapsed an idle seat
+/// waits exactly `wait` from the page's last stamp.
+#[test]
+fn an_owing_mark_on_a_closed_stock_market_holds_every_seat_and_binds_a_crypto_fill() {
+    let (mut rig, mut rows) = waiting_rig();
+    let idle = rig.funded(1_000);
+    let winner = rig.funded(1_000);
+    let loser = rig.funded(100_000);
+    let armed = rig.w.now;
+    rows.write(STOCK, armed, |row| row.owed(armed));
+    assert_eq!(
+        i64::from(rows.wide_at()),
+        armed,
+        "the arming stamps the page"
+    );
+    rig.w.now += 100;
+    rows.write(STOCK, rig.w.now, |row| RiskRow {
+        session: SESSION_CLOSED,
+        ..row
+    });
+    rig.w.now += 2 * i64::from(WAIT);
+    let stopped = rows.get(STOCK);
+    assert!(stopped.owing == 1 && !stopped.is_unsettled());
+    assert!(rig.w.now >= i64::from(rows.wide_at()) + i64::from(WAIT));
+    assert_eq!(rows.scope(rig.w.now), (true, STOCK_BIT));
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, idle, 600, 500),
+        Err(EngineError::ProfitWaiting)
+    );
+    bind(&mut rig, &rows);
+    wins(&mut rig, winner, loser, 2);
+    assert_eq!(
+        rig.rows[winner as usize * SIDECAR_ROW_LEN + 122] & 0b1110_0000,
+        0b0100_0000
+    );
+    assert_eq!(wait_bits_of(&rig.rows, loser), Ok(STOCK_BIT));
+
+    rig.w.now += 10;
+    let opened = rig.w.now;
+    rows.write(STOCK, opened, |row| RiskRow {
+        session: SESSION_OPEN,
+        ..row
+    });
+    assert_eq!(
+        i64::from(rows.wide_at()),
+        opened,
+        "the opening write stamps the page"
+    );
+    let lapsed = opened + OWING_LAPSE;
+    rows.write(STOCK, lapsed, |row| row);
+    assert_eq!(rows.get(STOCK).owing, 0, "the mark lapsed");
+    let wide_at = i64::from(rows.wide_at());
+    assert_eq!(wide_at, opened, "the lapsing write does not stamp");
+    rig.w.now = wide_at + i64::from(WAIT) - 1;
+    assert_eq!(rows.scope(rig.w.now), (true, STOCK_BIT));
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, idle, 600, 500),
+        Err(EngineError::ProfitWaiting)
+    );
+    rig.w.now += 1;
+    assert_eq!(rows.scope(rig.w.now), (false, 0));
+    assert_eq!(withdraw_grouped(&mut rig, &rows, idle, 600, 500), Ok(()));
+    assert_eq!(
+        withdraw_grouped(&mut rig, &rows, winner, 1_100, 1_000),
+        Ok(())
+    );
 }

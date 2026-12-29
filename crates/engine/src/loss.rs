@@ -12,8 +12,8 @@ use crate::liquidation::{
 };
 use crate::margin::{counted_equity, withdrawal_equity, MarketRisk, Risk};
 use crate::math::{index, BPS_DENOMINATOR};
-use crate::overflow::{wide_of, OverflowStore, Wide, SIDECAR_ROW_LEN};
-use crate::risk_page::{has_market, market_bit};
+use crate::overflow::{wide_of, OverflowStore, Wide, ROW_FLAGS, SIDECAR_ROW_LEN};
+use crate::risk_page::{has_market, market_bit, RiskRow};
 use crate::seats::{
     cover_shortfall, cover_shortfall_range, owned_seat, withdraw_unheld, Asset, Env,
 };
@@ -344,6 +344,102 @@ pub struct ProfitWait {
     pub wait: u32,
     /// The latest `settled_at` of every perp market's row.
     pub last_unsettled: i64,
+    /// With the group wait, what holds this seat's profit (`WaitScope`), read in place of
+    /// `last_unsettled`; none for the exchange-wide wait.
+    pub scope: Option<WaitScope>,
+}
+
+/// The group wait as one seat's withdrawal reads it (08, 4.2): profit waits while `wide`
+/// holds, or while a group the seat is bound to (`bits`) is among those that wait
+/// (`waiting`), as `wait_scope` and `wait_bits_of` give them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitScope {
+    pub wide: bool,
+    pub waiting: u8,
+    pub bits: u8,
+}
+
+/// A market's risk row with its page's `wide_at` (`RiskPageHeader`), as the group wait
+/// reads them (`each_row_wait`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowWait {
+    pub row: RiskRow,
+    pub wide_at: u32,
+}
+
+/// The group wait at `now` over the rows of every perp market (08, 4.2), each read at that
+/// moment, rows of other markets passed over: whether profit waits for every seat, and the
+/// groups that wait, bit `g` for group `g`.
+///
+/// - Every seat waits while a row is unsettled at `now`, an open incident or a record
+///   (`RiskRow::is_unsettled_at`), and for `wait` after its page's `wide_at`.
+/// - A group waits while one of its rows is unsettled at `now`, and for `wait` after its
+///   `settled_at`. The bits a call writes into a seat take every group that waits, so a
+///   seat that trades during an incident stays bound for the wait after it closes.
+///
+/// `SizingSettingsInvalid` for a perp row of no known group.
+pub fn wait_scope(
+    rows: impl IntoIterator<Item = RowWait>,
+    now: i64,
+    wait: u32,
+) -> EngineResult<(bool, u8)> {
+    let within = |since: i64| now < since.saturating_add(i64::from(wait));
+    let (mut wide, mut waiting) = (false, 0u8);
+    for RowWait { row, wide_at } in rows {
+        if !row.is_perp() {
+            continue;
+        }
+        let unsettled = row.is_unsettled_at(now);
+        wide |= unsettled || within(i64::from(wide_at));
+        if unsettled || within(row.settled_at) {
+            waiting |= group_wait_bit(group_of(row.asset_class)?)?;
+        }
+    }
+    Ok((wide, waiting))
+}
+
+fn group_wait_bit(group: usize) -> EngineResult<u8> {
+    u32::try_from(group)
+        .ok()
+        .and_then(|group| 1u8.checked_shl(group))
+        .filter(|bit| *bit & !ALL_GROUPS == 0)
+        .ok_or(EngineError::InvariantBroken)
+}
+
+/// Every group's bit.
+const ALL_GROUPS: u8 = 0b111;
+const _: () = assert!(GROUPS == 3);
+
+/// The wait bits a call writes into each seat it touches (08, 4.2): a seat keeps the bits
+/// in `keep` and, when its position changed in the call, gains `bind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupWaits {
+    pub bind: u8,
+    pub keep: u8,
+}
+
+impl GroupWaits {
+    /// For a call that cannot read every perp row: a trade binds every group, and no bit
+    /// is cleared.
+    pub const UNKNOWN: GroupWaits = GroupWaits {
+        bind: ALL_GROUPS,
+        keep: ALL_GROUPS,
+    };
+
+    /// For a call that read every perp row and found the groups `waiting` (`wait_scope`):
+    /// a trade binds the seat to each of them, and the bits of the others are cleared.
+    pub const fn known(waiting: u8) -> GroupWaits {
+        GroupWaits {
+            bind: waiting,
+            keep: waiting,
+        }
+    }
+
+    /// The bits written into a seat that held `bits`, whose position changed in the call
+    /// when `traded`.
+    pub(crate) const fn written(&self, bits: u8, traded: bool) -> u8 {
+        (bits & self.keep) | if traded { self.bind } else { 0 }
+    }
 }
 
 /// Which withdrawal hold applies (08, 3.2 and 4), and how a withdrawal values a position
@@ -370,9 +466,10 @@ pub struct Hold<'a> {
 ///
 /// - with the profit wait, is refused with `ProfitWaiting` when it is above the seat's
 ///   principal, or its collateral when that is less, while any perp market is unsettled
-///   or until the wait has passed since the last one settled; nothing else holds it, and
-///   a seat with a position on a dislocated market is still refused by the freshness
-///   check every withdrawal makes;
+///   or until the wait has passed since the last one settled, or with the group wait
+///   (`ProfitWait::scope`) while every seat waits or a group the seat is bound to waits
+///   (`wait_scope`); nothing else holds it, and a seat with a position on a dislocated
+///   market is still refused by the freshness check every withdrawal makes;
 /// - else, while any market records a shortfall, `ShortfallOutstanding`, and while any
 ///   perp market is settling, `OracleIncident`, for every seat, as now;
 /// - else, while a perp market is dislocated, `OracleIncident` for every seat, or when
@@ -419,9 +516,15 @@ fn check_hold(
 ) -> EngineResult<()> {
     let shortfall = env.markets.iter().any(|m| m.uncovered_shortfall > 0);
     if let Some(wait) = hold.profit_wait {
-        let unsettled = shortfall || env.markets.iter().any(MarketRisk::has_incident);
-        let ends = wait.last_unsettled.saturating_add(i64::from(wait.wait));
-        if unsettled || env.now < ends {
+        let waits = match wait.scope {
+            Some(scope) => scope.wide || scope.bits & scope.waiting != 0,
+            None => {
+                let unsettled = shortfall || env.markets.iter().any(MarketRisk::has_incident);
+                let ends = wait.last_unsettled.saturating_add(i64::from(wait.wait));
+                unsettled || env.now < ends
+            }
+        };
+        if waits {
             let seat = owned_seat(ledger.seats, trader)?;
             let held = u64::try_from(seat.collateral).unwrap_or(0);
             if amount > wait.principal.min(held) {
@@ -610,6 +713,39 @@ pub fn set_principal(rows: &mut [u8], seat: u32, principal: u64) -> EngineResult
             .ok_or(EngineError::ChainIncomplete)?
             .copy_from_slice(&word.to_le_bytes());
     }
+    Ok(())
+}
+
+/// Where a seat's wait bits live in its sidecar row's flags byte (`ROW_FLAGS`): bit
+/// `WAIT_BITS_SHIFT + g` for group `g`, flag bits 5 to 7, which no other flag takes.
+const WAIT_BITS_SHIFT: u32 = 5;
+
+fn flags_at(seat: u32) -> EngineResult<usize> {
+    usize::try_from(seat)
+        .ok()
+        .and_then(|seat| seat.checked_mul(SIDECAR_ROW_LEN))
+        .and_then(|row| row.checked_add(ROW_FLAGS))
+        .ok_or(EngineError::MathOverflow)
+}
+
+/// Seat `seat`'s wait bits (08, 4.2), bit `g` for group `g`, from the sidecar's rows.
+pub fn wait_bits_of(rows: &[u8], seat: u32) -> EngineResult<u8> {
+    let flags = rows
+        .get(flags_at(seat)?)
+        .ok_or(EngineError::ChainIncomplete)?;
+    Ok(flags >> WAIT_BITS_SHIFT)
+}
+
+/// Writes seat `seat`'s wait bits into the sidecar's rows, every other flag of the byte
+/// kept. Bits past the last group are `InvariantBroken`.
+pub fn set_wait_bits(rows: &mut [u8], seat: u32, bits: u8) -> EngineResult<()> {
+    if bits & !ALL_GROUPS != 0 {
+        return Err(EngineError::InvariantBroken);
+    }
+    let flags = rows
+        .get_mut(flags_at(seat)?)
+        .ok_or(EngineError::ChainIncomplete)?;
+    *flags = (*flags & !(ALL_GROUPS << WAIT_BITS_SHIFT)) | (bits << WAIT_BITS_SHIFT);
     Ok(())
 }
 

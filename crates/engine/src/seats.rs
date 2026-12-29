@@ -4,7 +4,7 @@ use crate::book::{release_seat_orders, remove_seat_orders, SeatRelease};
 use crate::error::{EngineError, EngineResult};
 use crate::isolated::cover_buckets;
 use crate::journal::{commit_seat, commit_wide};
-use crate::loss::{set_principal, Hold};
+use crate::loss::{set_principal, set_wait_bits, Hold};
 use crate::margin::{
     meets_initial_margin_to_withdraw, require_withdrawal_prices, settle_positions, MarketRisk, Risk,
 };
@@ -226,15 +226,21 @@ pub fn close_seat_listing(
 }
 
 /// `close_seat_listing` once the pool is on, the seat's lists read from the sidecar's
-/// `rows`: the seat given back has its principal set to zero, so its next owner starts
-/// from nothing (`docs/next-layout/08-loss-bounds.md`, 4.1).
+/// `rows`: the seat given back has its principal and its wait bits set to zero, so its
+/// next owner starts from nothing (`docs/next-layout/08-loss-bounds.md`, 4.1 and 4.2).
 pub fn close_seat_pooled(
     ledger: &mut LedgerMut<'_>,
     trader: Trader<'_>,
     rows: &mut [u8],
 ) -> EngineResult<()> {
     close_seat_listing(ledger, trader, &exit_slots_of(rows, trader.seat)?)?;
-    set_principal(rows, trader.seat, 0)
+    give_back_row(rows, trader.seat)
+}
+
+/// The sidecar row of a seat given back: its principal and wait bits set to zero.
+fn give_back_row(rows: &mut [u8], seat: u32) -> EngineResult<()> {
+    set_principal(rows, seat, 0)?;
+    set_wait_bits(rows, seat, 0)
 }
 
 /// RULES 12: `release_if_empty` for each seat of `start..start + count` that exists.
@@ -250,8 +256,8 @@ pub fn release_empty_seats(ledger: &mut LedgerMut<'_>, start: u32, count: u16) {
 /// its bytes, does not keep goes through `release_if_empty_listing`. Once the pool is on,
 /// `rows` holds the sidecar's rows: a seat whose row's flags keep it, or whose lists hold
 /// an exit or a placeholder, stays (`release_listing`), and each seat given back has its
-/// principal set to zero (`docs/next-layout/08-loss-bounds.md`, 4.1). Before, every seat's
-/// lists are empty. Blind, as `release_empty_seats` is.
+/// principal and wait bits set to zero (`docs/next-layout/08-loss-bounds.md`, 4.1 and
+/// 4.2). Before, every seat's lists are empty. Blind, as `release_empty_seats` is.
 pub fn release_empty_seats_listing(
     ledger: &mut LedgerMut<'_>,
     start: u32,
@@ -273,7 +279,7 @@ pub fn release_empty_seats_listing(
         };
         if release_if_empty_listing(ledger, seat, listing.as_ref()) {
             if let Some(rows) = rows.as_deref_mut() {
-                set_principal(rows, seat, 0)?;
+                give_back_row(rows, seat)?;
             }
         }
     }

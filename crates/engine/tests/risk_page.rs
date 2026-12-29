@@ -137,6 +137,7 @@ fn the_page_header_is_page_present_pad_and_written_at() {
         RiskPageHeader {
             page: 4,
             present: 0,
+            wide_at: 0,
             written_at: 0
         }
     );
@@ -147,6 +148,7 @@ fn the_page_header_is_page_present_pad_and_written_at() {
         RiskPageHeader {
             page: 4,
             present: 0b1000_0001,
+            wide_at: 0,
             written_at: -9
         }
     );
@@ -659,6 +661,217 @@ fn a_debt_mark_turns_into_owing_at_the_first_write_that_may_act() {
     assert!(
         opened.is_unsettled_at(9_061),
         "the feed gone stale after the open, with no write"
+    );
+}
+
+#[test]
+fn wide_at_round_trips_in_page_bytes_18_to_22() {
+    let mut page = empty_page(3);
+    write_risk_row(&mut page, 8 * 3 + 1, &r0(), 50).unwrap();
+    page[18..22].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    let header = risk_page_header(&page).unwrap();
+    assert_eq!(
+        (
+            header.page,
+            header.present,
+            header.wide_at,
+            header.written_at
+        ),
+        (3, 0b10, 0x0102_0304, 50)
+    );
+    let mut handed = Vec::new();
+    let mut slots: Vec<Option<&[u8]>> = vec![None; 7];
+    slots[3] = Some(&page);
+    each_row_wait(&slots, 1 << 25, 1 << 25, |market, wait| {
+        handed.push((market, wait));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        handed,
+        vec![(
+            25,
+            RowWait {
+                row: r0(),
+                wide_at: 0x0102_0304
+            }
+        )]
+    );
+    write_risk_row(&mut page, 8 * 3 + 1, &sample(4), 60).unwrap();
+    assert_eq!(
+        le32(&page, 18),
+        0x0102_0304,
+        "a row write keeps the page's stamp"
+    );
+    for at in [22usize, 23] {
+        let mut dirty = page.clone();
+        dirty[at] = 1;
+        assert_eq!(risk_page_header(&dirty), Err(E::RiskPageCorrupt), "{at}");
+    }
+}
+
+/// The page of market 9 with `stored` as its row, and `written` written over it at `now`
+/// under `stamp`, as a call writes a row; returns the page's `wide_at` afterward.
+fn stamped_page(stamp: PageStamp, stored: RiskRow, written: RiskRow, now: i64) -> u32 {
+    let mut page = empty_page(1);
+    write_risk_row(&mut page, 9, &stored, 1).unwrap();
+    page[18..22].copy_from_slice(&500u32.to_le_bytes());
+    write_risk_row(&mut page, 9, &written.stamped(&stored, now), now).unwrap();
+    stamp.apply(&mut page, &stored, &written, now).unwrap();
+    risk_page_header(&page).unwrap().wide_at
+}
+
+#[test]
+fn wide_at_is_stamped_by_a_write_that_finds_or_leaves_a_record_and_not_by_an_incident() {
+    let open = r0();
+    let dislocated = RiskRow {
+        oracle_health: ORACLE_DISLOCATED,
+        incident_open: 1,
+        ..open
+    };
+    assert!(!dislocated.stamps_page(&open, 130));
+    assert_eq!(stamped_page(PageStamp::On, open, dislocated, 130), 500);
+    assert_eq!(stamped_page(PageStamp::On, dislocated, open, 130), 500);
+
+    let recorded = RiskRow {
+        uncovered_shortfall: 7,
+        ..open
+    };
+    let marked = RiskRow {
+        debt_waits: 1,
+        ..open
+    };
+    for record in [recorded, marked] {
+        assert!(record.has_record() && record.has_record_at(130));
+        assert_eq!(
+            stamped_page(PageStamp::On, open, record, 1_000),
+            1_000,
+            "leaves"
+        );
+        assert_eq!(
+            stamped_page(PageStamp::On, record, open, 1_000),
+            1_000,
+            "finds"
+        );
+        assert_eq!(
+            stamped_page(PageStamp::Off, open, record, 1_000),
+            500,
+            "off"
+        );
+    }
+
+    let repriced = RiskRow {
+        publish_time: 130,
+        ..open
+    };
+    assert_eq!(stamped_page(PageStamp::On, open, repriced, 130), 500);
+    let armed = open.owed(130);
+    assert!(!armed.has_record_at(130), "its mark may act");
+    assert!(armed.stamps_page(&open, 130));
+    let fresh = RiskRow {
+        publish_time: 1_000,
+        ..open
+    };
+    assert_eq!(
+        stamped_page(PageStamp::On, fresh, fresh.owed(1_000), 1_000),
+        1_000,
+        "a write that arms an owing mark"
+    );
+    let stale_owing = RiskRow {
+        owing: 1,
+        settled_at: 100,
+        ..open
+    };
+    assert!(stale_owing.has_record_at(161) && !stale_owing.has_record());
+    let fed = RiskRow {
+        publish_time: 900,
+        ..stale_owing
+    };
+    assert_eq!(
+        stamped_page(PageStamp::On, stale_owing, fed, 900),
+        900,
+        "the first write after a stretch its owing market could not act"
+    );
+
+    assert_eq!(
+        stamped_page(PageStamp::On, open, recorded, 400),
+        500,
+        "the stamp never moves back"
+    );
+    assert_eq!(stamped_page(PageStamp::On, open, recorded, -5), 500);
+    assert_eq!(
+        stamped_page(PageStamp::On, open, recorded, i64::from(u32::MAX) + 7),
+        u32::MAX
+    );
+}
+
+#[test]
+fn an_owing_mark_stamps_its_page_only_at_a_write_that_leaves_settled_at_at_the_moment() {
+    let fresh = RiskRow {
+        publish_time: 1_000,
+        ..r0()
+    };
+    let owing = fresh.owed(1_000);
+    assert_eq!(
+        stamped_page(PageStamp::On, fresh, owing, 1_000),
+        1_000,
+        "the arming write"
+    );
+    let same_second = RiskRow {
+        mark: 1_010,
+        ..owing
+    };
+    assert_eq!(
+        stamped_page(PageStamp::On, owing, same_second, 1_000),
+        1_000,
+        "a write in the second of the arming"
+    );
+
+    let later = RiskRow {
+        publish_time: 1_030,
+        ..owing
+    };
+    assert!(later.may_act(1_030) && !later.has_record_at(1_030));
+    assert_eq!(later.stamped(&owing, 1_030).settled_at, 1_000);
+    assert!(!later.stamps_page(&owing, 1_030));
+    assert_eq!(
+        stamped_page(PageStamp::On, owing, later, 1_030),
+        500,
+        "a later write that carries the mark while its mark may act"
+    );
+    let paused = RiskRow {
+        status: STATUS_PAUSED,
+        ..later
+    };
+    assert_eq!(paused.stamped(&owing, 1_030).settled_at, 1_030);
+    assert_eq!(
+        stamped_page(PageStamp::On, owing, paused, 1_030),
+        1_030,
+        "a pausing write inside the lapse keeps the mark and the moment"
+    );
+
+    let acting = RiskRow {
+        publish_time: 13_590,
+        ..r0()
+    }
+    .owed(10_000);
+    let paused_past_the_lapse = RiskRow {
+        status: STATUS_PAUSED,
+        publish_time: 13_600,
+        ..acting
+    };
+    assert!(acting.may_act(13_600) && paused_past_the_lapse.has_record_at(13_600));
+    let written = paused_past_the_lapse.stamped(&acting, 13_600);
+    assert_eq!(
+        (written.owing, written.settled_at),
+        (0, 10_000),
+        "the lapse ends the mark"
+    );
+    assert!(!paused_past_the_lapse.stamps_page(&acting, 13_600));
+    assert_eq!(
+        stamped_page(PageStamp::On, acting, paused_past_the_lapse, 13_600),
+        500,
+        "a pausing write past the lapse"
     );
 }
 

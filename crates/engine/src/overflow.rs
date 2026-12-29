@@ -15,6 +15,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::exits::{next_node, nodes_of, placeholder, placeholder_kind, BOTH_PLACES};
 use crate::exits::{EXITS_PER_POSITION, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT};
 use crate::journal::PLACE_JOURNAL_EXTRA_ENTRIES;
+use crate::loss::{set_wait_bits, wait_bits_of, GroupWaits};
 use crate::math::index;
 use crate::pool::{
     ExitHandle, ExitKind, Handle, Pool, PoolKind, PositionHandle, PositionKind, POOL_BODY_SIZE,
@@ -161,6 +162,9 @@ pub(crate) enum ExitList {
 pub struct Wide {
     pub seat: Seat,
     pub overflow: Overflow,
+    /// A position of the seat changed in this call (`margin::apply_trade`), which binds it
+    /// to every group that waits (`GroupWaits`). Never stored.
+    pub traded: bool,
 }
 
 impl Wide {
@@ -169,6 +173,7 @@ impl Wide {
         Wide {
             seat,
             overflow: NO_OVERFLOW,
+            traded: false,
         }
     }
 
@@ -367,6 +372,7 @@ pub(crate) fn wide_of(
     Ok(Wide {
         seat: *seat,
         overflow,
+        traded: false,
     })
 }
 
@@ -418,6 +424,9 @@ pub struct OverflowStore<'a> {
     /// (`open_places`).
     places_open: bool,
     places: [PendingPlaces; PENDING_CLAIMS],
+    /// The wait bits this call writes into each seat it touches (`set_group_waits`); none
+    /// for a call that changes no position.
+    waits: Option<GroupWaits>,
 }
 
 fn home_at(seat: u32) -> EngineResult<usize> {
@@ -458,8 +467,8 @@ pub fn exit_slots_of(rows: &[u8], seat: u32) -> EngineResult<[bool; SEAT_SLOTS]>
     Ok(held)
 }
 
-/// Row byte 122, the seat's flags.
-const ROW_FLAGS: usize = 122;
+/// Row byte 122, the seat's flags. Bits 5 to 7 are its wait bits (`loss::wait_bits_of`).
+pub(crate) const ROW_FLAGS: usize = 122;
 /// The flags that keep a seat from a blind release: bit 0 house seat, bit 1 vault seat,
 /// bit 2 shared budget enabled, bit 4 escrow seat.
 const KEEPING_FLAGS: u8 = 0b1_0111;
@@ -729,7 +738,35 @@ impl<'a> OverflowStore<'a> {
             pending: [NO_PENDING; PENDING_CLAIMS],
             places_open: false,
             places: [None; PENDING_CLAIMS],
+            waits: None,
         })
+    }
+
+    /// The wait bits this call writes, when it succeeds, into each seat it touches
+    /// (`docs/next-layout/08-loss-bounds.md`, 4.2). A call that changes a position through
+    /// the store without them is refused (`wait_bits_after`).
+    pub fn set_group_waits(&mut self, waits: GroupWaits) {
+        self.waits = Some(waits);
+    }
+
+    /// The wait bits a call that succeeds writes into seat `seat`, a position of which
+    /// changed in the call when `traded` (`GroupWaits`): none without `set_group_waits`, and
+    /// then a change of position is `InvariantBroken`, so a caller that never says which
+    /// groups wait cannot let a trade go unbound.
+    pub(crate) fn wait_bits_after(&self, seat: u32, traded: bool) -> EngineResult<Option<u8>> {
+        match self.waits {
+            Some(waits) => Ok(Some(waits.written(wait_bits_of(self.rows, seat)?, traded))),
+            None if traded => Err(EngineError::InvariantBroken),
+            None => Ok(None),
+        }
+    }
+
+    /// Writes what `wait_bits_after` gave for seat `seat`; none changes nothing.
+    pub(crate) fn put_wait_bits(&mut self, seat: u32, bits: Option<u8>) -> EngineResult<()> {
+        match bits {
+            Some(bits) => set_wait_bits(self.rows, seat, bits),
+            None => Ok(()),
+        }
     }
 
     /// From now on in this call, a market slot of a seat other than seats 0 and 1 that

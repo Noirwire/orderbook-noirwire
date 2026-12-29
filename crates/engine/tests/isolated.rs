@@ -54,7 +54,9 @@ fn store<'a>(
         .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
     let pages: [Option<&mut [u8]>; HOME_PAGES] =
         core::array::from_fn(|_| supplied.next().flatten());
-    OverflowStore::new(rows, pages, undo).unwrap()
+    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
+    store.set_group_waits(GroupWaits::known(0));
+    store
 }
 
 fn risks_of(w: &World) -> Vec<MarketRisk> {
@@ -557,8 +559,8 @@ impl Iso {
         let stored = self.w.seats[seat as usize];
         let overflow = store.load(seat, &stored).unwrap();
         Wide {
-            seat: stored,
             overflow,
+            ..Wide::inline(stored)
         }
     }
 

@@ -551,8 +551,8 @@ fn widen(store: Option<&OverflowStore>, at: usize, stored: &Seat) -> Wide {
         _ => NO_OVERFLOW,
     };
     Wide {
-        seat: *stored,
         overflow,
+        ..Wide::inline(*stored)
     }
 }
 

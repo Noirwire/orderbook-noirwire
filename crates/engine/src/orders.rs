@@ -1312,6 +1312,13 @@ fn release_on_seat(
     tx.update(order.seat, |seat| release_order(seat, params, side, order))
 }
 
+/// The base of `seat`'s position on `market`. Never inlined, as `release_on_seat`: each
+/// read `plan_place` makes would otherwise keep a copy of the seat in its frame.
+#[inline(never)]
+fn position_base(tx: &Tx<'_, '_, '_, '_>, seat: u32, market: usize) -> EngineResult<i64> {
+    Ok(tx.wide(seat)?.slot(market)?.base)
+}
+
 /// Never inlined: with its one caller it would pass the 4 KB frame the program runs in.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1433,11 +1440,7 @@ fn plan_place(
     let mut taker_moved = order.reduce_only;
     while remaining > 0 {
         if taker_moved {
-            let position = tx
-                .wide(trader.seat)?
-                .slot(market_index)?
-                .base
-                .unsigned_abs();
+            let position = position_base(tx, trader.seat, market_index)?.unsigned_abs();
             remaining = remaining.min(position);
             if remaining == 0 {
                 break;
@@ -1461,7 +1464,7 @@ fn plan_place(
         let room = if shrink_only && !removed {
             Some(toward_flat(
                 maker_side,
-                tx.wide(maker.seat)?.slot(market_index)?.base,
+                position_base(tx, maker.seat, market_index)?,
             ))
         } else {
             None
