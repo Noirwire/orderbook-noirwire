@@ -5,9 +5,9 @@
  * value from the very next transaction. An order below the market's minimum notional is
  * refused, a market order valued at the mark, while a reduce-only order that closes a
  * smaller position passes. Any seat rests orders on a market whose maker list is off.
- * One market's stale risk row, which shields every seat that holds that market from
- * liquidation on all of them, is cured by a sync anyone may send, which the keeper sends
- * before it sweeps. Runs after the new traders, which leave `PERP` marked at 100,000 and
+ * One market's stale risk row never shields a seat that holds that market from
+ * liquidation on another: the leg counts at the edge of its group's gap. The row is cured
+ * by a sync anyone may send, which the keeper sends before it sweeps. Runs after the new traders, which leave `PERP` marked at 100,000 and
  * active with its maker list off, and `NEXT_MARKET` marked at 150,000, active and bound
  * to the healed five-decimal price account.
  *
@@ -173,16 +173,20 @@ const ALL = 1_000n;
 /** No takeover of a short is priced below this. */
 const LOWEST = 100n;
 /**
- * `exposed` back to maintenance plus the 100 bps buffer on `PERP`, at 111,111 with a
- * penalty of ceil(1% of 111,111) = 1,112 a lot, takes
- * ceil((630,555 * 10,000 + 100 * 111,111 * 100 - 589,900 * 10,000) / (111,111 * 600 - 1,112 * 10,000))
- *   = ceil(1,517,660,000 / 55,546,600) = 28 lots,
- * sold to the liquidator at 111,111 plus 1,112 = 112,223, with floor(28 * 1,112 / 2) =
- * 15,568 of the penalty to the insurance seat.
+ * While `NEXT_MARKET`'s row is stale its mark may not act, so a liquidation counts
+ * `exposed`'s long there at the edge of its group's planned gap, here none set and so
+ * `MIN_GAP_BPS` (500): 150,000 - 7,500 = 142,500, its loss in full and its profit as
+ * zero, 10 * (142,500 - 149,900) = -74,000 where the live mark gives +1,000. The counted
+ * equity is 589,900 - 1,000 - 74,000 = 514,900, and back to maintenance plus the 100 bps
+ * buffer on `PERP`, at 111,111 with a penalty of ceil(1% of 111,111) = 1,112 a lot, takes
+ * ceil((630,555 * 10,000 + 100 * 111,111 * 100 - 514,900 * 10,000) / (111,111 * 600 - 1,112 * 10,000))
+ *   = ceil(2,267,660,000 / 55,546,600) = 41 lots,
+ * sold to the liquidator at 111,111 plus 1,112 = 112,223, with floor(41 * 1,112 / 2) =
+ * 22,796 of the penalty to the insurance seat.
  */
-const TAKEN_OVER = 28n;
+const TAKEN_OVER = 41n;
 const TAKEOVER_PRICE = 112_223n;
-const TO_INSURANCE = 15_568n;
+const TO_INSURANCE = 22_796n;
 
 const story = {} as {
   /** Takes the other side of every entry: 10 USD. */
@@ -703,7 +707,7 @@ describe("market settings on the next layout", () => {
     );
   });
 
-  it("(e) leaves a seat under maintenance alone while another market it holds has a stale row, and liquidates it once anyone sends the sync the keeper builds, with both lists of the market on and naming neither seat", async () => {
+  it("(e) liquidates a seat under maintenance while another market it holds has a stale row, that leg counted at the edge of its group's gap, with both lists of the market on and naming neither seat, and once anyone sends the sync the keeper builds finds nothing left to take", async () => {
     const { exposed } = story;
     const held = await seatOf(exposed);
     const equity =
@@ -752,21 +756,43 @@ describe("market settings on the next layout", () => {
       "the healed account has published nothing newer",
     );
 
-    const bothSeats = async () => [
-      await seatOf(exposed),
-      await seatOf(story.liquidator),
-    ];
-    const before = await bothSeats();
-    const { clientOrderId } = await attempted(
-      story.liquidator,
-      liquidating(exposed),
-    );
-    const dodged = await resultFor(story.liquidator, clientOrderId);
-    expect([dodged.kind, dodged.status]).to.deep.equal([
+    await accessOfPerp(true, true);
+    expect(
+      (await marketOf(PERP)).access,
+      "both lists on, and neither names the liquidator or the target",
+    ).to.equal(3);
+    const landed = await attempted(story.liquidator, liquidating(exposed));
+    const liquidated = await resultFor(story.liquidator, landed.clientOrderId);
+    expect([
+      liquidated.kind,
+      liquidated.status,
+      liquidated.filled,
+      liquidated.filledNotional,
+      liquidated.orderSeq,
+    ]).to.deep.equal([
       RESULT_KIND.liquidate,
-      LIQUIDATION_STATUS.nothingToLiquidate,
+      LIQUIDATION_STATUS.liquidated,
+      TAKEN_OVER,
+      TAKEN_OVER * TAKEOVER_PRICE,
+      TO_INSURANCE,
     ]);
-    expect(await bothSeats(), "nothing moves").to.deep.equal(before);
+    const left = await seatOf(exposed);
+    expect(
+      [
+        left.collateral,
+        positionOn(left, PERP).base,
+        positionOn(left, NEXT_MARKET).base,
+      ],
+      "the target keeps its collateral and buys back 41 lots, and its stale leg is untouched",
+    ).to.deep.equal([
+      EXPOSED_COLLATERAL,
+      TAKEN_OVER - EXPOSED_LOTS,
+      EXPOSED_NEXT_LOTS,
+    ]);
+    expect(positionOn(await seatOf(story.liquidator), PERP).base).to.equal(
+      -TAKEN_OVER,
+    );
+    await accessOfPerp(false, false);
 
     // The price accounts of the local network never publish again, so the admin
     // stands in for the oracle's next print by binding the market to the account
@@ -809,35 +835,27 @@ describe("market settings on the next layout", () => {
       NEXT_PRICE,
     ]);
 
-    await accessOfPerp(true, true);
-    expect(
-      (await marketOf(PERP)).access,
-      "both lists on, and neither names the liquidator or the target",
-    ).to.equal(3);
-    const landed = await attempted(story.liquidator, liquidating(exposed));
-    const liquidated = await resultFor(story.liquidator, landed.clientOrderId);
-    expect([
-      liquidated.kind,
-      liquidated.status,
-      liquidated.filled,
-      liquidated.filledNotional,
-      liquidated.orderSeq,
-    ]).to.deep.equal([
-      RESULT_KIND.liquidate,
-      LIQUIDATION_STATUS.liquidated,
-      TAKEN_OVER,
-      TAKEN_OVER * TAKEOVER_PRICE,
-      TO_INSURANCE,
-    ]);
-    const left = await seatOf(exposed);
-    expect(
-      [left.collateral, positionOn(left, PERP).base],
-      "the target keeps its collateral and buys back 28 lots",
-    ).to.deep.equal([EXPOSED_COLLATERAL, TAKEN_OVER - EXPOSED_LOTS]);
-    expect(positionOn(await seatOf(story.liquidator), PERP).base).to.equal(
-      -TAKEN_OVER,
+    /*
+     * Cured, the row values the long at 150,000 in full. `exposed`, short 59 with a quote
+     * of 10,000,000 - 41 * 112,223 = 5,398,857, has 1,700,000 + 5,398,857 - 59 * 111,111
+     * + 1,000 = 544,308 of equity against 5% of (6,555,549 + 1,500,000), 402,778 rounded
+     * up, so nothing is left to take.
+     */
+    const bothSeats = async () => [
+      await seatOf(exposed),
+      await seatOf(story.liquidator),
+    ];
+    const before = await bothSeats();
+    const { clientOrderId } = await attempted(
+      story.liquidator,
+      liquidating(exposed),
     );
-    await accessOfPerp(false, false);
+    const healthy = await resultFor(story.liquidator, clientOrderId);
+    expect([healthy.kind, healthy.status]).to.deep.equal([
+      RESULT_KIND.liquidate,
+      LIQUIDATION_STATUS.nothingToLiquidate,
+    ]);
+    expect(await bothSeats(), "nothing moves").to.deep.equal(before);
 
     await updating(NEXT_MARKET, { maxPriceAge: 3_600n });
     await resuming(NEXT_MARKET);

@@ -272,6 +272,70 @@ async function tookOver(target: Trader, takeover: Takeover): Promise<string> {
   return signature;
 }
 
+/**
+ * `tookOver` for a takeover of the target's whole long on `PERP`: the position closes, so
+ * its quote is paid out to the target's collateral, and every other leg of the target
+ * stays as it was.
+ */
+async function tookOverWhole(
+  target: Trader,
+  takeover: Takeover,
+): Promise<void> {
+  const { lots, price, toInsurance } = takeover;
+  const held = await seatOf(target);
+  const was = positionOn(held, PERP);
+  expect(was.base, "the takeover is of the whole position").to.equal(lots);
+  const liquidatorHeld = await seatOf(seats.liquidator);
+  const reserved = await reserves();
+  const { result } = await liquidation(target);
+  expect(
+    [
+      result.kind,
+      result.status,
+      result.filled,
+      result.filledNotional,
+      result.orderSeq,
+      result.fee,
+      result.rested,
+    ],
+    "every lot at the price, the penalty's share for insurance, no debt, nothing uncovered",
+  ).to.deep.equal([
+    RESULT_KIND.liquidate,
+    LIQUIDATION_STATUS.liquidated,
+    lots,
+    lots * price,
+    toInsurance,
+    0n,
+    0n,
+  ]);
+
+  const left = await seatOf(target);
+  const is = positionOn(left, PERP);
+  expect([is.base, is.quote], "the position is closed").to.deep.equal([0n, 0n]);
+  expect(left.collateral, "its quote is paid out").to.equal(
+    held.collateral + was.quote + lots * price,
+  );
+  const others = (seat: Awaited<ReturnType<typeof seatOf>>) =>
+    seat.positions
+      .filter(({ marketId }) => marketId !== PERP)
+      .map(({ marketId, base, quote }) => [marketId, base, quote]);
+  expect(others(left), "every other leg as it was").to.deep.equal(others(held));
+
+  const liquidator = await seatOf(seats.liquidator);
+  const before = positionOn(liquidatorHeld, PERP);
+  const after = positionOn(liquidator, PERP);
+  expect(after.base).to.equal(before.base + lots);
+  expect(after.quote).to.equal(before.quote - lots * price);
+  expect(liquidator.collateral).to.equal(
+    liquidatorHeld.collateral - toInsurance,
+  );
+  expect(await reserves()).to.deep.equal({
+    insurance: reserved.insurance + toInsurance,
+    fees: reserved.fees,
+  });
+  await rowMatchesMarket(PERP);
+}
+
 const collecting = (amount: bigint, riskPages = [0]) =>
   send(
     rollup,
@@ -507,7 +571,7 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     ).to.equal(-CROSS_LOTS);
   });
 
-  it("holds a seat with a position on a market whose row is older than its max price age: no withdrawal, no order that is not reduce-only and no liquidation until the row is fresh, while seats that hold nothing there go on", async () => {
+  it("holds a seat with a position on a market whose row is older than its max price age: no withdrawal and no order that is not reduce-only until the row is fresh, while seats that hold nothing there go on; the stale leg never shields the seat, which is liquidated on PERP at once with that leg counted at the edge of its group's gap", async () => {
     const { crossed, longA, funding } = seats;
     const old = BigInt(await rollupNow()) - UNFINISHED_LIMITS.maxPriceAge - 1n;
     await send(
@@ -527,13 +591,23 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
 
     /*
      * `crossed` holds 60 lots of PERP (quote -14,400,000 + 40 * 120,049 = -9,598,040)
-     * and is short 100 of UNFINISHED (quote 15,000,000) on 3,500,000. At 121,262 and
-     * 151,000 its equity is 3,500,000 - 9,598,040 + 7,275,720 + 15,000,000 - 15,100,000
-     * = 1,077,680, under the maintenance of 5% of (7,275,720 + 15,100,000) = 1,118,786.
-     * UNFINISHED's row is stale, so it is not liquidatable, and the result says only that
-     * there is nothing to liquidate.
+     * and is short 100 of UNFINISHED (quote 15,000,000) on 3,500,000. UNFINISHED's mark
+     * may not act, so the liquidation counts that leg at the edge of its group's planned
+     * gap, here none set and so `MIN_GAP_BPS` (500): 151,000 + 7,550 = 158,550 against
+     * the short, its loss in full, 15,000,000 - 15,855,000 = -855,000. At 121,262 the
+     * counted equity is 3,500,000 - 9,598,040 + 7,275,720 - 855,000 = 322,680, against a
+     * maintenance at the stored marks of 5% of (7,275,720 + 15,100,000) = 1,118,786. Back
+     * to maintenance plus the buffer on PERP would take
+     * ceil((1,118,786 * 10,000 + 60 * 121,262 * 100 - 322,680 * 10,000) / 60,627,200)
+     *   = ceil(8,688,632,000 / 60,627,200) = 144 lots,
+     * more than the 60 it holds, so the whole position goes at 120,049, and
+     * floor(60 * 1,213 / 2) = 36,390 to the insurance seat. The stale leg is untouched.
      */
-    await leftAlone(crossed);
+    await tookOverWhole(crossed, {
+      lots: 60n,
+      price: 120_049n,
+      toInsurance: 36_390n,
+    });
     await refuses(withdrawing(crossed, 1n), "StalePrice", "its withdrawal");
     await refuses(
       placed(
@@ -573,18 +647,16 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
     await movedTo(UNFINISHED, STALE_CROSS_MARK);
     expect((await riskRowOnChain(UNFINISHED)).publishTime > old).to.equal(true);
     /*
-     * Fresh, the row lets `crossed` be liquidated. At 119,900 and 151,000 its equity is
-     * 3,500,000 - 9,598,040 + 7,194,000 - 100,000 = 995,960 against 5% of
-     * (7,194,000 + 15,100,000) = 1,114,700. Back to maintenance plus the buffer on PERP
-     * takes ceil((1,114,700 * 10,000 + 60 * 119,900 * 100 - 995,960 * 10,000) / 59,950,000)
-     *   = ceil(1,906,800,000 / 59,950,000) = 32 lots,
-     * at 118,701, and floor(32 * 1,199 / 2) = 19,184 to the insurance seat.
+     * Fresh, the row values the short in full at 151,000. `crossed` holds no PERP now,
+     * only 3,500,000 - 9,598,040 + 60 * 120,049 = 1,104,900 and the short: its equity is
+     * 1,104,900 + 15,000,000 - 15,100,000 = 1,004,900 against 5% of 15,100,000 = 755,000,
+     * so there is nothing left to liquidate.
      */
-    await tookOver(crossed, {
-      lots: 32n,
-      price: 118_701n,
-      toInsurance: 19_184n,
-    });
+    await leftAlone(crossed);
+    expect(
+      positionOn(await seatOf(crossed), UNFINISHED).base,
+      "the short on UNFINISHED stays",
+    ).to.equal(-CROSS_LOTS);
     await movedTo(UNFINISHED, CROSS_LOSS_MARK);
     expect((await riskRowOnChain(UNFINISHED)).mark).to.equal(CROSS_LOSS_MARK);
   });
