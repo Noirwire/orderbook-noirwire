@@ -2,8 +2,8 @@ use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMISSION_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     market_bit, open_reserved_seat, push_new_seats, EngineError, MarketParams, SourceBinding,
-    FEE_SEAT, INSURANCE_SEAT, KIND_PERP, KIND_SPOT, MARKET_IDS, ORACLE_HEALTHY, ORDERS_PER_SIDE,
-    STATUS_PAUSED, STATUS_REDUCE_ONLY,
+    FEE_SEAT, INSURANCE_SEAT, KIND_PERP, KIND_SPOT, MARKET_IDS, MIN_SETTLE_WINDOW, ORACLE_HEALTHY,
+    ORDERS_PER_SIDE, STATUS_PAUSED, STATUS_REDUCE_ONLY,
 };
 
 use crate::ephemeral::{self, PermissionAccounts};
@@ -190,7 +190,7 @@ impl MarketLimits {
             && self.max_price_age <= MAX_PRICE_AGE
             && self.funding_interval <= MAX_FUNDING_INTERVAL
             && self.funding_cap_bps <= MAX_FUNDING_CAP_BPS
-            && (1..=MAX_PRICE_AGE).contains(&self.settle_window)
+            && (MIN_SETTLE_WINDOW..=MAX_PRICE_AGE).contains(&self.settle_window)
             && self.max_open_orders > 0;
         require!(sane, OrderbookError::InvalidSettings);
         params.min_size = self.min_size;
@@ -959,14 +959,14 @@ mod tests {
     }
 
     #[test]
-    fn the_settle_window_is_at_least_a_second_and_at_most_a_day() {
-        for settle_window in [1, MAX_PRICE_AGE] {
+    fn the_settle_window_is_at_least_a_minute_and_at_most_a_day() {
+        for settle_window in [60, MAX_PRICE_AGE] {
             assert!(applies(MarketLimits {
                 settle_window,
                 ..deployed()
             }));
         }
-        for settle_window in [0, -1, MAX_PRICE_AGE + 1] {
+        for settle_window in [0, -1, 1, 59, MAX_PRICE_AGE + 1] {
             assert!(!applies(MarketLimits {
                 settle_window,
                 ..deployed()

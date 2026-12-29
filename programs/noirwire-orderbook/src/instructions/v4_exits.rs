@@ -12,18 +12,16 @@ use crate::instructions::trader::{
 use crate::instructions::trading::{
     cancel_one_in, cancel_seat_orders_in, key_call_of, move_between_balances, TransferInput,
 };
-use crate::instructions::v4_funding::MarketExtData;
 use crate::instructions::v4_inbox::CURSOR_SEED;
 use crate::instructions::v4_loss::{
     principal_sidecar, require_transfer_free, withdraw_loss, write_principal,
 };
 use crate::instructions::v4_reconcile::{book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
-use crate::loader::{load, load_market_ref, load_next_ledger_mut, Scope};
+use crate::loader::{load, load_next_ledger_mut, Scope};
 use crate::market::MarketAccounts;
 use crate::pool::{
-    carries_tag, named_pool, read_sidecar, seats_of, sidecar_rows, split_remaining, PoolAccounts,
-    SIDECAR_SEED,
+    named_pool, read_sidecar, seats_of, sidecar_rows, split_remaining, PoolAccounts, SIDECAR_SEED,
 };
 use crate::risk::RiskTable;
 use crate::state::{
@@ -257,9 +255,9 @@ pub(crate) fn transfer_next(
 /// remaining accounts are exactly the risk pages that hold the rows of the perp markets,
 /// by rising page number, then, once the pool is on, optionally the pool pages the
 /// seat's slots live on. A seat that holds a position in the pool must name them, or the
-/// call is refused with `ChainIncomplete`. While bit 9 `sessions` is set, the call may
-/// name last the extensions of markets it holds a position on, read only, so a
-/// wound-down one is valued at its settlement price (`withdrawal_valuation`).
+/// call is refused with `ChainIncomplete`. Nothing more is named: a wound-down market's
+/// settlement price is read from its risk row, so the accounts are the same whatever the
+/// seat holds.
 #[derive(Accounts)]
 pub struct WithdrawV4<'info> {
     pub owner: Signer<'info>,
@@ -300,7 +298,7 @@ pub struct WithdrawV4<'info> {
 /// `withdraw` on the next layout: the same rules, with every perp market valued from its
 /// risk row, as `place_order_v4` values them, except that while bit 9 `sessions` is set
 /// a position whose mark is not fresh is valued at a frozen mark or a settlement price,
-/// its profit counted as zero (`withdrawal_valuation`). A withdrawal that would leave the
+/// its profit counted as zero (`valued_hold`). A withdrawal that would leave the
 /// seat under initial margin is refused. A collateral withdrawal is booked out of the
 /// custody meter, and refused with `CustodyShort` while custody and the cursor's unswept
 /// credit hold less than the meter books.
@@ -347,8 +345,7 @@ pub fn withdraw_v4<'info>(
 /// and the principal is written back after it (`WithdrawLoss::after_payout`);
 /// pool pages named after the risk pages bring the seat's overflow positions, and
 /// without them a seat that holds any is refused with `ChainIncomplete`. While bit 9
-/// `sessions` is set, a position whose mark is not fresh is valued as
-/// `withdrawal_valuation` says.
+/// `sessions` is set, a position whose mark is not fresh is valued as `valued_hold` says.
 #[allow(clippy::too_many_arguments)]
 fn withdraw_next<'info>(
     accounts: &WithdrawAccounts<'_, 'info>,
@@ -362,7 +359,7 @@ fn withdraw_next<'info>(
 ) -> Result<()> {
     let root = *load::<Root4Data>(root4, Scope::Global)?;
     let home_pages = root.home_pages;
-    let (settlement_prices, remaining) = withdrawal_valuation(&root, remaining)?;
+    let sessions = root.require_open(SESSIONS).is_ok();
     let (pages, pool_pages) = split_remaining(remaining, home_pages);
     let loss = withdraw_loss(
         &root,
@@ -373,7 +370,7 @@ fn withdraw_next<'info>(
         accounts.view,
         owner,
     )?;
-    let hold = valued_hold(loss.hold(), settlement_prices.as_deref());
+    let hold = valued_hold(loss.hold(), sessions);
     let risk_of = || perp_rows(root4, pages);
     let withdrawn = |seat_pool| {
         withdraw_core(
@@ -405,45 +402,14 @@ fn withdraw_next<'info>(
     loss.after_payout(sidecar, accounts.ledger, accounts.exchange, asset, amount)
 }
 
-/// How a withdrawal values a cross position whose mark is not fresh
+/// `hold` with the valuation marks on while bit 9 `sessions` is set, as `sessions` says:
+/// a cross position whose mark is not fresh is then valued at its closed market's frozen
+/// mark or, once its market is wound down, at the settlement price its risk row holds
 /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5, "Withdrawals, as
-/// built"), and the remaining accounts left once it has read its own. While bit 9
-/// `sessions` is clear: None, and `remaining` as it is, so every position needs a fresh
-/// mark. While it is set: a closed market's frozen mark, and the settlement price, by
-/// market id, of each wound-down market whose extension the call names after every
-/// other remaining account. Each extension is checked by the loader as the market's
-/// own, and one not wound down gives 0, its market valued as any other.
-pub(crate) fn withdrawal_valuation<'a, 'info>(
-    root: &Root4Data,
-    remaining: &'a [AccountInfo<'info>],
-) -> Result<(Option<Vec<u64>>, &'a [AccountInfo<'info>])> {
-    if root.require_open(SESSIONS).is_err() {
-        return Ok((None, remaining));
-    }
-    let named = remaining
-        .iter()
-        .rev()
-        .take_while(|account| carries_tag::<MarketExtData>(account))
-        .count();
-    let (rest, exts) = remaining.split_at(remaining.len() - named);
-    let mut prices = Vec::new();
-    for ext in exts {
-        let (market_id, record) = load_market_ref::<MarketExtData>(ext)?;
-        let id = usize::from(market_id);
-        if prices.len() <= id {
-            prices.resize(id + 1, 0);
-        }
-        prices[id] = record.wind_down.price;
-    }
-    Ok((Some(prices), rest))
-}
-
-/// `hold` with what `withdrawal_valuation` read: the valuation marks on, with
-/// `settlement_prices`, when it read any; as it is otherwise.
-pub(crate) fn valued_hold<'a>(hold: Hold<'a>, settlement_prices: Option<&'a [u64]>) -> Hold<'a> {
+/// built"); while it is clear every position needs a fresh mark.
+pub(crate) fn valued_hold(hold: Hold<'_>, sessions: bool) -> Hold<'_> {
     Hold {
-        valuation_marks: settlement_prices.is_some(),
-        settlement_prices: settlement_prices.unwrap_or_default(),
+        valuation_marks: sessions,
         ..hold
     }
 }

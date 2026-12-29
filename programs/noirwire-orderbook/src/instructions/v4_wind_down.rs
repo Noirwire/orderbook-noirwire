@@ -78,10 +78,11 @@ pub struct StartWindDownV4<'info> {
 /// bound to, the read's own error when that account holds no observation that can be
 /// read, and then as the engine's `start_wind_down` refuses: `WindDownState`,
 /// `WindDownEarly`, `WindDownPrice`. The funding clock is settled first, the market
-/// becomes paused for good and its risk row is rewritten, without a debt mark: its legs
-/// are settled at the price, never at a mark, and its settling holds profit until the
-/// last of them (`docs/next-layout/08-loss-bounds.md`, 4.5). It runs while the exchange is
-/// paused.
+/// becomes paused for good and its risk row is rewritten with the price as its mark and
+/// `wound_down` 1, so every seat is valued at the price wherever the row is read, and
+/// without a debt mark: its legs are settled at the price, never at a mark, and its
+/// settling holds profit until the last of them (`docs/next-layout/08-loss-bounds.md`,
+/// 2.5 and 4.5). The feed account is not written. It runs while the exchange is paused.
 pub fn start_wind_down_v4(ctx: Context<StartWindDownV4>, market_id: u8, price: u64) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "start_wind_down_v4")?;
     start_wind_down(ctx.accounts, market_id, price, Clock::get()?.unix_timestamp)
@@ -133,11 +134,21 @@ pub(crate) fn start_wind_down(
         now,
     )?;
     refresh_row(&accounts.risk_page, market_id, now, |row| {
-        Ok(RiskRow {
-            debt_waits: 0,
-            ..row
-        })
+        Ok(wound_down_row(row, price))
     })
+}
+
+/// `row` as a wind-down at `price` leaves it: wound down, with the price as its mark,
+/// which every later write of the row keeps (`RiskRow::mirrored`), beside the dead feed's
+/// publish time, so the mark is never fresh; and without a debt mark, since its legs are
+/// settled at the price, never at a mark.
+pub(crate) fn wound_down_row(row: RiskRow, price: u64) -> RiskRow {
+    RiskRow {
+        debt_waits: 0,
+        wound_down: 1,
+        mark: price,
+        ..row
+    }
 }
 
 /// What the start reads of the feed at `now`: the newest observation its source gave, the
@@ -209,9 +220,11 @@ pub struct SettleWoundDownV4<'info> {
 /// reward. With bit 11 set the insurance seat pays at most the room of the market's group.
 /// The market's risk row is rewritten and takes the insurance spend, and a shortfall
 /// recorded under the cap marks it. With bit 12 set, a settlement that leaves the seat's
-/// cross account a debt only legs on closed markets carry marks those markets' rows, as a
-/// takeover does (`DebtMarkUnnamed` for such a page named read only). A seat that holds
-/// nothing on the market is a success that changes nothing. Refused with
+/// cross account a debt only legs whose mark may not act carry marks those legs' markets'
+/// rows, wound-down legs aside, as a takeover does (`DebtMarkUnnamed` for such a page
+/// named read only); a leg no price values, such as one on a dislocated feed, is never an
+/// error. A seat that holds nothing on the market is a success that changes nothing.
+/// Refused with
 /// `MarketExtMissing` for a market with no extension and `WindDownState` for a market not
 /// wound down. The market's record admits it, not bit 14, so clearing the bit never
 /// strands a wind-down already started, and it runs while the exchange is paused, as a
@@ -262,9 +275,10 @@ pub(crate) fn settle_wound_down(
 
 /// `settle_wound_down_v4` for each seat of `start..start + count` the ledger holds, in
 /// order, with one group room shared by them all, so a keeper settles a table of thousands
-/// in calls that fit the compute limit. A seat the engine refuses alone, which it leaves
-/// as it was, is passed over: the call logs `seat <n> not settled: <error>`, settles the
-/// rest, and returns the seats it passed over in its return data.
+/// in calls that fit the compute limit. A seat the engine refuses alone, for its own
+/// numbers, which it leaves as it was, is passed over: the call logs
+/// `seat <n> not settled: <error>`, settles the rest, and returns the seats it passed over
+/// in its return data. Any other refusal, such as a broken invariant, fails the whole call.
 pub fn settle_wound_down_range_v4(
     ctx: Context<SettleWoundDownV4>,
     market_id: u8,
@@ -343,10 +357,10 @@ fn seats_in_range(seats: usize, start: u32, count: u16) -> core::ops::Range<u32>
 /// the ledger's length settled in turn. With `pass_over` a seat the engine refuses alone,
 /// which it leaves as it was, is logged and passed over; without, its refusal is the
 /// call's. With the debt marks on, every perp market's row is read once and each seat a
-/// settlement closed a position of is checked for the closed markets it is left in debt
-/// on (`settlement_debt_waits`). Returns what the market's row records, those markets
-/// among it, and the seats passed over. Every account it loads is let go before it
-/// returns.
+/// settlement closed a position of is checked for the markets whose mark may not act it
+/// is left in debt on (`settlement_debt_waits`). Returns what the market's row records,
+/// those markets among it, and the seats passed over. Every account it loads is let go
+/// before it returns.
 fn settled<I: Iterator<Item = u32>>(
     accounts: &SettleWoundDownV4,
     remaining: &[AccountInfo],

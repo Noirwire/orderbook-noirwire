@@ -1,5 +1,5 @@
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{market_bit, MarketRisk, MARKET_IDS};
+use noirwire_orderbook_engine::{market_bit, MarketRisk, GROUPS, MARKET_IDS};
 
 use crate::errors::OrderbookError;
 use crate::loader::{load, load_market_ref, Scope};
@@ -14,6 +14,9 @@ use crate::v4;
 /// market id: the current layout's `MAX_MARKETS` ids, or the next layout's `MARKET_IDS`.
 pub struct RiskTable {
     pub markets: Vec<MarketRisk>,
+    /// Each group's planned gap in basis points, which `add_pages` gives every row it reads;
+    /// zero unless the table is built `with_gaps`.
+    gaps: [u16; GROUPS],
 }
 
 impl Default for RiskTable {
@@ -27,6 +30,7 @@ impl RiskTable {
     pub fn new() -> Self {
         RiskTable {
             markets: vec![MarketRisk::NONE; MAX_MARKETS],
+            gaps: [0; GROUPS],
         }
     }
 
@@ -34,7 +38,15 @@ impl RiskTable {
     pub fn next_layout() -> Self {
         RiskTable {
             markets: vec![MarketRisk::NONE; MARKET_IDS],
+            gaps: [0; GROUPS],
         }
+    }
+
+    /// This table with `gaps`, each group's planned gap, given to every row `add_pages`
+    /// reads (`RiskRow::market_risk_gapped`), so a liquidation counts a leg whose mark may
+    /// not act at the edge of its group's gap.
+    pub fn with_gaps(self, gaps: [u16; GROUPS]) -> Self {
+        RiskTable { gaps, ..self }
     }
 
     fn slot(&mut self, market_id: u8) -> Result<&mut MarketRisk> {
@@ -63,10 +75,10 @@ impl RiskTable {
     }
 
     /// The next layout's way to fill the table: the rows of the markets in `needed`, read
-    /// from the risk pages in `pages` (see `v4::read_rows`), except market `traded` if one
-    /// is named, whose values the caller sets from its own accounts and whose row it
-    /// rewrites. `pages` are exactly the pages of `needed` and of `traded`, by rising
-    /// number.
+    /// from the risk pages in `pages` (see `v4::read_rows`) with the table's planned gaps,
+    /// except market `traded` if one is named, whose values the caller sets from its own
+    /// accounts and whose row it rewrites. `pages` are exactly the pages of `needed` and of
+    /// `traded`, by rising number.
     pub fn add_pages(
         &mut self,
         pages: &[AccountInfo],
@@ -75,6 +87,7 @@ impl RiskTable {
         traded: Option<u8>,
     ) -> Result<()> {
         let written = traded.and_then(market_bit).unwrap_or(0);
+        let gaps = self.gaps;
         let mut duplicate = false;
         let mut outside = false;
         v4::each_row(pages, created_mask, needed, written, |market_id, row| {
@@ -82,7 +95,7 @@ impl RiskTable {
                 return Ok(());
             }
             match self.markets.get_mut(usize::from(market_id)) {
-                Some(slot) if *slot == MarketRisk::NONE => *slot = row.market_risk(),
+                Some(slot) if *slot == MarketRisk::NONE => *slot = row.market_risk_gapped(&gaps),
                 Some(_) => duplicate = true,
                 None => outside = true,
             }

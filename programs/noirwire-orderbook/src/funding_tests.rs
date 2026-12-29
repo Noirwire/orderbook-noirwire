@@ -430,7 +430,11 @@ fn every_call_that_changes_a_position_the_mark_or_a_clock_setting_settles_the_cl
         liquidation,
         "fn liquidated_v4(",
         "settle_market(",
-        "risk.set(",
+        "liquidation_table(",
+    );
+    assert!(
+        body_of(liquidation, "fn liquidation_table(").contains("risk.set(market_id, traded)"),
+        "liquidation_table sets the liquidated market's row from what its caller settled"
     );
     let triggers = include_str!("instructions/v4_triggers.rs");
     let fire = "pub fn fire_triggers_v4(";

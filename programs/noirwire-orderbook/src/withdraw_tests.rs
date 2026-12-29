@@ -1,12 +1,12 @@
 //! What `withdraw_v4` and `withdraw_by_key_v4` value a position at whose mark is not
 //! fresh (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5, "Withdrawals,
-//! as built"). While bit 9 `sessions` is clear no account is read for it and a closed
-//! position whose feed is silent refuses every withdrawal, as before. While it is set the
-//! market extensions named last are split off and checked by the loader, and the seat
-//! takes out exactly what the rule allows, at the frozen mark or at the settlement price
-//! of a wound-down market, with no byte written by a refusal. Both instructions share
-//! `withdraw_next`; its cores run here on in-memory accounts, and the clock and the token
-//! transfer stay the instructions' own.
+//! as built"). While bit 9 `sessions` is clear a closed position whose feed is silent
+//! refuses every withdrawal, as before. While it is set the seat takes out exactly what
+//! the rule allows, at the frozen mark or at the settlement price its wound-down market's
+//! risk row holds, with no byte written by a refusal. No account beyond the risk pages and
+//! the pool's is ever named, so one naming an extension is refused. Both instructions
+//! share `withdraw_next`; its cores run here on in-memory accounts, and the clock and the
+//! token transfer stay the instructions' own.
 
 use anchor_lang::prelude::*;
 use anchor_lang::InstructionData;
@@ -16,7 +16,7 @@ use noirwire_orderbook_engine::{
     principal_after_withdrawal, principal_of, risk_row, set_principal, take_seat, Asset,
     BookHeader, Fills, Hold, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price,
     ProfitWait, RiskRow, Side, Trader, Trading, CLOSED_VALUATION_MAX, GROUPS, MAX_FILLS,
-    ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN,
+    ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
 };
 
 use crate::errors::OrderbookError;
@@ -25,11 +25,12 @@ use crate::growth_tests::{
 };
 use crate::instructions::trader::{credit_view, debit_view_held, AssetKind, SeatPool};
 use crate::instructions::trading::TransferInput;
-use crate::instructions::v4_exits::{perp_rows, transfer_next, valued_hold, withdrawal_valuation};
+use crate::instructions::v4_exits::{perp_rows, transfer_next, valued_hold};
 use crate::instructions::v4_funding::MarketExtData;
 use crate::instructions::v4_liquidation::mark_debts;
 use crate::instructions::v4_loss::{withdraw_loss, write_principal, MIN_PROFIT_WAIT};
 use crate::instructions::v4_seats::close_next_seat;
+use crate::instructions::v4_wind_down::wound_down_row;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, MarketAccounts};
 use crate::pool::{
@@ -209,31 +210,39 @@ impl Desk {
         put_row(&self.page, ID, &change(closed), 0).unwrap();
     }
 
-    fn wind_down(&self) {
+    /// Market 0 wound down at `price` as `start_wind_down_v4` leaves it: its record holds
+    /// the price, and its row the price as its mark, `wound_down` 1 and the seat's long
+    /// still settling.
+    fn wind_down(&self, price: u64) {
         load_mut::<MarketExtData>(&self.ext, Scope::Market(ID))
             .unwrap()
             .wind_down
-            .price = SETTLEMENT;
-        self.put_row(|row| RiskRow {
-            oracle_health: ORACLE_SETTLING,
-            incident_open: 1,
-            ..row
+            .price = price;
+        self.put_row(|row| {
+            wound_down_row(
+                RiskRow {
+                    oracle_health: ORACLE_SETTLING,
+                    incident_open: 1,
+                    ..row
+                },
+                price,
+            )
         });
     }
 
     /// `withdraw_next`'s valuation and seat debit at `now`, under `base` as the loss
     /// bounds' hold with each market's group and planned gap as `withdraw_loss` reads them,
-    /// the risk pages and extensions named in `remaining`. The pool is off, so the loss
+    /// the accounts named in `pages` read as the risk pages. The pool is off, so the loss
     /// bounds read neither the sidecar nor the view, and the ledger stands in for both.
     fn withdraw(
         &mut self,
         now: i64,
         amount: u64,
-        remaining: &[AccountInfo<'static>],
+        pages: &[AccountInfo<'static>],
         base: Hold<'_>,
     ) -> Result<()> {
         let root = *load::<Root4Data>(&self.root4, Scope::Global)?;
-        let (prices, pages) = withdrawal_valuation(&root, remaining)?;
+        let sessions = root.require_open(SESSIONS).is_ok();
         let owner = Pubkey::new_from_array(OWNER);
         let loss = withdraw_loss(
             &root,
@@ -260,7 +269,7 @@ impl Desk {
             Asset::Collateral,
             amount,
             SeatPool::Off,
-            &valued_hold(hold, prices.as_deref()),
+            &valued_hold(hold, sessions),
         )
     }
 
@@ -269,12 +278,12 @@ impl Desk {
         &mut self,
         now: i64,
         amount: u64,
-        remaining: &[AccountInfo<'static>],
+        pages: &[AccountInfo<'static>],
         base: Hold<'_>,
         error: OrderbookError,
     ) {
         let before = (bytes_of(&self.ledger), self.view);
-        let result = self.withdraw(now, amount, remaining, base);
+        let result = self.withdraw(now, amount, pages, base);
         assert_eq!(result.map_err(ProgramError::from), refused_with(error));
         assert_eq!(
             bytes_of(&self.ledger),
@@ -319,95 +328,18 @@ fn waiting(now: i64) -> Hold<'static> {
     }
 }
 
-fn names(accounts: &[AccountInfo<'static>]) -> Vec<Pubkey> {
-    accounts.iter().map(|account| *account.key).collect()
-}
-
-/// With bit 9 clear an extension named after the risk page stays among the risk pages,
-/// and their loader refuses it as it refuses any account that is not the page it needs.
+/// With bit 9 clear every position needs a fresh mark: a closed one whose feed is silent
+/// refuses every withdrawal, and so does one on a wound-down market, whose settlement
+/// price only bit 9 lets a withdrawal read.
 #[test]
-fn with_bit_9_clear_no_extension_is_read_and_a_closed_silent_position_blocks_every_withdrawal() {
+fn with_bit_9_clear_a_closed_silent_or_wound_down_position_blocks_every_withdrawal() {
     let mut desk = Desk::new(WIND_DOWN);
-    let named = [desk.page.clone(), desk.ext.clone()];
-    let root = *load::<Root4Data>(&desk.root4, Scope::Global).unwrap();
-    let (prices, rest) = withdrawal_valuation(&root, &named).unwrap();
-    assert_eq!(prices, None);
-    assert_eq!(
-        names(rest),
-        names(&named),
-        "every account stays a risk page"
-    );
-
     let page = [desk.page.clone()];
     desk.refused(LATER, 1, &page, Hold::default(), OrderbookError::StalePrice);
     desk.refused(LATER, 1, &page, waiting(LATER), OrderbookError::StalePrice);
-    desk.wind_down();
-    desk.refused(
-        LATER,
-        1,
-        &named,
-        waiting(LATER),
-        OrderbookError::DuplicateMarket,
-    );
+    desk.wind_down(SETTLEMENT);
+    desk.refused(LATER, 1, &page, waiting(LATER), OrderbookError::StalePrice);
     assert_eq!(desk.collateral(), FUNDS as i64);
-}
-
-#[test]
-fn with_bit_9_set_the_extensions_named_last_are_split_off_and_checked_by_the_loader() {
-    let desk = Desk::new(SESSIONS);
-    let root = *load::<Root4Data>(&desk.root4, Scope::Global).unwrap();
-    let read = |accounts: &[AccountInfo<'static>]| {
-        withdrawal_valuation(&root, accounts)
-            .map(|(prices, rest)| (prices, names(rest)))
-            .map_err(ProgramError::from)
-    };
-    let page = desk.page.clone();
-    let ext = desk.ext.clone();
-    let pages = vec![*page.key];
-
-    assert_eq!(
-        read(core::slice::from_ref(&page)),
-        Ok((Some(vec![]), pages.clone()))
-    );
-    assert_eq!(
-        read(&[page.clone(), ext.clone()]),
-        Ok((Some(vec![0]), pages.clone())),
-        "a market not wound down gives no settlement price"
-    );
-    desk.wind_down();
-    assert_eq!(
-        read(&[page.clone(), ext.clone(), ext.clone()]),
-        Ok((Some(vec![SETTLEMENT]), pages.clone()))
-    );
-    assert_eq!(
-        read(&[ext.clone(), page.clone()]),
-        Ok((Some(vec![]), vec![*ext.key, *page.key])),
-        "an extension before a risk page is left for the risk page loader to refuse"
-    );
-
-    let elsewhere = stamped(
-        MarketExtData::TAG,
-        MarketExtData::SEED,
-        &[1],
-        ID,
-        MarketExtData::LEN,
-    );
-    assert_eq!(
-        read(&[page.clone(), elsewhere]).map(|_| ()),
-        refused_with(OrderbookError::WrongDerivation)
-    );
-    let foreign = account(
-        *ext.key,
-        Pubkey::new_unique(),
-        MarketExtData::LEN,
-        false,
-        false,
-    );
-    write(&foreign, 0, &bytes_of(&ext));
-    assert_eq!(
-        read(&[page, foreign]).map(|_| ()),
-        refused_with(OrderbookError::WrongOwner)
-    );
 }
 
 /// The seat bought 10 at 1,000 with 10,000 and the market closed at 1,100: valued at the
@@ -446,32 +378,75 @@ fn with_bit_9_set_a_closed_silent_position_lets_out_what_survives_its_groups_pla
     );
 }
 
-/// Wound down at 1,020: the profit of 200 counts as zero and the initial margin is 10% of
-/// 10,200, so 8,980 may leave, and only once the hold of the settling market is lifted.
-#[test]
-fn with_bit_9_set_a_wound_down_position_named_by_its_extension_is_valued_at_its_settlement_price() {
-    let mut desk = Desk::new(SESSIONS);
-    desk.wind_down();
+/// Under `gates`, market 0 wound down at `price` and named by nothing but its risk page:
+/// the settling market's hold refuses every withdrawal, and once it is lifted exactly
+/// `most` may leave.
+fn lets_out_at_its_settlement_price(gates: u32, price: u64, most: u64) {
+    let mut desk = Desk::new(gates);
+    desk.wind_down(price);
     let page = [desk.page.clone()];
-    let named = [desk.page.clone(), desk.ext.clone()];
     desk.refused(
         LATER,
         1,
-        &named,
+        &page,
         Hold::default(),
         OrderbookError::OracleIncident,
     );
-    desk.refused(LATER, 1, &page, waiting(LATER), OrderbookError::StalePrice);
     desk.refused(
         LATER,
-        8_981,
-        &named,
+        most + 1,
+        &page,
         waiting(LATER),
         OrderbookError::InsufficientMargin,
     );
-    desk.withdraw(LATER, 8_980, &named, waiting(LATER)).unwrap();
-    assert_eq!(desk.collateral(), 1_020);
+    desk.withdraw(LATER, most, &page, waiting(LATER)).unwrap();
+    assert_eq!(desk.collateral(), (FUNDS - most) as i64);
     desk.assert_view_mirrors_seat();
+}
+
+/// Wound down at 1,020: the profit of 200 counts as zero and the initial margin is 10% of
+/// 10,200, so 8,980 may leave, and only once the hold of the settling market is lifted.
+#[test]
+fn with_bit_9_set_a_wound_down_winner_is_valued_at_its_settlement_price() {
+    lets_out_at_its_settlement_price(SESSIONS, SETTLEMENT, 8_980);
+}
+
+/// The price a market is wound down at below the 1,000 the seat paid: a loss of 1,000.
+const LOSING: u64 = 900;
+
+/// Wound down at 900, with bits 9 and 12 set: the row's settlement price values the long,
+/// its loss of 1,000 counted in full, and its initial margin is 10% of 9,000, so 8,100 may
+/// leave once the settling market's hold is lifted.
+#[test]
+fn a_withdrawal_naming_no_extension_values_a_wound_down_leg_at_its_settlement_price() {
+    lets_out_at_its_settlement_price(SESSIONS | WAITING, LOSING, 8_100);
+}
+
+/// The settlement price is read from the row, never from a named account: a withdrawal
+/// that names the wound-down market's extension after its risk page, or before it, is
+/// refused by the risk page loader whatever bit 9 says, and writes nothing.
+#[test]
+fn a_withdrawal_naming_an_extension_is_refused() {
+    for gates in [WIND_DOWN, SESSIONS] {
+        let mut desk = Desk::new(gates);
+        desk.wind_down(SETTLEMENT);
+        let (page, ext) = (desk.page.clone(), desk.ext.clone());
+        desk.refused(
+            LATER,
+            1,
+            &[page.clone(), ext.clone()],
+            waiting(LATER),
+            OrderbookError::DuplicateMarket,
+        );
+        desk.refused(
+            LATER,
+            1,
+            &[ext, page],
+            waiting(LATER),
+            OrderbookError::WrongKind,
+        );
+        assert_eq!(desk.collateral(), FUNDS as i64, "gates {gates:#x}");
+    }
 }
 
 /// What each move between balances moves.
@@ -772,11 +747,11 @@ fn the_engine_describes_the_unnamed_principal_as_the_program_states_it() {
     );
 }
 
-/// Both instructions go through `withdraw_next`, which reads the valuation, and so checks
-/// every extension named, before it splits the risk pages from the pool accounts and
-/// before the loss bounds' hold is read.
+/// Both instructions go through `withdraw_next`, which splits the remaining accounts it is
+/// given, all of them, into the risk pages and the pool accounts, reads the loss bounds'
+/// hold, and only then turns the valuation marks on as bit 9 says.
 #[test]
-fn both_withdrawals_read_the_valuation_before_the_pages_and_the_hold() {
+fn both_withdrawals_split_every_account_named_before_the_hold() {
     let source = include_str!("instructions/v4_exits.rs");
     for name in ["pub fn withdraw_v4<", "pub fn withdraw_by_key_v4<"] {
         let body = &source[source.find(name).unwrap()..];
@@ -784,11 +759,12 @@ fn both_withdrawals_read_the_valuation_before_the_pages_and_the_hold() {
         assert!(body.contains("withdraw_next("), "{name}");
     }
     let next = &source[source.find("fn withdraw_next<").unwrap()..];
+    let next = &next[..next.find("\n}\n").unwrap()];
     let at = |call: &str| next.find(call).unwrap_or_else(|| panic!("{call}"));
-    assert!(at("withdrawal_valuation(&root, remaining)") < at("split_remaining("));
-    assert!(at("split_remaining(") < at("withdraw_loss("));
-    assert!(at("withdraw_loss(") < at("valued_hold(loss.hold()"));
+    assert!(at("split_remaining(remaining, home_pages)") < at("withdraw_loss("));
+    assert!(at("withdraw_loss(") < at("valued_hold(loss.hold(), sessions)"));
     assert!(at("withdraw_core(") < at("loss.after_payout("));
+    assert!(!next.contains("MarketExtData"), "no extension is read");
 }
 
 /// The owner who pays in, loses everything and gives the seat back.
@@ -1138,5 +1114,63 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
         refused_with(OrderbookError::ProfitWaiting)
     );
     desk.next_withdrawal(&mut next, &sidecar, 1, FRESH + WAIT)
+        .unwrap();
+}
+
+/// A takeover left a debt on market 0 while it was paused, open and healthy at a fresh
+/// mark, a leg no liquidation takes: `mark_debts` marks its row, and a seat whose
+/// collateral is all profit cannot take any of it out while the market stays paused,
+/// however fresh its mark. The resume, at a fresh mark, clears it, and the profit waits
+/// the wait from then, then leaves.
+#[test]
+fn a_debt_left_on_a_paused_market_holds_profit_until_the_wait_after_its_resume() {
+    const PAUSED_AT: i64 = LATER;
+    const STILL_PAUSED: i64 = PAUSED_AT + 3_600;
+    const RESUMED: i64 = STILL_PAUSED + 3_600;
+    const WAIT: i64 = MIN_PROFIT_WAIT as i64;
+    let mut desk = Desk::new(WAITING);
+    let sidecar = desk.pool_on();
+    let mut next = desk.next_owner_without_a_payment();
+    let priced = |now: i64, status: u8| {
+        refresh_row(&desk.page, ID, now, |row| {
+            Ok(RiskRow {
+                session: SESSION_OPEN,
+                session_changed_at: PAUSED_AT,
+                status,
+                publish_time: now,
+                ..row
+            })
+        })
+        .unwrap();
+        risk_row(&bytes_of(&desk.page), ID).unwrap()
+    };
+    priced(PAUSED_AT, STATUS_PAUSED);
+    desk.next_withdrawal(&mut next, &sidecar, 1, PAUSED_AT)
+        .unwrap();
+
+    mark_debts(core::slice::from_ref(&desk.page), PAUSED_AT, 1).unwrap();
+    let kept = priced(STILL_PAUSED, STATUS_PAUSED);
+    assert_eq!(
+        (kept.debt_waits, kept.settled_at),
+        (1, STILL_PAUSED),
+        "a fresh mark while paused keeps the mark"
+    );
+    for now in [STILL_PAUSED, STILL_PAUSED + WAIT] {
+        assert_eq!(
+            desk.next_withdrawal(&mut next, &sidecar, 1, now)
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::ProfitWaiting),
+            "at {now}"
+        );
+    }
+
+    let resumed = priced(RESUMED, perp_params(ID).status);
+    assert_eq!((resumed.debt_waits, resumed.settled_at), (0, RESUMED));
+    assert_eq!(
+        desk.next_withdrawal(&mut next, &sidecar, 1, RESUMED + WAIT - 1)
+            .map_err(ProgramError::from),
+        refused_with(OrderbookError::ProfitWaiting)
+    );
+    desk.next_withdrawal(&mut next, &sidecar, 1, RESUMED + WAIT)
         .unwrap();
 }

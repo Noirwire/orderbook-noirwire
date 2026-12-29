@@ -27,8 +27,10 @@ pub const MAX_PROFIT_WAIT: u32 = 7 * 24 * 3_600;
 /// The shortest profit wait that applies: a setting below it waits this long, so profit
 /// never leaves the moment the last market settles.
 pub const MIN_PROFIT_WAIT: u32 = 3_600;
-/// The shortest dead feed limit the admin may set while one is set: one hour.
+/// The shortest dead feed limit the admin may set: one hour.
 pub const MIN_DEAD_AFTER: u32 = 3_600;
+/// The longest dead feed limit the admin may set: seven days.
+pub const MAX_DEAD_AFTER: u32 = 7 * 24 * 3_600;
 
 /// What a liquidation did under the loss rules, which its market's row records.
 #[derive(Clone, Copy, Default)]
@@ -487,7 +489,7 @@ pub struct SetLossSettingsV4<'info> {
 
 /// Admin only: sets how long profit waits after the last perp market settles, at most
 /// `MAX_PROFIT_WAIT` seconds, and how long a mark must be stale before its market may be
-/// wound down, zero for never or at least `MIN_DEAD_AFTER`. Refused with
+/// wound down, from `MIN_DEAD_AFTER` to `MAX_DEAD_AFTER`. Refused with
 /// `LossSettingsInvalid`, changing nothing, outside those bounds.
 pub fn set_loss_settings_v4(
     ctx: Context<SetLossSettingsV4>,
@@ -496,7 +498,7 @@ pub fn set_loss_settings_v4(
 ) -> Result<()> {
     require_gate!(ctx.accounts.exchange, "set_loss_settings_v4")?;
     require!(
-        profit_wait <= MAX_PROFIT_WAIT && (dead_after == 0 || dead_after >= MIN_DEAD_AFTER),
+        profit_wait <= MAX_PROFIT_WAIT && (MIN_DEAD_AFTER..=MAX_DEAD_AFTER).contains(&dead_after),
         OrderbookError::LossSettingsInvalid
     );
     let mut root = load_mut::<Root4Data>(&ctx.accounts.root4, Scope::Global)?;

@@ -11,7 +11,7 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    change_session, risk_location, risk_row, EngineError, RiskRow, SESSION_CLOSED,
+    change_session, require_closable, risk_location, risk_row, EngineError, RiskRow, SESSION_CLOSED,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -76,7 +76,8 @@ pub struct SetSessionV4<'info> {
 /// by the admin or by the root record's session authority (`SessionSignerInvalid`
 /// otherwise). Closing needs `SESSIONS` (`FeatureGateClosed`), and only a stock or metal
 /// market closes (`SessionNotAllowed`); opening is never gated, so no market is ever stuck
-/// closed. A change to the session the market has is `SessionTransitionInvalid`. The
+/// closed. A change to the session the market has is `SessionTransitionInvalid`, and so
+/// is a close while the mark is zero, older than `max_price_age`, unhealthy or paused. The
 /// funding clock is settled up to now before the change, and the market's risk row takes
 /// the session and the time of the change. It runs while the exchange is paused. A
 /// wound-down market is `WindDownState`.
@@ -104,6 +105,9 @@ pub fn set_session_v4(ctx: Context<SetSessionV4>, market_id: u8, session: u8) ->
     let call = ClockCall::of(&root, &accounts.exchange, now);
     let inputs = ext.inputs(&market.params, &feed.price, call);
     let asset_class = ext.asset_class;
+    if session == SESSION_CLOSED {
+        require_closable(&market.params, &feed.price, now).map_err(engine)?;
+    }
     change_session(
         &mut ext.clock,
         &mut book.book.header,

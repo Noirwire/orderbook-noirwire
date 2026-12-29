@@ -6,7 +6,7 @@
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     has_market, market_bit, reconcile_shortfall_named as engine_reconcile_named, EngineError,
-    LiquidationRequest, RiskRow, Trader, MARKET_IDS,
+    LiquidationRequest, MarketRisk, RiskRow, Trader, MARKET_IDS,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -46,7 +46,8 @@ use noirwire_orderbook_engine::{
 /// the current layout. It runs while the exchange is paused and while the core switch is
 /// closed. The liquidated market's row is then rewritten from its accounts, in the same
 /// instruction, so a shortfall the takeover recorded is in the row at once, and each
-/// closed market the takeover left a debt on takes its mark (`mark_debts`).
+/// market whose mark may not act that the takeover left a debt on takes its mark
+/// (`mark_debts`).
 pub fn liquidate_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -163,10 +164,11 @@ pub fn liquidate_accounts_v4(
     mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
 }
 
-/// Marks the row of each closed market in `markets`, on which a takeover left a debt no
-/// liquidation can record before the market opens (`LossTally::debt_waits`;
-/// `docs/next-layout/08-loss-bounds.md`, 4.5), from the risk pages in `pages`. A page of
-/// such a market named read only is `DebtMarkUnnamed`, before any mark is written.
+/// Marks the row of each market in `markets`, on which a takeover or a settlement left a
+/// debt no liquidation can record while the market's mark may not act
+/// (`LossTally::debt_waits`; `docs/next-layout/08-loss-bounds.md`, 4.5), from the risk
+/// pages in `pages`. A page of such a market named read only is `DebtMarkUnnamed`, before
+/// any mark is written.
 pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, markets: u64) -> Result<()> {
     let marked = || {
         (0u8..)
@@ -210,8 +212,7 @@ fn liquidated_v4(
 ) -> Result<(i64, LiquidationLoss)> {
     let market_id = call.market_id;
     let root = *load::<Root4Data>(&accounts.root4, Scope::Global)?;
-    let (created_mask, perp_mask, home_pages) =
-        (root.created_mask, root.perp_mask, root.home_pages);
+    let home_pages = root.home_pages;
     let (pages, pool_accounts) = split_remaining(remaining, home_pages);
     let (now, mut view, owner) = key_call_of(
         &accounts.view,
@@ -240,12 +241,7 @@ fn liquidated_v4(
         now,
     )?;
     let mut stats = load_mut::<Stats4Data>(&accounts.stats4, Scope::Global)?;
-    let mut risk = RiskTable::next_layout();
-    risk.set(market_id, loaded.risk())?;
-    if !has_market(created_mask, market_id) {
-        return Err(engine(EngineError::RiskRowMissing));
-    }
-    risk.add_pages(pages, created_mask, perp_mask, Some(market_id))?;
+    let risk = liquidation_table(&root, pages, market_id, loaded.risk())?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
     crate::instructions::v4_triggers::open_places(&accounts.root4, market_id, overflow.as_mut())?;
@@ -285,6 +281,26 @@ fn liquidated_v4(
         house_lots,
     )?;
     Ok((now, loss))
+}
+
+/// The risk table a liquidation of `market_id` values its seats with: the market itself as
+/// `traded`, read from its own accounts, and every other perp market the root record
+/// names from its row in `pages`, with the planned gap of its group, at whose edge a leg
+/// whose mark may not act is counted (`docs/next-layout/05-markets-risk-funding-and-sessions.md`,
+/// 7.5, "Liquidations, as built").
+fn liquidation_table(
+    root: &Root4Data,
+    pages: &[AccountInfo],
+    market_id: u8,
+    traded: MarketRisk,
+) -> Result<RiskTable> {
+    let mut risk = RiskTable::next_layout().with_gaps(root.gap_bps);
+    risk.set(market_id, traded)?;
+    if !has_market(root.created_mask, market_id) {
+        return Err(engine(EngineError::RiskRowMissing));
+    }
+    risk.add_pages(pages, root.created_mask, root.perp_mask, Some(market_id))?;
+    Ok(risk)
 }
 
 /// The accounts of `cover_shortfall_v4` and `cover_shortfall_range_v4`.
@@ -530,6 +546,56 @@ fn reconciled_markets<'c, 'info>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytemuck::Zeroable;
+    use noirwire_orderbook_engine::{init_risk_page, BookHeader, Price};
+
+    use crate::state::RollupAccount;
+    use crate::trigger_tests::{market_stamped, perp_params};
+    use crate::v4::{put_row, RiskPageData};
+
+    /// Risk page 0 holding perp markets 0, 1 and 2, of asset classes 0, 1 and 3: one market
+    /// of each group.
+    fn one_market_a_group() -> AccountInfo<'static> {
+        let page = market_stamped::<RiskPageData>(0, RiskPageData::LEN);
+        init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 0).unwrap();
+        for (market_id, asset_class) in [(0u8, 0u8), (1, 1), (2, 3)] {
+            let row = RiskRow::default()
+                .mirrored(
+                    &perp_params(market_id),
+                    &Price {
+                        price: 1_000,
+                        publish_time: 1,
+                        accepted_at: 1,
+                    },
+                    &BookHeader::zeroed(),
+                )
+                .unwrap();
+            put_row(&page, market_id, &RiskRow { asset_class, ..row }, 0).unwrap();
+        }
+        page
+    }
+
+    /// A liquidation counts a leg whose mark may not act at the edge of its group's planned
+    /// gap, so every row its table reads carries the root record's gap of the row's group;
+    /// the market liquidated keeps what its own accounts give.
+    #[test]
+    fn a_liquidation_values_each_row_with_its_groups_planned_gap() {
+        let root = Root4Data {
+            created_mask: 0b111,
+            perp_mask: 0b111,
+            gap_bps: [700, 2_500, 1_200],
+            ..Root4Data::zeroed()
+        };
+        let traded = MarketRisk {
+            is_perp: true,
+            mark: 1_000,
+            ..MarketRisk::NONE
+        };
+        let table = liquidation_table(&root, &[one_market_a_group()], 1, traded).unwrap();
+        let gaps: Vec<u16> = table.markets[..3].iter().map(|risk| risk.gap_bps).collect();
+        assert_eq!(gaps, [700, 0, 1_200]);
+        assert_eq!(table.markets[1], traded);
+    }
 
     /// A reconcile that brings a capped record to zero takes the mark with it, so the next
     /// shortfall recorded without the cap is covered from the fund as file 02 says; one

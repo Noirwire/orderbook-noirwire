@@ -13,7 +13,7 @@ use noirwire_orderbook_engine::{
     deposit as engine_deposit, init_risk_page, move_isolated, place_order_under, risk_row,
     set_margin_mode, start_clock, take_seat, Asset, BookHeader, Fills, FundingClock, Journal,
     JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow, Side, Trader,
-    Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_HEALTHY, ORACLE_SETTLING,
+    Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_DISLOCATED, ORACLE_HEALTHY, ORACLE_SETTLING,
     PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
 };
 
@@ -814,6 +814,28 @@ fn a_cross_long_and_short_settle_at_the_price_to_the_atom() {
     );
 }
 
+/// The start writes the settlement price into its market's risk row as the mark, with
+/// `wound_down` 1 and the publish time of the dead feed, so the mark is never fresh, and a
+/// settlement's later write of the row keeps all three.
+#[test]
+fn the_start_writes_the_settlement_price_and_the_flag_into_the_row() {
+    let desk = Desk::new(false);
+    let long = desk.funded(1, FUNDS);
+    let short = desk.funded(2, FUNDS);
+    desk.trade((long, 1), (short, 2), LOTS);
+    let pinned = |row: RiskRow| (row.mark, row.wound_down, row.publish_time);
+    assert_eq!(pinned(desk.row()), (MARK, 0, NOW));
+
+    desk.start(PRICE, DEAD).unwrap();
+    assert_eq!(pinned(desk.row()), (PRICE, 1, NOW));
+    desk.settle(long).unwrap();
+    assert_eq!(
+        pinned(desk.row()),
+        (PRICE, 1, NOW),
+        "a settlement's write keeps them"
+    );
+}
+
 #[test]
 fn an_isolated_long_settles_into_its_bucket_and_the_bucket_returns_to_collateral() {
     let desk = Desk::new(true);
@@ -878,6 +900,24 @@ fn a_range_passes_over_a_seat_its_own_numbers_refuse_and_names_it() {
         "the long passed over still holds"
     );
     assert_eq!(desk.status(), (STATUS_PAUSED, ORACLE_SETTLING));
+}
+
+/// A settlement that finds its market's invariant broken, here a record holding no short
+/// lots against a short still open, refuses the whole range: no seat's own numbers refuse
+/// it, so it is never passed over as if they did.
+#[test]
+fn a_broken_invariant_fails_the_range() {
+    let desk = Desk::new(false);
+    let seats = three_seats(&desk);
+    load_mut::<MarketExtData>(&desk.ext, Scope::Market(ID))
+        .unwrap()
+        .wind_down
+        .short_lots = 0;
+    let count = u16::try_from(seats[2] - seats[0] + 1).unwrap();
+    refused(
+        desk.settle_range(seats[0], count),
+        OrderbookError::InvariantBroken,
+    );
 }
 
 #[test]
@@ -1004,18 +1044,24 @@ fn the_start_clears_the_mark_of_its_market_and_its_settling_holds_profit() {
     );
 }
 
-/// Perp market `CLOSED` on risk page 1, closed 30 seconds after its last price at `NOW`.
-const CLOSED: u8 = 8;
+/// Perp market `OTHER` on risk page 1, whose last price was published at `NOW`.
+const OTHER: u8 = 8;
 
 impl Desk {
-    /// Adds market `CLOSED` beside market 0 under `gates`, its row on the page it returns,
-    /// with each group planned to gap 2,500 bps, and gives seat `seat` a long of `LOTS` on
-    /// it bought at `MARK`, as no call on this desk could.
-    fn closed_leg(&self, gates: u32, seat: u32) -> AccountInfo<'static> {
+    /// Adds market `OTHER` beside market 0 under `gates`, its row on the page it returns as
+    /// `state` makes it of a row last priced at `NOW`, with each group planned to gap 2,500
+    /// bps, and gives seat `seat` a long of `LOTS` on it bought at `MARK`, as no call on
+    /// this desk could.
+    fn leg_beside(
+        &self,
+        gates: u32,
+        seat: u32,
+        state: impl FnOnce(RiskRow) -> RiskRow,
+    ) -> AccountInfo<'static> {
         self.root(|root| {
             root.gates = gates;
-            root.created_mask |= 1 << CLOSED;
-            root.perp_mask |= 1 << CLOSED;
+            root.created_mask |= 1 << OTHER;
+            root.perp_mask |= 1 << OTHER;
             root.share_bps[0] = 2_500;
             root.gap_bps = [2_500; GROUPS];
         });
@@ -1023,7 +1069,7 @@ impl Desk {
         init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 1).unwrap();
         let row = RiskRow::default()
             .mirrored(
-                &perp_params(CLOSED),
+                &perp_params(OTHER),
                 &Price {
                     price: MARK,
                     publish_time: NOW,
@@ -1032,39 +1078,85 @@ impl Desk {
                 &BookHeader::zeroed(),
             )
             .unwrap();
-        let closed = RiskRow {
-            session: SESSION_CLOSED,
-            session_changed_at: NOW + 30,
-            ..row
-        };
-        put_row(&page, CLOSED, &closed, 0).unwrap();
+        put_row(&page, OTHER, &state(row), 0).unwrap();
         let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
         let held = &mut ledger.seats[seat as usize];
         let slot = held.slot_markets.iter().position(|id| *id == 0).unwrap();
-        held.slot_markets[slot] = CLOSED + 1;
+        held.slot_markets[slot] = OTHER + 1;
         held.perp[slot].base = i64::try_from(LOTS).unwrap();
         held.perp[slot].quote = -i64::try_from(LOTS * MARK).unwrap();
         page
     }
 
+    /// `leg_beside` with market `OTHER` closed 30 seconds after its last price.
+    fn closed_leg(&self, gates: u32, seat: u32) -> AccountInfo<'static> {
+        self.leg_beside(gates, seat, |row| RiskRow {
+            session: SESSION_CLOSED,
+            session_changed_at: NOW + 30,
+            ..row
+        })
+    }
+
+    /// Every perp market's page, page 1 as `other_page`.
+    fn pages_beside(&self, other_page: &AccountInfo<'static>) -> [AccountInfo<'static>; 2] {
+        [self.page.clone(), other_page.clone()]
+    }
+
     /// `settle_wound_down_v4` of `seat` at `DEAD`, every perp market's page named, page 1
-    /// as `closed_page`.
-    fn settle_beside(&self, seat: u32, closed_page: &AccountInfo<'static>) -> Result<()> {
-        let pages = [self.page.clone(), closed_page.clone()];
+    /// as `other_page`.
+    fn settle_beside(&self, seat: u32, other_page: &AccountInfo<'static>) -> Result<()> {
+        let pages = self.pages_beside(other_page);
         settle_wound_down(&self.settle_accounts(), &pages, ID, seat, DEAD)
+    }
+
+    /// `settle_wound_down_range_v4` at `DEAD` with the pages of `settle_beside`, and the
+    /// seats it passed over.
+    fn settle_range_beside(
+        &self,
+        start: u32,
+        count: u16,
+        other_page: &AccountInfo<'static>,
+    ) -> Result<Vec<u32>> {
+        let pages = self.pages_beside(other_page);
+        settle_wound_down_range(&self.settle_accounts(), &pages, ID, start, count, DEAD)
     }
 }
 
-/// A cross seat long on market 0 and on market `CLOSED`, which is closed with its feed
+/// Three seats on the wound-down market, the lowest also long on market `OTHER`, whose
+/// feed is dislocated, so no price values that leg. With bit 12 set the range settles all
+/// three and passes none over: the leg reads as one whose mark may not act, never as an
+/// error, so the seat left holding only it has an equity no withdrawal can compute, and
+/// `OTHER`'s row takes the mark.
+#[test]
+fn a_range_with_a_seat_holding_a_dislocated_leg_settles_every_seat() {
+    let desk = Desk::new(false);
+    let seats = three_seats(&desk);
+    let marking = WIND_DOWN | with_prerequisites(PROFIT_WAIT);
+    let page = desk.leg_beside(marking, seats[0], |row| RiskRow {
+        oracle_health: ORACLE_DISLOCATED,
+        incident_open: 1,
+        ..row
+    });
+    let count = u16::try_from(seats[2] - seats[0] + 1).unwrap();
+
+    let passed_over = desk.settle_range_beside(seats[0], count, &page).unwrap();
+    assert_eq!(passed_over, Vec::<u32>::new());
+    assert_eq!(seats.map(|seat| desk.base(seat)), [0; 3]);
+    assert_eq!((desk.open_interest(), desk.record().short_lots), (0, 0));
+    let other = risk_row(&bytes_of(&page), OTHER).unwrap();
+    assert_eq!((other.debt_waits, other.settled_at), (1, DEAD));
+}
+
+/// A cross seat long on market 0 and on market `OTHER`, which is closed with its feed
 /// silent, settles a loss on market 0 that leaves it only the closed leg. Valued at its
 /// group's planned gap, 750 a lot, that leg leaves it 1,730 - 2,500 below zero, a debt no
-/// takeover can record before `CLOSED` opens: with bit 12 set the settlement marks
-/// `CLOSED`'s row, as a takeover would, and needs its page writable. With bit 12 clear it
+/// takeover can record before `OTHER` opens: with bit 12 set the settlement marks
+/// `OTHER`'s row, as a takeover would, and needs its page writable. With bit 12 clear it
 /// marks nothing.
 #[test]
 fn a_settlement_marks_the_closed_markets_it_leaves_a_debt_on() {
     let marking = WIND_DOWN | with_prerequisites(PROFIT_WAIT);
-    let closed_row = |page: &AccountInfo<'static>| risk_row(&bytes_of(page), CLOSED).unwrap();
+    let closed_row = |page: &AccountInfo<'static>| risk_row(&bytes_of(page), OTHER).unwrap();
     for (gates, marked) in [(marking, 1), (WIND_DOWN | SIZING | GROUP_CAPS, 0)] {
         let desk = Desk::new(false);
         let long = desk.funded(1, 3_000);

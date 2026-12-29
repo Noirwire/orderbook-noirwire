@@ -12,6 +12,7 @@ use crate::growth_tests::{at, exchange_account, live_exchange, refused_with, run
 use crate::instructions::setup::require_finalize_room;
 use crate::instructions::v4_exits::require_cancel_limit;
 use crate::instructions::v4_liquidation::ids_between;
+use crate::instructions::v4_loss::{MAX_DEAD_AFTER, MIN_DEAD_AFTER};
 use crate::layout_tests::settings;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{
@@ -19,7 +20,7 @@ use crate::state::{
     PERMISSION_SEED, PRICE_SEED, TAPE_SEED,
 };
 use crate::trigger_tests::global;
-use crate::v4::{PageSupply, Root4Data, ATTACHED_EXITS, CORE4, NEW_CLAIMS, RISK_SEED};
+use crate::v4::{PageSupply, Root4Data, ATTACHED_EXITS, CORE4, NEW_CLAIMS, RISK_SEED, WIND_DOWN};
 
 fn address(seeds: &[&[u8]]) -> Pubkey {
     Pubkey::find_program_address(seeds, &crate::ID).0
@@ -481,6 +482,85 @@ fn the_admin_sets_and_clears_the_core_switch_and_no_other_bit() {
         set_features(admin, Pubkey::new_unique(), root.clone(), CORE4),
         refused_with(OrderbookError::NotAdmin)
     );
+}
+
+fn set_loss_settings(
+    admin: Pubkey,
+    root4: AccountInfo<'static>,
+    profit_wait: u32,
+    dead_after: u32,
+) -> core::result::Result<(), ProgramError> {
+    run(
+        vec![signer(admin), exchange_account(next_exchange(admin)), root4],
+        crate::instruction::SetLossSettingsV4 {
+            profit_wait,
+            dead_after,
+        }
+        .data(),
+    )
+}
+
+#[test]
+fn wind_down_cannot_open_while_dead_after_is_zero() {
+    let admin = Pubkey::new_unique();
+    let root = root4(0);
+    assert_eq!(
+        set_features(admin, admin, root.clone(), WIND_DOWN),
+        refused_with(OrderbookError::LossSettingsInvalid)
+    );
+    let gates = |root: &AccountInfo| load::<Root4Data>(root, Scope::Global).unwrap().gates;
+    assert_eq!(gates(&root), 0, "a refusal writes nothing");
+    load_mut::<Root4Data>(&root, Scope::Global)
+        .unwrap()
+        .dead_after = MIN_DEAD_AFTER;
+    assert_eq!(set_features(admin, admin, root.clone(), WIND_DOWN), Ok(()));
+    assert_eq!(gates(&root), WIND_DOWN);
+    load_mut::<Root4Data>(&root, Scope::Global)
+        .unwrap()
+        .dead_after = 0;
+    assert_eq!(
+        set_features(admin, admin, root.clone(), 0),
+        Ok(()),
+        "clearing the bit never needs the setting"
+    );
+}
+
+#[test]
+fn a_dead_after_of_zero_or_above_a_week_is_refused_at_the_setting() {
+    let admin = Pubkey::new_unique();
+    let stored = |root: &AccountInfo| {
+        let root = load::<Root4Data>(root, Scope::Global).unwrap();
+        (root.profit_wait, root.dead_after)
+    };
+    for dead_after in [MIN_DEAD_AFTER, 86_400, MAX_DEAD_AFTER] {
+        let root = root4(0);
+        assert_eq!(
+            set_loss_settings(admin, root.clone(), 3_600, dead_after),
+            Ok(()),
+            "{dead_after}"
+        );
+        assert_eq!(stored(&root), (3_600, dead_after));
+    }
+    for dead_after in [0, 1, MIN_DEAD_AFTER - 1, MAX_DEAD_AFTER + 1, u32::MAX] {
+        let root = root4(0);
+        assert_eq!(
+            set_loss_settings(admin, root.clone(), 3_600, dead_after),
+            refused_with(OrderbookError::LossSettingsInvalid),
+            "{dead_after}"
+        );
+        assert_eq!(stored(&root), (0, 0), "a refusal writes nothing");
+    }
+}
+
+#[test]
+fn a_close_must_pass_the_closable_check_before_the_session_changes() {
+    let source = include_str!("instructions/v4_sessions.rs");
+    let body = body_of(source, "pub fn set_session_v4(");
+    let check = body
+        .find("require_closable(&market.params, &feed.price, now).map_err(engine)?;")
+        .unwrap();
+    assert!(body[..check].contains("if session == SESSION_CLOSED {"));
+    assert!(check < body.find("change_session(").unwrap());
 }
 
 #[test]
