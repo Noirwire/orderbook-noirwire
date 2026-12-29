@@ -182,7 +182,7 @@ const started = async (price: bigint) =>
   send(
     rollup,
     startWindDown(W, price, {
-      admin: admin.publicKey,
+      starter: admin.publicKey,
       oraclePrice: await boundAccount(),
       programId: PROGRAM_ID,
     }),

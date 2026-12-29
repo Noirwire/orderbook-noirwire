@@ -351,7 +351,7 @@ describe("debts left on legs that may still act, under the profit wait", () => {
     await send(
       rollup,
       startWindDown(ENDED, FALLEN, {
-        admin: admin.publicKey,
+        starter: admin.publicKey,
         oraclePrice: decodePriceFeed(
           await throughThePort(addresses.priceFeed(ENDED)),
         ).binding.account,

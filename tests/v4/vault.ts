@@ -330,14 +330,14 @@ describe("the maker vault and shared-budget orders on the next layout", () => {
     ).to.equal(DEPOSIT);
     await send(
       rollup,
-      vault.claim(holder.owner.publicKey, holder.seat),
+      vault.claim(holder.owner.publicKey, holder.seat, true),
       holder.owner,
     );
     expect((await seatOf(holder)).collateral).to.equal(before + DEPOSIT);
     await refuses(
       send(
         rollup,
-        vault.claim(holder.owner.publicKey, holder.seat),
+        vault.claim(holder.owner.publicKey, holder.seat, true),
         holder.owner,
       ),
       "VaultNothingPending",
