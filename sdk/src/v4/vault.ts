@@ -358,6 +358,8 @@ export type VaultPlaceCall = {
    * before the order, as for `placeOrder`.
    */
   withExt?: boolean;
+  /** The market has a published trigger heap: it is named last, as for `placeOrder`. */
+  withHeap?: boolean;
 };
 
 /**
@@ -684,6 +686,7 @@ export class VaultInstructionsV4 {
             : readonly(this.next.riskPage(page)),
         ),
         ...this.poolMetas(call.poolPages),
+        ...(call.withHeap ? [writable(this.next.heap(call.marketId))] : []),
       ],
       instructionData("vault_place_v4")
         .i64(call.expiresAt)

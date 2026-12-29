@@ -87,6 +87,13 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> &
      * extension's address is named read-only, which a market with one refuses.
      */
     withExt?: boolean;
+    /**
+     * The market has a published trigger heap (`Root4.heapCapacities[marketId]` above
+     * zero): an order names it last, since its fills arm the exits of the makers it
+     * fills. A market with one refuses an order without it. An order that carries exits
+     * names it either way.
+     */
+    withHeap?: boolean;
   };
 
 /**
@@ -955,8 +962,9 @@ export class InstructionsV4 {
   /**
    * `placeOrder` on the next layout, valued against the risk pages in `call.riskPages`.
    * An order that opens or adds to a position may carry up to eight `exits`, each with a
-   * `shareBps` of what it opens or the whole of it, which the market's heap, named last,
-   * then holds (`orderWithExits` sends more than fit).
+   * `shareBps` of what it opens or the whole of it, which the market's heap then holds
+   * (`orderWithExits` sends more than fit). The heap is named last, with exits or with
+   * `call.withHeap`.
    */
   placeOrder(
     call: PlaceOrderV4Call,
@@ -964,7 +972,9 @@ export class InstructionsV4 {
     exits: ExitSpec[] = [],
   ) {
     const heap =
-      exits.length === 0 ? [] : [writable(this.next.heap(call.marketId))];
+      call.withHeap || exits.length > 0
+        ? [writable(this.next.heap(call.marketId))]
+        : [];
     return this.instruction(
       [...this.orderMetas(call), ...heap],
       exitSpecs(
@@ -984,9 +994,11 @@ export class InstructionsV4 {
   /**
    * `liquidate` on the next layout, with the accounts of `placeOrder` and every risk page
    * writable: every perp market is valued from the risk pages in `call.riskPages`, the
-   * market's own page is rewritten, and a closed market's row may take the mark of a
-   * debt the takeover left there. It runs while the exchange is paused and while the
-   * core switch is closed.
+   * market's own page is rewritten, and another market's row may be marked for a debt
+   * the takeover left on a leg there. With `PROFIT_WAIT` on, a risk page named read only
+   * is refused `DebtMarkUnnamed` before any seat is valued, here and in
+   * `liquidateRange` and `liquidateAccounts`. It runs while the exchange is paused and
+   * while the core switch is closed.
    */
   liquidate(
     call: PlaceOrderV4Call,
@@ -1282,7 +1294,12 @@ export class InstructionsV4 {
     );
   }
 
-  /** `setSession`: the admin or the root record's session authority opens or closes a stock or metal market (`SESSION`). */
+  /**
+   * `setSession`: the admin or the root record's session authority opens or closes a
+   * stock or metal market (`SESSION`). A close reads no price, so one sent at a stale,
+   * unhealthy or paused mark is recorded too. `SessionTransitionInvalid` means the
+   * market has the session asked for already, or `session` is neither open nor closed.
+   */
   setSession(authority: PublicKey, marketId: number, session: number) {
     return this.instruction(
       [
@@ -1317,6 +1334,9 @@ export class InstructionsV4 {
   /**
    * `setLossSettings`: the admin writes how long profit waits after the last perp market
    * settles and how long a mark must be stale before a wind-down may start, in seconds.
+   * `LossSettingsInvalid` for a figure outside its bounds; `setFeatures` answers the same
+   * when it would open the profit wait before the pool is on, or the wind-down while no
+   * dead-feed age is stored.
    */
   setLossSettings(admin: PublicKey, profitWait: number, deadAfter: number) {
     return this.instruction(

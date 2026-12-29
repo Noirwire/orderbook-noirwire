@@ -351,6 +351,8 @@ export type RiskRow = {
   debtWaits: number;
   /** 1 once the market is wound down: `mark` is then its settlement price, for good. */
   woundDown: number;
+  /** 1 while a takeover or a wind-down's settlement has left a debt on a leg of the market that could still be taken: profit waits at every moment the market may not act, until a write finds it has acted for 900 seconds. */
+  owing: number;
   /** What the insurance seat has paid toward the market's shortfalls since the admin last cleared it. */
   insuranceSpent: bigint;
   /** The last time a write of the row found the market unsettled. */
@@ -390,7 +392,8 @@ function riskRow(reader: Reader): RiskRow {
     lossCapped: reader.u8(),
     debtWaits: reader.u8(),
     woundDown: reader.u8(),
-    insuranceSpent: reader.skip(3).u64(),
+    owing: reader.u8(),
+    insuranceSpent: reader.skip(2).u64(),
     settledAt: reader.i64(),
   };
   return row;

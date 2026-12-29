@@ -212,6 +212,23 @@ describe("the client's instruction builders", () => {
     });
   });
 
+  it("read a risk row's owing mark from byte 77, between the wound-down flag and the two reserved bytes", () => {
+    const data = Buffer.alloc(RISK_PAGE_LEN);
+    data.set(new TextEncoder().encode(RISK_PAGE_TAG));
+    data[8] = 1;
+    data[17] = 1;
+    const row = data.subarray(32, 32 + 96);
+    row[77] = 1;
+    row.writeBigUInt64LE(9n, 80);
+    row.writeBigInt64LE(11n, 88);
+    expect(decodeRiskPage(data).rows[0]).to.include({
+      woundDown: 0,
+      owing: 1,
+      insuranceSpent: 9n,
+      settledAt: 11n,
+    });
+  });
+
   it("send both key resets to the owner, the view, the exchange and the ledger, with no trigger book and the ledger writable", () => {
     const instructions = new Instructions(new PublicKey(idl.address));
     const owner = PublicKey.unique();

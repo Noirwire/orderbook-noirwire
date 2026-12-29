@@ -45,6 +45,26 @@ export const DEPOSIT_CLAIM_SEED = "deposit-claim";
 export const DEPOSIT_CLAIM_TAG = "nwdclaim";
 export const DEPOSIT_CLAIM_LEN = 64;
 
+export const CLAIM_BOOK_SEED = "claim-book";
+export const CLAIM_BOOK_TAG = "nwclaimb";
+/** The most entries a claim book holds. */
+export const CLAIM_BOOK_MAX_ENTRIES = 8_192;
+/** Entries the book is created with. */
+export const CLAIM_BOOK_CREATE_ENTRIES = 212;
+/** The most entries one growth step adds. */
+export const CLAIM_BOOK_GROW_ENTRIES = 213;
+/**
+ * The claim book's refusals, as `TransactionFailed.code` reports them (6000 plus
+ * the number in the program's error list): `full`, a depositor with no entry when
+ * every entry is taken; `corrupt`, a book whose bytes contradict each other;
+ * `inUse`, a close while the book or the deposit route is still live.
+ */
+export const CLAIM_BOOK_ERROR = {
+  full: 6380,
+  corrupt: 6381,
+  inUse: 6382,
+} as const;
+
 /** The cursor's mode: closed, or reading the inbox. */
 export const INBOX_MODE = { closed: 0, readsInbox: 1 } as const;
 /** A record's state on the inbox. `credited` is bound for credit: the admin's mark, made before the rollup sees the record. */
@@ -66,6 +86,8 @@ const STATES_AT = 192;
 const RECORDS_AT = 224;
 const RECORD_LEN = 48;
 const CURSOR_DISP_AT = 56;
+const CLAIM_ENTRIES_AT = 24;
+const CLAIM_ENTRY_LEN = 48;
 
 export type InboxRecord = {
   seq: bigint;
@@ -196,7 +218,58 @@ export function decodeCursor(data: Uint8Array): CursorState {
   };
 }
 
-/** What custody owes one depositor from records that left the inbox queue for its claim. */
+/** What custody owes one depositor from records that left the inbox queue for the claim book. */
+export type ClaimEntry = {
+  depositor: PublicKey;
+  amount: bigint;
+  /** The records the entry has taken, wrapping. */
+  records: bigint;
+};
+
+/** The claim book as the program lays it out: one account for every depositor's claim. */
+export type ClaimBookState = {
+  ready: boolean;
+  /** Live entries. */
+  count: number;
+  /** Entries the account has room for. */
+  capacity: number;
+  entries: ClaimEntry[];
+};
+
+export function decodeClaimBook(data: Uint8Array): ClaimBookState {
+  const capacity = (data.length - CLAIM_ENTRIES_AT) / CLAIM_ENTRY_LEN;
+  if (!Number.isInteger(capacity) || capacity < 0) {
+    throw new Error(`a claim book is not ${data.length} bytes`);
+  }
+  const reader = tagged(data, CLAIM_BOOK_TAG, data.length);
+  const ready = reader.bool();
+  reader.seek(HEADER_LEN);
+  const count = reader.u32();
+  const reserved = reader.u32();
+  if (capacity > CLAIM_BOOK_MAX_ENTRIES || reserved !== 0 || count > capacity) {
+    throw new Error(
+      `the claim book contradicts itself: capacity ${capacity}, count ${count}, reserved ${reserved}`,
+    );
+  }
+  const entries = Array.from({ length: count }, (_, at) => {
+    reader.seek(CLAIM_ENTRIES_AT + at * CLAIM_ENTRY_LEN);
+    return {
+      depositor: reader.pubkey(),
+      amount: reader.u64(),
+      records: reader.u64(),
+    };
+  });
+  return { ready, count, capacity, entries };
+}
+
+/** `depositor`'s entry in the book, or null where it has no claim. */
+export const claimOf = (
+  book: ClaimBookState,
+  depositor: PublicKey,
+): ClaimEntry | null =>
+  book.entries.find((entry) => entry.depositor.equals(depositor)) ?? null;
+
+/** A claim account of the layout before the claim book: what custody owes one depositor. */
 export type DepositClaimState = {
   ready: boolean;
   depositor: PublicKey;
@@ -291,6 +364,14 @@ export class InboxInstructionsV4 {
   get cursor(): PublicKey {
     return PublicKey.findProgramAddressSync(
       [Buffer.from(CURSOR_SEED)],
+      this.programId,
+    )[0];
+  }
+
+  /** The claim book, at `["claim-book"]`. */
+  get claimBook(): PublicKey {
+    return PublicKey.findProgramAddressSync(
+      [Buffer.from(CLAIM_BOOK_SEED)],
       this.programId,
     )[0];
   }
@@ -484,6 +565,7 @@ export class InboxInstructionsV4 {
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.cursor),
+        readonly(this.claimBook),
       ],
       instructionData("set_inbox_mode_v4").u8(mode).build(),
     );
@@ -492,31 +574,32 @@ export class InboxInstructionsV4 {
   /**
    * The exchange admin only, with the cursor closed: moves a cursor behind the ring
    * window to its start, or moves the next record, bound for credit and final, that no
-   * credit can pass for a reason of its depositor's into `depositor`'s claim, created
-   * paid by the exchange and booked in the meter, as `inboxClaim` does; no seat is
-   * credited and nothing is forfeit. `depositor` is that record's depositor, whose view
-   * is named whether or not it exists.
+   * credit can pass for a reason of its depositor's into `depositor`'s entry of the claim
+   * book, booked in the meter, as `inboxClaim` does; no seat is credited and nothing is
+   * forfeit. `depositor` is that record's depositor, whose view is named whether or not
+   * it exists.
    */
   inboxSkip(admin: PublicKey, depositor: PublicKey) {
     return this.instruction(
       [
         signer(admin),
-        writable(this.addresses.exchange),
+        readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.meters.meter),
         writable(this.cursor),
         readonly(this.inbox),
         readonly(this.addresses.ledger),
         readonly(this.addresses.view(depositor)),
-        writable(this.depositClaim(depositor)),
-        writable(EPHEMERAL_VAULT_ID),
-        readonly(MAGIC_PROGRAM_ID),
+        writable(this.claimBook),
       ],
       instructionData("inbox_skip_v4").build(),
     );
   }
 
-  /** `depositor`'s deposit claim, at `["deposit-claim", depositor]`. */
+  /**
+   * The address of a claim account of the layout before the claim book, at
+   * `["deposit-claim", depositor]`, for reading what such an account still holds.
+   */
   depositClaim(depositor: PublicKey): PublicKey {
     return PublicKey.findProgramAddressSync(
       [Buffer.from(DEPOSIT_CLAIM_SEED), depositor.toBuffer()],
@@ -528,22 +611,20 @@ export class InboxInstructionsV4 {
    * Anyone, behind `INBOX_CREDIT` and refused while paused: the next record, bound for
    * credit and final, that waits on its depositor or on a seat (no usable view, below
    * the seat minimum with no seat, or no seat free) leaves the queue for `depositor`'s
-   * claim, created paid by the exchange, and is booked in the meter. A record that waits
-   * on the cap stays. `depositor` is that record's depositor.
+   * entry of the claim book, and is booked in the meter. A record that waits on the cap
+   * stays. `depositor` is that record's depositor.
    */
   inboxClaim(depositor: PublicKey) {
     return this.instruction(
       [
-        writable(this.addresses.exchange),
+        readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.meters.meter),
         writable(this.cursor),
         readonly(this.inbox),
         readonly(this.addresses.ledger),
         readonly(this.addresses.view(depositor)),
-        writable(this.depositClaim(depositor)),
-        writable(EPHEMERAL_VAULT_ID),
-        readonly(MAGIC_PROGRAM_ID),
+        writable(this.claimBook),
       ],
       instructionData("inbox_claim_v4").build(),
     );
@@ -551,21 +632,19 @@ export class InboxInstructionsV4 {
 
   /**
    * The depositor only, behind `INBOX_CREDIT` and refused while paused: credits its
-   * whole claim to its seat, taking one first when its view has none, then closes the
-   * claim, its rent back to the exchange. With `principal`, which an exchange whose pool
-   * is on needs, the sidecar follows, writable, and the credit raises the seat's principal.
+   * whole claim to its seat, taking one first when its view has none, and removes its
+   * entry from the claim book. With `principal`, which an exchange whose pool is on
+   * needs, the sidecar follows, writable, and the credit raises the seat's principal.
    */
   creditClaim(owner: PublicKey, principal = false) {
     return this.instruction(
       [
         signer(owner),
-        writable(this.addresses.exchange),
+        readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         writable(this.addresses.view(owner)),
-        writable(this.depositClaim(owner)),
-        writable(EPHEMERAL_VAULT_ID),
-        readonly(MAGIC_PROGRAM_ID),
+        writable(this.claimBook),
         ...(principal ? [writable(this.next.sidecar)] : []),
       ],
       instructionData("credit_claim_v4").build(),
@@ -575,25 +654,88 @@ export class InboxInstructionsV4 {
   /**
    * The depositor only, behind no gate bit and run while paused: pays its whole claim
    * out of collateral custody to `to`, a token account of the collateral mint it holds,
-   * then closes the claim, its rent back to the exchange.
+   * and removes its entry from the claim book.
    */
   refundClaim(owner: PublicKey, to: PublicKey, token: CustodyToken) {
     return this.instruction(
       [
         signer(owner),
-        writable(this.addresses.exchange),
+        readonly(this.addresses.exchange),
         readonly(this.next.root4),
-        writable(this.depositClaim(owner)),
+        writable(this.claimBook),
         readonly(this.addresses.custodyAuthority(token.custodyNonce)),
         writable(this.addresses.custody(token)),
         writable(to),
         readonly(TOKEN_PROGRAM_ID),
         writable(this.meters.meter),
         readonly(this.cursor),
+      ],
+      instructionData("refund_claim_v4").build(),
+    );
+  }
+
+  /** The accounts of the two calls that make the claim book, paid by the exchange. */
+  private claimBookPaidBy(admin: PublicKey): Meta[] {
+    return [
+      signer(admin),
+      writable(this.addresses.exchange),
+      readonly(this.next.root4),
+      writable(this.claimBook),
+      writable(EPHEMERAL_VAULT_ID),
+      readonly(MAGIC_PROGRAM_ID),
+    ];
+  }
+
+  /** The exchange admin only: creates the claim book with `CLAIM_BOOK_CREATE_ENTRIES` entries. */
+  addClaimBook(admin: PublicKey) {
+    return this.instruction(
+      this.claimBookPaidBy(admin),
+      instructionData("add_claim_book_v4").build(),
+    );
+  }
+
+  /** The exchange admin only: adds `entries` entries, 1 to `CLAIM_BOOK_GROW_ENTRIES`, never past `CLAIM_BOOK_MAX_ENTRIES`. */
+  growClaimBook(admin: PublicKey, entries: number) {
+    return this.instruction(
+      this.claimBookPaidBy(admin),
+      instructionData("grow_claim_book_v4").u16(entries).build(),
+    );
+  }
+
+  /**
+   * The exchange admin only, a decommissioning step: closes an empty book once the route
+   * is closed, the inbox takes no deposit and every marked record is decided, its rent
+   * back to the exchange.
+   */
+  closeClaimBook(admin: PublicKey) {
+    return this.instruction(
+      [
+        signer(admin),
+        writable(this.addresses.exchange),
+        readonly(this.next.root4),
+        readonly(this.cursor),
+        readonly(this.inbox),
+        writable(this.claimBook),
         writable(EPHEMERAL_VAULT_ID),
         readonly(MAGIC_PROGRAM_ID),
       ],
-      instructionData("refund_claim_v4").build(),
+      instructionData("close_claim_book_v4").build(),
+    );
+  }
+
+  /**
+   * A test network's admin only: appends `entries` entries of one atom under made up
+   * depositors to the claim book and books their sum in the meter, to fill it.
+   */
+  devClaimBook(admin: PublicKey, entries: number) {
+    return this.instruction(
+      [
+        signer(admin),
+        readonly(this.addresses.exchange),
+        writable(this.meters.meter),
+        writable(this.claimBook),
+      ],
+      instructionData("dev_claim_book_v4").u16(entries).build(),
     );
   }
 

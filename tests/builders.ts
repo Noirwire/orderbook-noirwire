@@ -414,6 +414,10 @@ export function builtInstructions(
     inbox_claim_v4: inbox.inboxClaim(other),
     credit_claim_v4: inbox.creditClaim(other),
     refund_claim_v4: inbox.refundClaim(other, other, token),
+    add_claim_book_v4: inbox.addClaimBook(admin),
+    grow_claim_book_v4: inbox.growClaimBook(admin, 213),
+    close_claim_book_v4: inbox.closeClaimBook(admin),
+    dev_claim_book_v4: inbox.devClaimBook(admin, 1),
     freeze_v4: migration.freeze(admin),
     abort_migration_v4: migration.abort(admin),
     close_moved_account_v4: migration.closeMovedAccount(

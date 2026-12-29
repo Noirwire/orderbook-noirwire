@@ -152,12 +152,12 @@ export type SeatConfirmation = { seated: boolean; view: View };
 /**
  * How the next layout values an order-key call on a market, read from the
  * root record: the risk pages of the market and of every perp market, by
- * rising number, whether the market has an extension, and every pool page
- * once the pool is on.
+ * rising number, whether the market has an extension and a published trigger
+ * heap, and every pool page once the pool is on.
  */
 export type NextLayoutValuation = Pick<
   PlaceOrderV4Call,
-  "riskPages" | "withExt" | "poolPages"
+  "riskPages" | "withExt" | "withHeap" | "poolPages"
 >;
 
 /** An order-key call as the client hands it to its builders: with the root record's valuation once there is one. */
@@ -934,7 +934,8 @@ export class TraderClient {
     ].sort((a, b) => a - b);
     const withExt = marketsWithExt(account.data).includes(marketId);
     const poolPages = root.homePages === 0 ? undefined : POOL_PAGE_NUMBERS;
-    return { riskPages, withExt, poolPages };
+    const withHeap = root.heapCapacities[marketId] > 0;
+    return { riskPages, withExt, withHeap, poolPages };
   }
 
   /**

@@ -124,7 +124,7 @@ next.withdraw(owner, to, token, asset, 500_000n, riskPages, poolPages, true);
 
 ### The deposit inbox and claims
 
-A depositor pays on Solana with `baseDeposit(depositor, mint, amount)` of `InboxInstructionsV4`; the rollup then decides each record in order with `inboxCredit(depositors, refundable?, principal?)`. A record that cannot be credited because of its depositor (no usable view, or no seat free) leaves the queue for a claim with `inboxClaim(depositor)`. The depositor then ends the claim in one of two ways, and each closes the claim and gives its rent back to the exchange:
+A depositor pays on Solana with `baseDeposit(depositor, mint, amount)` of `InboxInstructionsV4`; the rollup then decides each record in order with `inboxCredit(depositors, refundable?, principal?)`. A record that cannot be credited because of its depositor (no usable view, or no seat free) leaves the queue for the depositor's entry of the claim book with `inboxClaim(depositor)`. The book is one account that exists before any record needs it, so no call of the deposit route creates an account. The depositor then ends the claim in one of two ways, and each removes its entry:
 
 ```ts
 const inbox = new InboxInstructionsV4();
@@ -133,7 +133,9 @@ inbox.creditClaim(owner, true); // credit the whole claim to the seat
 inbox.refundClaim(owner, to, token); // or pay it back out of custody to `to`
 ```
 
-`depositClaim(depositor)` is the claim's address and `decodeDepositClaim(data)` reads it. `decodeInbox` and `decodeCursor` read the inbox and the rollup's cursor, and `dispositionOf(cursor, seq)` says what became of one record.
+`claimBook` is the book's address, `decodeClaimBook(data)` reads it (`count`, `capacity`, `entries`) and `claimOf(book, depositor)` gives a depositor's entry, or null. The book is public: one read shows every outstanding claim. `depositClaim(depositor)` and `decodeDepositClaim(data)` remain only to read the per depositor claim accounts of the layout before the book. `decodeInbox` and `decodeCursor` read the inbox and the rollup's cursor, and `dispositionOf(cursor, seq)` says what became of one record.
+
+The exchange admin creates the book with `addClaimBook(admin)` (`CLAIM_BOOK_CREATE_ENTRIES` entries), grows it with `growClaimBook(admin, entries)` (at most `CLAIM_BOOK_GROW_ENTRIES` a call, never past `CLAIM_BOOK_MAX_ENTRIES`) and closes it when the deposit route is retired with `closeClaimBook(admin)`. `setInboxMode` names the book, and mode 1 is refused without it.
 
 ### Isolated margin calls
 
@@ -219,6 +221,15 @@ const band = windDownBand(feed.price, market.params);
 startWindDown(marketId, price, { admin, oraclePrice: feed.binding.account });
 settleWoundDownRange(marketId, 0, 64, { riskPages, poolPages });
 ```
+
+## 0.15.0
+
+- On the next layout every order fills at most 6 resting orders and cancels what it has left, and an order a fired exit places fills at most 5, the rest tried again at a later pass: every fill costs two steps of `NEXT_LAYOUT_MAX_STEPS` (15), whatever the order carries. A large order is split by the caller.
+- On a market whose trigger heap the root record publishes, every `placeOrder` and `vaultPlace` names that heap last, with or without exits, since a fill can arm a maker's exits. Pass `withHeap` for those markets (`Root4.heapCapacities[marketId] > 0`); the program refuses the call with `MarketMismatch` otherwise. `TraderClient` passes it from the root record.
+- Every deposit claim is an entry of one claim book: `claimBook` is its address, `decodeClaimBook` and `claimOf` read it, and the exchange admin builds it with `addClaimBook`, `growClaimBook` (up to `CLAIM_BOOK_MAX_ENTRIES`) and `closeClaimBook`. `inboxClaim`, `inboxSkip`, `creditClaim` and `refundClaim` name the book writable in place of a per depositor claim account, the rent vault and the magic program, and name the exchange read only. `setInboxMode` names the book read only, and mode 1 is refused without it. `CLAIM_BOOK_ERROR` gives the book's refusals as a failed transaction reports them. `depositClaim` and `decodeDepositClaim` remain only to read the claim accounts of the layout before the book.
+- `RiskRow` decodes `owing`, 1 while a takeover or a wind-down's settlement has left a debt on a leg of the market that could still be taken.
+- With `PROFIT_WAIT` on, a liquidation or a wind-down's settlement that names a risk page read only is refused `DebtMarkUnnamed` before any seat is valued. The builders name every page writable.
+- A close by `setSession` is recorded whatever the market's mark: stale, unhealthy or paused. `startWindDown` is refused with `WindDownEarly` until the market's mark is also older than its `maxPriceAge`.
 
 ## 0.14.0
 

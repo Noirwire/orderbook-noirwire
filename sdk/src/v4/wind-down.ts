@@ -55,8 +55,9 @@ export type StartWindDownAccounts = {
  * What a settlement names besides the market: the risk pages by rising page number, the
  * market's own alone while `GROUP_CAPS` is off and every perp market's page while it is
  * on; and, once the pool is on, all eight pool pages. Every risk page is named writable,
- * since under `PROFIT_WAIT` a settlement may mark a closed market's row on any of them
- * (`docs/next-layout/08-loss-bounds.md`, 4.5), as a liquidation's are.
+ * since under `PROFIT_WAIT` a settlement may mark a market's row on any of them
+ * (`docs/next-layout/08-loss-bounds.md`, 4.5), as a liquidation's are, and one that names
+ * a page read only is refused `DebtMarkUnnamed` before any seat is valued.
  */
 export type SettleWoundDownAccounts = PoolPart & {
   riskPages: number[];
@@ -65,9 +66,11 @@ export type SettleWoundDownAccounts = PoolPart & {
 
 /**
  * Admin only: winds market `marketId` down at `price`, in quote atoms a lot, once its
- * feed has been silent for `dead_after` seconds. Refused, changing nothing, with
+ * feed has been silent for `dead_after` seconds and its mark is older than the market's
+ * `maxPriceAge`. Refused, changing nothing, with
  * `WindDownState` on a market that is not a perp or is wound down already,
- * `WindDownEarly` while the feed is not silent, `WindDownPrice` for a price outside
+ * `WindDownEarly` while the feed is not silent or the mark is no older than that,
+ * `WindDownPrice` for a price outside
  * `windDownBand`, `WrongPriceAccount` unless `oraclePrice` is the account the feed
  * is bound to, and the read's own error (`WrongPriceAccountOwner` to
  * `WrongPriceExponent`) when that account holds no observation that can be read. The

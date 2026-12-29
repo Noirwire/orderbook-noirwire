@@ -49,7 +49,7 @@ export const MAX_FILLS = 32;
 /**
  * The most steps one call takes on the next layout, whatever the exchange's `max_steps`
  * allows. Every order gives up two of them, and one more on a market with an extension,
- * and a fill takes a step and a half, so an order fills at most eight makers.
+ * and a fill takes two steps, so an order fills at most six makers.
  */
 export const NEXT_LAYOUT_MAX_STEPS = 15;
 /**
@@ -60,7 +60,7 @@ export const MAX_SKIPS = 96;
 /**
  * On the next layout, the steps an order a fired exit places may take, below an
  * order's own limit, so the costliest single fire fits one transaction. A fill
- * takes a step and a half, so such an order fills at most six. Under a stop, of
+ * takes two steps, so such an order fills at most five. Under a stop, of
  * the resting orders whose maker a fill could only grow, it removes at most ten,
  * a quarter of a step each, and skips the rest as an ordinary order does. A fire
  * that stops on this budget is a partial fill, and its exit is tried again.
