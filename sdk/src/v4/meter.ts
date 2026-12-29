@@ -10,8 +10,18 @@ import {
   MAGIC_PROGRAM_ID,
 } from "@magicblock-labs/ephemeral-rollups-sdk";
 import { Addresses, type CustodyToken } from "../addresses.js";
-import { instructionData, Reader } from "../bytes.js";
-import { PROGRAM_ID } from "../constants.js";
+import { instructionData } from "../bytes.js";
+import { HEADER_LEN, PROGRAM_ID } from "../constants.js";
+import {
+  instructionOf,
+  poolMetas,
+  readonly,
+  riskPageMetas,
+  signer,
+  writable,
+  type Meta,
+} from "../internal/metas.js";
+import { tagged } from "../internal/tagged.js";
 import { AddressesV4, RISK_ROWS_PER_PAGE } from "./accounts.js";
 import { CURSOR_SEED } from "./inbox.js";
 
@@ -20,8 +30,6 @@ export const METER_TAG = "nwmeter_";
 export const METER_LEN = 88;
 /** The most seats one `reconcile_scan_v4` reads. */
 export const SCAN_SEATS_PER_CALL = 4_096;
-
-const HEADER_LEN = 16;
 
 /** The custody meter as the program lays it out. */
 export type MeterState = {
@@ -46,13 +54,7 @@ export type MeterState = {
 };
 
 export function decodeMeter(data: Uint8Array): MeterState {
-  if (data.length !== METER_LEN) {
-    throw new Error(`expected ${METER_LEN} bytes, got ${data.length}`);
-  }
-  const reader = new Reader(data);
-  if (new TextDecoder().decode(reader.bytes(8)) !== METER_TAG) {
-    throw new Error(`expected a ${JSON.stringify(METER_TAG)} account`);
-  }
+  const reader = tagged(data, METER_TAG, METER_LEN);
   const ready = reader.bool();
   reader.seek(HEADER_LEN);
   const booked = reader.u64();
@@ -95,24 +97,6 @@ export function perpMarketsOfPage(
     .sort((a, b) => a - b);
 }
 
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const signer = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: true,
-  isWritable: false,
-});
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
-
 /** Builds the meter's instructions, with the accounts in the program's order. */
 export class MeterInstructionsV4 {
   readonly addresses: Addresses;
@@ -132,11 +116,7 @@ export class MeterInstructionsV4 {
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 
   /**
@@ -153,13 +133,8 @@ export class MeterInstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         writable(this.meter),
-        ...riskPages.map((page) => readonly(this.next.riskPage(page))),
-        ...(poolPages === undefined
-          ? []
-          : [
-              writable(this.next.sidecar),
-              ...poolPages.map((page) => writable(this.next.poolPage(page))),
-            ]),
+        ...riskPageMetas(this.next, riskPages),
+        ...poolMetas(this.next, poolPages),
       ],
       instructionData("reconcile_scan_v4").u16(count).build(),
     );

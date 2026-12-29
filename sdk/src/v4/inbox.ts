@@ -18,8 +18,17 @@ import {
   associatedTokenAddress,
   type CustodyToken,
 } from "../addresses.js";
-import { instructionData, Reader } from "../bytes.js";
-import { PROGRAM_ID, TOKEN_PROGRAM_ID } from "../constants.js";
+import { instructionData } from "../bytes.js";
+import { HEADER_LEN, PROGRAM_ID, TOKEN_PROGRAM_ID } from "../constants.js";
+import {
+  instructionOf,
+  payer,
+  readonly,
+  signer,
+  writable,
+  type Meta,
+} from "../internal/metas.js";
+import { tagged } from "../internal/tagged.js";
 import { AddressesV4 } from "./accounts.js";
 import { MeterInstructionsV4 } from "./meter.js";
 
@@ -81,7 +90,6 @@ export const DISPOSITION = {
   parked: 2,
 } as const;
 
-const HEADER_LEN = 16;
 const STATES_AT = 192;
 const RECORDS_AT = 224;
 const RECORD_LEN = 48;
@@ -133,17 +141,6 @@ export type CursorState = {
   mode: number;
   disp: Uint8Array;
 };
-
-function tagged(data: Uint8Array, tag: string, length: number): Reader {
-  if (data.length !== length) {
-    throw new Error(`expected ${length} bytes, got ${data.length}`);
-  }
-  const reader = new Reader(data);
-  if (new TextDecoder().decode(reader.bytes(8)) !== tag) {
-    throw new Error(`expected a ${JSON.stringify(tag)} account`);
-  }
-  return reader;
-}
 
 /** The slot of `seq` in the ring and in the cursor's dispositions. */
 const slotOf = (seq: bigint) => Number((seq - 1n) % BigInt(INBOX_CAPACITY));
@@ -309,24 +306,6 @@ export function packedMarks(marks: number[]): Uint8Array {
   return packed;
 }
 
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const signer = (pubkey: PublicKey, isWritable = false): Meta => ({
-  pubkey,
-  isSigner: true,
-  isWritable,
-});
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
-
 /** Builds the inbox's instructions on Solana and the cursor's in the rollup, with the accounts in the program's order. */
 export class InboxInstructionsV4 {
   readonly addresses: Addresses;
@@ -377,11 +356,7 @@ export class InboxInstructionsV4 {
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 
   /**
@@ -399,7 +374,7 @@ export class InboxInstructionsV4 {
   ) {
     return this.instruction(
       [
-        signer(authority, true),
+        payer(authority),
         readonly(this.programId),
         readonly(this.addresses.programData),
         writable(this.inbox),

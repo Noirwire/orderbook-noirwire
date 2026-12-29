@@ -183,9 +183,9 @@ const { nextStart, nextMarket, named } = accountsCursor(result.orderSeq);
 
 ### Sizing reads and loss settings
 
-`sizingOf(root4)` reads the admin's sizing settings (`SizingSettings`: `keeperSteps`, and a gap and an insurance share for each of three groups). The pure helpers check a market against them as the program does while `SIZING` is on: `marginDeficit` and `marginUsedBps` for the margin rule, `groupLosses`, `groupAllowance` and `largestCap` for the group rule, `groupOf(assetClass)` for a market's group.
+`sizingOf(root4)` reads the admin's sizing settings (`SizingSettings`: `keeperSteps`, and a gap and an insurance share for each of three groups). The pure helpers check a market against them as the program does while `SIZING` is on: `marginUsedBps` for the margin rule, `groupAllowance` and `largestCap` for the group rule, `groupOf(assetClass)` for a market's group.
 
-`lossSettingsOf(root4)` reads `{ profitWait, deadAfter }`, and `lossSettingsInBounds` checks a pair before `setLossSettings(admin, profitWait, deadAfter)` sends it. With `PROFIT_WAIT` on, a withdrawal above a seat's principal waits after an incident for `profitWait` seconds, never less than `MIN_PROFIT_WAIT` (3,600) and never more than `MAX_PROFIT_WAIT` (seven days), so a setting of 0 waits `MIN_PROFIT_WAIT`. `deadAfter` is `MIN_DEAD_AFTER` (3,600) to `MAX_DEAD_AFTER` (seven days), and the `WIND_DOWN` gate does not open before it is stored. `groupRoom(shareBps, insurance, spentByGroup, group)` is what a group may still spend.
+`lossSettingsOf(root4)` reads `{ profitWait, deadAfter }`, and `lossSettingsInBounds` checks a pair before `setLossSettings(admin, profitWait, deadAfter)` sends it. With `PROFIT_WAIT` on, a withdrawal above a seat's principal waits after an incident for `profitWait` seconds, never less than `MIN_PROFIT_WAIT` (3,600) and never more than `MAX_PROFIT_WAIT` (seven days), so a setting of 0 waits `MIN_PROFIT_WAIT`. `deadAfter` is `MIN_DEAD_AFTER` (3,600) to `MAX_DEAD_AFTER` (seven days), and the `WIND_DOWN` gate does not open before it is stored.
 
 With `GROUP_WAIT` on as well, profit waits only for the market groups a seat traded in during their wait, and for every seat while any market has an incident or records a loss, or inside the wait after a record. A risk page's `wideAt` (`decodeRiskPage`) is when a write last found such a record. The admin opens `GROUP_WAIT` only while nothing waits.
 
@@ -196,7 +196,7 @@ const wait = Math.max(profitWait, MIN_PROFIT_WAIT);
 
 ### The vault
 
-`VaultInstructionsV4` builds the vault's calls and `decodeVault(data)` reads it. A holder asks with `requestDeposit(owner, seat, amount, valued)` or `requestWithdraw(owner, shares)` (`cancelDeposit(owner)` takes a pending deposit back), anyone prices the epoch with `closeEpoch(payer, valued)`, and the holder moves what it is owed to its own seat with `claim(owner, seat, poolOn)`, `poolOn` true once the pool is on, when the claim names the sidecar writable. `valued` is a `ValuedCall`: `riskPages`, and `poolPages` once the pool is on. `valueOfShares(vault, shares)` is what shares were worth at the last close, `doorAdmits(vault, owner)` says whether the door lets an owner request a deposit, and `decodeVaultClose` and `decodeVaultOrderResult` read the return data of a close and of `vaultPlace` and `vaultCancel`.
+`VaultInstructionsV4` builds the vault's calls and `decodeVault(data)` reads it. A holder asks with `requestDeposit(owner, seat, amount, valued)` or `requestWithdraw(owner, shares)` (`cancelDeposit(owner)` takes a pending deposit back), anyone prices the epoch with `closeEpoch(payer, valued)`, and the holder moves what it is owed to its own seat with `claim(owner, seat, poolOn)`, `poolOn` true once the pool is on, when the claim names the sidecar writable. `valued` is a `ValuedCall`: `riskPages`, and `poolPages` once the pool is on. `doorAdmits(vault, owner)` says whether the door lets an owner request a deposit, and `decodeVaultOrderResult` reads the return data of `vaultPlace` and `vaultCancel`.
 
 ```ts
 const vault = new VaultInstructionsV4();
@@ -236,6 +236,7 @@ settleWoundDownRange(marketId, 0, 64, { riskPages, poolPages });
 - `InstructionsV4.setFeatures(admin, gates, riskPages)` names every perp market's risk page when the change opens `GROUP_WAIT`.
 - `VaultInstructionsV4.claim(owner, seat, poolOn)` names the root record and the sidecar; pass `poolOn` once the pool is on.
 - `isolatedLiquidationPrice` is removed. `bucketEquity`, `isBucketLiquidatable` and `maxRemovable` still value a bucket.
+- Removed, unused: `sharePriceInputs` and `SharePriceInputs`, `valueOfShares`, `decodeVaultClose` and `VaultCloseResult`, `marginDeficit`, `groupLosses`, `groupRoom`, `FUNDING_MICRO_BP` and `PRICE_DECIMALS`.
 
 ## 0.15.0
 

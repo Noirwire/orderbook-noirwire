@@ -29,6 +29,16 @@ import {
   ownerSignedBytes,
   type OwnerMessageForm,
 } from "./ownerAuth.js";
+import {
+  instructionOf,
+  payer,
+  readonly,
+  sealed,
+  signer,
+  writable,
+  writeOrder,
+  type Meta,
+} from "./internal/metas.js";
 import { SECRET_LEN, SYMBOL_LEN } from "./internal/sizes.js";
 
 export type ExchangeSettings = {
@@ -229,27 +239,6 @@ export type OrderKeyCall = {
   riskMarkets?: number[];
 };
 
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const meta = (
-  pubkey: PublicKey,
-  isSigner: boolean,
-  isWritable: boolean,
-): Meta => ({
-  pubkey,
-  isSigner,
-  isWritable,
-});
-const signer = (pubkey: PublicKey) => meta(pubkey, true, false);
-const payer = (pubkey: PublicKey) => meta(pubkey, true, true);
-const writable = (pubkey: PublicKey) => meta(pubkey, false, true);
-const readonly = (pubkey: PublicKey) => meta(pubkey, false, false);
-/** An account the program keeps sealed, followed by its permission. */
-const sealed = (account: PublicKey): Meta[] => [
-  writable(account),
-  writable(permissionPdaFromAccount(account)),
-];
-
 /** The data of `publish_price` and `reset_price`, which carry the same fields. */
 function pricePoint(
   name: "publish_price" | "reset_price",
@@ -370,11 +359,7 @@ export class Instructions {
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 
   private administer(admin: PublicKey): Meta[] {
@@ -1037,14 +1022,10 @@ export class Instructions {
   }
 
   placeOrder(call: OrderKeyCall, order: OrderInput) {
-    const data = orderKeyCall(instructionData("place_order"), call)
-      .u8(order.side)
-      .u8(order.orderType)
-      .u64(order.price)
-      .u64(order.size)
-      .fixed(order.secret, SECRET_LEN)
-      .bool(order.reduceOnly)
-      .i64(order.expiry ?? 0n);
+    const data = writeOrder(
+      orderKeyCall(instructionData("place_order"), call),
+      order,
+    );
     return this.instruction(this.orderKeyMetas(call), data.build());
   }
 

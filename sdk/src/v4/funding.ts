@@ -7,6 +7,8 @@
 import { PublicKey } from "@solana/web3.js";
 import { Reader, type Writer } from "../bytes.js";
 import { decodeHeader, type Header } from "../accounts.js";
+import { HEADER_LEN } from "../constants.js";
+import { tagged } from "../internal/tagged.js";
 
 /** Bit 3 of the root record's `gates`, `new_funding`: a market with an extension is charged by its funding clock. */
 export const NEW_FUNDING = 1 << 3;
@@ -22,10 +24,6 @@ export const SESSION = { open: 0, closed: 1 } as const;
 /** A market's asset class. Only a stock or a metal market closes. */
 export const ASSET_CLASS = { crypto: 0, stock: 1, index: 2, metal: 3 } as const;
 
-/** Micro-basis-points in one basis point: a rate of 1,000,000 is 0.01% of the mark per eight hours. */
-export const FUNDING_MICRO_BP = 1_000_000n;
-
-const HEADER_LEN = 16;
 const ROOT4_MARKET_EXT_MASK_AT = 64;
 const ROOT4_SESSION_AUTHORITY_AT = 96;
 const CLOCK_AT = 48;
@@ -116,16 +114,13 @@ export function marketExtAddress(
 }
 
 export function decodeMarketExt(data: Uint8Array): MarketExt {
-  if (data.length !== MARKET_EXT_LEN) {
-    throw new Error(
-      `expected ${MARKET_EXT_LEN} bytes of market extension data, got ${data.length}`,
-    );
-  }
+  const reader = tagged(
+    data,
+    MARKET_EXT_TAG,
+    MARKET_EXT_LEN,
+    "market extension",
+  ).seek(HEADER_LEN);
   const header = decodeHeader(data);
-  if (header.tag !== MARKET_EXT_TAG) {
-    throw new Error(`expected a ${JSON.stringify(MARKET_EXT_TAG)} account`);
-  }
-  const reader = new Reader(data, HEADER_LEN);
   const assetClass = reader.u8();
   reader.skip(3);
   const baseMicroBp = reader.u32();

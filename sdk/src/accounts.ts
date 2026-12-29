@@ -31,6 +31,7 @@ import {
   triggerAccountLen,
 } from "./constants.js";
 import { Reader } from "./bytes.js";
+import { orderResult } from "./internal/orderResult.js";
 import {
   RECEIPT_LEN,
   SECRET_LEN,
@@ -858,23 +859,6 @@ function triggerStatusIn(reader: Reader): TriggerStatus | null {
   const takeProfit = triggerState(takeProfitCode, reader.i64());
   const stopLoss = triggerState(stopLossCode, reader.i64());
   return takeProfit && stopLoss ? { marketId, takeProfit, stopLoss } : null;
-}
-
-function orderResult(reader: Reader): OrderResult {
-  const result = {
-    clientOrderId: reader.u64(),
-    orderSeq: reader.u64(),
-    filled: reader.u64(),
-    filledNotional: reader.u64(),
-    rested: reader.u64(),
-    cancelled: reader.u64(),
-    fee: reader.u64(),
-    kind: reader.u8(),
-    status: reader.u8(),
-    code: reader.u16(),
-  };
-  reader.skip(4);
-  return result;
 }
 
 export function decodeView(data: Uint8Array): View {

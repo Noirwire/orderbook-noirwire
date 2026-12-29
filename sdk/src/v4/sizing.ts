@@ -97,19 +97,6 @@ export type MarginInputs = {
 };
 
 /**
- * How far a market misses the margin rule with a keeper that lags `keeperSteps` price
- * steps, in the program's scaled units: zero when it fits.
- */
-export function marginDeficit(
-  market: MarginInputs,
-  keeperSteps: number,
-): bigint {
-  const { worst, base } = marginWorst(market, keeperSteps);
-  const deficit = worst + 1n - BigInt(market.mmBps) * FUNDING_PERIOD * base;
-  return deficit > 0n ? deficit : 0n;
-}
-
-/**
  * The worst move a seat at maintenance takes over `keeperSteps` steps, with the funding
  * and the penalty, in basis points of its starting notional (two decimals), against its
  * maintenance margin.
@@ -149,18 +136,6 @@ export type Exposure = {
 export function exposureLoss(market: Exposure, gapBps: number): bigint {
   const beyond = BigInt(Math.max(gapBps - market.liqPenaltyBps, 0));
   return (market.openInterestCap * market.mark * beyond + BPS - 1n) / BPS;
-}
-
-/** What each group can cost the fund, summed over `markets`. */
-export function groupLosses(
-  settings: SizingSettings,
-  markets: Exposure[],
-): [bigint, bigint, bigint] {
-  const losses: [bigint, bigint, bigint] = [0n, 0n, 0n];
-  for (const market of markets) {
-    losses[market.group] += exposureLoss(market, settings.gapBps[market.group]);
-  }
-  return losses;
 }
 
 /** What `group` may lose: its share of `insurance`, rounded down. */

@@ -32,7 +32,6 @@ const ROOT4_PROFIT_WAIT_AT = 88;
 const ROOT4_DEAD_AFTER_AT = 92;
 const PRINCIPAL_LOW_AT = 116;
 const PRINCIPAL_HIGH_AT = 124;
-const BPS = 10_000n;
 
 export type LossSettings = { profitWait: number; deadAfter: number };
 
@@ -63,22 +62,4 @@ export function principalOf(sidecar: Uint8Array, seat: number): bigint {
   const low = BigInt(reader.u32());
   const high = BigInt(reader.seek(row + PRINCIPAL_HIGH_AT).u32());
   return (high << 32n) | low;
-}
-
-/**
- * A group's room: its share of the fund as it stood before any counted spend, less what
- * its markets have spent, never below zero.
- */
-export function groupRoom(
-  shareBps: number,
-  insurance: bigint,
-  spentByGroup: bigint[],
-  group: number,
-): bigint {
-  const fund =
-    (insurance > 0n ? insurance : 0n) +
-    spentByGroup.reduce((sum, spent) => sum + spent, 0n);
-  const share = (BigInt(shareBps) * fund) / BPS;
-  const spent = spentByGroup[group] ?? 0n;
-  return share > spent ? share - spent : 0n;
 }

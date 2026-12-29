@@ -28,6 +28,13 @@ import {
 } from "../constants.js";
 import type { MarketLimits, MarketSettings } from "../instructions.js";
 import {
+  instructionOf,
+  readonly,
+  signer,
+  writable,
+  type Meta,
+} from "../internal/metas.js";
+import {
   AddressesV4,
   HEAP_CREATE_ENTRIES,
   HEAP_GROW_ENTRIES,
@@ -99,23 +106,6 @@ const SEALED_KINDS: MovedKind[] = [
   MOVED_KIND.heap,
 ];
 
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const signer = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: true,
-  isWritable: false,
-});
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
 const sealed = (account: PublicKey): Meta[] => [
   writable(account),
   writable(permissionPdaFromAccount(account)),
@@ -283,11 +273,7 @@ export class MigrationInstructionsV4 {
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 
   private frozen(admin: PublicKey): Meta[] {

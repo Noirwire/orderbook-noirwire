@@ -4,12 +4,24 @@ import {
   MAGIC_PROGRAM_ID,
 } from "@magicblock-labs/ephemeral-rollups-sdk";
 import { instructionData, Reader } from "../bytes.js";
-import { PROGRAM_ID } from "../constants.js";
+import { HEADER_LEN, PROGRAM_ID } from "../constants.js";
 import { Addresses } from "../addresses.js";
 import type { OrderResult } from "../accounts.js";
 import type { OrderInput } from "../instructions.js";
-import { SECRET_LEN } from "../internal/sizes.js";
-import { AddressesV4, RISK_ROWS_PER_PAGE } from "./accounts.js";
+import {
+  instructionOf,
+  orderAccounts,
+  poolMetas,
+  readonly,
+  riskPageMetas,
+  signer,
+  writable,
+  writeOrder,
+  type Meta,
+} from "../internal/metas.js";
+import { orderResult } from "../internal/orderResult.js";
+import { tagged } from "../internal/tagged.js";
+import { AddressesV4 } from "./accounts.js";
 import { marketExtAddress } from "./funding.js";
 import type { PlaceOrderV4Call } from "./instructions.js";
 
@@ -46,7 +58,6 @@ export const VAULT_MODE = { closed: 0, allowlist: 1, open: 2 } as const;
 /** `VaultEntry.flags` bit 0: the admin allowed the owner to request deposits. */
 export const VAULT_ALLOWED = 1;
 
-const HEADER_LEN = 16;
 const encoder = new TextEncoder();
 
 export type VaultEntry = {
@@ -99,14 +110,6 @@ export type VaultState = {
   holders: { index: number; entry: VaultEntry }[];
 };
 
-/** The inputs of the next close's price: what it will divide, and what waits on it. */
-export type SharePriceInputs = {
-  totalShares: bigint;
-  equity: bigint;
-  pendingDeposits: bigint;
-  pendingWithdrawShares: bigint;
-};
-
 export type VaultLimits = {
   capTotal: bigint;
   capHolder: bigint;
@@ -117,33 +120,12 @@ export type VaultLimits = {
   markAge: bigint;
 };
 
-/** What `vault_close_epoch_v4` returns: its six numbers, in atoms but `minted` and `burned`. */
-export type VaultCloseResult = {
-  minted: bigint;
-  burned: bigint;
-  refunded: bigint;
-  priced: bigint;
-  paid: bigint;
-  equity: bigint;
-};
-
 export type SharedBudget = {
   ready: boolean;
   seat: number;
   showCap: bigint;
   owner: PublicKey;
 };
-
-function tagged(data: Uint8Array, tag: string, length: number): Reader {
-  if (data.length !== length) {
-    throw new Error(`expected ${length} bytes, got ${data.length}`);
-  }
-  const reader = new Reader(data);
-  if (new TextDecoder().decode(reader.bytes(8)) !== tag) {
-    throw new Error(`expected a ${JSON.stringify(tag)} account`);
-  }
-  return reader;
-}
 
 function entryAt(reader: Reader, index: number): VaultEntry {
   reader.seek(VAULT_HOLDERS_AT + index * VAULT_ENTRY_LEN);
@@ -239,49 +221,11 @@ export function vaultEntryOf(
   return vault.holders.find(({ entry }) => entry.owner.equals(owner))?.entry;
 }
 
-export function sharePriceInputs(vault: VaultState): SharePriceInputs {
-  return {
-    totalShares: vault.totalShares,
-    equity: vault.equity,
-    pendingDeposits: vault.pendingDeposits,
-    pendingWithdrawShares: vault.holders.reduce(
-      (sum, { entry }) => sum + entry.pendingWithdraw,
-      0n,
-    ),
-  };
-}
-
-/**
- * What `shares` were worth at the last close, rounded down, as the close pays them; the
- * next close prices at the equity it strikes then, which may differ.
- */
-export function valueOfShares(vault: VaultState, shares: bigint): bigint {
-  if (vault.totalShares === 0n) return 0n;
-  return (shares * vault.equity) / vault.totalShares;
-}
-
 /** Whether `owner` may request a deposit through the door as it stands. */
 export function doorAdmits(vault: VaultState, owner: PublicKey): boolean {
   if (vault.mode === VAULT_MODE.open) return true;
   if (vault.mode !== VAULT_MODE.allowlist) return false;
   return vaultEntryOf(vault, owner)?.allowed ?? false;
-}
-
-export function decodeVaultClose(returnData: Uint8Array): VaultCloseResult {
-  if (returnData.length !== 48) {
-    throw new Error(
-      `expected 48 bytes of close result, got ${returnData.length}`,
-    );
-  }
-  const reader = new Reader(returnData);
-  return {
-    minted: reader.u64(),
-    burned: reader.u64(),
-    refunded: reader.u64(),
-    priced: reader.u64(),
-    paid: reader.u64(),
-    equity: reader.u64(),
-  };
 }
 
 /** The return data of `vault_place_v4` and `vault_cancel_v4`: one 64-byte order result. */
@@ -291,19 +235,7 @@ export function decodeVaultOrderResult(returnData: Uint8Array): OrderResult {
       `expected 64 bytes of order result, got ${returnData.length}`,
     );
   }
-  const reader = new Reader(returnData);
-  return {
-    clientOrderId: reader.u64(),
-    orderSeq: reader.u64(),
-    filled: reader.u64(),
-    filledNotional: reader.u64(),
-    rested: reader.u64(),
-    cancelled: reader.u64(),
-    fee: reader.u64(),
-    kind: reader.u8(),
-    status: reader.u8(),
-    code: reader.u16(),
-  };
+  return orderResult(new Reader(returnData));
 }
 
 export function decodeSharedBudget(data: Uint8Array): SharedBudget {
@@ -316,24 +248,6 @@ export function decodeSharedBudget(data: Uint8Array): SharedBudget {
   const owner = reader.pubkey();
   return { ready, seat, showCap, owner };
 }
-
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const signer = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: true,
-  isWritable: false,
-});
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
 
 /**
  * The accounts a valuing vault call names after its fixed ones: exactly the risk pages
@@ -403,11 +317,7 @@ export class VaultInstructionsV4 {
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 
   private valuedMetas(signers: PublicKey[], call: ValuedCall): Meta[] {
@@ -417,8 +327,8 @@ export class VaultInstructionsV4 {
       readonly(this.next.root4),
       writable(this.vault),
       writable(this.addresses.ledger),
-      ...call.riskPages.map((page) => readonly(this.next.riskPage(page))),
-      ...this.poolMetas(call.poolPages),
+      ...riskPageMetas(this.next, call.riskPages),
+      ...poolMetas(this.next, call.poolPages),
     ];
   }
 
@@ -628,42 +538,23 @@ export class VaultInstructionsV4 {
    * clock settles before the order. `order` must be post-only and not reduce-only.
    */
   placeSharedOrder(call: PlaceOrderV4Call, seat: number, order: OrderInput) {
-    const own = Math.floor(call.marketId / RISK_ROWS_PER_PAGE);
     const ext = marketExtAddress(this.programId, call.marketId);
     return this.instruction(
       [
-        signer(call.orderKey),
-        writable(this.addresses.view(call.owner)),
-        readonly(this.addresses.exchange),
-        readonly(this.next.root4),
-        writable(this.addresses.ledger),
-        writable(this.addresses.market(call.marketId)),
-        writable(this.addresses.book(call.marketId)),
-        readonly(this.addresses.priceFeed(call.marketId)),
-        writable(this.addresses.tape(call.marketId)),
-        writable(this.next.stats4),
+        ...orderAccounts(this.addresses, this.next, call),
         readonly(this.budget(seat)),
         call.withExt ? writable(ext) : readonly(ext),
-        ...call.riskPages.map((page) =>
-          page === own
-            ? writable(this.next.riskPage(page))
-            : readonly(this.next.riskPage(page)),
-        ),
-        ...this.poolMetas(call.poolPages),
+        ...riskPageMetas(this.next, call.riskPages, call.marketId),
+        ...poolMetas(this.next, call.poolPages),
       ],
-      instructionData("place_shared_order_v4")
-        .i64(call.expiresAt)
-        .pubkey(call.replacement)
-        .u64(call.clientOrderId)
-        .u8(call.marketId)
-        .u8(order.side)
-        .u8(order.orderType)
-        .u64(order.price)
-        .u64(order.size)
-        .fixed(order.secret, SECRET_LEN)
-        .bool(order.reduceOnly)
-        .i64(order.expiry ?? 0n)
-        .build(),
+      writeOrder(
+        instructionData("place_shared_order_v4")
+          .i64(call.expiresAt)
+          .pubkey(call.replacement)
+          .u64(call.clientOrderId)
+          .u8(call.marketId),
+        order,
+      ).build(),
     );
   }
 
@@ -672,7 +563,6 @@ export class VaultInstructionsV4 {
    * `place_order_v4`. The result is the return data (`decodeVaultOrderResult`).
    */
   vaultPlace(call: VaultPlaceCall, order: OrderInput) {
-    const own = Math.floor(call.marketId / RISK_ROWS_PER_PAGE);
     const ext = marketExtAddress(this.programId, call.marketId);
     return this.instruction(
       [
@@ -687,26 +577,17 @@ export class VaultInstructionsV4 {
         writable(this.addresses.tape(call.marketId)),
         writable(this.next.stats4),
         call.withExt ? writable(ext) : readonly(ext),
-        ...call.riskPages.map((page) =>
-          page === own
-            ? writable(this.next.riskPage(page))
-            : readonly(this.next.riskPage(page)),
-        ),
-        ...this.poolMetas(call.poolPages),
+        ...riskPageMetas(this.next, call.riskPages, call.marketId),
+        ...poolMetas(this.next, call.poolPages),
         ...(call.withHeap ? [writable(this.next.heap(call.marketId))] : []),
       ],
-      instructionData("vault_place_v4")
-        .i64(call.expiresAt)
-        .u64(call.clientOrderId)
-        .u8(call.marketId)
-        .u8(order.side)
-        .u8(order.orderType)
-        .u64(order.price)
-        .u64(order.size)
-        .fixed(order.secret, SECRET_LEN)
-        .bool(order.reduceOnly)
-        .i64(order.expiry ?? 0n)
-        .build(),
+      writeOrder(
+        instructionData("vault_place_v4")
+          .i64(call.expiresAt)
+          .u64(call.clientOrderId)
+          .u8(call.marketId),
+        order,
+      ).build(),
     );
   }
 
@@ -725,7 +606,7 @@ export class VaultInstructionsV4 {
         writable(this.addresses.market(call.marketId)),
         writable(this.addresses.book(call.marketId)),
         readonly(this.addresses.priceFeed(call.marketId)),
-        ...this.poolMetas(call.poolPages),
+        ...poolMetas(this.next, call.poolPages),
       ],
       instructionData("vault_cancel_v4")
         .i64(call.expiresAt)
@@ -735,13 +616,5 @@ export class VaultInstructionsV4 {
         .u64(orderSeq === "all" ? 0n : orderSeq)
         .build(),
     );
-  }
-
-  private poolMetas(poolPages?: number[]): Meta[] {
-    if (poolPages === undefined) return [];
-    return [
-      writable(this.next.sidecar),
-      ...poolPages.map((page) => writable(this.next.poolPage(page))),
-    ];
   }
 }

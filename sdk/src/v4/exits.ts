@@ -2,6 +2,7 @@ import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import type { OrderResult } from "../accounts.js";
 import { instructionData, Reader } from "../bytes.js";
 import type { OrderInput } from "../instructions.js";
+import { instructionOf, readonly, signer } from "../internal/metas.js";
 import {
   compactU16,
   MAX_BASE_CHAIN_TRANSACTION_BYTES,
@@ -155,26 +156,21 @@ export function auditHeap(
   count: number,
   poolPages: number[],
 ): TransactionInstruction {
-  const read = (pubkey: PublicKey) => ({
-    pubkey,
-    isSigner: false,
-    isWritable: false,
-  });
-  return new TransactionInstruction({
-    programId: next.programId,
-    keys: [
-      { pubkey: admin, isSigner: true, isWritable: false },
-      read(next.addresses.exchange),
-      read(next.next.heap(marketId)),
-      ...poolPages.map((page) => read(next.next.poolPage(page))),
+  return instructionOf(
+    next.programId,
+    [
+      signer(admin),
+      readonly(next.addresses.exchange),
+      readonly(next.next.heap(marketId)),
+      ...poolPages.map((page) => readonly(next.next.poolPage(page))),
     ],
-    data: instructionData("audit_heap_v4")
+    instructionData("audit_heap_v4")
       .u8(marketId)
       .u8(region)
       .u32(cursor)
       .u16(count)
       .build(),
-  });
+  );
 }
 
 /** The bytes of a one-message legacy transaction of `instructions` that `feePayer` pays for. */

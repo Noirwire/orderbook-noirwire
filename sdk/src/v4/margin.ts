@@ -11,6 +11,15 @@ import {
 } from "../constants.js";
 import { orderKeyCall, type OrderKeyCall } from "../instructions.js";
 import {
+  instructionOf,
+  poolMetas,
+  readonly,
+  riskPageMetas,
+  signer,
+  writable,
+  type Meta,
+} from "../internal/metas.js";
+import {
   AddressesV4,
   SIDECAR_PREFIX_LEN,
   SIDECAR_ROW_LEN,
@@ -45,8 +54,6 @@ const BUCKET_LEN = 24;
 const BUCKET_MODE_AT = 17;
 const BPS = 10_000n;
 
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
 /**
  * What `set_margin_mode_v4` and `move_isolated_v4` take: an order key's usual call on one
  * perp market and the pool pages the seat's slots live on, `[]` when it holds no
@@ -77,7 +84,7 @@ export class MarginInstructionsV4 {
    */
   setMarginMode(call: MarginV4Call, isolated: boolean): TransactionInstruction {
     return this.instruction(
-      [...this.common(call), ...this.poolMetas(call.poolPages)],
+      [...this.common(call), ...poolMetas(this.next, call.poolPages)],
       orderKeyCall(instructionData("set_margin_mode_v4"), call)
         .bool(isolated)
         .build(),
@@ -98,8 +105,8 @@ export class MarginInstructionsV4 {
     return this.instruction(
       [
         ...this.common(call),
-        ...call.riskPages.map((page) => readonly(this.next.riskPage(page))),
-        ...this.poolMetas(call.poolPages),
+        ...riskPageMetas(this.next, call.riskPages),
+        ...poolMetas(this.next, call.poolPages),
       ],
       orderKeyCall(instructionData("move_isolated_v4"), call)
         .i64(amount)
@@ -109,7 +116,7 @@ export class MarginInstructionsV4 {
 
   private common(call: MarginV4Call): Meta[] {
     return [
-      { pubkey: call.orderKey, isSigner: true, isWritable: false },
+      signer(call.orderKey),
       writable(this.addresses.view(call.owner)),
       readonly(this.addresses.exchange),
       readonly(this.next.root4),
@@ -117,32 +124,10 @@ export class MarginInstructionsV4 {
     ];
   }
 
-  private poolMetas(poolPages: number[]): Meta[] {
-    return [
-      writable(this.next.sidecar),
-      ...poolPages.map((page) => writable(this.next.poolPage(page))),
-    ];
-  }
-
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 }
-
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
 
 /** One inline slot's bucket on a sidecar row. */
 export type Bucket = { isolated: boolean; cash: bigint };

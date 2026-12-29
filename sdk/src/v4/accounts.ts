@@ -2,12 +2,14 @@ import { PublicKey } from "@solana/web3.js";
 import { decodeHeader, type Stats } from "../accounts.js";
 import { Reader } from "../bytes.js";
 import {
+  HEADER_LEN,
   ORDER_KEYS,
   ORDER_RESULT_LEN,
   PROGRAM_ID,
   RESULTS,
   SEAT_LEN,
 } from "../constants.js";
+import { tagged } from "../internal/tagged.js";
 
 /** The root record's address seed and its length. */
 export const ROOT4_SEED = "root4";
@@ -37,7 +39,6 @@ export const RISK_ROWS_PER_PAGE = 8;
 export const RISK_PAGES = MARKET_IDS / RISK_ROWS_PER_PAGE;
 export const RISK_ROW_LEN = 96;
 const RISK_ROWS_AT = 32;
-const HEADER_LEN = 16;
 
 /**
  * The pool, where a seat keeps a position beyond its four slots: the sidecar, one row per
@@ -259,30 +260,12 @@ const heapCapacityOf = (steps: number) =>
  */
 export type PoolPageSupply = { capacity: number; low: boolean };
 
-function checked(
-  data: Uint8Array,
-  tag: string,
-  length: number,
-  what: string,
-): Reader {
-  if (data.length !== length) {
-    throw new Error(
-      `expected ${length} bytes of ${what} data, got ${data.length}`,
-    );
-  }
-  const reader = new Reader(data);
-  if (new TextDecoder().decode(reader.bytes(8)) !== tag) {
-    throw new Error(`expected a ${JSON.stringify(tag)} account`);
-  }
-  return reader;
-}
-
 /**
  * The next layout's statistics, in the shape of the current layout's (`decodeStats`)
  * with a column for each of the `MARKET_IDS` ids.
  */
 export function decodeStats4(data: Uint8Array): Stats {
-  const reader = checked(data, STATS4_TAG, STATS4_LEN, "statistics");
+  const reader = tagged(data, STATS4_TAG, STATS4_LEN, "statistics");
   reader.seek(HEADER_LEN);
   const orders = reader.u64();
   const fills = reader.u64();
@@ -292,7 +275,7 @@ export function decodeStats4(data: Uint8Array): Stats {
 }
 
 export function decodeRoot4(data: Uint8Array): Root4 {
-  const reader = checked(data, ROOT4_TAG, ROOT4_LEN, "root record");
+  const reader = tagged(data, ROOT4_TAG, ROOT4_LEN, "root record");
   const ready = reader.bool();
   reader.seek(HEADER_LEN);
   const createdMask = reader.u64();
@@ -402,7 +385,7 @@ function riskRow(reader: Reader): RiskRow {
 }
 
 export function decodeRiskPage(data: Uint8Array): RiskPage {
-  const reader = checked(data, RISK_PAGE_TAG, RISK_PAGE_LEN, "risk page");
+  const reader = tagged(data, RISK_PAGE_TAG, RISK_PAGE_LEN, "risk page");
   const ready = reader.bool();
   reader.seek(HEADER_LEN);
   const page = reader.u8();

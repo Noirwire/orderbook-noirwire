@@ -11,6 +11,13 @@ import type { MarketParams } from "../accounts.js";
 import { Addresses } from "../addresses.js";
 import { instructionData } from "../bytes.js";
 import { PROGRAM_ID } from "../constants.js";
+import {
+  poolMetas,
+  readonly,
+  signer,
+  writable,
+  type Meta,
+} from "../internal/metas.js";
 import { AddressesV4 } from "./accounts.js";
 import { marketExtAddress } from "./funding.js";
 import type { PoolPart } from "./instructions.js";
@@ -22,24 +29,6 @@ export const WIND_DOWN = 1 << 14;
 const MAX_PRICE = 1n << 35n;
 
 const BPS = 10_000n;
-
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const signer = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: true,
-  isWritable: false,
-});
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
 
 /**
  * What `start_wind_down_v4` names besides the market: the starter, who signs (the admin,
@@ -113,13 +102,6 @@ function settleKeys(
   const programId = accounts.programId ?? PROGRAM_ID;
   const addresses = new Addresses(programId);
   const next = new AddressesV4(programId);
-  const pool =
-    accounts.poolPages === undefined
-      ? []
-      : [
-          writable(next.sidecar),
-          ...accounts.poolPages.map((page) => writable(next.poolPage(page))),
-        ];
   return {
     programId,
     keys: [
@@ -132,7 +114,7 @@ function settleKeys(
       writable(marketExtAddress(programId, marketId)),
       writable(next.stats4),
       ...accounts.riskPages.map((page) => writable(next.riskPage(page))),
-      ...pool,
+      ...poolMetas(next, accounts.poolPages),
     ],
   };
 }

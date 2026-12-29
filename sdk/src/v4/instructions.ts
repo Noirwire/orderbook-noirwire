@@ -27,6 +27,19 @@ import {
   type OrderKeyCall,
 } from "../instructions.js";
 import { Addresses, type CustodyToken } from "../addresses.js";
+import {
+  instructionOf,
+  orderAccounts,
+  payer,
+  poolMetas,
+  readonly,
+  riskPageMetas,
+  sealed,
+  signer,
+  writable,
+  writeOrder,
+  type Meta,
+} from "../internal/metas.js";
 import { SECRET_LEN } from "../internal/sizes.js";
 import {
   AddressesV4,
@@ -41,27 +54,6 @@ import {
 import { CURSOR_SEED } from "./inbox.js";
 import { METER_SEED } from "./meter.js";
 import type { SizingSettings } from "./sizing.js";
-
-type Meta = { pubkey: PublicKey; isSigner: boolean; isWritable: boolean };
-
-const signer = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: true,
-  isWritable: false,
-});
-const writable = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: true,
-});
-const readonly = (pubkey: PublicKey): Meta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
-
-/** The decimals a market's price may be stored with. */
-export const PRICE_DECIMALS = [8, 5, 3] as const;
 
 /**
  * The pool accounts a call names after its risk pages: the sidecar, then the pool pages
@@ -120,12 +112,6 @@ export type TransferV4Call = Omit<OrderKeyCall, "riskMarkets" | "marketId"> &
   PoolPart & {
     riskPages: number[];
   };
-
-/** An account the rollup creates or closes with its owner-only permission: the account, then the permission. */
-const sealed = (account: PublicKey): Meta[] => [
-  writable(account),
-  writable(permissionPdaFromAccount(account)),
-];
 
 /**
  * One take profit or stop loss as a trader asks for it
@@ -189,11 +175,7 @@ export class InstructionsV4 {
   }
 
   private instruction(keys: Meta[], data: Buffer): TransactionInstruction {
-    return new TransactionInstruction({
-      programId: this.programId,
-      keys,
-      data,
-    });
+    return instructionOf(this.programId, keys, data);
   }
 
   /**
@@ -234,34 +216,12 @@ export class InstructionsV4 {
     ];
   }
 
-  /** The risk pages named, all read-only but the page `marketId`'s own row is in, when given. */
-  private riskPageMetas(pages: number[], marketId?: number): Meta[] {
-    const own =
-      marketId === undefined
-        ? undefined
-        : Math.floor(marketId / RISK_ROWS_PER_PAGE);
-    return pages.map((page) =>
-      page === own
-        ? writable(this.next.riskPage(page))
-        : readonly(this.next.riskPage(page)),
-    );
-  }
-
   /** The ledger and the risk pages `pages`, read only, that the sizing check reads; nothing when it is left out. */
   private sizingMetas(pages?: number[]): Meta[] {
     if (pages === undefined) return [];
     return [
       readonly(this.addresses.ledger),
-      ...pages.map((page) => readonly(this.next.riskPage(page))),
-    ];
-  }
-
-  /** The sidecar and the pool pages `poolPages` names, writable; nothing when it is left out. */
-  private poolMetas(poolPages?: number[]): Meta[] {
-    if (poolPages === undefined) return [];
-    return [
-      writable(this.next.sidecar),
-      ...poolPages.map((page) => writable(this.next.poolPage(page))),
+      ...riskPageMetas(this.next, pages),
     ];
   }
 
@@ -406,7 +366,7 @@ export class InstructionsV4 {
         signer(admin),
         readonly(this.addresses.exchange),
         writable(this.next.root4),
-        ...this.riskPageMetas(riskPages),
+        ...riskPageMetas(this.next, riskPages),
       ],
       instructionData("set_features_v4").u32(gates).build(),
     );
@@ -617,7 +577,7 @@ export class InstructionsV4 {
         this.bookMeta(marketId, withExt),
         readonly(this.addresses.priceFeed(marketId)),
         this.clockMeta(marketId, withExt),
-        ...this.riskPageMetas(riskPages, marketId),
+        ...riskPageMetas(this.next, riskPages, marketId),
       ],
       instructionData("resume_market_v4").u8(marketId).build(),
     );
@@ -721,7 +681,7 @@ export class InstructionsV4 {
         readonly(this.next.root4),
         writable(this.addresses.ledger),
         writable(this.addresses.view(owner)),
-        ...this.poolMetas(poolPages),
+        ...poolMetas(this.next, poolPages),
       ],
       instructionData("set_seat_access_v4")
         .pubkey(owner)
@@ -752,29 +712,13 @@ export class InstructionsV4 {
       .u8(call.marketId);
   }
 
-  /** The fixed accounts of `place_order_v4`, before its risk pages. */
-  private orderAccounts(call: PlaceOrderV4Call): Meta[] {
-    return [
-      signer(call.orderKey),
-      writable(this.addresses.view(call.owner)),
-      readonly(this.addresses.exchange),
-      readonly(this.next.root4),
-      writable(this.addresses.ledger),
-      writable(this.addresses.market(call.marketId)),
-      writable(this.addresses.book(call.marketId)),
-      readonly(this.addresses.priceFeed(call.marketId)),
-      writable(this.addresses.tape(call.marketId)),
-      writable(this.next.stats4),
-    ];
-  }
-
   /** The accounts of `place_order_v4`, which the liquidations name too. */
   private orderMetas(call: PlaceOrderV4Call): Meta[] {
     return [
-      ...this.orderAccounts(call),
+      ...orderAccounts(this.addresses, this.next, call),
       this.clockMeta(call.marketId, call.withExt),
-      ...this.riskPageMetas(call.riskPages, call.marketId),
-      ...this.poolMetas(call.poolPages),
+      ...riskPageMetas(this.next, call.riskPages, call.marketId),
+      ...poolMetas(this.next, call.poolPages),
     ];
   }
 
@@ -799,11 +743,11 @@ export class InstructionsV4 {
    */
   private exitMetas(call: PlaceOrderV4Call): Meta[] {
     return [
-      ...this.orderAccounts(call),
+      ...orderAccounts(this.addresses, this.next, call),
       this.clockMeta(call.marketId, call.withExt),
       writable(this.next.heap(call.marketId)),
-      ...this.riskPageMetas(call.riskPages, call.marketId),
-      ...this.poolMetas(call.poolPages),
+      ...riskPageMetas(this.next, call.riskPages, call.marketId),
+      ...poolMetas(this.next, call.poolPages),
     ];
   }
 
@@ -889,7 +833,7 @@ export class InstructionsV4 {
         writable(this.addresses.ledger),
         writable(this.next.heap(marketId)),
         readonly(this.addresses.book(marketId)),
-        ...this.poolMetas(poolPages),
+        ...poolMetas(this.next, poolPages),
       ],
       instructionData("reap_exits_v4").u32(seat).u8(marketId).u8(max).build(),
     );
@@ -959,8 +903,8 @@ export class InstructionsV4 {
         writable(this.next.heap(marketId)),
         readonly(SYSVAR_INSTRUCTIONS_PUBKEY),
         this.clockMeta(marketId, withExt),
-        ...this.riskPageMetas(riskPages, marketId),
-        ...this.poolMetas(poolPages),
+        ...riskPageMetas(this.next, riskPages, marketId),
+        ...poolMetas(this.next, poolPages),
       ],
       instructionData("fire_triggers_v4").u8(marketId).u8(max).build(),
     );
@@ -985,14 +929,7 @@ export class InstructionsV4 {
     return this.instruction(
       [...this.orderMetas(call), ...heap],
       exitSpecs(
-        this.keyedData("place_order_v4", call)
-          .u8(order.side)
-          .u8(order.orderType)
-          .u64(order.price)
-          .u64(order.size)
-          .fixed(order.secret, SECRET_LEN)
-          .bool(order.reduceOnly)
-          .i64(order.expiry ?? 0n),
+        writeOrder(this.keyedData("place_order_v4", call), order),
         exits,
       ).build(),
     );
@@ -1068,7 +1005,7 @@ export class InstructionsV4 {
       writable(this.addresses.ledger),
       writable(this.addresses.market(marketId)),
       writable(this.next.riskPageOf(marketId)),
-      ...this.poolMetas(poolPages),
+      ...poolMetas(this.next, poolPages),
     ];
   }
 
@@ -1119,7 +1056,7 @@ export class InstructionsV4 {
         writable(this.addresses.ledger),
         ...perpMarketIds.map((id) => writable(this.addresses.market(id))),
         ...riskPages.map((page) => writable(this.next.riskPage(page))),
-        ...this.poolMetas(poolPages),
+        ...poolMetas(this.next, poolPages),
       ],
       instructionData("reconcile_shortfall_v4").u16(count).build(),
     );
@@ -1147,7 +1084,7 @@ export class InstructionsV4 {
         writable(this.addresses.ledger),
         ...perpMarketIds.map((id) => writable(this.addresses.market(id))),
         ...riskPages.map((page) => writable(this.next.riskPage(page))),
-        ...this.poolMetas(poolPages),
+        ...poolMetas(this.next, poolPages),
       ],
       instructionData("reconcile_shortfall_range_v4")
         .u8(first)
@@ -1209,7 +1146,7 @@ export class InstructionsV4 {
         writable(this.addresses.ledger),
         ...this.current.custodyLeg(token, to),
         ...this.outflowMetas(),
-        ...this.riskPageMetas(riskPages),
+        ...riskPageMetas(this.next, riskPages),
       ],
       assetKind(instructionData("collect_fees_v4"), asset).u64(amount).build(),
     );
@@ -1254,7 +1191,7 @@ export class InstructionsV4 {
   ) {
     return this.instruction(
       [
-        { pubkey: admin, isSigner: true, isWritable: true },
+        payer(admin),
         ...this.fundingMetas(marketId),
         readonly(MAGIC_PROGRAM_ID),
         readonly(this.next.root4),
@@ -1293,7 +1230,7 @@ export class InstructionsV4 {
         readonly(this.addresses.ledger),
         writable(EPHEMERAL_VAULT_ID),
         readonly(MAGIC_PROGRAM_ID),
-        ...this.poolMetas(poolPages),
+        ...poolMetas(this.next, poolPages),
       ],
       extSettingsData(
         instructionData("attach_market_ext_v4").u8(marketId),
@@ -1508,7 +1445,7 @@ export class InstructionsV4 {
       writable(this.addresses.view(owner)),
       ...this.current.custodyLeg(token, to),
       ...this.outflowMetas(),
-      ...this.riskPageMetas(riskPages),
+      ...riskPageMetas(this.next, riskPages),
       ...(poolPages ?? []).map((page) => writable(this.next.poolPage(page))),
     ];
   }
@@ -1650,8 +1587,8 @@ export class InstructionsV4 {
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.addresses.ledger),
-        ...this.riskPageMetas(call.riskPages),
-        ...this.poolMetas(call.poolPages),
+        ...riskPageMetas(this.next, call.riskPages),
+        ...poolMetas(this.next, call.poolPages),
       ],
       instructionData("transfer_between_balances_v4")
         .i64(call.expiresAt)
@@ -1685,7 +1622,7 @@ export class InstructionsV4 {
   releaseEmptySeats(caller: PublicKey, start: number, count: number) {
     return this.instruction(
       [
-        { pubkey: caller, isSigner: true, isWritable: true },
+        payer(caller),
         readonly(this.addresses.exchange),
         readonly(this.next.root4),
         writable(this.addresses.ledger),
