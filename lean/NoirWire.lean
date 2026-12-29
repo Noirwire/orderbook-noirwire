@@ -17,3 +17,5 @@ import NoirWire.ExitRoom
 import NoirWire.Inbox
 import NoirWire.VaultAccountPromises
 import NoirWire.MigrationProofs
+import NoirWire.Loss
+import NoirWire.LossProofs

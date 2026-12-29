@@ -2,7 +2,8 @@
 //! reads one seat per line from stdin and answers each with a block of lines ending in
 //! `end`: equity, initial and maintenance margin in quote atoms (rounded up, as the
 //! public functions return them), how equity compares with the maintenance requirement,
-//! and whether the seat is liquidatable on a target market. Alongside each figure it
+//! and whether the seat is liquidatable on a target market, each other leg whose mark may
+//! not act counted at its edge across its planned gap. Alongside each figure it
 //! prints the largest magnitude the exact arithmetic passes through (`x` for `x >= 0`,
 //! `-x - 1` below, so it is at most `i128::MAX` exactly when every step fits `i128`) and
 //! whether the engine must refuse because it reads a mark of zero on a slot it values.
@@ -66,6 +67,9 @@ struct Pos {
     mm: u16,
     index: i64,
     feed: Feed,
+    /// The planned gap of the market's group, which a leg whose mark may not act is
+    /// counted across, never less than `MIN_GAP_BPS`.
+    gap: u16,
 }
 
 /// Where the collateral of a boundary case is set: equity lands on the maintenance
@@ -91,8 +95,8 @@ impl Case {
         for (market, p) in &self.rows {
             let usable = u8::from(matches!(p.feed, Feed::Usable));
             line.push_str(&format!(
-                " {market} {} {} {} {} {} {} {} {} {} {usable}",
-                p.base, p.quote, p.checkpoint, p.bids, p.asks, p.mark, p.im, p.mm, p.index
+                " {market} {} {} {} {} {} {} {} {} {} {usable} {}",
+                p.base, p.quote, p.checkpoint, p.bids, p.asks, p.mark, p.im, p.mm, p.index, p.gap
             ));
         }
         line
@@ -127,6 +131,7 @@ impl Case {
                     Feed::Settling => ORACLE_SETTLING,
                     _ => ORACLE_HEALTHY,
                 },
+                gap_bps: p.gap,
                 ..MarketRisk::NONE
             };
         }
@@ -206,6 +211,19 @@ fn any_feed() -> impl Strategy<Value = Feed> {
     prop_oneof![8 => Just(Feed::Usable), 1 => Just(Feed::Stale), 1 => Just(Feed::Settling)]
 }
 
+/// Planned gaps: none, the floor, the vector's, the whole price, past it and the largest.
+fn any_gap() -> impl Strategy<Value = u16> {
+    prop_oneof![
+        2 => Just(0u16),
+        2 => Just(MIN_GAP_BPS),
+        1 => Just(2_500),
+        1 => Just(10_000),
+        1 => 10_001u16..u16::MAX,
+        1 => Just(u16::MAX),
+        2 => any::<u16>(),
+    ]
+}
+
 /// Margin rates: `mm <= im <= 10,000`, zero included.
 fn any_rates() -> impl Strategy<Value = (u16, u16)> {
     let im = prop_oneof![
@@ -245,19 +263,23 @@ fn wild_pos() -> impl Strategy<Value = Pos> {
     (
         (any_i64(), any_i64(), any_i64(), any::<u8>(), any_i64()),
         (any_u64(), any_u64(), any_mark(), any_rates(), any_feed()),
+        any_gap(),
     )
         .prop_map(
-            |((base, quote, checkpoint, mode, other), (bids, asks, mark, (im, mm), feed))| Pos {
-                base,
-                quote: if base == 0 { 0 } else { quote },
-                checkpoint,
-                bids,
-                asks,
-                mark,
-                im,
-                mm,
-                index: with_index(checkpoint, mode, other),
-                feed,
+            |((base, quote, checkpoint, mode, other), (bids, asks, mark, (im, mm), feed), gap)| {
+                Pos {
+                    base,
+                    quote: if base == 0 { 0 } else { quote },
+                    checkpoint,
+                    bids,
+                    asks,
+                    mark,
+                    im,
+                    mm,
+                    index: with_index(checkpoint, mode, other),
+                    feed,
+                    gap,
+                }
             },
         )
 }
@@ -268,19 +290,23 @@ fn plain_pos() -> impl Strategy<Value = Pos> {
         (-1_000i64..1_000, -1_000_000i64..1_000_000, -1_000i64..1_000),
         (0u64..500, 0u64..500, 1u64..5_000),
         (any_rates(), any::<u8>(), -100i64..100, any_feed()),
+        any_gap(),
     )
         .prop_map(
-            |((base, quote, checkpoint), (bids, asks, mark), ((im, mm), mode, step, feed))| Pos {
-                base,
-                quote: if base == 0 { 0 } else { quote },
-                checkpoint,
-                bids,
-                asks,
-                mark,
-                im,
-                mm,
-                index: with_index(checkpoint, mode, checkpoint + step),
-                feed,
+            |((base, quote, checkpoint), (bids, asks, mark), ((im, mm), mode, step, feed), gap)| {
+                Pos {
+                    base,
+                    quote: if base == 0 { 0 } else { quote },
+                    checkpoint,
+                    bids,
+                    asks,
+                    mark,
+                    im,
+                    mm,
+                    index: with_index(checkpoint, mode, checkpoint + step),
+                    feed,
+                    gap,
+                }
             },
         )
 }
@@ -508,6 +534,48 @@ fn directed_pos(base: i64, mark: u64, feed: Feed) -> Pos {
         mm: 500,
         index: 0,
         feed,
+        gap: 0,
+    }
+}
+
+/// The vector of `docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5,
+/// "Liquidations, as built": collateral 1,000; on market 0 a long of
+/// 10 bought at 1,000, its mark 900; on market 1, with no mark that may act and a planned
+/// gap of 2,500, a long of 10 bought at 1,000 whose stored mark is 1,300. At the stored
+/// marks the seat holds 3,000 against 2,200 of maintenance; counted at the edge, 975, it
+/// holds -250 and is liquidatable on market 0.
+fn frozen_winner() -> Case {
+    let leg = |mark: u64, feed: Feed, gap: u16| Pos {
+        quote: -10_000,
+        im: 2_000,
+        mm: 1_000,
+        gap,
+        ..directed_pos(10, mark, feed)
+    };
+    Case {
+        collateral: 1_000,
+        target: Some(0),
+        rows: vec![
+            (0, leg(900, Feed::Usable, 0)),
+            (1, leg(1_300, Feed::Stale, 2_500)),
+        ],
+        tuning: None,
+    }
+}
+
+/// A short of one lot on market 0 with no mark that may act, at `mark`, beside a usable long
+/// of one lot at 5 on market 1, the target, with no collateral. The short counts at its edge,
+/// `mark + ceil(mark * 500 / 10,000)`: past `u64::MAX` at a mark of `u64::MAX`, so the
+/// engine refuses with `MathOverflow`, and inside it at 17 * 10^18, so both answer.
+fn short_edge(mark: u64) -> Case {
+    Case {
+        collateral: 0,
+        target: Some(1),
+        rows: vec![
+            (0, directed_pos(-1, mark, Feed::Stale)),
+            (1, directed_pos(1, 5, Feed::Usable)),
+        ],
+        tuning: None,
     }
 }
 
@@ -541,7 +609,33 @@ fn directed_cases() -> Vec<Case> {
     cases.push(directed_case(0, usable(10, 0), None));
     cases.push(directed_case(0, directed_pos(10, 5, Feed::Stale), None));
     cases.push(directed_case(0, directed_pos(10, 5, Feed::Settling), None));
+    cases.push(frozen_winner());
+    cases.push(short_edge(u64::MAX));
+    cases.push(short_edge(17_000_000_000_000_000_000));
     cases
+}
+
+/// Only the short leg's edge leaves `u64`: the engine refuses at a mark of `u64::MAX` and
+/// answers at 17 * 10^18, where the edge, 17.85 * 10^18, still fits.
+#[test]
+fn a_short_legs_edge_past_u64_is_refused_and_one_inside_it_is_counted() {
+    let liquidatable = |mark: u64| {
+        let (seat, risks) = short_edge(mark).seat();
+        Wide::inline(seat).is_liquidatable(&risks, 1, NOW)
+    };
+    assert_eq!(liquidatable(u64::MAX), Err(EngineError::MathOverflow));
+    assert_eq!(liquidatable(17_000_000_000_000_000_000), Ok(true));
+}
+
+/// The vector the model is also asked: the engine counts the unpriced winner at its edge,
+/// so it never props up the losing leg.
+#[test]
+fn the_frozen_winner_vector_is_liquidatable_on_its_live_leg() {
+    let (seat, risks) = frozen_winner().seat();
+    let wide = Wide::inline(seat);
+    assert_eq!(wide.equity(&risks), Ok(3_000));
+    assert_eq!(wide.maintenance_margin(&risks), Ok(2_200));
+    assert_eq!(wide.is_liquidatable(&risks, 0, NOW), Ok(true));
 }
 
 #[test]

@@ -32,9 +32,10 @@ these steps:
    `noirwire-vault` executable the same random sequences of operations and fails on the
    first difference in a reply or in the state line.
 8. `crates/engine/tests/lean_funding_clock.rs`, `lean_shared_fill.rs`, `lean_exit_room.rs`,
-   `lean_inbox.rs`, `lean_vault_account.rs`, `lean_migration.rs` and `lean_isolated.rs` do
-   the same for the funding clock, the shared fill, the exit room, the deposit inbox, the
-   vault account, the move to the next layout and isolated margin: named vectors for the
+   `lean_inbox.rs`, `lean_vault_account.rs`, `lean_migration.rs`, `lean_isolated.rs` and
+   `lean_loss.rs` do the same for the funding clock, the shared fill, the exit room, the
+   deposit inbox, the vault account, the move to the next layout, isolated margin and the
+   principal with the profit wait: named vectors for the
    edges the theorems single out, then random sequences, each step sent to the engine and
    to the model's executable, failing on the first difference in an answer, a refusal or
    the state line. What each leaves out is at the top of its file.
@@ -192,38 +193,55 @@ Caveat: zero-sum needs the bases to sum to zero.
 **9. Margin behaves sensibly, and a healthy seat cannot be liquidated.**
 More collateral never makes a seat less healthy; reducing positions at the same marks
 never raises maintenance; meeting initial margin implies being at or above maintenance. A
-seat at or above maintenance is never liquidatable, and a liquidation needs a held
-position, usable markets and equity strictly below maintenance.
-Rules out: a liquidator picking off a seat that is healthy, a seat whose market has no
-usable price, or a seat that holds nothing on the target market.
+liquidation reads counted equity: a position on a market whose mark may not act counts its
+loss at the edge of its gap in full and its profit as zero. A seat whose counted equity is
+at or above maintenance is never liquidatable; a liquidation needs a held position, a
+target mark that may act and counted equity strictly below maintenance. No other market's
+state can shield a seat: counted equity is never above equity at the marks, a seat below
+maintenance at the marks is liquidatable on any market whose mark may act, and adding a
+position whose mark may not act never makes a seat harder to liquidate.
+Rules out: a liquidator picking off a seat that is healthy, a seat whose target market has
+no mark that may act, or a seat that holds nothing on the target market; a stale, closed or
+dislocated leg keeping a seat out of liquidation; an unconfirmed profit on such a leg
+propping up a losing leg.
 Theorems: `initial_implies_maintenance`, `collateral_monotone`,
 `collateral_monotone_initial`, `maintenance_reduce`, `holdsPosition_iff`,
-`healthy_not_liquidatable`, `unusable_held_blocks`, `unusable_target_blocks`,
-`canLiquidate_sound`.
+`healthy_not_liquidatable`, `unusable_target_blocks`, `canLiquidate_sound`,
+`counted_le_equity`, `counted_eq_equity_of_live`, `below_maintenance_liquidatable`,
+`unpriced_leg_never_shields`.
 Engine: `lean_margin.rs` compares equity, initial margin, maintenance margin and
-`is_liquidatable` on random seats. The held-position check is model only.
+`is_liquidatable` (with each position's edge) on random seats. The held-position check is
+model only.
 Caveat: `initial_implies_maintenance` needs `mm_bps <= im_bps` and nonnegative marks on
 every position; `holdsPosition_iff` needs a well-formed seat (distinct market ids that fit
-the four slots).
+the four slots); the counted-equity theorems need nonnegative marks, and
+`unpriced_leg_never_shields` a nonnegative maintenance rate on the added position. Which
+marks may act and each position's gap are inputs of the model. A wound-down leg, which the
+engine counts at its settlement price with no gap, is not claimed here: `MarginMain.lean`
+raises every gap to `MIN_GAP_BPS` and `lean_margin.rs` sends no wound-down leg, so that
+branch is compared nowhere in this suite (the engine's own test is
+`a_wound_down_leg_never_shields_the_seat` in `crates/engine/tests/wind_down.rs`).
 
 **10. A liquidation takes no more than needed, and the penalty is capped.**
 A liquidation never takes more than the position, and (unless the minimum-size rule takes
 the whole position) never more than requested. Taking `n` lots costs the target exactly
-`n` times the penalty in equity. When the lots that restore margin are taken, the target
-reaches maintenance plus the buffer and any fewer lots would not. The per-lot penalty is
-at most the full penalty, the target never pays more than its positive equity, and at the
-restoring size it can pay the full penalty.
+`n` times the penalty in counted equity. When the lots that restore margin are taken, the
+target's counted equity reaches maintenance plus the buffer and any fewer lots would not.
+The per-lot penalty is at most the full penalty, the target never pays more than its
+positive counted equity, and at the restoring size it can pay the full penalty.
 Rules out: a liquidator taking more than the position or the request; a target charged
-more than it has; a partial liquidation that leaves it still below the line.
-Theorems: `liquidationSize_le`, `liquidationSize_le_requested`, `equity_afterTakeover`,
+more than it has, or a penalty paid out of profit no mark that may act has confirmed; a
+partial liquidation that leaves it still below the line.
+Theorems: `liquidationSize_le`, `liquidationSize_le_requested`, `countedEquity_afterTakeover`,
 `maintenance_afterTakeover`, `liquidationSize_restores`, `penalty_uncapped_at_restore`,
 `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`,
 `penalty_full_of_affordable`.
 Engine: model only. The engine's `lots_that_restore_margin` is private, so these sizing
 and penalty theorems are not compared against it.
 Caveat: the takeover and restore theorems need a well-formed seat and a position settled
-to the current funding index; `liquidationSize_restores` also needs the restoring size to
-be within the request, within the position, and not cut by the minimum-size rule.
+to the current funding index on a market whose mark may act; `liquidationSize_restores`
+also needs the restoring size to be within the request, within the position, and not cut
+by the minimum-size rule.
 `penalty_uncapped_at_restore` needs nonnegative marks and rates.
 
 ## Theorem index
@@ -275,8 +293,11 @@ Pure functions over unbounded integers, with the engine's public `equity`,
 not, so every promise is about the successful, non-overflowing path. A position carries
 its market id and is looked up by it, as the engine looks a slot up by its tag; a seat is
 well formed (`Seat.Wf`) when its market ids are distinct and fit the engine's four slots.
-The engine's `lots_that_restore_margin` is private, so the sizing theorems are proofs
-about the model only, not compared against the engine.
+A liquidation reads counted equity: whether each market's mark may act (`live`) and the
+gap each position is counted across (`Mkt.gapBps`) are inputs, and `MarginMain.lean`
+takes the gap at no less than `MIN_GAP_BPS`, as the engine does. The engine's
+`lots_that_restore_margin` is private, so the sizing theorems are proofs about the model
+only, not compared against the engine.
 
 | Theorem                                                                                                   | Promise                                                                                                                                                                                 | Rule                                     |
 | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -286,13 +307,16 @@ about the model only, not compared against the engine.
 | `collateral_monotone`, `collateral_monotone_initial`                                                      | more collateral never turns a healthy seat unhealthy or one meeting initial margin into one that does not                                                                               | [6](../docs/RULES.md#6-perpetuals-money) |
 | `maintenance_reduce`                                                                                      | reducing every position's size at the same marks never raises the maintenance requirement                                                                                               | [6](../docs/RULES.md#6-perpetuals-money) |
 | `holdsPosition_iff`                                                                                       | on a well-formed seat, a position is found by market id, wherever it sits in the list                                                                                                   | [6](../docs/RULES.md#6-perpetuals-money) |
-| `healthy_not_liquidatable`                                                                                | a seat at or above maintenance is never liquidatable, whatever the marks                                                                                                                | [8](../docs/RULES.md#8-liquidation)      |
-| `unusable_held_blocks`, `unusable_target_blocks`                                                          | a market that is not usable blocks liquidation, whether it is the target or one the seat holds a position on                                                                            | [8](../docs/RULES.md#8-liquidation)      |
-| `canLiquidate_sound`                                                                                      | a target that can be liquidated holds a nonzero position on the market, every market it needs is usable, and its equity is strictly below maintenance                                   | [8](../docs/RULES.md#8-liquidation)      |
+| `healthy_not_liquidatable`                                                                                | a seat whose counted equity is at or above maintenance is never liquidatable                                                                                                            | [8](../docs/RULES.md#8-liquidation)      |
+| `unusable_target_blocks`                                                                                  | a target market whose mark may not act blocks liquidation                                                                                                                               | [8](../docs/RULES.md#8-liquidation)      |
+| `canLiquidate_sound`                                                                                      | a target that can be liquidated holds a nonzero position on the market whose mark may act, and its counted equity is strictly below maintenance                                         | [8](../docs/RULES.md#8-liquidation)      |
+| `counted_le_equity`, `counted_eq_equity_of_live`                                                          | counted equity is never above equity at the marks, and is equity where every market the seat holds lots on may act                                                                      | [8](../docs/RULES.md#8-liquidation)      |
+| `below_maintenance_liquidatable`                                                                          | a seat below maintenance at the marks is liquidatable on any market whose mark may act, whatever the state of every other market                                                        | [8](../docs/RULES.md#8-liquidation)      |
+| `unpriced_leg_never_shields`                                                                              | adding a position on a market whose mark may not act never makes a seat harder to liquidate                                                                                             | [8](../docs/RULES.md#8-liquidation)      |
 | `liquidationSize_le`, `liquidationSize_le_requested`                                                      | a liquidation never takes more than the position, and, unless the minimum-size rule takes the whole position, never more than requested                                                 | [8](../docs/RULES.md#8-liquidation)      |
-| `equity_afterTakeover`, `maintenance_afterTakeover`                                                       | taking `n` lots at the liquidation price costs the target exactly `n` times the penalty in equity and lowers its maintenance requirement by `n` times `mark * mm_bps`                   | [8](../docs/RULES.md#8-liquidation)      |
-| `liquidationSize_restores`                                                                                | when the lots that restore margin are the size taken, taking them at the full penalty brings the target to maintenance plus the buffer, and taking any fewer does not                   | [8](../docs/RULES.md#8-liquidation)      |
-| `penalty_uncapped_at_restore`                                                                             | at that size the target can pay the full penalty on every lot, so the cap does not bind                                                                                                 | [8](../docs/RULES.md#8-liquidation)      |
+| `countedEquity_afterTakeover`, `maintenance_afterTakeover`                                                | taking `n` lots at the liquidation price costs the target `n` times the penalty in counted equity and lowers maintenance by `n` times `mark * mm_bps`                                   | [8](../docs/RULES.md#8-liquidation)      |
+| `liquidationSize_restores`                                                                                | when the lots that restore margin are the size taken, taking them at the full penalty brings counted equity to maintenance plus the buffer, and fewer do not                            | [8](../docs/RULES.md#8-liquidation)      |
+| `penalty_uncapped_at_restore`                                                                             | at that size the target's counted equity pays the full penalty on every lot, so the cap does not bind                                                                                   | [8](../docs/RULES.md#8-liquidation)      |
 | `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`, `penalty_full_of_affordable` | the penalty per lot is at most the full penalty, the target never pays more than its positive equity, a target with none pays nothing, and one that can afford the full penalty pays it | [8](../docs/RULES.md#8-liquidation)      |
 
 ### Slot pool (`Slab.lean`, `SlabProofs.lean`)
@@ -653,6 +677,39 @@ Stronger statements that are false, and what is proven instead:
 | `count_never_triggers_live`                                                        | the census's trigger check never fires: clearing must finish first and nothing writes a trigger book while frozen                                                                                                                                                                                       |
 | `demo_switch`, `census_catches_open_interest`                                      | a two-seat move is accepted end to end and books 150; an open interest the positions do not add up to stops the census                                                                                                                                                                                  |
 
+### Principal and the profit wait (`Loss.lean`, `LossProofs.lean`)
+
+Model of the profit wait of `docs/next-layout/08-loss-bounds.md`, section 4, as
+`crates/engine/src/loss.rs`, `risk_page.rs` and `seats.rs` build it: each seat's principal,
+moved by deposits, withdrawals and moves between balances; each perp risk row's mark,
+health, shortfall, session, pause, wind-down, debt mark and `settledAt`, every write stamped
+as `RiskRow::stamped` stamps it; the collateral withdrawal under the wait; and a seat given
+back with its principal set to zero, then taken again. Profit waits while any row is
+unsettled, or until the wait has passed since the latest `settledAt`; while it waits, a
+collateral withdrawal above the smaller of the principal and the collateral is refused. A
+takeover or a settlement names the markets it leaves a debt on, and each of them that is not
+wound down and whose mark may not act takes the mark. `noirwire-loss` runs it one operation
+per line (protocol at the top of `LossMain.lean`).
+
+Left out: margin from orders, funding, fees, more than one position a seat, the overflow
+pool and isolated buckets, the frozen-mark and edge valuations of a leg whose mark may not
+act, the wind-down's own settlement price, and which markets a takeover or a settlement
+names (`debt_waits_on` reads the seat's other legs, which the model does not hold).
+
+| Theorem                                                                                       | Promise                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `reachable_inv`                                                                               | in every reachable state each row's stamps are not in the future, no row whose mark may act or that is wound down carries a mark, a closed seat holds no principal and no spot, and what each owner took out, with the principal and spot it holds, is within what it paid in plus the profit released to it |
+| `limit_waiting_le_principal`, `withdraw_waiting_le_principal`                                 | while profit waits, a seat can withdraw no more collateral than its principal                                                                                                                                                                                                                                |
+| `withdrawOk_iff`                                                                              | `limit` is exactly the largest collateral withdrawal the checks pass                                                                                                                                                                                                                                         |
+| `moveOut_refused_while_waiting`                                                               | while profit waits, nothing moves from collateral to spot                                                                                                                                                                                                                                                    |
+| `withdrawn_le_paid_and_released`, `released_frozen_while_waiting`                             | what an owner takes out never exceeds what it paid in plus the profit it held at a moment when nothing waited, and only such a moment raises that figure                                                                                                                                                     |
+| `giveBack_no_principal`, `closed_no_principal`, `retake_no_principal`, `retake_waiting_limit` | a seat given back holds no principal, and its next owner starts with none and can withdraw nothing while profit waits until it pays in                                                                                                                                                                       |
+| `takeover_marks`, `settle_marks`                                                              | a takeover is never refused, and it and a settlement mark every market named that is not wound down and whose mark may not act, whether closed, paused, unhealthy or stale                                                                                                                                   |
+| `debt_marked_unpriced`, `markDebts_spares`                                                    | a mark is set only on a market that is not wound down and whose mark may not act                                                                                                                                                                                                                             |
+| `marked_waits`                                                                                | while a market carries a mark, profit waits                                                                                                                                                                                                                                                                  |
+| `step_clears_debt`, `wait_runs_from_clear`                                                    | a mark clears only by a write after which the mark may act, or by the start of the wind-down; the write stamps the moment, and profit waits its full wait from it                                                                                                                                            |
+| `live_no_debt`, `wound_no_debt`, `debt_clearable`, `debt_not_forever`                         | no mark sits on a market whose mark may act or that is wound down, every mark can be cleared, and none survives a run in which its mark keeps coming back able to act                                                                                                                                        |
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine tests check it against the model on random
@@ -712,6 +769,9 @@ Stronger statements that are false, and what is proven instead:
 - `NoirWire/Migration.lean`, `NoirWire/MigrationProofs.lean`: the move to the next layout
   (freeze, clearing, census, meter, switch and abort over the current layout's accounts), its
   invariant and promises. `MigrationMain.lean` runs it as a program.
+- `NoirWire/Loss.lean`, `NoirWire/LossProofs.lean`: the principal and the profit wait (the
+  risk rows' stamps and debt marks, the withdrawal under the wait, a seat given back and
+  taken again), its invariant and promises. `LossMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
 - `Hygiene.lean`: the axiom audit and the check that every cited name exists.

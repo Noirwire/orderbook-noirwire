@@ -16,10 +16,13 @@
 //! many as that market's heap holds; a seat lists at most `EXIT_LIMIT` exits a position,
 //! only exits it was handed, with the fields they were set with, never one that expired or
 //! whose position ended, and every exit nothing has touched since it was set; an entry that
-//! left a heap never comes back, so a fired exit never fires twice. A refused call changes
-//! nothing; a replacement leaves exactly the new exit; a stranger lists nothing; a fired
-//! order fills at most `FIRED_ORDER_FILLS` makers and never grows its seat; a seat with an
-//! exit listed is never given back, and a seat given back keeps no exit.
+//! left a heap never comes back. Every exit gets a receipt secret no other exit has, so
+//! each fired order that fills is traced to the one exit that placed it, for the whole run:
+//! one armed as its pass began and never gone from its heap, at most once a pass, and again
+//! only once its retry delay has run. A refused call changes nothing; a replacement leaves
+//! exactly the new exit; a stranger lists nothing; a fired order fills at most
+//! `FIRED_ORDER_FILLS` makers and never grows its seat; a seat with an exit listed is never
+//! given back, and a seat given back keeps no exit.
 #![no_main]
 
 mod world;
@@ -403,6 +406,36 @@ struct Issued {
     /// Whether it fires as the mark falls, once a list has shown it.
     below: Option<bool>,
     executed: u32,
+    secret: [u8; 16],
+}
+
+/// An exit handed out in the run, followed to the end of the run by its own receipt secret.
+#[derive(Clone, Copy)]
+struct Tracked {
+    market: usize,
+    owner: HeapOwner,
+    secret: [u8; 16],
+    /// When an order it placed last filled.
+    fired_at: Option<i64>,
+}
+
+impl Tracked {
+    fn of(exit: &Issued) -> Self {
+        Tracked {
+            market: exit.market,
+            owner: HeapOwner {
+                seat: exit.seat,
+                slot: exit.handle as u32,
+                generation: (exit.handle >> 32) as u32,
+            },
+            secret: exit.secret,
+            fired_at: None,
+        }
+    }
+
+    fn placed(&self, fill: &Fill) -> bool {
+        receipt(digest, &self.secret, fill.fill_seq, ROLE_TAKER) == fill.taker_receipt
+    }
 }
 
 struct State {
@@ -410,11 +443,14 @@ struct State {
     maker: u32,
     first: u32,
     issued: Vec<Issued>,
+    /// Every exit handed out in the run, each under a secret no other exit has.
+    tracked: Vec<Tracked>,
     /// Heap entries seen once and gone since, which may never come back.
     gone: Vec<(usize, HeapOwner)>,
     /// Each heap's entries at the last check.
     armed: Vec<Vec<HeapOwner>>,
     keys_made: u8,
+    secrets_made: u64,
 }
 
 /// What a step did beyond what the positions show: the seats it filled on a market, and the
@@ -495,9 +531,11 @@ fn stage(input: &mut Input) -> State {
         maker,
         first,
         issued: Vec::new(),
+        tracked: Vec::new(),
         gone: Vec::new(),
         armed: vec![Vec::new(); MARKETS_HERE],
         keys_made: 0,
+        secrets_made: 0,
     };
     for seat in first..first + TRADERS {
         for m in 0..MARKETS_HERE {
@@ -535,9 +573,19 @@ fn open(r: &mut Rig, m: usize, seat: u32, maker: u32, lots: i64) -> Vec<Fill> {
     fills
 }
 
-/// An exit of either kind; its trigger mostly on the side of the mark it protects a
-/// position of side `long` from, sometimes on the wrong side or anywhere.
-fn spec(input: &mut Input, mark: u64, now: i64, long: Option<bool>) -> ExitSpec {
+/// A receipt secret no other exit of the run has: the count of secrets made so far in its
+/// first eight bytes, which under the world's stand-in hash are a receipt's eight bytes.
+fn unique_secret(made: &mut u64) -> [u8; 16] {
+    *made += 1;
+    let mut secret = [0u8; 16];
+    secret[..8].copy_from_slice(&made.to_le_bytes());
+    secret
+}
+
+/// An exit of either kind with receipt secret `secret`; its trigger mostly on the side of
+/// the mark it protects a position of side `long` from, sometimes on the wrong side or
+/// anywhere.
+fn spec(input: &mut Input, mark: u64, now: i64, long: Option<bool>, secret: [u8; 16]) -> ExitSpec {
     let kind = if input.flag() {
         EXIT_TAKE_PROFIT
     } else {
@@ -575,13 +623,13 @@ fn spec(input: &mut Input, mark: u64, now: i64, long: Option<bool>) -> ExitSpec 
         trigger,
         worst,
         expiry,
-        secret: [detail; 16],
+        secret,
     }
 }
 
 /// `spec` as an order's exit: a share of what it opens, or the whole of it.
-fn attached_spec(input: &mut Input, mark: u64, now: i64, long: bool) -> ExitSpec {
-    let plain = spec(input, mark, now, Some(long));
+fn attached_spec(input: &mut Input, mark: u64, now: i64, long: bool, secret: [u8; 16]) -> ExitSpec {
+    let plain = spec(input, mark, now, Some(long), secret);
     let whole = input.flag();
     ExitSpec {
         flags: if whole { SPEC_WHOLE } else { 0 },
@@ -613,6 +661,7 @@ fn issued(seat: u32, m: usize, handle: ExitHandle, spec: &ExitSpec, attached: bo
         sure: true,
         below: None,
         executed: 0,
+        secret: spec.secret,
     }
 }
 
@@ -672,7 +721,10 @@ fn set_step(st: &mut State, input: &mut Input, seat: u32, m: usize, done: &mut D
     };
     let long = side_of(base(&r.w, seat, m));
     let specs: Vec<ExitSpec> = (0..count)
-        .map(|_| spec(input, mark, r.w.now, long))
+        .map(|_| {
+            let secret = unique_secret(&mut st.secrets_made);
+            spec(input, mark, r.w.now, long, secret)
+        })
         .collect();
     let owner = if input.byte() % 16 == 15 {
         [0xEE; 32]
@@ -715,7 +767,8 @@ fn replace_step(st: &mut State, input: &mut Input, seat: u32, m: usize, done: &m
     let r = &mut st.r;
     let mark = r.w.markets[m].price.price;
     let long = side_of(base(&r.w, seat, m));
-    let mut spec = spec(input, mark, r.w.now, long);
+    let secret = unique_secret(&mut st.secrets_made);
+    let mut spec = spec(input, mark, r.w.now, long, secret);
     if let Some(old) = st
         .issued
         .iter()
@@ -785,7 +838,10 @@ fn order_step(st: &mut State, input: &mut Input, seat: u32, m: usize, done: &mut
     let count = 1 + usize::from(input.byte() % 3);
     let opens_long = side == Side::Bid;
     let specs: Vec<ExitSpec> = (0..count)
-        .map(|_| attached_spec(input, mark, w.now, opens_long))
+        .map(|_| {
+            let secret = unique_secret(&mut st.secrets_made);
+            attached_spec(input, mark, w.now, opens_long, secret)
+        })
         .collect();
     let Ok(Ok(plan)) = r.check_attached(m, trader, &new, &specs) else {
         return;
@@ -891,7 +947,6 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
     );
     assert!(fired.placed <= fired.fired && seen.len() == fired.placed as usize);
     let mut running: Vec<i64> = positions.iter().map(|held| held[m]).collect();
-    let mut orders_of = vec![0u32; running.len()];
     for (fills, _) in &seen {
         assert!(
             fills.len() as u32 <= FIRED_ORDER_FILLS,
@@ -903,7 +958,6 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
             continue;
         };
         let taker = first.taker_seat as usize;
-        orders_of[taker] += 1;
         let size: u64 = fills.iter().map(|fill| fill.size).sum();
         let was = running[taker];
         let closes = match first.taker_side {
@@ -932,16 +986,7 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
         running == now,
         "a pass moved a position beyond its orders' fills"
     );
-    for (seat, orders) in orders_of.iter().enumerate() {
-        let entries = armed_before
-            .iter()
-            .filter(|owner| owner.seat as usize == seat)
-            .count();
-        assert!(
-            *orders as usize <= entries,
-            "seat {seat} fired {orders} orders from {entries}"
-        );
-    }
+    check_fired_once(st, m, &armed_before, &seen);
     for exit in st.issued.iter_mut().filter(|e| e.market == m) {
         let crossed = match exit.below {
             Some(true) => mark <= exit.trigger,
@@ -1122,7 +1167,64 @@ fn settle(st: &mut State, positions: &[[i64; MARKETS_HERE]], done: Done) {
             }
         }
     }
+    st.tracked.extend(done.fresh.iter().map(Tracked::of));
     st.issued.extend(done.fresh);
+}
+
+/// Every fired order that filled was placed by one exit handed out in the run, named by
+/// its receipts: one armed in this market's heap as the pass began, never one that had
+/// left the heap, at most once a pass, and again only once its retry delay has run from
+/// the last time it filled.
+fn check_fired_once(
+    st: &mut State,
+    m: usize,
+    armed_before: &[HeapOwner],
+    seen: &[(Vec<Fill>, PlaceOutcome)],
+) {
+    let now = st.r.w.now;
+    let mut this_pass = Vec::new();
+    for (fills, _) in seen {
+        let Some(first) = fills.first() else {
+            continue;
+        };
+        let mut placers = st
+            .tracked
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, exit)| exit.placed(first));
+        let Some((at, exit)) = placers.next() else {
+            panic!("a fired order of seat {} names no exit", first.taker_seat);
+        };
+        assert!(placers.next().is_none(), "two exits share a receipt");
+        assert!(
+            fills.iter().all(|fill| exit.placed(fill)),
+            "one fired order carries the receipts of two exits"
+        );
+        assert!(
+            exit.market == m && exit.owner.seat == first.taker_seat,
+            "an exit fired for another market or seat"
+        );
+        assert!(
+            armed_before.contains(&exit.owner),
+            "an exit fired that was not armed: {:?}",
+            exit.owner
+        );
+        assert!(
+            !st.gone.contains(&(m, exit.owner)),
+            "an exit fired after it left the heap: {:?}",
+            exit.owner
+        );
+        assert!(!this_pass.contains(&at), "an exit fired twice in one pass");
+        if let Some(last) = exit.fired_at {
+            assert!(
+                now >= last + RETRY,
+                "an exit fired again at {now}, {} after it last filled",
+                now - last
+            );
+        }
+        exit.fired_at = Some(now);
+        this_pass.push(at);
+    }
 }
 
 /// Each heap's own audit and its agreement with every list, its room for two places a

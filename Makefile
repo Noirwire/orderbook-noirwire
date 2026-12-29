@@ -310,9 +310,13 @@
 #                          program after
 #   make soak-setup, soak-status, soak-smoke, soak-faucet, soak-fund, soak-access,
 #   make soak-markcheck, soak-float-topup, soak-drills, soak-owner-actions, soak-pause,
-#   make soak-market-status, soak-next-layout, soak-next-admin, soak-pool-pages
-#                          the rehearsal's targets of those names on the soak's deployment
-#                          (.keys/soak-deployment.json, keys .keys/soak-<name>.json)
+#   make soak-market-status, soak-next-layout, soak-next-admin, soak-pool-pages,
+#   make soak-exit         the rehearsal's targets of those names on the soak's deployment
+#                          (.keys/soak-deployment.json, keys .keys/soak-<name>.json);
+#                          soak-exit takes the rehearsal-exit settings for a trader's own key
+#                          (KEYFILE=<the trader's key file> AMOUNT=<tokens>, FROM=rollup to
+#                          skip the seat's withdrawal), and makes the trader's token account
+#                          in the rollup when it has none before it sends the balance on
 #   make soak-bots         BOTS=<some of crank keeper sessions inbox-credit, the crank and
 #                          the keeper by default> in the background on the soak, each with
 #                          its own key, and its pid, log and health file under target/soak;
@@ -712,6 +716,7 @@ LEAN_INBOX = $(abspath lean/.lake/build/bin/noirwire-inbox)
 LEAN_VAULT_ACCOUNT = $(abspath lean/.lake/build/bin/noirwire-vault-account)
 LEAN_MIGRATION = $(abspath lean/.lake/build/bin/noirwire-migration)
 LEAN_ISOLATED = $(abspath lean/.lake/build/bin/noirwire-isolated)
+LEAN_LOSS = $(abspath lean/.lake/build/bin/noirwire-loss)
 
 lean:
 	cd lean && lake build
@@ -728,13 +733,20 @@ lean:
 	NOIRWIRE_LEAN_VAULT_ACCOUNT=$(LEAN_VAULT_ACCOUNT) cargo test --locked -p noirwire-orderbook-engine --test lean_vault_account -- --ignored --nocapture
 	NOIRWIRE_LEAN_MIGRATION=$(LEAN_MIGRATION) cargo test --locked -p noirwire-orderbook-engine --test lean_migration -- --ignored --nocapture
 	NOIRWIRE_LEAN_ISOLATED=$(LEAN_ISOLATED) cargo test --locked -p noirwire-orderbook-engine --test lean_isolated -- --ignored --nocapture
+	NOIRWIRE_LEAN_LOSS=$(LEAN_LOSS) cargo test --locked -p noirwire-orderbook-engine --test lean_loss -- --ignored --nocapture
 
-# Bounded model checking of the slot pool: every sequence of a few operations
-# over a small pool, and a claim over arbitrary bytes. Needs cargo-kani and its
+# Bounded model checking of the slot pool: each operation keeps a sound pool of
+# four slots sound, so every sequence of any length does, and arbitrary bytes
+# never panic or let a claim take a live slot. Needs cargo-kani and its
 # toolchain (`cargo kani setup`, once).
 # Also the exit record round trip and the trigger heap order (tests/exits_kani.rs).
+# Two harnesses at a time: the largest proofs take close to 4 GB each. A harness
+# with a `kani::cover!` it never reaches still reports success, so the log is read
+# back and the run fails unless every harness has covers and reached every one.
 kani:
-	cargo kani -p noirwire-orderbook-engine --tests
+	@mkdir -p target
+	cargo kani -p noirwire-orderbook-engine --tests -j 2 --output-format=terse 2>&1 | tee target/kani.log
+	@awk '/cover properties satisfied/ { covered++; if ($$2 != $$4) short++ } /^VERIFICATION:-/ { harnesses++ } END { if (short || covered != harnesses) { print "kani: " harnesses " harnesses, " covered " with covers, " short " with a cover never reached"; exit 1 } }' target/kani.log
 
 # Line and region coverage of the slot pool by its own tests and the Lean slab
 # comparison, which needs `make lean` to have built the slab binary.
@@ -1177,7 +1189,7 @@ SOAK_READY = $(call SOAK_HAS_KEYS,$(1)); $(SOAK_ON_DEVNET)
 # The rehearsal's tools, each on the soak's deployment.
 soak-setup soak-status soak-smoke soak-faucet soak-fund soak-access soak-markcheck soak-float-topup \
 	soak-drills soak-owner-actions soak-pause soak-market-status soak-next-layout soak-next-admin \
-	soak-pool-pages: soak-%: sdk-build
+	soak-pool-pages soak-exit: soak-%: sdk-build
 	@$(call SOAK_READY,$(SOAK_KEYS_$*)); \
 	$(call PROGRAM_KEY_ID,$(SOAK_PROGRAM_KEY)); \
 	$(SOAK) $(DEPLOYED_AS) $(TOOL_$*)
@@ -1274,7 +1286,7 @@ soak-sim:
 
 .PHONY: soak-deploy soak-setup soak-status soak-smoke soak-faucet soak-fund soak-access soak-markcheck \
 	soak-float-topup soak-drills soak-owner-actions soak-pause soak-market-status soak-next-layout \
-	soak-next-admin soak-pool-pages soak-bots soak-down soak-sim
+	soak-next-admin soak-pool-pages soak-exit soak-bots soak-down soak-sim
 
 clean:
 	rm -rf $(LOCALNET) target/debug target/release target/sbpf-solana-solana target/sbpfv3-solana-solana target/declared sdk/dist sdk/*.tgz mcp/dist

@@ -1,5 +1,5 @@
 name = "NoirWire"
-defaultTargets = ["NoirWire", "noirwire-model", "noirwire-margin", "noirwire-slab", "noirwire-funding-rate", "noirwire-vault", "noirwire-funding-clock", "noirwire-shared-fill", "noirwire-isolated", "noirwire-exit-room", "noirwire-inbox", "noirwire-vault-account", "noirwire-migration"]
+defaultTargets = ["NoirWire", "noirwire-model", "noirwire-margin", "noirwire-slab", "noirwire-funding-rate", "noirwire-vault", "noirwire-funding-clock", "noirwire-shared-fill", "noirwire-isolated", "noirwire-exit-room", "noirwire-inbox", "noirwire-vault-account", "noirwire-migration", "noirwire-loss"]
 
 [[lean_lib]]
 name = "NoirWire"
@@ -51,3 +51,7 @@ root = "VaultAccountMain"
 [[lean_exe]]
 name = "noirwire-migration"
 root = "MigrationMain"
+
+[[lean_exe]]
+name = "noirwire-loss"
+root = "LossMain"

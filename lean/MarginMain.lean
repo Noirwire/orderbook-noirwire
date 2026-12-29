@@ -9,11 +9,13 @@ Reads one seat per line from stdin and answers each with a block of lines ending
 ```
 seat <collateral> <target|-> <count> then per position, in slot order:
   <market> <base> <quote> <checkpoint> <open bids> <open asks> <mark> <im bps> <mm bps>
-  <funding index> <usable 0|1>
+  <funding index> <usable 0|1> <gap bps>
 ```
 
-`usable` is 1 when the position's market is healthy with a fresh mark. `target` is the
-market a liquidation is asked about, or `-` for none. The answer:
+`usable` is 1 when the position's market is healthy with a fresh mark, so its mark may
+act. `gap bps` is its group's planned gap; a liquidation counts a position whose mark may
+not act across that gap, never less than `MIN_GAP_BPS`. `target` is the market a
+liquidation is asked about, or `-` for none. The answer:
 
 ```
 equity <value> <magnitude> <unpriced>
@@ -24,11 +26,13 @@ liquidatable <0|1> <magnitude> <unpriced>      only when a target is given
 ```
 
 `initial` and `maintenance` are the proven times-10,000 figures divided by 10,000 and
-rounded up, as the engine's public functions return them. `magnitude` is the largest
-intermediate the engine's checked `i128` arithmetic passes through, in unbounded
-integers, as `x` for `x >= 0` and `-x - 1` otherwise, so that it is at most `2^127 - 1`
-exactly when every intermediate fits. `unpriced` is 1 when the engine reads a mark of
-zero on a slot it must value, which it refuses.
+rounded up, as the engine's public functions return them. `liquidatable` reads counted
+equity against maintenance (`isLiquidatable`). `magnitude` is the largest intermediate the
+engine's checked arithmetic passes through, in unbounded integers, as `x` for `x >= 0` and
+`-x - 1` otherwise, so that it is at most `2^127 - 1` exactly when every intermediate
+fits. `unpriced` is 1 when the engine reads a mark of zero on a slot it must value, which
+it refuses; counted equity values such a slot at its edge, so for `liquidatable` only the
+target's own mark counts.
 -/
 
 open NoirWire.Perp
@@ -43,20 +47,30 @@ def maxMag (l : List Int) : Nat := l.foldl (fun m x => max m (mag x)) 0
 
 def bps : Int := 10000
 
+/-- sizing.rs: `MIN_GAP_BPS`, the least gap a position whose mark may not act is counted
+across. -/
+def minGapBps : Nat := 500
+
 def active (s : Slot) : Bool := s.base != 0 || s.quote != 0
 
-/-- Every intermediate of `equity_of`, in slot order, and the running total. -/
-def equitySteps (collateral : Int) (rows : List Row) : List Int :=
+/-- Every intermediate of the engine's equity sum, in slot order, and the running total:
+`equity_of` when every market may act, `counted_equity` under `live`. A position whose mark
+may not act is valued at its edge and counts at most zero. A short's edge must fit `u64`; it
+is listed times `2^63`, which is at most `2^127 - 1` exactly when it does. -/
+def equitySteps (live : Nat → Bool) (collateral : Int) (rows : List Row) : List Int :=
   let step (acc : Int × List Int) (r : Row) : Int × List Int :=
     let p := r.pos
     if active p.slot then
+      let unpriced := !live p.market && p.slot.base != 0
+      let price := if unpriced then edgePrice p else p.mkt.mark
+      let edge := if unpriced && decide (p.slot.base < 0) then [price * 2 ^ 63] else []
       let moved := p.mkt.index - p.slot.checkpoint
-      let value := p.slot.base * p.mkt.mark
+      let value := p.slot.base * price
       let unpaid := p.slot.base * moved
       let t1 := value + p.slot.quote
       let t2 := t1 - unpaid
-      let total := acc.1 + t2
-      (total, acc.2 ++ [moved, value, unpaid, t1, t2, total])
+      let total := acc.1 + if unpriced then min 0 t2 else t2
+      (total, acc.2 ++ edge ++ [moved, value, unpaid, t1, t2, total])
     else acc
   (rows.foldl step (collateral, [])).2
 
@@ -96,8 +110,9 @@ def flag (b : Bool) : String := if b then "1" else "0"
 
 def parseRow (t : List String) : Option Row := do
   match t with
-  | [market, base, quote, checkpoint, bid, ask, mark, im, mm, index, usable] =>
-    let mkt : Mkt := ⟨← mark.toInt?, ← im.toInt?, ← mm.toInt?, ← index.toInt?⟩
+  | [market, base, quote, checkpoint, bid, ask, mark, im, mm, index, usable, gap] =>
+    let mkt : Mkt := ⟨← mark.toInt?, ← im.toInt?, ← mm.toInt?, ← index.toInt?,
+      max (← gap.toNat?) minGapBps⟩
     let slot : Slot := ⟨← base.toInt?, ← quote.toInt?, ← checkpoint.toInt?, ← bid.toInt?,
       ← ask.toInt?⟩
     some ⟨usable == "1", ⟨← market.toNat?, slot, mkt⟩⟩
@@ -106,14 +121,14 @@ def parseRow (t : List String) : Option Row := do
 partial def parseRows : List String → Option (List Row)
   | [] => some []
   | t => do
-    let head ← parseRow (t.take 11)
-    let rest ← parseRows (t.drop 11)
+    let head ← parseRow (t.take 12)
+    let rest ← parseRows (t.drop 12)
     some (head :: rest)
 
 def answer (collateral : Int) (target : Option Nat) (rows : List Row) : List String :=
   let seat := seatOf collateral rows
   let equityV := equity seat
-  let equityM := maxMag (equitySteps collateral rows)
+  let equityM := maxMag (equitySteps (fun _ => true) collateral rows)
   let initSteps := marginSteps initialSize (·.imBps) rows
   let (initV, initR) := roundUpAtoms (initialTimesBps seat)
   let maintSteps := marginSteps maintenanceSize (·.mmBps) rows
@@ -126,16 +141,17 @@ def answer (collateral : Int) (target : Option Nat) (rows : List Row) : List Str
     s!"initial {initV} {maxMag (initSteps ++ initR)} {flag (unpriced (initialSize · != 0) rows)}",
     s!"maintenance {maintV} {maxMag (maintSteps ++ maintR)} {flag (unpriced (maintenanceSize · != 0) rows)}",
     s!"compare {cmp}"]
+  let live := usableMarket rows
   match target with
   | none => base
   | some t =>
     if (rows.find? (·.pos.market == t)).all (·.pos.mkt.mark == 0) then
       base ++ ["liquidatable 0 0 1"]
-    else if !usableEverywhere (usableMarket rows) seat t then base ++ ["liquidatable 0 0 0"]
+    else if !live t then base ++ ["liquidatable 0 0 0"]
     else
-      let steps := equitySteps collateral rows ++ marginSteps maintenanceSize (·.mmBps) rows
-        ++ [equityV * bps]
-      base ++ [s!"liquidatable {flag (isLiquidatable (usableMarket rows) seat t)} {maxMag steps} {flag (equityUnpriced rows)}"]
+      let steps := equitySteps live collateral rows ++ maintSteps ++
+        [countedEquity live seat * bps]
+      base ++ [s!"liquidatable {flag (isLiquidatable live seat t)} {maxMag steps} 0"]
 
 def parseQuery (line : String) : Option (Int × Option Nat × List Row) :=
   match line.splitOn " " with

@@ -1,16 +1,17 @@
 //! Bounded model checking (`make kani`) of what an exit is stored as and the order exits
 //! fire in: a record's body read back after it is written, a record's handle as one number,
-//! and the heap key of a trigger price, which orders a region by price then time.
+//! and the trigger heap itself, whose own comparison puts first the entry that fires first.
 //! Compiled only under `cfg(kani)`, so ordinary builds and `cargo test` see an empty file.
 #![cfg(kani)]
 
 use noirwire_orderbook_engine::*;
 
-fn any_region() -> HeapRegion {
-    let at: usize = kani::any();
-    kani::assume(at < HEAP_REGIONS);
-    HeapRegion::ALL[at]
-}
+/// The capacity of the heap the order proof builds.
+const HEAP_ENTRIES: u32 = 2;
+/// The heap's bytes as whole words: the checker follows a buffer of a few dozen words
+/// field by field, but not a byte array of a few hundred, whose every read after a write
+/// then stays unknown and the proof grows past any time it can be given.
+const HEAP_WORDS: usize = (HEAP_HEADER_SIZE + HEAP_BYTES_PER_CAP * HEAP_ENTRIES as usize) / 8;
 
 fn any_handle() -> ExitHandle {
     ExitHandle::new(kani::any(), kani::any())
@@ -70,10 +71,13 @@ fn an_exit_record_reads_back_exactly_as_it_was_written() {
     match next {
         Some(handle) if handle.index == u32::MAX => {
             assert!(written == Err(EngineError::MathOverflow));
+            kani::cover!(true, "a link to the last slot index is refused");
         }
         _ => {
             assert!(written.is_ok());
             assert!(ExitRecord::read(&body) == Ok(record));
+            kani::cover!(next.is_some(), "a record with a link reads back");
+            kani::cover!(next.is_none(), "a record with no link reads back");
         }
     }
 }
@@ -87,31 +91,76 @@ fn a_stored_handle_and_the_handle_it_names_are_one_to_one() {
         Ok(stored) => {
             assert!(handle.index < u32::MAX);
             assert!(handle_from_stored(stored) == Some(handle));
+            kani::cover!(true, "a handle is stored");
         }
         Err(error) => {
             assert!(handle.index == u32::MAX);
             assert!(error == EngineError::MathOverflow);
+            kani::cover!(true, "the last slot index has no stored form");
         }
     }
     let stored: u64 = kani::any();
     match handle_from_stored(stored) {
-        Some(named) => assert!(stored_handle(named) == Ok(stored)),
-        None => assert!(stored & u64::from(u32::MAX) == 0),
+        Some(named) => {
+            assert!(stored_handle(named) == Ok(stored));
+            kani::cover!(true, "a stored number names a handle");
+        }
+        None => {
+            assert!(stored & u64::from(u32::MAX) == 0);
+            kani::cover!(true, "a stored number names none");
+        }
     }
 }
 
-/// A region's key and its value are one to one, and comparing keys then ties is a total
-/// order that is exactly price then time: of two different entries one fires first, and it
-/// is the one with the better price, or with the earlier tie at one price.
+fn heap_owner(id: u32) -> HeapOwner {
+    HeapOwner {
+        seat: 0,
+        slot: id + 1,
+        generation: 0,
+    }
+}
+
+/// In every region a key and its value are one to one, and the heap's own comparison of
+/// stored entries orders the region by price then time: of any two different entries put
+/// into the region of an empty heap, in either order, `peek` names the one that fires
+/// first, the better price first and at one price the earlier tie, with its key, tie and
+/// owner as they went in. The regions are taken one at a time: a region the checker may
+/// pick freely makes every write land at an unknown place, and the proof outgrows memory.
 #[kani::proof]
-fn the_heap_key_orders_a_region_by_price_then_time() {
-    let region = any_region();
-    let (price, tie, other, other_tie): (u64, u64, u64, u64) =
-        (kani::any(), kani::any(), kani::any(), kani::any());
+#[kani::unwind(6)]
+fn the_heap_puts_the_entry_that_fires_first_on_top() {
+    for at in 0..HEAP_REGIONS {
+        two_entries_in(HeapRegion::ALL[at]);
+    }
+}
+
+fn two_entries_in(region: HeapRegion) {
+    let price: u64 = kani::any();
     assert!(region.value(region.key(price)) == price);
-    kani::assume((price, tie) != (other, other_tie));
-    let before = (region.key(price), tie) < (region.key(other), other_tie);
-    let after = (region.key(other), other_tie) < (region.key(price), tie);
-    assert!(before != after);
-    assert!(before == fires_first(region, price, tie, other, other_tie));
+    let mut words = [0u64; HEAP_WORDS];
+    let mut heap = match TriggerHeap::init(bytemuck::cast_slice_mut(&mut words), HEAP_ENTRIES) {
+        Ok(heap) => heap,
+        Err(_) => unreachable!(),
+    };
+    let entries: [(u64, u64); 2] = [(kani::any(), kani::any()), (kani::any(), kani::any())];
+    kani::assume(entries[0] != entries[1]);
+    for id in 0..2u32 {
+        let (price, tie) = entries[id as usize];
+        assert!(heap.insert(region, price, tie, heap_owner(id)) == Ok(id));
+    }
+    let Ok(Some(top)) = heap.peek(region) else {
+        unreachable!()
+    };
+    let [(first, first_tie), (second, second_tie)] = entries;
+    let earlier_fires = fires_first(region, first, first_tie, second, second_tie);
+    assert!(top.id == if earlier_fires { 0 } else { 1 });
+    let (price, tie) = entries[top.id as usize];
+    assert!(top.key == region.key(price) && top.tie == tie);
+    assert!(top.owner == heap_owner(top.id));
+    kani::cover!(earlier_fires, "the entry put in first stays on top");
+    kani::cover!(
+        !earlier_fires,
+        "the entry put in second rises above the first"
+    );
+    kani::cover!(first == second, "one price goes by time");
 }

@@ -43,6 +43,7 @@ fn lived_in() -> [u32; WORDS] {
         match held {
             Some((exit, index, generation)) if kani::any::<bool>() => {
                 assert!(release_as(&mut pool, exit, index, generation).is_ok());
+                kani::cover!(true, "the history releases a claim");
                 held = None;
             }
             _ => {
@@ -170,6 +171,10 @@ fn the_open_supply_is_what_ordinary_claims_take() {
     }
     assert!(ordinary == open);
     assert!(privileged == available(&header) - open);
+    kani::cover!(
+        ordinary > 0 && privileged > 0,
+        "ordinary claims take the open supply, then privileged ones the reserve"
+    );
 }
 
 /// `admits` changes nothing, a yes holds in either order of the claims, and a no is a
@@ -190,8 +195,13 @@ fn admits_answers_for_the_claims_in_any_order() {
     if answer.is_ok() {
         assert!(privileged_first);
         assert!(grants(&words, exit, ordinary, privileged, false));
+        kani::cover!(
+            ordinary > 0 && privileged > 0,
+            "a yes for claims of both kinds"
+        );
     } else {
         assert!(!privileged_first);
+        kani::cover!(true, "a no");
     }
 }
 
@@ -219,6 +229,11 @@ fn admits_both_answers_for_both_kinds_together() {
         all &= claim_as(&mut pool, exit, 5, is_privileged).is_ok();
     }
     assert!(answer.is_ok() == all);
+    kani::cover!(
+        all && positions > 0 && exits > 0,
+        "a yes for positions and exits together"
+    );
+    kani::cover!(!all, "a no");
 }
 
 /// A claim is marked as taken from the reserve exactly when the reserve paid for it, the
@@ -235,6 +250,8 @@ fn the_reserve_mark_lasts_as_long_as_the_claim() {
     if let Ok((index, generation)) = claim_as(&mut pool, exit, kani::any(), privileged) {
         let handle = (exit, index, generation);
         let from_reserve = available(&header) <= header.reserve;
+        kani::cover!(from_reserve, "a claim the reserve paid for");
+        kani::cover!(!from_reserve, "a claim the open supply paid for");
         assert!(from_reserve_as(&pool, handle) == Some(from_reserve));
         assert!(from_reserve_as(&pool, (!exit, index, generation)).is_none());
         assert!(release_as(&mut pool, exit, index, generation).is_ok());
@@ -289,9 +306,11 @@ fn a_reissue_at_any_generation_retires_the_old_handle() {
         None => {
             assert!(reissued == Err(EngineError::MathOverflow));
             assert!(unchanged(&words, &before));
+            kani::cover!(true, "a reissue at the top generation");
         }
         Some(next) => {
             assert!(reissued == Ok(next));
+            kani::cover!(generation > 0, "a reissue above generation zero");
             let fresh = (exit, index, next);
             assert!(!resolves(&pool, handle));
             assert!(resolve_as(&pool, exit, index, next) == Some(byte));
@@ -321,11 +340,13 @@ fn a_release_at_any_generation_never_hands_the_old_handle_back() {
             assert!(generation < u32::MAX);
             assert!(at == index && fresh == generation + 1);
             assert!(!resolves(&pool, handle));
+            kani::cover!(again != exit, "the slot comes back as the other kind");
         }
         Err(error) => {
             assert!(generation == u32::MAX);
             assert!(error == EngineError::PoolFull);
             assert!(pool.slots()[0].header.tag == SLOT_UNUSED);
+            kani::cover!(true, "a slot at the top generation is retired");
         }
     }
 }
@@ -343,6 +364,7 @@ fn a_slot_resolves_only_for_its_owner() {
     if let Ok((index, generation)) = claim_as(&mut pool, exit, owner, kani::any()) {
         let handle = (exit, index, generation);
         assert!(resolves_owned(&mut pool, handle, asker) == (asker == owner));
+        kani::cover!(asker != owner, "another seat asks");
         let other_kind = (!exit, index, generation);
         assert!(!resolves_owned(&mut pool, other_kind, owner));
     }
@@ -358,4 +380,5 @@ fn every_seat_has_one_home_page_among_the_pages() {
     };
     assert!((1..=HOME_PAGES as u32).contains(&page));
     assert!(page == 1 + seat % HOME_PAGES as u32);
+    kani::cover!(page == HOME_PAGES as u32, "a seat homed on the last page");
 }

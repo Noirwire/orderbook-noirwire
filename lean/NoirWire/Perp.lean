@@ -6,17 +6,20 @@ Stand-alone model, in unbounded `Int`/`Nat`, of these parts of the engine:
 * funding settlement of one slot (`settle_slot`), and the zero-sum of funding;
 * the margin of a seat with no pending order: equity, initial and maintenance
   requirement, and their comparison;
-* the liquidation gate: a nonzero position on the target market, a usable mark on the
-  target market and on every market where the seat holds a position, and equity strictly
-  below maintenance;
+* the liquidation gate: a nonzero position on the target market, a mark that may act on
+  the target market, and counted equity strictly below maintenance. Counted equity values
+  a position in full where its market's mark may act, and elsewhere counts its loss in
+  full and its profit as zero, at the edge of its market's gap that hurts it;
 * the liquidation size (`lots_that_restore_margin` and `liquidation_size`) and the
-  penalty per lot.
+  penalty per lot, both read from counted equity.
 
 It does not model: the funding index update (premium, volume, fee-based divisor, caps,
 carry), settling a whole seat, fees and the exposure of a pending order, position and
 open-interest caps, closing to flat, the liquidation price and its worst-price check,
 cancelling the target's orders, the liquidator's own margin, the insurance split, or the
-payment of a shortfall.
+payment of a shortfall. Which markets' marks may act (`live`) and the gap a position is
+counted across (`Mkt.gapBps`: its group's planned gap, never below `MIN_GAP_BPS`, or zero
+at a wound-down market's settlement price) are inputs, not derived from feed state.
 
 The Rust uses checked `i128`/`u128` and fails on overflow; these definitions describe the
 successful, non-overflowing path only. A seat is a list of positions each carrying its
@@ -35,13 +38,15 @@ structure Slot where
   openAsk : Int
   deriving DecidableEq, Repr
 
-/-- The market figures a slot is valued at: mark, margin rates in basis points and
-the cumulative funding index. -/
+/-- The market figures a slot is valued at: mark, margin rates in basis points, the
+cumulative funding index, and the gap in basis points a liquidation counts the slot across
+while the market's mark may not act. -/
 structure Mkt where
   mark : Int
   imBps : Int
   mmBps : Int
   index : Int
+  gapBps : Nat
   deriving DecidableEq, Repr
 
 /-- A slot together with the id of the market it sits on and that market's figures. -/
@@ -202,14 +207,35 @@ def belowMaintenance (s : Seat) : Bool :=
 
 /-! ## The liquidation gate -/
 
-/-- margin.rs: `positions_are_usable_for_liquidation` and the target's own mark: the
-market `target` and every market where the seat holds a position are usable. -/
-def usableEverywhere (usable : Nat → Bool) (s : Seat) (target : Nat) : Bool :=
-  usable target && s.positions.all fun p => decide (p.slot.base = 0) || usable p.market
+/-- margin.rs: `WithdrawalPrice::valued_at`: the mark moved its market's gap against the
+position by `bps_ceil(mark, gap)`, down for a long and never below zero, up for a short. -/
+def edgePrice (p : Position) : Int :=
+  let gap := (p.mkt.mark * p.mkt.gapBps + 9999) / 10000
+  if 0 < p.slot.base then max 0 (p.mkt.mark - gap) else p.mkt.mark + gap
 
-/-- margin.rs: `is_liquidatable`: every needed mark usable and equity below maintenance. -/
-def isLiquidatable (usable : Nat → Bool) (s : Seat) (target : Nat) : Bool :=
-  usableEverywhere usable s target && belowMaintenance s
+/-- A position's value at its edge. -/
+def edgeValue (p : Position) : Int :=
+  p.slot.base * edgePrice p + claim p.slot p.mkt.index
+
+/-- margin.rs: one term of `counted_equity`: the position's value where its market's mark
+may act (`live`) or where it holds no lots; elsewhere its value at its edge, a profit
+counted as zero. -/
+def countedValue (live : Nat → Bool) (p : Position) : Int :=
+  if live p.market = true ∨ p.slot.base = 0 then positionValue p else min 0 (edgeValue p)
+
+/-- margin.rs: `counted_equity`: collateral plus every position's counted value. -/
+def countedEquity (live : Nat → Bool) (s : Seat) : Int :=
+  s.collateral + sumOver (countedValue live) s.positions
+
+/-- margin.rs: `counted_below_maintenance`: counted equity times 10,000 is below the
+maintenance requirement times 10,000, every position's taken at its stored mark. -/
+def belowCounted (live : Nat → Bool) (s : Seat) : Bool :=
+  decide (countedEquity live s * 10000 < maintenanceTimesBps s)
+
+/-- margin.rs: `is_liquidatable`: the target market's mark may act and counted equity is
+below maintenance. No other market's state is a condition. -/
+def isLiquidatable (live : Nat → Bool) (s : Seat) (target : Nat) : Bool :=
+  live target && belowCounted live s
 
 /-- The seat holds a nonzero position on the market. -/
 def holdsPosition (s : Seat) (market : Nat) : Bool :=
@@ -219,28 +245,18 @@ def holdsPosition (s : Seat) (market : Nat) : Bool :=
 
 /-- liquidation.rs: `take_from_target` steps 1 to 3: a target is taken over only if it
 holds a position on that market and `is_liquidatable`. -/
-def canLiquidate (usable : Nat → Bool) (s : Seat) (market : Nat) : Bool :=
-  holdsPosition s market && isLiquidatable usable s market
+def canLiquidate (live : Nat → Bool) (s : Seat) (market : Nat) : Bool :=
+  holdsPosition s market && isLiquidatable live s market
 
-/-- A seat that passes the maintenance check is never liquidatable, whatever the marks. -/
-theorem healthy_not_liquidatable (usable : Nat → Bool) (s : Seat) (target : Nat)
-    (h : belowMaintenance s = false) : isLiquidatable usable s target = false := by
+/-- A seat whose counted equity passes the maintenance check is never liquidatable. -/
+theorem healthy_not_liquidatable (live : Nat → Bool) (s : Seat) (target : Nat)
+    (h : belowCounted live s = false) : isLiquidatable live s target = false := by
   simp [isLiquidatable, h]
 
-/-- A market that is not usable blocks the liquidation of a seat that holds a position
-on it. -/
-theorem unusable_held_blocks (usable : Nat → Bool) (s : Seat) (target : Nat) (p : Position)
-    (hp : p ∈ s.positions) (hb : p.slot.base ≠ 0) (hu : usable p.market = false) :
-    isLiquidatable usable s target = false := by
-  have h : (s.positions.all fun q => decide (q.slot.base = 0) || usable q.market) = false := by
-    rw [List.all_eq_false]
-    exact ⟨p, hp, by simp [hb, hu]⟩
-  simp [isLiquidatable, usableEverywhere, h]
-
-/-- A target market that is not usable blocks the liquidation. -/
-theorem unusable_target_blocks (usable : Nat → Bool) (s : Seat) (target : Nat)
-    (hu : usable target = false) : isLiquidatable usable s target = false := by
-  simp [isLiquidatable, usableEverywhere, hu]
+/-- A target market whose mark may not act blocks the liquidation. -/
+theorem unusable_target_blocks (live : Nat → Bool) (s : Seat) (target : Nat)
+    (hu : live target = false) : isLiquidatable live s target = false := by
+  simp [isLiquidatable, hu]
 
 theorem exists_of_holdsPosition (s : Seat) (market : Nat) (h : holdsPosition s market = true) :
     ∃ p ∈ s.positions, p.market = market ∧ p.slot.base ≠ 0 := by
@@ -269,17 +285,16 @@ theorem holdsPosition_iff (s : Seat) (hwf : s.Wf) (market : Nat) :
       subst this
       simpa using hb
 
-/-- A seat that can be liquidated on a market holds a nonzero position there, every
-market it needs is usable, and its equity is strictly below maintenance. -/
-theorem canLiquidate_sound (usable : Nat → Bool) (s : Seat) (market : Nat)
-    (h : canLiquidate usable s market = true) :
-    (∃ p ∈ s.positions, p.market = market ∧ p.slot.base ≠ 0) ∧ usable market = true ∧
-      (∀ p ∈ s.positions, p.slot.base ≠ 0 → usable p.market = true) ∧
-      equity s * 10000 < maintenanceTimesBps s := by
-  simp only [canLiquidate, isLiquidatable, usableEverywhere, belowMaintenance,
-    Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
-  obtain ⟨h1, ⟨h2, h3⟩, h4⟩ := h
-  exact ⟨exists_of_holdsPosition s market h1, h2, fun p hp hb => (h3 p hp).resolve_left hb, h4⟩
+/-- A seat that can be liquidated on a market holds a nonzero position there, that
+market's mark may act, and its counted equity is strictly below maintenance. -/
+theorem canLiquidate_sound (live : Nat → Bool) (s : Seat) (market : Nat)
+    (h : canLiquidate live s market = true) :
+    (∃ p ∈ s.positions, p.market = market ∧ p.slot.base ≠ 0) ∧ live market = true ∧
+      countedEquity live s * 10000 < maintenanceTimesBps s := by
+  simp only [canLiquidate, isLiquidatable, belowCounted, Bool.and_eq_true,
+    decide_eq_true_eq] at h
+  obtain ⟨h1, h2, h3⟩ := h
+  exact ⟨exists_of_holdsPosition s market h1, h2, h3⟩
 
 /-- A position is well formed when marks and rates are not negative, open lots are
 not negative and maintenance rate is at most the initial rate. -/
@@ -345,6 +360,93 @@ theorem collateral_monotone_initial (s : Seat) (c : Int) (hc : s.collateral ≤ 
   have h' := of_decide_eq_true h
   apply decide_eq_true
   simp only [equity, initialTimesBps] at h' ⊢
+  omega
+
+/-! ## Counted equity -/
+
+theorem sumOver_append (f : Position → Int) (l₁ l₂ : List Position) :
+    sumOver f (l₁ ++ l₂) = sumOver f l₁ + sumOver f l₂ := by
+  induction l₁ with
+  | nil => simp [sumOver]
+  | cons p t ih => simp only [List.cons_append, sumOver, ih]; omega
+
+/-- At a mark that is not negative, the edge never values a position above its value at
+the mark: a long's edge is at most the mark, a short's at least it. -/
+theorem edgeValue_le_positionValue (p : Position) (hm : 0 ≤ p.mkt.mark) :
+    edgeValue p ≤ positionValue p := by
+  have hg : 0 ≤ (p.mkt.mark * p.mkt.gapBps + 9999) / 10000 :=
+    Int.ediv_nonneg (by have := Int.mul_nonneg hm (Int.natCast_nonneg p.mkt.gapBps); omega)
+      (by decide)
+  unfold edgeValue positionValue edgePrice
+  generalize (p.mkt.mark * p.mkt.gapBps + 9999) / 10000 = g at hg ⊢
+  dsimp only
+  split
+  · rename_i hb
+    have : max 0 (p.mkt.mark - g) ≤ p.mkt.mark := by omega
+    have := Int.mul_le_mul_of_nonneg_left this (Int.le_of_lt hb)
+    omega
+  · rename_i hb
+    have := Int.mul_le_mul_of_nonpos_left (Int.not_lt.mp hb) (by omega : p.mkt.mark ≤ p.mkt.mark + g)
+    omega
+
+/-- A position never counts for more than its value at the mark. -/
+theorem countedValue_le_positionValue (live : Nat → Bool) (p : Position) (hm : 0 ≤ p.mkt.mark) :
+    countedValue live p ≤ positionValue p := by
+  unfold countedValue
+  split
+  · exact Int.le_refl _
+  · have := edgeValue_le_positionValue p hm
+    omega
+
+/-- Counted equity never exceeds equity at the marks: the counted rule is never laxer than
+valuing every position at its mark. -/
+theorem counted_le_equity (live : Nat → Bool) (s : Seat)
+    (hm : ∀ p ∈ s.positions, 0 ≤ p.mkt.mark) : countedEquity live s ≤ equity s := by
+  have := sumOver_le _ _ s.positions (fun p hp => countedValue_le_positionValue live p (hm p hp))
+  simp only [countedEquity, equity]
+  omega
+
+/-- Where every market the seat holds lots on may act, counted equity is equity. -/
+theorem counted_eq_equity_of_live (live : Nat → Bool) (s : Seat)
+    (h : ∀ p ∈ s.positions, live p.market = true ∨ p.slot.base = 0) :
+    countedEquity live s = equity s := by
+  have : ∀ l : List Position, (∀ p ∈ l, live p.market = true ∨ p.slot.base = 0) →
+      sumOver (countedValue live) l = sumOver positionValue l := by
+    intro l hl
+    induction l with
+    | nil => rfl
+    | cons p t ih =>
+      simp only [sumOver, countedValue, ite_eq_left (hl p (by simp)),
+        ih (fun q hq => hl q (by simp [hq]))]
+  simp only [countedEquity, equity, this s.positions h]
+
+/-- A seat below maintenance at its marks is liquidatable on any market it holds whose mark
+may act, whatever the state of every other market. -/
+theorem below_maintenance_liquidatable (live : Nat → Bool) (s : Seat) (target : Nat)
+    (hm : ∀ p ∈ s.positions, 0 ≤ p.mkt.mark) (ht : live target = true)
+    (h : belowMaintenance s = true) : isLiquidatable live s target = true := by
+  have := counted_le_equity live s hm
+  simp only [belowMaintenance, decide_eq_true_eq] at h
+  simp only [isLiquidatable, belowCounted, ht, Bool.true_and, decide_eq_true_eq]
+  omega
+
+/-- A position on a market whose mark may not act never makes a seat harder to liquidate,
+wherever it sits among the seat's positions: it adds at most zero to counted equity and its
+maintenance, never negative, to the requirement. -/
+theorem unpriced_leg_never_shields (live : Nat → Bool) (c : Int) (l₁ l₂ : List Position)
+    (p : Position) (target : Nat) (hl : live p.market = false) (hb : p.slot.base ≠ 0)
+    (hm : 0 ≤ p.mkt.mark) (hmm : 0 ≤ p.mkt.mmBps)
+    (h : isLiquidatable live ⟨c, l₁ ++ l₂⟩ target = true) :
+    isLiquidatable live ⟨c, l₁ ++ p :: l₂⟩ target = true := by
+  have hv : countedValue live p ≤ 0 := by
+    simp only [countedValue, hl, hb, Bool.false_eq_true, or_self, ite_false]
+    omega
+  have hmt : 0 ≤ maintenanceSlot p :=
+    Int.mul_nonneg (Int.mul_nonneg (Int.natCast_nonneg _) hm) hmm
+  simp only [isLiquidatable, belowCounted, countedEquity, maintenanceTimesBps,
+    Bool.and_eq_true, decide_eq_true_eq, sumOver_append, sumOver] at h ⊢
+  refine ⟨h.1, ?_⟩
+  have := h.2
   omega
 
 /-- One position is a reduction of another: same market, no larger in absolute size. -/
@@ -416,49 +518,53 @@ less its full penalty. -/
 def freedPerLot (p : Position) (bufferBps penaltyBps : Nat) : Int :=
   p.mkt.mark * (p.mkt.mmBps + bufferBps) - (fullPenalty p.mkt.mark.toNat penaltyBps : Int) * 10000
 
-/-- How far the seat is below maintenance plus the buffer on the target's whole position,
-times 10,000. -/
-def shortfall (s : Seat) (p : Position) (bufferBps : Nat) : Int :=
-  maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps - equity s * 10000
+/-- How far the seat's counted equity is below maintenance plus the buffer on the target's
+whole position, times 10,000. -/
+def shortfall (live : Nat → Bool) (s : Seat) (p : Position) (bufferBps : Nat) : Int :=
+  maintenanceTimesBps s + absLots p.slot * p.mkt.mark * bufferBps - countedEquity live s * 10000
 
 /-- liquidation.rs: `lots_that_restore_margin` for the target position `p` of seat `s`:
-the fewest lots whose takeover brings the seat back to maintenance plus the buffer,
-counting each lot's full penalty. `none` when a lot frees no margin, so no number of
-lots restores it. -/
-def restoreLots (s : Seat) (p : Position) (bufferBps penaltyBps : Nat) : Option Nat :=
+the fewest lots whose takeover brings the seat's counted equity back to maintenance plus
+the buffer, counting each lot's full penalty. `none` when a lot frees no margin, so no
+number of lots restores it. -/
+def restoreLots (live : Nat → Bool) (s : Seat) (p : Position) (bufferBps penaltyBps : Nat) :
+    Option Nat :=
   if freedPerLot p bufferBps penaltyBps ≤ 0 then none
-  else some (ceilDiv (max (shortfall s p bufferBps) 0).toNat (freedPerLot p bufferBps penaltyBps).toNat)
+  else some (ceilDiv (max (shortfall live s p bufferBps) 0).toNat
+    (freedPerLot p bufferBps penaltyBps).toNat)
 
 /-- liquidation.rs: `liquidation_size` before the minimum-size rule: the smallest of the
 requested size, the position and the lots that restore margin. -/
-def chosenSize (s : Seat) (p : Position) (bufferBps penaltyBps requested : Nat) : Nat :=
+def chosenSize (live : Nat → Bool) (s : Seat) (p : Position) (bufferBps penaltyBps requested : Nat) :
+    Nat :=
   min (min requested p.slot.base.natAbs)
-    ((restoreLots s p bufferBps penaltyBps).getD p.slot.base.natAbs)
+    ((restoreLots live s p bufferBps penaltyBps).getD p.slot.base.natAbs)
 
 /-- liquidation.rs: `liquidation_size`: the chosen size, or the whole position if less than
 the minimum size would remain. -/
-def liquidationSize (s : Seat) (p : Position) (bufferBps penaltyBps requested minSize : Nat) :
-    Nat :=
-  let size := chosenSize s p bufferBps penaltyBps requested
+def liquidationSize (live : Nat → Bool) (s : Seat) (p : Position)
+    (bufferBps penaltyBps requested minSize : Nat) : Nat :=
+  let size := chosenSize live s p bufferBps penaltyBps requested
   let left := p.slot.base.natAbs - size
   if 0 < left ∧ left < minSize then p.slot.base.natAbs else size
 
 /-- A liquidation never takes more than the position. -/
-theorem liquidationSize_le (s : Seat) (p : Position) (bufferBps penaltyBps requested minSize : Nat) :
-    liquidationSize s p bufferBps penaltyBps requested minSize ≤ p.slot.base.natAbs := by
-  have h : chosenSize s p bufferBps penaltyBps requested ≤ p.slot.base.natAbs :=
+theorem liquidationSize_le (live : Nat → Bool) (s : Seat) (p : Position)
+    (bufferBps penaltyBps requested minSize : Nat) :
+    liquidationSize live s p bufferBps penaltyBps requested minSize ≤ p.slot.base.natAbs := by
+  have h : chosenSize live s p bufferBps penaltyBps requested ≤ p.slot.base.natAbs :=
     Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_right _ _)
   unfold liquidationSize
   dsimp only
   split <;> omega
 
 /-- Unless the minimum-size rule applies, a liquidation never takes more than requested. -/
-theorem liquidationSize_le_requested (s : Seat) (p : Position)
+theorem liquidationSize_le_requested (live : Nat → Bool) (s : Seat) (p : Position)
     (bufferBps penaltyBps requested minSize : Nat)
-    (h : ¬ (0 < p.slot.base.natAbs - chosenSize s p bufferBps penaltyBps requested ∧
-      p.slot.base.natAbs - chosenSize s p bufferBps penaltyBps requested < minSize)) :
-    liquidationSize s p bufferBps penaltyBps requested minSize ≤ requested := by
-  have h' : chosenSize s p bufferBps penaltyBps requested ≤ requested :=
+    (h : ¬ (0 < p.slot.base.natAbs - chosenSize live s p bufferBps penaltyBps requested ∧
+      p.slot.base.natAbs - chosenSize live s p bufferBps penaltyBps requested < minSize)) :
+    liquidationSize live s p bufferBps penaltyBps requested minSize ≤ requested := by
+  have h' : chosenSize live s p bufferBps penaltyBps requested ≤ requested :=
     Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _)
   unfold liquidationSize
   dsimp only
@@ -515,15 +621,20 @@ theorem sumOver_takeover (f : Position → Int) (s : Seat) (hwf : s.Wf) (p : Pos
       simp [this])
   simpa using this
 
-/-- Taking `n` lots of a settled position at `pen` per lot costs the seat exactly `n * pen`
-of equity: the trade is at the mark less the penalty. -/
-theorem equity_afterTakeover (s : Seat) (hwf : s.Wf) (p : Position) (hp : p ∈ s.positions)
+/-- Taking `n` lots of a settled position on a market whose mark may act, at `pen` per lot,
+costs the seat exactly `n * pen` of counted equity: the trade is at the mark less the
+penalty. -/
+theorem countedEquity_afterTakeover (live : Nat → Bool) (s : Seat) (hwf : s.Wf) (p : Position)
+    (hp : p ∈ s.positions) (hl : live p.market = true)
     (hsettled : p.slot.checkpoint = p.mkt.index) (n pen : Int) :
-    equity (afterTakeover s p.market n pen) = equity s - n * pen := by
+    countedEquity live (afterTakeover s p.market n pen) = countedEquity live s - n * pen := by
   have hv : positionValue (takeLots p n pen) = positionValue p - n * pen := by
     simp only [positionValue, claim, pendingFunding, takeLots, hsettled, direction]
     split <;> grind
-  simp only [equity, afterTakeover, sumOver_takeover positionValue s hwf p hp n pen, hv]
+  have hc : ∀ q : Position, q.market = p.market → countedValue live q = positionValue q :=
+    fun q e => by rw [countedValue, ite_eq_left (Or.inl (e ▸ hl))]
+  simp only [countedEquity, afterTakeover,
+    sumOver_takeover (countedValue live) s hwf p hp n pen, hc p rfl, hc (takeLots p n pen) rfl, hv]
   omega
 
 /-- Taking `n` lots of a position, no more than it holds, lowers the maintenance
@@ -545,11 +656,11 @@ theorem maintenance_afterTakeover (s : Seat) (hwf : s.Wf) (p : Position) (hp : p
 
 /-- When `restoreLots` gives `n`, a lot frees margin, `n` lots cover the shortage and no
 fewer do. -/
-theorem restoreLots_spec (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat)
-    (h : restoreLots s p bufferBps penaltyBps = some n) :
+theorem restoreLots_spec (live : Nat → Bool) (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat)
+    (h : restoreLots live s p bufferBps penaltyBps = some n) :
     0 < freedPerLot p bufferBps penaltyBps ∧
-    max (shortfall s p bufferBps) 0 ≤ n * freedPerLot p bufferBps penaltyBps ∧
-    ∀ k : Nat, max (shortfall s p bufferBps) 0 ≤ k * freedPerLot p bufferBps penaltyBps →
+    max (shortfall live s p bufferBps) 0 ≤ n * freedPerLot p bufferBps penaltyBps ∧
+    ∀ k : Nat, max (shortfall live s p bufferBps) 0 ≤ k * freedPerLot p bufferBps penaltyBps →
       n ≤ k := by
   simp only [restoreLots] at h
   split at h
@@ -557,8 +668,8 @@ theorem restoreLots_spec (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat
   · rename_i hf
     have hfr : 0 < freedPerLot p bufferBps penaltyBps := by omega
     generalize freedPerLot p bufferBps penaltyBps = F at *
-    have hS : 0 ≤ max (shortfall s p bufferBps) 0 := by omega
-    generalize max (shortfall s p bufferBps) 0 = S at *
+    have hS : 0 ≤ max (shortfall live s p bufferBps) 0 := by omega
+    generalize max (shortfall live s p bufferBps) 0 = S at *
     have hspec := ceilDiv_spec S.toNat F.toNat (by omega)
     have hn := Option.some.inj h
     rw [hn] at hspec
@@ -572,35 +683,38 @@ theorem restoreLots_spec (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat
       have : (S.toNat : Int) ≤ k * (F.toNat : Int) := by rw [hF, hS']; exact hk
       exact_mod_cast this
 
-/-- The seat is back at maintenance plus the buffer after `n` of the target's lots are taken,
-each at its full penalty: the buffer is on the lots that remain. -/
-def Restored (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat) : Prop :=
+/-- The seat's counted equity is back at maintenance plus the buffer after `n` of the
+target's lots are taken, each at its full penalty: the buffer is on the lots that remain. -/
+def Restored (live : Nat → Bool) (s : Seat) (p : Position) (bufferBps penaltyBps n : Nat) : Prop :=
   let s' := afterTakeover s p.market n (fullPenalty p.mkt.mark.toNat penaltyBps)
-  maintenanceTimesBps s' + (absLots p.slot - n) * p.mkt.mark * bufferBps ≤ equity s' * 10000
+  maintenanceTimesBps s' + (absLots p.slot - n) * p.mkt.mark * bufferBps ≤
+    countedEquity live s' * 10000
 
 /-- RULES 8: when the lots that restore margin are the size taken (not cut by the request,
-the position or the minimum-size rule), taking them at the full penalty brings the target
-back to maintenance plus the buffer, and taking any fewer would not. -/
-theorem liquidationSize_restores (s : Seat) (hwf : s.Wf) (p : Position) (hp : p ∈ s.positions)
+the position or the minimum-size rule), taking them at the full penalty brings the target's
+counted equity back to maintenance plus the buffer, and taking any fewer would not. The
+target market's mark may act, as the gate requires. -/
+theorem liquidationSize_restores (live : Nat → Bool) (s : Seat) (hwf : s.Wf) (p : Position)
+    (hp : p ∈ s.positions) (hl : live p.market = true)
     (hsettled : p.slot.checkpoint = p.mkt.index)
     (bufferBps penaltyBps requested minSize n : Nat)
-    (hn : restoreLots s p bufferBps penaltyBps = some n) (hreq : n ≤ requested)
+    (hn : restoreLots live s p bufferBps penaltyBps = some n) (hreq : n ≤ requested)
     (hpos : n ≤ p.slot.base.natAbs)
     (hdust : ¬ (0 < p.slot.base.natAbs - n ∧ p.slot.base.natAbs - n < minSize)) :
-    liquidationSize s p bufferBps penaltyBps requested minSize = n ∧
-      Restored s p bufferBps penaltyBps n ∧
-      ∀ k, k < n → ¬ Restored s p bufferBps penaltyBps k := by
-  have hchosen : chosenSize s p bufferBps penaltyBps requested = n := by
+    liquidationSize live s p bufferBps penaltyBps requested minSize = n ∧
+      Restored live s p bufferBps penaltyBps n ∧
+      ∀ k, k < n → ¬ Restored live s p bufferBps penaltyBps k := by
+  have hchosen : chosenSize live s p bufferBps penaltyBps requested = n := by
     simp only [chosenSize, hn, Option.getD_some]
     omega
-  obtain ⟨hfr, hle, hmin⟩ := restoreLots_spec s p bufferBps penaltyBps n hn
+  obtain ⟨hfr, hle, hmin⟩ := restoreLots_spec live s p bufferBps penaltyBps n hn
   have restored : ∀ k : Nat, k ≤ p.slot.base.natAbs →
-      (Restored s p bufferBps penaltyBps k ↔
-        shortfall s p bufferBps ≤ k * freedPerLot p bufferBps penaltyBps) := by
+      (Restored live s p bufferBps penaltyBps k ↔
+        shortfall live s p bufferBps ≤ k * freedPerLot p bufferBps penaltyBps) := by
     intro k hk
     simp only [Restored]
     rw [maintenance_afterTakeover s hwf p hp _ _ hk,
-      equity_afterTakeover s hwf p hp hsettled]
+      countedEquity_afterTakeover live s hwf p hp hl hsettled]
     unfold shortfall freedPerLot
     constructor <;> intro h <;> grind
   refine ⟨?_, ?_, ?_⟩
@@ -664,15 +778,15 @@ theorem maintenance_ge_position (s : Seat) (hwf : s.Wf) (p : Position) (hp : p �
     split <;> exact Int.mul_nonneg (Int.mul_nonneg (Int.natCast_nonneg _) hr'.1) hr'.2
   omega
 
-/-- RULES 8: at the size that restores margin, the target can pay the full penalty on every
-lot, so the cap on the penalty does not bind there. -/
-theorem penalty_uncapped_at_restore (s : Seat) (hwf : s.Wf) (p : Position)
+/-- RULES 8: at the size that restores margin, the target's counted equity pays the full
+penalty on every lot, so the cap on the penalty does not bind there. -/
+theorem penalty_uncapped_at_restore (live : Nat → Bool) (s : Seat) (hwf : s.Wf) (p : Position)
     (hp : p ∈ s.positions) (hnn : ∀ q ∈ s.positions, 0 ≤ q.mkt.mark ∧ 0 ≤ q.mkt.mmBps)
-    (bufferBps penaltyBps n : Nat) (hn : restoreLots s p bufferBps penaltyBps = some n)
+    (bufferBps penaltyBps n : Nat) (hn : restoreLots live s p bufferBps penaltyBps = some n)
     (hpos : n ≤ p.slot.base.natAbs) (hl : 0 < n) :
-    penaltyPerLot (equity s) p.mkt.mark.toNat penaltyBps n =
+    penaltyPerLot (countedEquity live s) p.mkt.mark.toNat penaltyBps n =
       fullPenalty p.mkt.mark.toNat penaltyBps := by
-  obtain ⟨hfr, hle, _⟩ := restoreLots_spec s p bufferBps penaltyBps n hn
+  obtain ⟨hfr, hle, _⟩ := restoreLots_spec live s p bufferBps penaltyBps n hn
   unfold shortfall freedPerLot at hle
   unfold freedPerLot at hfr
   have hM := maintenance_ge_position s hwf p hp hnn
@@ -681,7 +795,7 @@ theorem penalty_uncapped_at_restore (s : Seat) (hwf : s.Wf) (p : Position)
   have e : absLots p.slot = (p.slot.base.natAbs : Int) := rfl
   have hprod : 0 ≤ ((p.slot.base.natAbs : Int) - n) * (p.mkt.mark * (p.mkt.mmBps + bufferBps)) :=
     Int.mul_nonneg (by omega) (Int.mul_nonneg hmk (by omega))
-  have hcap : ((fullPenalty p.mkt.mark.toNat penaltyBps * n : Nat) : Int) ≤ equity s := by
+  have hcap : ((fullPenalty p.mkt.mark.toNat penaltyBps * n : Nat) : Int) ≤ countedEquity live s := by
     push_cast
     generalize (fullPenalty p.mkt.mark.toNat penaltyBps : Int) = pen at *
     grind
@@ -704,7 +818,7 @@ example : sumClaims [⟨3, -300, 0, 0, 0⟩, ⟨-3, 300, 0, 0, 0⟩] 7 =
 example : worstCase ⟨2, -200, 0, 1, 0⟩ = 3 := by decide
 
 private def demo (collateral : Int) : Seat :=
-  ⟨collateral, [⟨0, ⟨2, -200, 0, 1, 0⟩, ⟨100, 1000, 500, 3⟩⟩]⟩
+  ⟨collateral, [⟨0, ⟨2, -200, 0, 1, 0⟩, ⟨100, 1000, 500, 3, 0⟩⟩]⟩
 
 /-- Equity 50 + (200 - 206) = 44; maintenance 2*100*500 = 100000. -/
 example : equity (demo 50) = 44 ∧ maintenanceTimesBps (demo 50) = 100000 := by decide
@@ -719,38 +833,74 @@ example : meetsInitialMargin (demo 50) = true ∧ belowMaintenance (demo 50) = f
 /-- Collateral 5 gives equity -1: below maintenance, so liquidatable on market 0. -/
 example : canLiquidate (fun _ => true) (demo 5) 0 = true := by decide
 
-/-- An unusable mark blocks liquidation, and a market with no position is never a target. -/
+/-- A target whose mark may not act blocks liquidation, and a market with no position is
+never a target. -/
 example : canLiquidate (fun _ => false) (demo 5) 0 = false ∧
     canLiquidate (fun _ => true) (demo 5) 1 = false := by
   decide
 
 /-- The position is found by its market id, wherever it sits in the list. -/
-example : holdsPosition ⟨0, [⟨0, ⟨0, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0⟩⟩, ⟨7, ⟨2, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0⟩⟩]⟩ 7 =
+example : holdsPosition
+    ⟨0, [⟨0, ⟨0, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0, 0⟩⟩, ⟨7, ⟨2, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0, 0⟩⟩]⟩ 7 =
     true := by decide
 
-/-- A stale market the seat holds a position on blocks liquidating it on another market. -/
-example : isLiquidatable (fun m => decide (m = 0))
-    ⟨-1, [⟨0, ⟨1, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0⟩⟩, ⟨1, ⟨1, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0⟩⟩]⟩ 0 = false := by
+/-- Only market 0's mark may act. -/
+private def onlyZero (m : Nat) : Bool := decide (m = 0)
+
+/-- A stale market the seat holds a position on no longer shields it: that leg's profit
+counts as zero, and the seat, healthy at the marks, is liquidated on the other market. -/
+example :
+    belowMaintenance
+      ⟨-1, [⟨0, ⟨1, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0, 0⟩⟩, ⟨1, ⟨1, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0, 0⟩⟩]⟩ = false ∧
+    isLiquidatable onlyZero
+      ⟨-1, [⟨0, ⟨1, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0, 0⟩⟩, ⟨1, ⟨1, 0, 0, 0, 0⟩, ⟨1, 1, 1, 0, 0⟩⟩]⟩ 0 = true := by
   decide
+
+/-- The edge rounds against the position: at mark 3 across 5% the move is ceil(0.15) = 1, so
+a long counts at 2 and a short at 4; past 100% a long counts at zero. -/
+example : edgePrice ⟨0, ⟨1, 0, 0, 0, 0⟩, ⟨3, 0, 0, 0, 500⟩⟩ = 2 ∧
+    edgePrice ⟨0, ⟨-1, 0, 0, 0, 0⟩, ⟨3, 0, 0, 0, 500⟩⟩ = 4 ∧
+    edgePrice ⟨0, ⟨1, 0, 0, 0, 0⟩, ⟨3, 0, 0, 0, 20000⟩⟩ = 0 := by decide
+
+/-- Margin rates 20% and 10%, collateral 1,000: long 10 bought at 1,000 on market 0, marked
+900, and long 10 bought at 1,000 on market 1, whose mark of 1,300 may not act, across 25%. -/
+private def frozenWinner : Seat :=
+  ⟨1000, [⟨0, ⟨10, -10000, 0, 0, 0⟩, ⟨900, 2000, 1000, 0, 2500⟩⟩,
+    ⟨1, ⟨10, -10000, 0, 0, 0⟩, ⟨1300, 2000, 1000, 0, 2500⟩⟩]⟩
+
+/-- At the marks equity is 1,000 - 1,000 + 3,000 = 3,000 against maintenance 2,200, so the
+seat is not below maintenance. Market 1's edge is 1,300 - 325 = 975, worth -250, so counted
+equity is -250 and the seat is liquidated on market 0, never on market 1. -/
+example : equity frozenWinner = 3000 ∧ maintenanceTimesBps frozenWinner = 22000000 ∧
+    belowMaintenance frozenWinner = false ∧
+    edgePrice ⟨1, ⟨10, -10000, 0, 0, 0⟩, ⟨1300, 2000, 1000, 0, 2500⟩⟩ = 975 ∧
+    countedEquity onlyZero frozenWinner = -250 ∧ canLiquidate onlyZero frozenWinner 0 = true ∧
+    canLiquidate onlyZero frozenWinner 1 = false := by
+  decide
+
+/-- The penalty is capped by counted equity: nothing at all here, where equity at the marks
+would pay the full 5 a lot over 10 lots. -/
+example : penaltyPerLot (countedEquity onlyZero frozenWinner) 900 50 10 = 0 ∧
+    penaltyPerLot (equity frozenWinner) 900 50 10 = 5 := by decide
 
 /-- A seat long 100 lots bought at 100 on market 0, at mark 100 with 5% maintenance. -/
 private def sizingSeat (collateral : Int) : Seat :=
-  ⟨collateral, [⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0⟩⟩]⟩
+  ⟨collateral, [⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0, 0⟩⟩]⟩
 
 /-- Equity 400 against maintenance 500, buffer 2% and penalty 0.5% of the mark: the
 shortage is 3,000,000 over 60,000 freed per lot, so 50 lots restore it. -/
-example : restoreLots (sizingSeat 400) ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0⟩⟩ 200 50 =
-    some 50 := by decide
+example : restoreLots (fun _ => true) (sizingSeat 400)
+    ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0, 0⟩⟩ 200 50 = some 50 := by decide
 
 /-- Asking for 20 lots takes 20; asking for 200 is cut to the 50 that restore margin; a
 50-lot minimum with 50 left is no dust, but a 60-lot minimum takes the whole 100. -/
 example :
-    liquidationSize (sizingSeat 400) ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0⟩⟩ 200 50 20 2
-        = 20 ∧
-    liquidationSize (sizingSeat 400) ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0⟩⟩ 200 50 200 2
-        = 50 ∧
-    liquidationSize (sizingSeat 400) ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0⟩⟩ 200 50 200 60
-        = 100 := by
+    liquidationSize (fun _ => true) (sizingSeat 400)
+        ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0, 0⟩⟩ 200 50 20 2 = 20 ∧
+    liquidationSize (fun _ => true) (sizingSeat 400)
+        ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0, 0⟩⟩ 200 50 200 2 = 50 ∧
+    liquidationSize (fun _ => true) (sizingSeat 400)
+        ⟨0, ⟨100, -10000, 0, 0, 0⟩, ⟨100, 1000, 500, 0, 0⟩⟩ 200 50 200 60 = 100 := by
   decide
 
 /-- Full penalty at mark 1000, 50 bps is ceil(5.0) = 5; equity 12 over 3 lots caps it

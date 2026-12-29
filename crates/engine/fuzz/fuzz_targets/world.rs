@@ -1,6 +1,7 @@
 //! A small exchange in memory for the fuzz targets that need seats and markets: perp
-//! markets with no taker fee and no funding, seats opened, funded and traded through the
-//! engine's own calls, and custody counted as the deposits made.
+//! markets with a taker fee and a funding clock that charges longs at the cap, seats
+//! opened, funded and traded through the engine's own calls, and custody counted as the
+//! deposits made.
 #![allow(dead_code)]
 
 use bytemuck::Zeroable;
@@ -8,6 +9,14 @@ use noirwire_orderbook_engine::*;
 
 pub const MARK: u64 = 1_000;
 const START: i64 = 1_000_000;
+pub const TAKER_FEE_BPS: u16 = 10;
+/// The most funding a market charges, per eight hours: its whole margin gap.
+const FUNDING_CAP_BPS: u16 = 500;
+/// The funding clock's interest rate, in micro-basis-points per eight hours: the cap, so
+/// every step charges longs the most it may.
+const FUNDING_RATE_MICRO_BP: u32 = FUNDING_CAP_BPS as u32 * 1_000_000;
+/// The funding step, in seconds: short, so a few minutes of a run already charge.
+const FUNDING_INTERVAL: i64 = 60;
 const BOOK: usize = 16;
 const JOURNAL: usize = MAX_FILLS + PLACE_JOURNAL_EXTRA_ENTRIES + LIQUIDATION_JOURNAL_ENTRIES;
 
@@ -54,7 +63,8 @@ pub struct Staged {
 
 /// Three markets with the penalty and insurance share the input picks, a keeper, an
 /// insurance seat, and up to seven traders each with a position on every market it picks
-/// and perhaps a resting bid, opened at the mark; then the marks move.
+/// and perhaps a resting bid, opened at the mark with the margin and fees it takes; then up
+/// to eight hours of funding pass and the marks move.
 pub fn stage(input: &mut Input) -> Staged {
     let holders = 1 + input.byte() % 7;
     let penalty = input.within(0, 190) as u16;
@@ -77,8 +87,9 @@ pub fn stage(input: &mut Input) -> Staged {
     for _ in 0..holders {
         let lots: [i64; USED] = core::array::from_fn(|_| input.within(0, 40) as i64 - 20);
         let spare = input.within(0, 800);
-        let margin: u64 = lots.iter().map(|lots| lots.unsigned_abs()).sum::<u64>() * MARK / 10;
-        let seat = w.funded(margin + spare + 1);
+        let notional: u64 = lots.iter().map(|lots| lots.unsigned_abs()).sum::<u64>() * MARK;
+        let fees = notional * u64::from(TAKER_FEE_BPS) / 10_000 + USED as u64;
+        let seat = w.funded(notional / 10 + fees + spare + 1);
         for (market, lots) in lots.iter().enumerate() {
             let size = lots.unsigned_abs();
             if *lots > 0 {
@@ -94,6 +105,7 @@ pub fn stage(input: &mut Input) -> Staged {
             w.place(market, seat, &resting);
         }
     }
+    w.pass_time(input.within(0, 8 * 3_600));
     for market in 0..USED {
         let mark = 10 * input.within(30, 200);
         w.set_mark(market, mark);
@@ -106,9 +118,10 @@ pub fn stage(input: &mut Input) -> Staged {
     }
 }
 
-/// Stands in for SHA-256, which only the fill receipts read: any fixed function of the
-/// bytes serves a run that never checks a receipt.
-fn digest(data: &[u8]) -> [u8; 32] {
+/// Stands in for SHA-256, which only the fill receipts read: a fixed function of the bytes
+/// that starts with an input of up to 32 bytes, a receipt's among them, so the receipts of
+/// secrets that differ in their first eight bytes differ.
+pub fn digest(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (at, byte) in data.iter().enumerate() {
         out[at % 32] = out[at % 32].rotate_left(3) ^ byte;
@@ -116,14 +129,17 @@ fn digest(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// A perp market of id `market_id`: ten percent initial margin, five maintenance, no
-/// fee, no funding, the penalty and the insurance seat's share of it given.
+/// A perp market of id `market_id`: ten percent initial margin, five maintenance, the
+/// taker fee, funding capped at the margin gap per eight hours in steps of a minute, the
+/// penalty and the insurance seat's share of it given.
 pub fn perp(market_id: u8, penalty_bps: u16, insurance_share_bps: u16) -> MarketParams {
     let params = MarketParams {
         tick: 10,
         base_lot: 1,
         min_size: 1,
-        funding_interval: 3_600,
+        taker_fee_bps: TAKER_FEE_BPS,
+        funding_cap_bps: FUNDING_CAP_BPS,
+        funding_interval: FUNDING_INTERVAL,
         max_price_age: 60,
         open_interest_cap: 1_000_000,
         position_cap: MAX_OPEN_INTEREST_CAP,
@@ -151,9 +167,26 @@ pub struct Market {
     pub bids: Vec<Order>,
     pub asks: Vec<Order>,
     pub price: Price,
+    pub clock: FundingClock,
 }
 
 impl Market {
+    /// Brings the funding clock up to `now` under the mark in force, as a change of an
+    /// input of a step must first: every step that ended is written into the book's index.
+    fn settle_funding(&mut self, now: i64) {
+        let inputs = StepInputs::of(
+            &self.params,
+            &self.price,
+            false,
+            PauseRecord::default(),
+            FUNDING_RATE_MICRO_BP,
+            0,
+            1,
+            1_000_000,
+        );
+        touch_clock(&mut self.clock, &mut self.book, &inputs, now, true).unwrap();
+    }
+
     pub fn view(&mut self) -> MarketMut<'_> {
         MarketMut {
             params: &mut self.params,
@@ -237,6 +270,8 @@ impl World {
             sidecar: None,
         };
         for params in markets {
+            let mut clock = FundingClock::default();
+            start_clock(&mut clock, params.funding_interval, START).unwrap();
             world.markets.push(Market {
                 params,
                 book: BookHeader {
@@ -251,6 +286,7 @@ impl World {
                     publish_time: START,
                     accepted_at: START,
                 },
+                clock,
             });
         }
         for reserved in [FEE_SEAT, INSURANCE_SEAT] {
@@ -403,13 +439,29 @@ impl World {
         )
     }
 
-    /// Moves the mark of `market`, stamped now, as a feed that passed every check would.
+    /// Moves the mark of `market`, stamped now, as a feed that passed every check would,
+    /// once the funding steps that ended under the old mark are written.
     pub fn set_mark(&mut self, market: usize, price: u64) {
+        self.markets[market].settle_funding(self.now);
         self.markets[market].price = Price {
             price,
             publish_time: self.now,
             accepted_at: self.now,
         };
+    }
+
+    /// Lets `seconds` pass, every mark published again at least once a price age so each
+    /// funding step that ends in the time charges.
+    pub fn pass_time(&mut self, seconds: u64) {
+        let end = self.now + seconds as i64;
+        while self.now < end {
+            let age = self.markets.iter().map(|m| m.params.max_price_age).min();
+            self.now = (self.now + age.unwrap_or(1).max(1)).min(end);
+            for market in 0..self.markets.len() {
+                let price = self.markets[market].price.price;
+                self.set_mark(market, price);
+            }
+        }
     }
 
     pub fn insurance(&self) -> i128 {
