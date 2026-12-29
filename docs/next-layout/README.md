@@ -76,7 +76,8 @@ Retired at activation: old trigger book `["trigger", id]`, old `["stats"]`, `["l
 | 9 | `sessions` | as built: closing a stock or metal market (05 7.8) |
 | 10 to 13 | `sizing`, `group_caps`, `profit_wait`, `house_first` | the loss bounds (08, 06 3.2) |
 | 14 | `wind_down` | `start_wind_down_v4`, the start of the dead-feed wind-down (05 7.9); its settlements, `settle_wound_down_v4` and `settle_wound_down_range_v4`, read the market's own record, not the bit |
-| 15 to 31 | reserved | must be zero |
+| 15 | `group_wait` | the profit wait of bit 12 scoped by market group (08 4.2); needs bits 10 to 12, and opens only while no profit waits across the exchange (`GroupWaitUnsettled`) |
+| 16 to 31 | reserved | must be zero |
 
 A clear bit refuses with `FeatureGateClosed` (194). Clearing an optional bit never blocks a cancel, reduce, fire, reap, withdraw, release or liquidation.
 
@@ -92,6 +93,7 @@ A clear bit refuses with `FeatureGateClosed` (194). Clearing an optional bit nev
 | 220 to 234 as built | 05 funding and sessions (220 to 226 assigned, 06 12.3) | 325 to 327 | 07 orders (as built 326 `MarginRiseWhilePaused` and 327 `MarginRiseNotDue`, both of `update_market_v4`, 05 5.3; `CancelLimitInvalid` is 201, not 327; 325 unused) |
 | | | 328 to 340 | unassigned (as built 328 `MarginRiseNeedsExt` of `update_market_v4`, 05 5.3, and 331 `DepositClaimEmpty`; 332 retired, never reassigned) |
 | | | 380 to 382 | 03 deposit claims: 380 `ClaimBookFull`, 381 `ClaimBookCorrupt`, 382 `ClaimBookInUse` |
+| | | 410, 430 | 08 group wait: 410 `GroupWaitUnsettled` (4.2), 430 `GroupChangeUnsettled` (2.4) |
 
 ### Constants with their owner
 
@@ -144,7 +146,7 @@ W counts writable accounts including the fee payer, Keys counts every account ke
 | `inbox_credit_v4` (8 views) | 03 | 13 | 17 | 14,946,932 | n/a |
 | `deposit_v4` | 03 | 7 (8 with a separate payer) | 12 | 14,906,814 | n/a |
 | `vault_close_epoch_v4`, `vault_bootstrap_v4`, `vault_request_deposit_v4` | 04 | 3 | 15 | 15,475,844 | 19,106,948 |
-| `vault_claim_v4` | 04 | 3 | 5 | 14,906,064 | n/a |
+| `vault_claim_v4` | 04 | 3 (4 with the pool on) | 7 | 14,906,916 | n/a |
 | `create_market_v4` | 05 | 14 | 18 | under 0.2 MB (no pool page) | n/a |
 | `set_session_v4`, `sync_price_v4` | 05 | 6, 4 | 10 | under 0.2 MB | n/a |
 | `convert_triggers_v4` (migration) | 06 | 12 | 18 | 26,613,880 | 56,058,172 |
