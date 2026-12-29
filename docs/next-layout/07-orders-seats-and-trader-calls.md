@@ -4,7 +4,7 @@ This file specifies the order, cancel, seat and trader instructions of NWX4: `pl
 
 Marks, as in the other files: (code) read from source with `file:line`; (derived) arithmetic shown; (proposed) a choice made here; (measured) read from a run, with its scope; (estimate) a compute figure with no measurement behind it. Notation: `(s)` signer, `(w)` writable, `(r)` read only. `W` counts writable accounts including the fee payer. Keys count every account key including the program. `X` is exchange (r) and root4 (r). A loaded-bytes figure is the sum of the account sizes of README section 3, launch (pool page 563,328, heap 30,588) and maximum (pool page 4,194,432, heap 426,048), the lengths of file 01 4.
 
-Hard limits every figure respects: 37 writable accounts per transaction including the fee payer; 64 MiB (67,108,864 bytes) of loaded account data; the default 32 KiB heap; about 1.4 million compute units (assumed, not measured); trading is a single writer on the ledger.
+Every figure respects the hard limits of README section 1; trading is a single writer on the ledger.
 
 ---
 

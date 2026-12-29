@@ -833,7 +833,7 @@ As built (`instructions/v4_attached_exits.rs`, engine `audit_heap_range` and `He
 
 ### 12.8 Admin calls
 
-Rent convention (file README, "Rent sponsor"): an instruction that creates or grows an account lists `exchange (w, sponsor)`, `rent vault (w)` and `magic program (r)`, as the live `extend_ledger` and `grow_account` do (code `programs/noirwire-orderbook/src/instructions/setup.rs:567-585`, `376-395`). `exchange` is therefore writable here.
+Rent convention (README section 2), as the live `extend_ledger` and `grow_account` do (code `programs/noirwire-orderbook/src/instructions/setup.rs:567-585`, `376-395`). `exchange` is therefore writable here.
 
 | Instruction | Accounts | Arguments | W | Keys |
 | --- | --- | --- | --- | --- |
