@@ -71,16 +71,16 @@ describe("the wind-down builders and record", () => {
     expect(WIND_DOWN).to.equal(16_384);
   });
 
-  it("start a wind-down signed by the admin, naming the bound price account and the market's page, with the market id and the price", () => {
-    const admin = key(1);
+  it("start a wind-down signed by whoever starts it, the admin or anyone else, naming the bound price account and the market's page, with the market id and the price", () => {
+    const starter = key(1);
     const oracle = key(2);
     const start = startWindDown(12, 0x0102_0304_0506n, {
-      admin,
+      starter,
       oraclePrice: oracle,
     });
     expect(start.programId.equals(PROGRAM_ID)).to.equal(true);
     expect(accountsOf(start)).to.deep.equal([
-      signed(admin),
+      signed(starter),
       read(addresses.exchange),
       read(next.root4),
       written(addresses.market(12)),
@@ -108,6 +108,7 @@ describe("the wind-down builders and record", () => {
       written(addresses.book(9)),
       read(addresses.priceFeed(9)),
       written(marketExtAddress(PROGRAM_ID, 9)),
+      written(next.stats4),
       written(next.riskPage(0)),
       written(next.riskPage(1)),
       written(next.riskPage(2)),
@@ -129,6 +130,7 @@ describe("the wind-down builders and record", () => {
       written(addresses.book(3)),
       read(addresses.priceFeed(3)),
       written(marketExtAddress(PROGRAM_ID, 3)),
+      written(next.stats4),
       written(next.riskPage(0)),
     ]);
     expect(

@@ -13,6 +13,13 @@ export const PROFIT_WAIT = 1 << 12;
 /** Bit 13, `house_first`: the house seat takes a bankrupt position at its bankruptcy price before insurance pays. */
 export const HOUSE_FIRST = 1 << 13;
 
+/**
+ * Bit 15, `group_wait`: profit waits only for the market groups a seat traded in during
+ * their wait, and for every seat while a market has an incident or records a loss. Needs
+ * `PROFIT_WAIT`, and opens only while nothing waits.
+ */
+export const GROUP_WAIT = 1 << 15;
+
 /** The longest profit wait, in seconds. */
 export const MAX_PROFIT_WAIT = 7 * 24 * 3_600;
 /** The shortest profit wait that applies, in seconds: a setting below it, zero by default, waits this long. */

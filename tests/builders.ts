@@ -310,7 +310,7 @@ export function builtInstructions(
     set_loss_settings_v4: next.setLossSettings(admin, 3_600, 0),
     clear_insurance_spent_v4: next.clearInsuranceSpent(admin, 1),
     start_wind_down_v4: startWindDown(7, 1n, {
-      admin,
+      starter: admin,
       oraclePrice: other,
       programId: instructions.programId,
     }),

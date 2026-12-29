@@ -364,6 +364,8 @@ export type RiskPage = {
   page: number;
   /** Bit `r` is set when row `r` holds a created market. */
   present: number;
+  /** While the `group_wait` gate is open, the last time, in Unix seconds, a write found a record on a row of the page: every seat's profit waits until the profit wait has passed since. 0 when none has. */
+  wideAt: number;
   writtenAt: bigint;
   /** Row `r` is market id `8 * page + r`; null where its present bit is clear. */
   rows: (RiskRow | null)[];
@@ -405,13 +407,14 @@ export function decodeRiskPage(data: Uint8Array): RiskPage {
   reader.seek(HEADER_LEN);
   const page = reader.u8();
   const present = reader.u8();
+  const wideAt = reader.u32();
   reader.seek(24);
   const writtenAt = reader.i64();
   const rows = Array.from({ length: RISK_ROWS_PER_PAGE }, (_, at) => {
     reader.seek(RISK_ROWS_AT + at * RISK_ROW_LEN);
     return (present >> at) & 1 ? riskRow(reader) : null;
   });
-  return { ready, page, present, writtenAt, rows };
+  return { ready, page, present, wideAt, writtenAt, rows };
 }
 
 /** The row of `marketId` in `page`; throws when the page does not hold it. */

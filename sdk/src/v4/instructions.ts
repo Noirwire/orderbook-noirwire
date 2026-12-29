@@ -393,13 +393,20 @@ export class InstructionsV4 {
     );
   }
 
-  /** The admin sets the root record's feature gates to `gates`: `CORE4`, `NEW_CLAIMS` and `ATTACHED_EXITS`, one newly set bit a call. */
-  setFeatures(admin: PublicKey, gates: number) {
+  /**
+   * The admin sets the root record's feature gates to `gates`, one newly set bit a call.
+   * A change that opens `GROUP_WAIT`, by its own bit or by a gate under a stored one,
+   * names in `riskPages` the page of every perp market the root record names, by rising
+   * page number, and is refused `GroupWaitUnsettled` while profit waits; any other names
+   * none.
+   */
+  setFeatures(admin: PublicKey, gates: number, riskPages: number[] = []) {
     return this.instruction(
       [
         signer(admin),
         readonly(this.addresses.exchange),
         writable(this.next.root4),
+        ...this.riskPageMetas(riskPages),
       ],
       instructionData("set_features_v4").u32(gates).build(),
     );
@@ -1057,6 +1064,7 @@ export class InstructionsV4 {
   private coverMetas(marketId: number, poolPages?: number[]): Meta[] {
     return [
       readonly(this.addresses.exchange),
+      readonly(this.next.root4),
       writable(this.addresses.ledger),
       writable(this.addresses.market(marketId)),
       writable(this.next.riskPageOf(marketId)),
@@ -1352,12 +1360,17 @@ export class InstructionsV4 {
     );
   }
 
-  /** `clearInsuranceSpent`: the admin zeroes a market's insurance spend and its mark of a capped shortfall. */
+  /**
+   * `clearInsuranceSpent`: the admin zeroes a market's insurance spend and its mark of a
+   * capped shortfall. It names the root record, read for the page stamp of the row it
+   * writes.
+   */
   clearInsuranceSpent(admin: PublicKey, marketId: number) {
     return this.instruction(
       [
         signer(admin),
         readonly(this.addresses.exchange),
+        readonly(this.next.root4),
         writable(this.next.riskPage(Math.floor(marketId / 8))),
       ],
       instructionData("clear_insurance_spent_v4").u8(marketId).build(),

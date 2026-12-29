@@ -2,7 +2,8 @@
  * A dead-feed wind-down on the next layout
  * (docs/next-layout/05-markets-risk-funding-and-sessions.md, 7.9): the admin closes a perp
  * market whose feed has been silent for `dead_after` seconds at one settlement price,
- * within the market's move band of its last mark, and anyone then settles every seat's
+ * within the market's move band of its last mark (anyone may, at the last mark, after twice
+ * as long), and anyone then settles every seat's
  * position on it at that price. `decodeMarketExt(data).windDown` reads the record.
  */
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
@@ -14,7 +15,7 @@ import { AddressesV4 } from "./accounts.js";
 import { marketExtAddress } from "./funding.js";
 import type { PoolPart } from "./instructions.js";
 
-/** Bit 14 of the root record's `gates`, `wind_down`: the admin may wind a market with a dead feed down. It needs no other bit, and gates only the start: a market already wound down settles whatever it says. */
+/** Bit 14 of the root record's `gates`, `wind_down`: a market with a dead feed may be wound down. It needs no other bit, and gates only the start: a market already wound down settles whatever it says. */
 export const WIND_DOWN = 1 << 14;
 
 /** The program's `MAX_PRICE`, the highest price it takes, in quote atoms a lot. */
@@ -41,12 +42,13 @@ const readonly = (pubkey: PublicKey): Meta => ({
 });
 
 /**
- * What `start_wind_down_v4` names besides the market: the admin, who signs, and the
- * price account the market's feed is bound to (`PriceFeed.binding.account`), whose
- * newest observation the start reads.
+ * What `start_wind_down_v4` names besides the market: the starter, who signs (the admin,
+ * or anyone once the feed has been silent twice as long), and the price account the
+ * market's feed is bound to (`PriceFeed.binding.account`), whose newest observation the
+ * start reads.
  */
 export type StartWindDownAccounts = {
-  admin: PublicKey;
+  starter: PublicKey;
   oraclePrice: PublicKey;
   programId?: PublicKey;
 };
@@ -65,16 +67,18 @@ export type SettleWoundDownAccounts = PoolPart & {
 };
 
 /**
- * Admin only: winds market `marketId` down at `price`, in quote atoms a lot, once its
+ * Winds market `marketId` down at `price`, in quote atoms a lot. The admin may once its
  * feed has been silent for `dead_after` seconds and its mark is older than the market's
- * `maxPriceAge`. Refused, changing nothing, with
- * `WindDownState` on a market that is not a perp or is wound down already,
- * `WindDownEarly` while the feed is not silent or the mark is no older than that,
- * `WindDownPrice` for a price outside
- * `windDownBand`, `WrongPriceAccount` unless `oraclePrice` is the account the feed
- * is bound to, and the read's own error (`WrongPriceAccountOwner` to
+ * `maxPriceAge`, at a price inside `windDownBand`, while the exchange is paused too.
+ * Anyone else may once the feed has been silent for twice `dead_after`, at exactly the
+ * last mark, and is refused with `ExchangePaused` while the exchange is paused. Refused,
+ * changing nothing, with `WindDownState` on a market that is not a perp or is wound down
+ * already, `WindDownEarly` while the feed is not silent long enough or the mark is no
+ * older than `maxPriceAge`, `WindDownPrice` for a price outside `windDownBand` (for anyone
+ * but the admin, any price but the last mark), `WrongPriceAccount` unless `oraclePrice` is
+ * the account the feed is bound to, and the read's own error (`WrongPriceAccountOwner` to
  * `WrongPriceExponent`) when that account holds no observation that can be read. The
- * market becomes paused for good. It runs while the exchange is paused.
+ * market becomes paused for good.
  */
 export function startWindDown(
   marketId: number,
@@ -87,7 +91,7 @@ export function startWindDown(
   return new TransactionInstruction({
     programId,
     keys: [
-      signer(accounts.admin),
+      signer(accounts.starter),
       readonly(addresses.exchange),
       readonly(next.root4),
       writable(addresses.market(marketId)),
@@ -126,6 +130,7 @@ function settleKeys(
       writable(addresses.book(marketId)),
       readonly(addresses.priceFeed(marketId)),
       writable(marketExtAddress(programId, marketId)),
+      writable(next.stats4),
       ...accounts.riskPages.map((page) => writable(next.riskPage(page))),
       ...pool,
     ],

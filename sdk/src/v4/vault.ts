@@ -561,14 +561,21 @@ export class VaultInstructionsV4 {
     );
   }
 
-  /** Everything owed to the signer moves to its own seat `seat`. */
-  claim(owner: PublicKey, seat: number) {
+  /**
+   * Everything owed to the signer moves to its own seat `seat`. Pass `poolOn` once the
+   * pool is on: it names the sidecar writable, where the claim marks the seat to wait with
+   * every market group then waiting, and without it the call is refused
+   * `PrincipalUnnamed`.
+   */
+  claim(owner: PublicKey, seat: number, poolOn = false) {
     return this.instruction(
       [
         signer(owner),
         readonly(this.addresses.exchange),
         writable(this.vault),
         writable(this.addresses.ledger),
+        readonly(this.next.root4),
+        poolOn ? writable(this.next.sidecar) : readonly(this.next.sidecar),
       ],
       instructionData("vault_claim_v4").u32(seat).build(),
     );

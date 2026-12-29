@@ -77,6 +77,7 @@ import {
   EXIT_WHOLE,
   HOME_PAGES_ON,
   InstructionsV4,
+  VaultInstructionsV4,
   MarginInstructionsV4,
   RESULT_MARGIN_MODE,
   RESULT_MOVE_ISOLATED,
@@ -2417,6 +2418,79 @@ describe("the rollup token account of a trader, made from the SDK's own builders
   });
 });
 
+describe("the next layout's feature switches", () => {
+  it("name the risk pages it is given read only after the root record, and none without", () => {
+    const next = new InstructionsV4();
+    const addresses = new AddressesV4(PROGRAM_ID);
+    const admin = PublicKey.unique();
+    expect(next.setFeatures(admin, 1).keys).to.have.length(3);
+    expect(
+      next
+        .setFeatures(admin, 1, [0, 2])
+        .keys.slice(3)
+        .map(({ pubkey, isSigner, isWritable }) => ({
+          pubkey: pubkey.toBase58(),
+          isSigner,
+          isWritable,
+        })),
+    ).to.deep.equal(
+      [0, 2].map((page) => ({
+        pubkey: addresses.riskPage(page).toBase58(),
+        isSigner: false,
+        isWritable: false,
+      })),
+    );
+  });
+});
+
+describe("the next layout's vault claim", () => {
+  it("names the root record read only and the sidecar, writable once the pool is on", () => {
+    const vault = new VaultInstructionsV4();
+    const addresses = new AddressesV4(PROGRAM_ID);
+    const owner = PublicKey.unique();
+    const tail = (poolOn?: boolean) =>
+      vault
+        .claim(owner, 2, poolOn)
+        .keys.slice(4)
+        .map(({ pubkey, isWritable }) => ({
+          pubkey: pubkey.toBase58(),
+          isWritable,
+        }));
+    for (const [poolOn, isWritable] of [
+      [undefined, false],
+      [true, true],
+    ] as const) {
+      expect(tail(poolOn)).to.deep.equal([
+        { pubkey: addresses.root4.toBase58(), isWritable: false },
+        { pubkey: addresses.sidecar.toBase58(), isWritable },
+      ]);
+    }
+  });
+});
+
+describe("the next layout's shortfall covers", () => {
+  it("name the root record read only after the exchange, for the page stamp of the row they write", () => {
+    const next = new InstructionsV4();
+    const addresses = new Addresses(PROGRAM_ID);
+    const root4 = new AddressesV4(PROGRAM_ID).root4;
+    for (const cover of [
+      next.coverShortfall(3, 1),
+      next.coverShortfallRange(3, 1, 2),
+    ]) {
+      expect(
+        cover.keys.slice(0, 3).map(({ pubkey, isWritable }) => ({
+          pubkey: pubkey.toBase58(),
+          isWritable,
+        })),
+      ).to.deep.equal([
+        { pubkey: addresses.exchange.toBase58(), isWritable: false },
+        { pubkey: root4.toBase58(), isWritable: false },
+        { pubkey: addresses.ledger.toBase58(), isWritable: true },
+      ]);
+    }
+  });
+});
+
 describe("the risk page's loss fields", () => {
   const ROW_AT = 32;
   const pageWith = (row: (bytes: Buffer) => void) => {
@@ -2443,6 +2517,18 @@ describe("the risk page's loss fields", () => {
       insuranceSpent: 7_000n,
       settledAt: 1_700_000_000n,
     });
+  });
+
+  it("reads when the page last found a record from header bytes 18 to 21", () => {
+    const data = pageWith(() => {});
+    data.writeUInt32LE(1_700_000_000, 18);
+    data.writeBigInt64LE(1_800_000_000n, 24);
+    const page = decodeRiskPage(data);
+    expect(page).to.include({
+      wideAt: 1_700_000_000,
+      writtenAt: 1_800_000_000n,
+    });
+    expect(decodeRiskPage(pageWith(() => {})).wideAt).to.equal(0);
   });
 
   it("reads a row with no loss mark as not waiting on a debt", () => {

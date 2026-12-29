@@ -187,6 +187,8 @@ const { nextStart, nextMarket, named } = accountsCursor(result.orderSeq);
 
 `lossSettingsOf(root4)` reads `{ profitWait, deadAfter }`, and `lossSettingsInBounds` checks a pair before `setLossSettings(admin, profitWait, deadAfter)` sends it. With `PROFIT_WAIT` on, a withdrawal above a seat's principal waits after an incident for `profitWait` seconds, never less than `MIN_PROFIT_WAIT` (3,600) and never more than `MAX_PROFIT_WAIT` (seven days), so a setting of 0 waits `MIN_PROFIT_WAIT`. `deadAfter` is `MIN_DEAD_AFTER` (3,600) to `MAX_DEAD_AFTER` (seven days), and the `WIND_DOWN` gate does not open before it is stored. `groupRoom(shareBps, insurance, spentByGroup, group)` is what a group may still spend.
 
+With `GROUP_WAIT` on as well, profit waits only for the market groups a seat traded in during their wait, and for every seat while any market has an incident or records a loss, or inside the wait after a record. A risk page's `wideAt` (`decodeRiskPage`) is when a write last found such a record. The admin opens `GROUP_WAIT` only while nothing waits.
+
 ```ts
 const { profitWait, deadAfter } = lossSettingsOf(root4Data);
 const wait = Math.max(profitWait, MIN_PROFIT_WAIT);
@@ -194,14 +196,14 @@ const wait = Math.max(profitWait, MIN_PROFIT_WAIT);
 
 ### The vault
 
-`VaultInstructionsV4` builds the vault's calls and `decodeVault(data)` reads it. A holder asks with `requestDeposit(owner, seat, amount, valued)` or `requestWithdraw(owner, shares)` (`cancelDeposit(owner)` takes a pending deposit back), anyone prices the epoch with `closeEpoch(payer, valued)`, and the holder moves what it is owed to its own seat with `claim(owner, seat)`. `valued` is a `ValuedCall`: `riskPages`, and `poolPages` once the pool is on. `valueOfShares(vault, shares)` is what shares were worth at the last close, `doorAdmits(vault, owner)` says whether the door lets an owner request a deposit, and `decodeVaultClose` and `decodeVaultOrderResult` read the return data of a close and of `vaultPlace` and `vaultCancel`.
+`VaultInstructionsV4` builds the vault's calls and `decodeVault(data)` reads it. A holder asks with `requestDeposit(owner, seat, amount, valued)` or `requestWithdraw(owner, shares)` (`cancelDeposit(owner)` takes a pending deposit back), anyone prices the epoch with `closeEpoch(payer, valued)`, and the holder moves what it is owed to its own seat with `claim(owner, seat, poolOn)`, `poolOn` true once the pool is on, when the claim names the sidecar writable. `valued` is a `ValuedCall`: `riskPages`, and `poolPages` once the pool is on. `valueOfShares(vault, shares)` is what shares were worth at the last close, `doorAdmits(vault, owner)` says whether the door lets an owner request a deposit, and `decodeVaultClose` and `decodeVaultOrderResult` read the return data of a close and of `vaultPlace` and `vaultCancel`.
 
 ```ts
 const vault = new VaultInstructionsV4();
 
 vault.requestDeposit(owner, seat, 1_000_000n, { riskPages, poolPages });
 vault.closeEpoch(payer, { riskPages, poolPages });
-vault.claim(owner, seat);
+vault.claim(owner, seat, true);
 ```
 
 ### Sessions
@@ -214,13 +216,25 @@ next.setSession(authority, marketId, SESSION.closed);
 
 ### Winding down a market with a dead feed
 
-With the `WIND_DOWN` gate on, the admin closes a perp market whose feed has been silent for `deadAfter` seconds at one settlement price, and anyone then settles every seat's position on it at that price, with no fee and no reward. `startWindDown(marketId, price, { admin, oraclePrice })` starts it, naming as `oraclePrice` the oracle account the market's feed is bound to (`decodePriceFeed(data).binding.account`): the program reads that account's newest observation too, so a feed that still publishes is never wound down, and any other account is refused with `WrongPriceAccount`. The start runs while the exchange is paused, and the market is paused for good. `windDownBand(mark, params)` gives the prices it takes, within the market's `maxMoveBps` of its last mark, and is null for a market with no mark. `settleWoundDown(marketId, seat, accounts)` settles one seat and `settleWoundDownRange(marketId, start, count, accounts)` every seat of a range; `accounts` names the risk pages (the market's own, or every perp market's while `GROUP_CAPS` is on), each writable, since under `PROFIT_WAIT` a settlement may mark a closed market's row on any of them (`DebtMarkUnnamed` for a page named read only), and, once the pool is on, `poolPages`. A seat that holds nothing there is a success that changes nothing. A settlement runs while the exchange is paused, as a liquidation does, and is admitted by the market's own record, not by `WIND_DOWN`, which gates only the start. `decodeMarketExt(data).windDown` reads the record: `price`, 0 on a market that is not wound down, and the `shortLots` not yet settled.
+With the `WIND_DOWN` gate on, the admin closes a perp market whose feed has been silent for `deadAfter` seconds at one settlement price, and anyone then settles every seat's position on it at that price, with no fee and no reward. Anyone else may start it too once the feed has been silent for twice `deadAfter`, at exactly the market's last mark, and not while the exchange is paused. `startWindDown(marketId, price, { starter, oraclePrice })` starts it, signed by `starter`, naming as `oraclePrice` the oracle account the market's feed is bound to (`decodePriceFeed(data).binding.account`): the program reads that account's newest observation too, so a feed that still publishes is never wound down, and any other account is refused with `WrongPriceAccount`. The admin's start runs while the exchange is paused, and the market is paused for good. `windDownBand(mark, params)` gives the prices it takes, within the market's `maxMoveBps` of its last mark, and is null for a market with no mark. `settleWoundDown(marketId, seat, accounts)` settles one seat and `settleWoundDownRange(marketId, start, count, accounts)` every seat of a range; `accounts` names the risk pages (the market's own, or every perp market's while `GROUP_CAPS` is on), each writable, since under `PROFIT_WAIT` a settlement may mark a closed market's row on any of them (`DebtMarkUnnamed` for a page named read only), and, once the pool is on, `poolPages`. A seat that holds nothing there is a success that changes nothing. A settlement runs while the exchange is paused, as a liquidation does, and is admitted by the market's own record, not by `WIND_DOWN`, which gates only the start. `decodeMarketExt(data).windDown` reads the record: `price`, 0 on a market that is not wound down, and the `shortLots` not yet settled.
 
 ```ts
 const band = windDownBand(feed.price, market.params);
-startWindDown(marketId, price, { admin, oraclePrice: feed.binding.account });
+startWindDown(marketId, price, {
+  starter: admin,
+  oraclePrice: feed.binding.account,
+});
 settleWoundDownRange(marketId, 0, 64, { riskPages, poolPages });
 ```
+
+## 0.16.0
+
+- `GROUP_WAIT` is gate bit 15, and `decodeRiskPage` reads `wideAt`.
+- `startWindDown` takes `starter` in place of `admin`: anyone may start it once the feed has been silent for twice `deadAfter`.
+- `settleWoundDown` and `settleWoundDownRange` name the statistics record writable.
+- `coverShortfall` and `coverShortfallRange` on the next layout, and `InstructionsV4.clearInsuranceSpent`, name the root record read only.
+- `InstructionsV4.setFeatures(admin, gates, riskPages)` names every perp market's risk page when the change opens `GROUP_WAIT`.
+- `VaultInstructionsV4.claim(owner, seat, poolOn)` names the root record and the sidecar; pass `poolOn` once the pool is on.
 
 ## 0.15.0
 
