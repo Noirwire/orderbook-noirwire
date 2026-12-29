@@ -5,9 +5,10 @@
 //! by handle (the seat's own, another seat's or one released since), a cancel of all, a
 //! list asked for by a stranger, a trader's order, an order that carries exits, a cancel of
 //! a resting order, the maker's quotes, a move of the mark and a pass that fires what it
-//! crosses, a move of the clock and a reap, and a seat given back, perhaps with its exits
-//! still listed, then taken by a new owner
-//! (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, section 12).
+//! crosses, a move of the clock to about when the first record waiting to be tried again is
+//! due (a second before, at, or a second after) and a pass at the same mark, a move of the
+//! clock and a reap, and a seat given back, perhaps with its exits still listed, then taken
+//! by a new owner (`docs/next-layout/01-seats-pool-and-conditional-orders.md`, section 12).
 //!
 //! Checked after every step: money is conserved; each heap passes its own audit and agrees
 //! with every list, holds no more entries than records, keeps two places for every seat,
@@ -20,11 +21,23 @@
 //! heap while it waits and is armed again by a fill). Every exit gets a receipt secret no
 //! other exit has, so each fired order that fills is traced to the one exit that placed it,
 //! for the whole run: one armed as its pass began or riding on an order, never a standalone
-//! one gone from its heap, at most once a pass, and again only once its retry delay has
-//! run. A refused call changes nothing; a replacement leaves
-//! exactly the new exit; a stranger lists nothing; a fired order fills at most
-//! `FIRED_ORDER_FILLS` makers and never grows its seat; a seat with an exit listed is never
-//! given back, and a seat given back keeps no exit.
+//! one gone from its heap. An exit fires again, in the same pass or a later one, only once
+//! its retry delay has run from the last time it filled, or, riding on an order, once a
+//! fill of its seat's resting orders armed it again.
+//!
+//! Every pass is checked against its heap as it found it and left it, so the retry delay
+//! is held from both sides: a record the pass moves to wait for a retry waits exactly the
+//! delay; a record that was not due (a retry time still to come, a trigger the mark does
+//! not cross) is left where it was or released, never taken; a pass that ends with steps
+//! and budgets to spare leaves nothing due, so a record is tried once its time has come;
+//! and a pass takes no more records than were due as it began, unless a fill armed an
+//! exit that rides on an order. Its fired orders paid the fee seat exactly their taker
+//! fees and moved money only between the seats their fills name.
+//!
+//! A refused call changes nothing; a replacement leaves exactly the new exit; a stranger
+//! lists nothing; a fired order fills at most `FIRED_ORDER_FILLS` makers and never grows
+//! its seat; a seat with an exit listed is never given back, and a seat given back keeps no
+//! exit.
 #![no_main]
 
 mod world;
@@ -425,6 +438,9 @@ struct Tracked {
     attached: bool,
     /// When an order it placed last filled.
     fired_at: Option<i64>,
+    /// A resting order of its seat on its market filled since an order it placed last
+    /// filled, which may arm an exit that rides on an order again at once.
+    refilled: bool,
 }
 
 impl Tracked {
@@ -439,6 +455,7 @@ impl Tracked {
             secret: exit.secret,
             attached: exit.attached,
             fired_at: None,
+            refilled: false,
         }
     }
 
@@ -462,16 +479,27 @@ struct State {
     secrets_made: u64,
 }
 
-/// What a step did beyond what the positions show: the seats it filled on a market, and the
-/// exits it handed out.
+/// What a step did beyond what the positions show: the seats it filled on a market, the
+/// resting orders it filled, by seat, market and sequence, and the exits it handed out.
 #[derive(Default)]
 struct Done {
     touched: Vec<(u32, usize)>,
+    made: Vec<(u32, usize, u64)>,
     fresh: Vec<Issued>,
 }
 
 impl Done {
     fn filled(&mut self, m: usize, fills: &[Fill]) {
+        self.touched_by(m, fills);
+        let makers = fills
+            .iter()
+            .map(|fill| (fill.maker_seat, m, fill.maker_sequence));
+        self.made.extend(makers);
+    }
+
+    /// The seats `fills` name, as a pass's fills, whose makers `check_fired_once` follows
+    /// fill by fill.
+    fn touched_by(&mut self, m: usize, fills: &[Fill]) {
         for fill in fills {
             self.touched.push((fill.maker_seat, m));
             self.touched.push((fill.taker_seat, m));
@@ -921,9 +949,35 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
     if input.flag() {
         quote_step(st, input, m, done);
     }
+    run_pass(st, input, m, done);
+}
+
+/// The clock moved to a second before, at or a second after the time the retry region's
+/// root of market `m` waits for, never back, every mark published again where it was,
+/// perhaps new quotes, and a pass; with no record waiting, a pass where the clock is.
+fn retry_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
+    let root = {
+        let mut bytes = st.r.heaps[m].clone();
+        let heap = TriggerHeap::open(&mut bytes).unwrap();
+        heap.peek(HeapRegion::Retry).unwrap()
+    };
+    let offset = i64::from(input.byte() % 3) - 1;
+    if let Some(root) = root {
+        let due = root.key as i64 + offset;
+        advance(st, (due - st.r.w.now).max(0));
+    }
+    if input.flag() {
+        quote_step(st, input, m, done);
+    }
+    run_pass(st, input, m, done);
+}
+
+/// A pass the input sizes: its fires, its steps an order, and whether the exchange takes
+/// new risk.
+fn pick_pass(input: &mut Input) -> Pass {
     let budget = input.byte();
     let steps = input.byte();
-    let pass = Pass {
+    Pass {
         max: match budget % 16 {
             15 => usize::from(budget / 16 % 7),
             _ => 1 + usize::from(budget % MAX_FIRES_PER_PASS as u8),
@@ -937,10 +991,125 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
         } else {
             Trading::Open
         },
-    };
+    }
+}
+
+/// A heap entry: its region, its owner and its key.
+type Entry = (HeapRegion, HeapOwner, u64);
+
+/// Every entry of market `m`'s heap.
+fn heap_entries(r: &Rig, m: usize) -> Vec<Entry> {
+    let mut bytes = r.heaps[m].clone();
+    let heap = TriggerHeap::open(&mut bytes).unwrap();
+    let reader = heap.reader();
+    let mut entries = Vec::new();
+    for region in HeapRegion::ALL {
+        let len = heap.len(region).unwrap();
+        if len == 0 {
+            continue;
+        }
+        reader
+            .audit_range(region, 0, len as u16, |entry| {
+                entries.push((region, entry.owner, entry.key));
+                Ok(())
+            })
+            .unwrap();
+    }
+    entries
+}
+
+/// Whether a pass at `mark` and `now` may take the entry: one in a region that fires as the
+/// mark rises once the mark is at or above its trigger, one that fires as it falls once
+/// the mark is at or below its trigger, and one waiting for a retry once its time is not
+/// after `now`.
+fn is_due(&(region, _, key): &Entry, mark: u64, now: i64) -> bool {
+    match region {
+        HeapRegion::ExitAbove => mark >= region.value(key),
+        HeapRegion::ExitBelow => region.value(key) >= mark,
+        HeapRegion::Retry => i64::try_from(key).is_ok_and(|at| at <= now),
+        HeapRegion::StopAbove | HeapRegion::StopBelow => false,
+    }
+}
+
+/// The pass at `mark` found `before` in market `m`'s heap and left what the heap holds
+/// now: every record it moved to wait for a retry waits until exactly `now + RETRY`; every
+/// record that was not due is where it was, under the same key, or released; a pass that
+/// ended with steps and budgets to spare left nothing due; and, unless a fill armed an
+/// exit that rides on an order, it took (fired, moved for want of a resting order, or moved
+/// back from waiting) no more records than were due as it began.
+fn check_retry_timing(
+    r: &Rig,
+    m: usize,
+    mark: u64,
+    before: &[Entry],
+    pass: ExitPass,
+    refilled: bool,
+) {
+    let now = r.w.now;
+    let retry_at = (now + RETRY) as u64;
+    let after = heap_entries(r, m);
+    for entry in after
+        .iter()
+        .filter(|(region, ..)| *region == HeapRegion::Retry)
+    {
+        let kept = before.contains(entry);
+        assert!(
+            kept || entry.2 == retry_at,
+            "a record waits until {} to be tried again, not {retry_at}: {entry:?}",
+            entry.2
+        );
+    }
+    for entry in before.iter().filter(|entry| !is_due(entry, mark, now)) {
+        let stayed = after.contains(entry);
+        let released = after.iter().all(|(_, owner, _)| *owner != entry.1);
+        assert!(
+            stayed || released,
+            "a pass at {mark} and {now} took a record that was not due: {entry:?}"
+        );
+    }
+    if !pass.saturated {
+        let left = after.iter().find(|entry| is_due(entry, mark, now));
+        assert!(
+            left.is_none(),
+            "a pass with steps to spare left a record due at {mark} and {now}: {left:?}"
+        );
+    }
+    if !refilled {
+        let due = before
+            .iter()
+            .filter(|entry| is_due(entry, mark, now))
+            .count();
+        let taken = pass.fired + pass.unmatched + pass.promoted;
+        assert!(
+            taken as usize <= due,
+            "a pass took {taken} records with {due} due: {pass:?}"
+        );
+    }
+}
+
+/// The resting orders of market `m` that carry exits, by sequence.
+fn attached_orders(w: &World, m: usize) -> Vec<u64> {
+    let market = &w.markets[m];
+    let bids = &market.bids[..market.book.bid_count as usize];
+    let asks = &market.asks[..market.book.ask_count as usize];
+    let carry = bids
+        .iter()
+        .chain(asks)
+        .filter(|o| o.flags & ORDER_FLAG_ATTACHED != 0);
+    carry.map(|o| o.sequence).collect()
+}
+
+/// One pass on market `m` at its mark, sized by the input, and every check of a pass.
+fn run_pass(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
+    let pass = pick_pass(input);
+    let mark = st.r.w.markets[m].price.price;
+    let usable = st.r.mark(m);
     let armed_before = st.armed[m].clone();
     let before = st.r.snapshot();
+    let entries = heap_entries(&st.r, m);
+    let carriers = attached_orders(&st.r.w, m);
     let positions = bases(&st.r.w);
+    let (footprint, reserved) = (st.r.w.footprint(), st.r.w.reserved());
     let mut seen = Vec::new();
     let fired = st.r.fire(m, pass, &mut seen).unwrap();
     if fired.idle.is_some() || fired == ExitPass::default() {
@@ -962,7 +1131,7 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
             "a fired order filled {}",
             fills.len()
         );
-        done.filled(m, fills);
+        done.touched_by(m, fills);
         let Some(first) = fills.first() else {
             continue;
         };
@@ -995,7 +1164,22 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
         running == now,
         "a pass moved a position beyond its orders' fills"
     );
-    check_fired_once(st, m, &armed_before, &seen);
+    let fills: Vec<Fill> = seen
+        .iter()
+        .flat_map(|(fills, _)| fills.iter().cloned())
+        .collect();
+    let fee_paid = seen.iter().map(|(_, outcome)| outcome.fee_paid).sum();
+    let params = st.r.w.markets[m].params;
+    st.r.w.check_fees(&params, &fills, fee_paid, reserved);
+    st.r.w
+        .check_footprint(Call::Fire, &Roles::filled(None, &fills), &footprint);
+    if let (None, Some(usable)) = (fired.idle, usable) {
+        let refilled = fills
+            .iter()
+            .any(|fill| carriers.contains(&fill.maker_sequence));
+        check_retry_timing(&st.r, m, usable, &entries, fired, refilled);
+    }
+    check_fired_once(st, m, &armed_before, &seen, &carriers);
     for exit in st.issued.iter_mut().filter(|e| e.market == m) {
         let crossed = match exit.below {
             Some(true) => mark <= exit.trigger,
@@ -1006,9 +1190,11 @@ fn fire_step(st: &mut State, input: &mut Input, m: usize, done: &mut Done) {
     }
 }
 
-fn clock_step(st: &mut State, input: &mut Input) {
+/// Lets `seconds` pass, every mark published again where it was; exits that expired by
+/// then are no longer listed, and one that rides on an order may have changed.
+fn advance(st: &mut State, seconds: i64) {
     let r = &mut st.r;
-    r.w.now += input.within(1, 40) as i64;
+    r.w.now += seconds;
     for m in 0..MARKETS_HERE {
         let mark = r.w.markets[m].price.price;
         r.w.set_mark(m, mark);
@@ -1018,6 +1204,10 @@ fn clock_step(st: &mut State, input: &mut Input) {
     for exit in st.issued.iter_mut().filter(|e| e.attached) {
         exit.sure = false;
     }
+}
+
+fn clock_step(st: &mut State, input: &mut Input) {
+    advance(st, input.within(1, 40) as i64);
     let seat = st.first + u32::from(input.byte()) % TRADERS;
     let m = usize::from(input.byte()) % MARKETS_HERE;
     let before = st.r.snapshot();
@@ -1088,8 +1278,11 @@ fn step(st: &mut State, input: &mut Input) {
     let m = usize::from(input.byte()) % MARKETS_HERE;
     let positions = bases(&st.r.w);
     let orders = resting_orders(&st.r.w);
+    let carriers: Vec<Vec<u64>> = (0..MARKETS_HERE)
+        .map(|m| attached_orders(&st.r.w, m))
+        .collect();
     let mut done = Done::default();
-    match input.byte() % 16 {
+    match input.byte() % 18 {
         0..=2 => set_step(st, input, seat, m, &mut done),
         3 => replace_step(st, input, seat, m, &mut done),
         4 => cancel_step(st, input, seat, m),
@@ -1133,12 +1326,13 @@ fn step(st: &mut State, input: &mut Input) {
         11 => quote_step(st, input, m, &mut done),
         12 | 13 => fire_step(st, input, m, &mut done),
         14 => clock_step(st, input),
+        15 | 16 => retry_step(st, input, m, &mut done),
         _ => release_step(st, input, seat, &mut done),
     }
     let still = resting_orders(&st.r.w);
     let left = orders.iter().filter(|order| !still.contains(order));
     done.touched.extend(left.map(|&(seat, m, _)| (seat, m)));
-    settle(st, &positions, done);
+    settle(st, &positions, &carriers, done);
 }
 
 /// Every resting order of every market, by seat, market and sequence.
@@ -1154,8 +1348,15 @@ fn resting_orders(w: &World) -> Vec<(u32, usize, u64)> {
 
 /// Folds a step into the model: an exit set on its own on a position that ended or flipped
 /// can never be listed again, any other exit whose position moved, whose seat filled or
-/// lost a resting order may have changed, and the exits the step handed out are listed.
-fn settle(st: &mut State, positions: &[[i64; MARKETS_HERE]], done: Done) {
+/// lost a resting order may have changed, an exit whose seat's resting order that carries
+/// exits (`carriers`, of each market, as the step began) filled may be armed again, and
+/// the exits the step handed out are listed.
+fn settle(st: &mut State, positions: &[[i64; MARKETS_HERE]], carriers: &[Vec<u64>], done: Done) {
+    for &(seat, m, sequence) in &done.made {
+        if carriers[m].contains(&sequence) {
+            refill(st, seat, m);
+        }
+    }
     for (seat, was) in positions.iter().enumerate() {
         let seat = seat as u32;
         for (m, was) in was.iter().enumerate() {
@@ -1180,60 +1381,94 @@ fn settle(st: &mut State, positions: &[[i64; MARKETS_HERE]], done: Done) {
     st.issued.extend(done.fresh);
 }
 
+/// The exits that ride on an order of `seat` on market `m` may be armed again: one of the
+/// seat's resting orders that carries exits filled.
+fn refill(st: &mut State, seat: u32, m: usize) {
+    let riding = st.tracked.iter_mut().filter(|exit| exit.attached);
+    for exit in riding.filter(|exit| exit.market == m && exit.owner.seat == seat) {
+        exit.refilled = true;
+    }
+}
+
 /// Every fired order that filled was placed by one exit handed out in the run, named by
 /// its receipts: one armed in this market's heap as the pass began, never one that had
-/// left the heap, at most once a pass, and again only once its retry delay has run from
-/// the last time it filled.
+/// left the heap. An exit fires again, in this pass or a later one, only once its retry
+/// delay has run from the last time an order it placed filled, or, riding on an order,
+/// once a fill of one of its seat's resting orders that carry exits (`carriers`, as the
+/// pass began) armed it again: the fills of the pass count in the order they were made.
 fn check_fired_once(
     st: &mut State,
     m: usize,
     armed_before: &[HeapOwner],
     seen: &[(Vec<Fill>, PlaceOutcome)],
+    carriers: &[u64],
 ) {
     let now = st.r.w.now;
-    let mut this_pass = Vec::new();
     for (fills, _) in seen {
-        let Some(first) = fills.first() else {
-            continue;
-        };
-        let mut placers = st
-            .tracked
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, exit)| exit.placed(first));
-        let Some((at, exit)) = placers.next() else {
-            panic!("a fired order of seat {} names no exit", first.taker_seat);
-        };
-        assert!(placers.next().is_none(), "two exits share a receipt");
-        assert!(
-            fills.iter().all(|fill| exit.placed(fill)),
-            "one fired order carries the receipts of two exits"
-        );
-        assert!(
-            exit.market == m && exit.owner.seat == first.taker_seat,
-            "an exit fired for another market or seat"
-        );
-        assert!(
-            exit.attached || armed_before.contains(&exit.owner),
-            "an exit fired that was not armed: {:?}",
-            exit.owner
-        );
-        assert!(
-            !st.gone.contains(&(m, exit.owner)),
-            "an exit fired after it left the heap: {:?}",
-            exit.owner
-        );
-        assert!(!this_pass.contains(&at), "an exit fired twice in one pass");
-        if let Some(last) = exit.fired_at {
-            assert!(
-                now >= last + RETRY,
-                "an exit fired again at {now}, {} after it last filled",
-                now - last
-            );
+        check_one_fire(st, m, armed_before, fills, now);
+        for fill in fills
+            .iter()
+            .filter(|fill| carriers.contains(&fill.maker_sequence))
+        {
+            refill(st, fill.maker_seat, m);
         }
-        exit.fired_at = Some(now);
-        this_pass.push(at);
     }
+}
+
+/// The fired order whose fills are `fills` was placed by one exit handed out in the run,
+/// as `check_fired_once` says.
+fn check_one_fire(st: &mut State, m: usize, armed_before: &[HeapOwner], fills: &[Fill], now: i64) {
+    let Some(first) = fills.first() else {
+        return;
+    };
+    let gone = st.gone.contains(&(m, first_owner(st, first)));
+    let mut placers = st.tracked.iter_mut().filter(|exit| exit.placed(first));
+    let Some(exit) = placers.next() else {
+        panic!("a fired order of seat {} names no exit", first.taker_seat);
+    };
+    assert!(placers.next().is_none(), "two exits share a receipt");
+    assert!(
+        fills.iter().all(|fill| exit.placed(fill)),
+        "one fired order carries the receipts of two exits"
+    );
+    assert!(
+        exit.market == m && exit.owner.seat == first.taker_seat,
+        "an exit fired for another market or seat"
+    );
+    assert!(
+        exit.attached || armed_before.contains(&exit.owner),
+        "an exit fired that was not armed: {:?}",
+        exit.owner
+    );
+    assert!(
+        !gone,
+        "an exit fired after it left the heap: {:?}",
+        exit.owner
+    );
+    if let Some(last) = exit.fired_at {
+        let rearmed = exit.attached && exit.refilled;
+        assert!(
+            now >= last + RETRY || rearmed,
+            "an exit fired again at {now}, {} after it last filled: {:?}",
+            now - last,
+            exit.owner
+        );
+    }
+    exit.fired_at = Some(now);
+    exit.refilled = false;
+}
+
+/// The owner of the one exit whose receipt `fill` carries, or a seat no exit has.
+fn first_owner(st: &State, fill: &Fill) -> HeapOwner {
+    let placer = st.tracked.iter().find(|exit| exit.placed(fill));
+    placer.map_or(
+        HeapOwner {
+            seat: u32::MAX,
+            slot: 0,
+            generation: 0,
+        },
+        |exit| exit.owner,
+    )
 }
 
 /// Each heap's own audit and its agreement with every list, its room for two places a

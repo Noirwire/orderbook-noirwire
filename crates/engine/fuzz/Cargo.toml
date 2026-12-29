@@ -77,3 +77,10 @@ path = "fuzz_targets/exits.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wind_down"
+path = "fuzz_targets/wind_down.rs"
+test = false
+doc = false
+bench = false

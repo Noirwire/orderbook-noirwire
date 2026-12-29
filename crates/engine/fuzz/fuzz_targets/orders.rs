@@ -3,12 +3,13 @@
 //! the input picks, and funding at the cap while there is a fee; a seat that seeds
 //! positions, a house seat that quotes under a shared budget, and six traders, some
 //! holding a market in isolated margin; books of up to 39 resting orders a market spread
-//! over those seats a few ticks either side of the mark; then a list of steps:
-//! an order of any class (limit, post-only, immediate-or-cancel or market, reduce-only, or
-//! reduce-only under a stop) placed as a next-layout call places it, a shared quote of the
-//! house seat, a cancel by sequence, a cancel of all, a move of a mark, a move of the clock
-//! by seconds or by up to eight hours of funding, and a margin mode change or a move into a
-//! bucket
+//! over those seats a few ticks either side of the mark, and up to three shared quotes of
+//! the house at the touch; then a list of steps: an order of any class (limit, post-only,
+//! immediate-or-cancel or market, reduce-only, or under a stop one that shrinks a trader's
+//! position, often priced to the band's edge and often under a budget of one to three
+//! steps) placed as a next-layout call places it, a shared quote of the house seat,
+//! a cancel by sequence, a cancel of all, a move of a mark, a move of the clock by seconds
+//! or by up to eight hours of funding, and a margin mode change or a move into a bucket
 //! (`docs/next-layout/07-orders-seats-and-trader-calls.md`, section 3).
 //!
 //! Checked after every step: money is conserved to the atom across every seat, the fee and
@@ -16,12 +17,19 @@
 //! is the sum of its longs; each side of every book is sorted by price then time and never
 //! crosses the other; each seat's resting orders agree with its order count and open lots
 //! and stay within the market's limit, and its position within the cap; and the house
-//! seat's lots are its position. After every order: it fills at most the uniform bound and
-//! its fills, its removals and the orders it passed or held back fit its step budget, each
-//! at what it costs; under a stop an order it held back before a fill is still on the book;
-//! a refused order changes nothing; one that ran takes exactly one sequence and accounts for
-//! its whole size; a reduce-only order never grows or flips its seat, and under a stop no
-//! fill grows any seat.
+//! seat's lots are its position. After every order: it fills at most the uniform bound; its
+//! walk over the resting orders it met, replayed as the engine meters it, fits its step
+//! budget, each order met at what it costs: a removal for a step, a fill, and under a stop
+//! a resting order whose maker a fill could only grow (a wall), the first
+//! `FIRED_ORDER_REMOVALS` walls a reduce-only order meets held back at `HOLD_UNITS` from the
+//! first one, shared quotes as any other, and the rest passed; an order taken off for a step
+//! left the book, a wall never filled, every wall held back before a fill is still on the
+//! book, and a wall left only as one held back after the last fill of a walk its budget cut,
+//! as every such wall did; no other order met was passed. Its fills paid the fee seat and
+//! the insurance seat exactly their taker fees, and it moved money only between its seat and
+//! its makers, besides those fees. A refused order changes nothing; one that ran takes
+//! exactly one sequence and accounts for its whole size; a reduce-only order never grows or
+//! flips its seat, and under a stop no fill grows any seat.
 #![no_main]
 
 mod world;
@@ -105,12 +113,12 @@ fn stage(input: &mut Input) -> Venue {
         let held = collateral(input);
         w.funded(held);
     }
-    for _ in 0..input.within(0, 6) {
+    for _ in 0..input.within(2, 8) {
         let seat = first + u32::from(input.byte()) % TRADERS;
         let market = usize::from(input.byte()) % MARKETS_HERE;
         if input.flag() {
-            let _ = set_mode(&mut w, seat, market, true);
-            let _ = move_cash(&mut w, seat, market, input.within(1, 2_000) as i64);
+            let _ = w.set_margin_mode(seat, market, true);
+            let _ = w.move_isolated(seat, market, input.within(1, 2_000) as i64);
         }
         let lots = input.within(1, 8);
         if input.flag() {
@@ -138,6 +146,19 @@ fn stage(input: &mut Input) -> Venue {
             };
             w.place(market, seat, &quote);
         }
+        for at in 0..u64::from(input.byte() % 4) {
+            let (side, price) = match at % 2 {
+                0 => (Side::Bid, MARK - 10),
+                _ => (Side::Ask, MARK + 10),
+            };
+            let quote = order(side, OrderType::PostOnly, price, 1 + at % 3);
+            let call = Placement {
+                max_steps: ORDER_STEPS[0],
+                trading: Trading::Open,
+                shared: Some(SharedLimits { show_cap: u64::MAX }),
+            };
+            let _ = place(&mut w, market, house, &quote, call);
+        }
     }
     w.check_conserved();
     Venue { w, first, house }
@@ -151,47 +172,21 @@ fn collateral(input: &mut Input) -> u64 {
     }
 }
 
-fn set_mode(w: &mut World, seat: u32, market: usize, isolated: bool) -> EngineResult<()> {
-    let key = w.keys[seat as usize];
-    let mut ledger = LedgerMut {
-        header: &mut w.header,
-        seats: &mut w.seats,
-    };
-    let mut store = w.sidecar.as_mut().map(Sidecar::store);
-    let trader = Trader { seat, owner: &key };
-    set_margin_mode(&mut ledger, store.as_mut(), trader, market as u8, isolated)
-}
-
-fn move_cash(w: &mut World, seat: u32, market: usize, amount: i64) -> EngineResult<i64> {
-    let risks = w.risks();
-    let env = w.env(&risks);
-    let key = w.keys[seat as usize];
-    let mut ledger = LedgerMut {
-        header: &mut w.header,
-        seats: &mut w.seats,
-    };
-    let mut store = w.sidecar.as_mut().map(Sidecar::store);
-    let trader = Trader { seat, owner: &key };
-    move_isolated(
-        &mut ledger,
-        store.as_mut(),
-        &env,
-        trader,
-        market as u8,
-        amount,
-        true,
-    )
-}
-
 /// How a step's order is placed: its steps, and whether the exchange takes new risk.
 #[derive(Clone, Copy)]
-struct Call {
+struct Placement {
     max_steps: u32,
     trading: Trading,
     shared: Option<SharedLimits>,
 }
 
-fn place(w: &mut World, market: usize, seat: u32, order: &NewOrder, call: Call) -> PlaceResult {
+fn place(
+    w: &mut World,
+    market: usize,
+    seat: u32,
+    order: &NewOrder,
+    call: Placement,
+) -> PlaceResult {
     let risks = w.risks();
     let env = Env {
         max_steps: call.max_steps,
@@ -261,25 +256,26 @@ fn base(w: &World, seat: u32, market: usize) -> i64 {
 fn new_order(input: &mut Input, w: &World, seat: u32, market: usize, stopped: bool) -> NewOrder {
     let order_type = match input.byte() % 4 {
         0 => OrderType::Limit,
-        1 => OrderType::PostOnly,
-        2 => OrderType::ImmediateOrCancel,
+        1 if !stopped => OrderType::PostOnly,
+        1 | 2 => OrderType::ImmediateOrCancel,
         _ => OrderType::Market,
     };
     let held = base(w, seat, market);
+    let reducing = if held > 0 { Side::Ask } else { Side::Bid };
     let side = match input.byte() % 3 {
-        0 if held != 0 => {
-            if held > 0 {
-                Side::Ask
-            } else {
-                Side::Bid
-            }
-        }
+        _ if stopped && held != 0 => reducing,
+        0 if held != 0 => reducing,
         1 => Side::Ask,
         _ => Side::Bid,
     };
     let mark = w.markets[market].price.price;
+    let band_edge = mark * u64::from(w.markets[market].params.band_bps) / 10_000 / 10 * 10;
     let pick = input.byte();
     let price = match pick % 16 {
+        _ if stopped && pick % 2 == 0 => match side {
+            Side::Ask => mark.saturating_sub(band_edge),
+            Side::Bid => mark + band_edge,
+        },
         15 => 10 * input.within(1, 400),
         _ => (mark + 10 * u64::from(pick / 16 % 8)).saturating_sub(10 * u64::from(pick % 8)),
     };
@@ -345,54 +341,116 @@ fn met(before: &[Order], after: &[Order], fills: &[Fill]) -> Vec<(Order, Met)> {
     walked
 }
 
-/// The least the call can have spent of its step budget on what it met, in units of
-/// `STEP_UNITS` to a step: a fill two steps, at most the whole budget; a removal a step; a
-/// passed order one unit, or a quarter of a step when it was held back.
-/// Only an order under a stop holds back, the first `FIRED_ORDER_REMOVALS` it passes at
-/// most, and removes them only when its budget ends after its last fill. Where what is
-/// seen allows either reading, the cheaper is taken: an order left past the last fill of a
-/// cut call may have been held back, and a passed order counts as held back only when no
-/// reading leaves `FIRED_ORDER_REMOVALS` held back before it and it rests under no shared
-/// budget.
-fn least_spent(call: Call, truncated: bool, met: &[(Order, Met)]) -> u32 {
-    let budget = call.max_steps.max(1) * STEP_UNITS;
-    let fill_cost = FILL_UNITS.min(budget);
-    let hold_cost = HOLD_UNITS;
-    let stopped = call.trading == Trading::Stopped;
+/// What one call was, as its walk is replayed: how it was placed, whether it was
+/// reduce-only, whether its budget or its walk limit cut it, and who placed it.
+struct Walk {
+    call: Placement,
+    reduce_only: bool,
+    truncated: bool,
+    taker: u32,
+}
+
+/// RULES 3.3: a resting order on `ask`'s side priced further than `band_bps` from the mark
+/// on the side a taker crosses toward, which matching removes when it reaches it.
+fn past_band(ask: bool, price: u64, mark: u64, band_bps: u16) -> bool {
+    let crossing = if ask { price < mark } else { price > mark };
+    let distance = u128::from(price.abs_diff(mark)) * 10_000;
+    crossing && distance > u128::from(mark) * u128::from(band_bps)
+}
+
+/// Replays the call's walk over the resting orders it met, best first, as the engine meters
+/// it, and returns the units it spent, `STEP_UNITS` to a step. Every order met is one of:
+/// - taken off for a step (`REMOVAL_UNITS`): the taker's own, an expired one, a barred
+///   maker's, or one past the crossing band; it left the book;
+/// - a wall: while the market takes only fills that shrink (under a stop, or at a stale
+///   mark), one whose maker, its lots counted through the fills before it, a fill could
+///   only grow. A reduce-only order under a stop holds back the first
+///   `FIRED_ORDER_REMOVALS` walls it meets at `HOLD_UNITS` each, shared quotes as any
+///   other and whether or not a fill comes behind them, and passes the rest at
+///   `SKIP_UNITS`. A wall never fills. A fill behind held-back walls leaves them on the
+///   book; once a walk its budget or its walk limit cut ends with walls held back after its
+///   last fill, each of them leaves, and no other wall ever does;
+/// - any other: filled (`FILL_UNITS`, at most the whole budget), or taken off for a step,
+///   a maker that failed its check or a shared quote with nothing left to show; never
+///   passed.
+fn replay(
+    w: &World,
+    market: usize,
+    walk: &Walk,
+    bases: &[i64],
+    fills: &[Fill],
+    met: &[(Order, Met)],
+) -> u32 {
+    let held_market = &w.markets[market];
+    let params = &held_market.params;
+    let mark = held_market.price.price;
+    let budget = walk.call.max_steps.max(1) * STEP_UNITS;
+    let stopped = walk.call.trading == Trading::Stopped;
+    let age = w.now - held_market.price.publish_time;
+    let fresh = (0..=params.max_price_age).contains(&age);
+    let shrink_only = stopped || !fresh;
+    let holds = stopped && walk.reduce_only;
     let last_fill = met.iter().rposition(|(_, met)| *met == Met::Filled);
-    let mut could_hold = 0usize;
+    let mut lots = bases.to_vec();
+    let mut held = 0usize;
     let mut spent = 0u32;
     for (at, (order, met)) in met.iter().enumerate() {
-        spent += match met {
-            Met::Filled => fill_cost,
-            Met::Passed => {
-                let held = stopped && !order.is_shared() && could_hold < FIRED_ORDER_REMOVALS;
-                could_hold += usize::from(stopped);
-                if held {
-                    hold_cost
-                } else {
-                    SKIP_UNITS
-                }
-            }
-            Met::Gone => {
-                let held = stopped && truncated && last_fill.map_or(true, |last| at > last);
-                if held {
-                    could_hold += 1;
-                    hold_cost
-                } else {
-                    REMOVAL_UNITS
-                }
-            }
+        let seat = order.seat as usize;
+        let ask = order.flags & ORDER_FLAG_ASK != 0;
+        let removed = order.seat == walk.taker
+            || order.is_expired(w.now)
+            || !w.seats[seat].may_make(params)
+            || past_band(ask, order.price, mark, params.band_bps);
+        if removed {
+            assert!(
+                *met == Met::Gone,
+                "an order of seat {seat} due a removal stayed"
+            );
+            spent += REMOVAL_UNITS;
+            continue;
+        }
+        let grows = if ask {
+            lots[seat] <= 0
+        } else {
+            lots[seat] >= 0
         };
+        if shrink_only && grows {
+            let held_back = holds && held < FIRED_ORDER_REMOVALS;
+            held += usize::from(held_back);
+            spent += if held_back { HOLD_UNITS } else { SKIP_UNITS };
+            let after_last_fill = last_fill.map_or(true, |last| at > last);
+            let leaves = held_back && walk.truncated && after_last_fill;
+            assert!(*met != Met::Filled, "a fill grew the wall of seat {seat}");
+            assert!(
+                (*met == Met::Gone) == leaves,
+                "a wall of seat {seat}, held back {held_back}, after the last fill \
+                 {after_last_fill}, of a cut walk {}, {}",
+                walk.truncated,
+                if leaves { "stayed" } else { "left the book" }
+            );
+            continue;
+        }
+        match met {
+            Met::Filled => {
+                spent += FILL_UNITS.min(budget);
+                let filled: i64 = fills
+                    .iter()
+                    .filter(|fill| fill.maker_sequence == order.sequence)
+                    .map(|fill| fill.size as i64)
+                    .sum();
+                lots[seat] += if ask { -filled } else { filled };
+            }
+            Met::Gone => spent += REMOVAL_UNITS,
+            Met::Passed => panic!("an order of seat {seat} a fill could take was passed"),
+        }
     }
     spent
 }
 
-/// The order's fills, removals and passed orders stay within its step budget, and its
-/// fills within the uniform bound.
-fn check_budget(call: Call, truncated: bool, met: &[(Order, Met)], fills: u32) {
+/// The order's replayed walk stays within its step budget, and its fills within the
+/// uniform bound.
+fn check_budget(call: Placement, spent: u32, fills: u32) {
     let budget = call.max_steps.max(1) * STEP_UNITS;
-    let spent = least_spent(call, truncated, met);
     assert!(
         spent <= budget,
         "{fills} fills and what the order passed spent {spent} of {budget} units"
@@ -403,76 +461,34 @@ fn check_budget(call: Call, truncated: bool, met: &[(Order, Met)], fills: u32) {
     }
 }
 
-/// Under a stop, an order whose maker a fill could only grow, met before the order's last
-/// fill, is still on the book: it was passed, or held back and left by the fill behind it.
-/// Only a removal that takes a step may take it off: an order of the taker's own seat, an
-/// expired one, a barred maker's, or one past the band, which only an order on the far
-/// side of the mark can be. The maker's lots are counted as the fills before it left them.
-fn check_held_back(
-    w: &World,
-    market: usize,
-    taker: u32,
-    bases: &[i64],
-    fills: &[Fill],
-    met: &[(Order, Met)],
-) {
-    let Some(last_fill) = met.iter().rposition(|(_, met)| *met == Met::Filled) else {
-        return;
-    };
-    let params = &w.markets[market].params;
-    let mark = w.markets[market].price.price;
-    let mut lots = bases.to_vec();
-    for (order, met) in &met[..last_fill] {
-        let seat = order.seat as usize;
-        let ask = order.flags & ORDER_FLAG_ASK != 0;
-        let wall = if ask {
-            lots[seat] <= 0
-        } else {
-            lots[seat] >= 0
-        };
-        match met {
-            Met::Filled => {
-                let filled: i64 = fills
-                    .iter()
-                    .filter(|fill| fill.maker_sequence == order.sequence)
-                    .map(|fill| fill.size as i64)
-                    .sum();
-                lots[seat] += if ask { -filled } else { filled };
-            }
-            Met::Gone if wall && !order.is_shared() => {
-                let far_side = if ask {
-                    order.price < mark
-                } else {
-                    order.price > mark
-                };
-                let stepped = order.seat == taker
-                    || order.is_expired(w.now)
-                    || !w.seats[seat].may_make(params)
-                    || far_side;
-                assert!(
-                    stepped,
-                    "a held-back order of seat {seat} left the book under a fill behind it"
-                );
-            }
-            _ => {}
-        }
-    }
+/// The first trader from the one `pick` names that holds a position on `market`, or that
+/// trader when none does.
+fn holder(venue: &Venue, market: usize, pick: u8) -> u32 {
+    let named = u32::from(pick) % TRADERS;
+    (0..TRADERS)
+        .map(|at| venue.first + (named + at) % TRADERS)
+        .find(|&seat| base(&venue.w, seat, market) != 0)
+        .unwrap_or(venue.first + named)
 }
 
+/// An order of a trader, or a shared quote of the house. Under a stop the order is one
+/// that reduces: a trader's that holds a position on the market, on the side that
+/// shrinks it, so the walls a stop holds back are met often.
 fn order_step(venue: &mut Venue, input: &mut Input, shared: bool) {
     let market = usize::from(input.byte()) % MARKETS_HERE;
-    let seat = if shared {
-        venue.house
-    } else {
-        venue.first + u32::from(input.byte()) % TRADERS
-    };
+    let pick = input.byte();
     let stopped = !shared && input.byte() % 4 == 3;
-    let max_steps = if input.byte() % 8 == 7 {
-        input.within(1, 15) as u32
-    } else {
-        ORDER_STEPS[usize::from(input.byte()) % ORDER_STEPS.len()]
+    let seat = match (shared, stopped) {
+        (true, _) => venue.house,
+        (false, true) => holder(venue, market, pick),
+        (false, false) => venue.first + u32::from(pick) % TRADERS,
     };
-    let call = Call {
+    let max_steps = match input.byte() % 8 {
+        7 => input.within(1, 15) as u32,
+        4..=6 if stopped => input.within(1, 3) as u32,
+        _ => ORDER_STEPS[usize::from(input.byte()) % ORDER_STEPS.len()],
+    };
+    let call = Placement {
         max_steps,
         trading: if stopped {
             Trading::Stopped
@@ -501,6 +517,7 @@ fn order_step(venue: &mut Venue, input: &mut Input, shared: bool) {
     let makers = live(&w.markets[market], maker_side).to_vec();
     let next_seq = w.markets[market].book.next_order_seq;
     let bases = positions(w, market);
+    let (footprint, reserved) = (w.footprint(), w.reserved());
     let PlaceResult { placed, fills } = place(w, market, seat, &order, call);
     let outcome = match placed {
         Ok(outcome) if outcome.status != PlaceStatus::RefusedPostOnlyWouldMatch => outcome,
@@ -529,11 +546,18 @@ fn order_step(venue: &mut Venue, input: &mut Input, shared: bool) {
     );
     let took = w.markets[market].book.next_order_seq == next_seq + 1;
     assert!(took, "an order that ran did not take exactly one sequence");
+    let params = w.markets[market].params;
+    w.check_fees(&params, &fills, outcome.fee_paid, reserved);
+    w.check_footprint(Call::Place, &Roles::filled(Some(seat), &fills), &footprint);
     let met = met(&makers, live(&w.markets[market], maker_side), &fills);
-    check_budget(call, outcome.truncated, &met, fills.len() as u32);
-    if stopped {
-        check_held_back(w, market, seat, &bases, &fills, &met);
-    }
+    let walk = Walk {
+        call,
+        reduce_only: order.reduce_only,
+        truncated: outcome.truncated,
+        taker: seat,
+    };
+    let spent = replay(w, market, &walk, &bases, &fills, &met);
+    check_budget(call, spent, fills.len() as u32);
     for (at, (was, now)) in bases.iter().zip(positions(w, market)).enumerate() {
         let grew = now.unsigned_abs() > was.unsigned_abs() || now.signum() * was.signum() < 0;
         let shrinking = (order.reduce_only && at as u32 == seat) || stopped;
@@ -631,10 +655,10 @@ fn step(venue: &mut Venue, input: &mut Input) {
             let w = &mut venue.w;
             let bytes = w.bytes();
             let refused = if input.flag() {
-                set_mode(w, seat, market, input.flag()).is_err()
+                w.set_margin_mode(seat, market, input.flag()).is_err()
             } else {
                 let amount = input.within(1, 2_000) as i64 * if input.flag() { 1 } else { -1 };
-                move_cash(w, seat, market, amount).is_err()
+                w.move_isolated(seat, market, amount).is_err()
             };
             if refused {
                 assert!(bytes == w.bytes(), "a refused margin call changed state");

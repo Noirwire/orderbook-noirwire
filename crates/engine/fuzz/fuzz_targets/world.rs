@@ -2,6 +2,13 @@
 //! markets with a taker fee and a funding clock that charges longs at the cap, seats
 //! opened, funded and traded through the engine's own calls, and custody counted as the
 //! deposits made.
+//!
+//! Every call the world makes is checked for what it moved, not only for the totals: a
+//! fill pays exactly its taker fee, split between the fee seat and the insurance seat
+//! (`check_fees`); a funding clock writes exactly the steps that ended, each at the capped
+//! rate, longs paying (`Market::settle_funding`); and each call debits and credits only the
+//! money classes its row of the table allows (`Call::allowed`), seat by seat, with money
+//! in equal to money out plus what was deposited.
 #![allow(dead_code)]
 
 use bytemuck::Zeroable;
@@ -12,13 +19,15 @@ const START: i64 = 1_000_000;
 pub const TAKER_FEE_BPS: u16 = 10;
 /// The most funding a market charges, per eight hours: its whole margin gap.
 const FUNDING_CAP_BPS: u16 = 500;
-/// The funding clock's interest rate, in micro-basis-points per eight hours: the cap, so
-/// every step charges longs the most it may.
-const FUNDING_RATE_MICRO_BP: u32 = FUNDING_CAP_BPS as u32 * 1_000_000;
+/// The funding clock's base rate, in micro-basis-points per eight hours: twice the cap, so
+/// the cap binds and every step charges longs the most it may.
+const FUNDING_RATE_MICRO_BP: u32 = 2 * FUNDING_CAP_BPS as u32 * 1_000_000;
 /// The funding step, in seconds: short, so a few minutes of a run already charge.
 const FUNDING_INTERVAL: i64 = 60;
 const BOOK: usize = 16;
 const JOURNAL: usize = MAX_FILLS + PLACE_JOURNAL_EXTRA_ENTRIES + LIQUIDATION_JOURNAL_ENTRIES;
+/// Micro-basis-points in one basis point.
+const MICRO: i64 = 1_000_000;
 
 /// The fuzzer's bytes read one at a time, zero once they run out.
 pub struct Input<'a>(pub &'a [u8]);
@@ -168,12 +177,19 @@ pub struct Market {
     pub asks: Vec<Order>,
     pub price: Price,
     pub clock: FundingClock,
+    /// The wind-down record: a zero price while the market is not wound down.
+    pub wind_down: WindDown,
 }
 
 impl Market {
     /// Brings the funding clock up to `now` under the mark in force, as a change of an
     /// input of a step must first: every step that ended is written into the book's index.
-    fn settle_funding(&mut self, now: i64) {
+    /// The index with its carry moves by exactly what `steps_due` works out for the steps
+    /// that ended, and the clock keeps the rate the last of them charged.
+    pub fn settle_funding(&mut self, now: i64) {
+        let before = self.clock;
+        let index = self.book.funding_index;
+        let carry = self.book.funding_carry;
         let inputs = StepInputs::of(
             &self.params,
             &self.price,
@@ -185,6 +201,64 @@ impl Market {
             1_000_000,
         );
         touch_clock(&mut self.clock, &mut self.book, &inputs, now, true).unwrap();
+        let (units, rate) = self.steps_due(&before, now);
+        let moved = (i128::from(self.book.funding_index) - i128::from(index)) * FUNDING_CARRY_SCALE
+            + i128::from(self.book.funding_carry)
+            - i128::from(carry);
+        assert!(
+            moved == units,
+            "funding moved the index by {moved} units, its steps charge {units}"
+        );
+        if let Some(rate) = rate {
+            assert!(
+                self.clock.rate == rate,
+                "a step charged {} a lot, not {rate}",
+                self.clock.rate
+            );
+        }
+    }
+
+    /// What the steps that end by `now` charge a long lot from `clock`, in units of
+    /// 1/`FUNDING_CARRY_SCALE` of an atom, and the rate the last of them charged; no rate
+    /// when none ended. The world's users hold no net position against a house, so every
+    /// step charges the base rate held to the market's cap, longs paying: on the mark, for
+    /// the seconds of the step that counted, over the eight hours the rate is quoted for,
+    /// rounded toward zero. A second counts while the market is not paused; a step whose
+    /// end the mark is older than its price age at, or before it, or whose market is not
+    /// healthy, charges nothing.
+    fn steps_due(&self, clock: &FundingClock, now: i64) -> (i128, Option<i64>) {
+        if now <= clock.touch || now < clock.due {
+            return (0, None);
+        }
+        let open = self.params.status != STATUS_PAUSED;
+        let interval = self.params.funding_interval;
+        let cap = i64::from(self.params.funding_cap_bps) * MICRO;
+        let rate = i64::from(FUNDING_RATE_MICRO_BP).min(cap);
+        let mark = self.price.price;
+        let usable = |end: i64| {
+            let age = end - self.price.publish_time;
+            mark > 0
+                && self.params.oracle_health == ORACLE_HEALTHY
+                && (0..=self.params.max_price_age).contains(&age)
+        };
+        let charge = |seconds: i64| {
+            i128::from(mark) * i128::from(rate) * FUNDING_CARRY_SCALE * i128::from(seconds)
+                / STEP_DENOMINATOR
+        };
+        let counted =
+            i64::from(clock.open_seconds) + if open { clock.due - clock.touch } else { 0 };
+        let first = usable(clock.due) && counted > 0;
+        let mut units = if first { charge(counted) } else { 0 };
+        let mut last = if first { rate } else { 0 };
+        let rest = (now - clock.due) / interval;
+        for step in 1..=rest {
+            let charges = open && usable(clock.due + step * interval);
+            if charges {
+                units += charge(interval);
+            }
+            last = if charges { rate } else { 0 };
+        }
+        (units, Some(last))
     }
 
     pub fn view(&mut self) -> MarketMut<'_> {
@@ -243,6 +317,174 @@ impl Sidecar {
     }
 }
 
+/// A money class: where a call may take money from or put it. A seat's money is its
+/// collateral, the cash of its buckets and its positions' quote less the funding they owe,
+/// each position on a wound-down market also at the settlement price (`World::money_of`).
+/// A seat falls in the first class that names it, in the order below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The seat that makes the call: the depositor, the taker, the liquidator, the seat
+    /// settled on a wound-down market.
+    Actor,
+    FeeSeat,
+    Insurance,
+    /// The seat a liquidation takes over.
+    Target,
+    /// The house seat a liquidation's rules name.
+    House,
+    /// The other seats the call's fills name: the makers of an order, every seat a fired
+    /// order filled.
+    Counterparty,
+    /// Every other open seat.
+    Bystander,
+    /// The markets' recorded shortfall: owed to the seats, not held.
+    Shortfall,
+}
+
+const CLASSES: usize = 8;
+
+/// How a call may move one class: not at all, up only (credited), down only (debited), or
+/// either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum May {
+    Nothing,
+    Rise,
+    Fall,
+    Either,
+}
+
+impl May {
+    fn admits(self, moved: i128) -> bool {
+        match self {
+            May::Nothing => moved == 0,
+            May::Rise => moved >= 0,
+            May::Fall => moved <= 0,
+            May::Either => true,
+        }
+    }
+}
+
+/// The calls the world makes, each with the classes it may debit and credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// A call the engine refused.
+    Refused,
+    Deposit,
+    /// An order, its fills against makers.
+    Place,
+    /// The orders an exit pass fired, their fills against makers.
+    Fire,
+    /// A cancel of resting orders.
+    Cancel,
+    /// A margin mode change or a move between a seat's collateral and its bucket.
+    MoveIsolated,
+    /// Time passing and a mark published: the funding steps that ended.
+    Funding,
+    Liquidate,
+    /// The start of a market's wind-down, which values its positions at the price.
+    WindDownStart,
+    /// The settlement of one seat on a wound-down market.
+    WindDownSettle,
+}
+
+impl Call {
+    /// The debit and credit table, one entry for each class in the order of `Class`:
+    /// actor, fee seat, insurance, target, house, counterparty, bystander, shortfall.
+    ///
+    /// A deposit credits its seat alone. An order or a fired order moves money between the
+    /// seats its fills name and credits the fee seat and the insurance seat their fees. A
+    /// cancel, a margin move and a refusal move nothing. Funding moves money between the
+    /// seats that hold positions, never the reserved seats. A liquidation moves the money
+    /// of its liquidator, target and house, the insurance seat either way (its share of
+    /// the penalty in, a debt it covers out), takes the fee seat's money only toward a debt
+    /// and only raises the record. A wind-down start values every position on the market
+    /// at the price. A settlement only raises its seat, by what the insurance seat and the
+    /// fee seat paid toward its debt, and only raises the record. No call touches a
+    /// bystander but funding and a start.
+    pub const fn allowed(self) -> [May; CLASSES] {
+        use May::*;
+        match self {
+            Call::Refused | Call::Cancel | Call::MoveIsolated => [Nothing; CLASSES],
+            Call::Deposit => [
+                Rise, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing,
+            ],
+            Call::Place | Call::Fire => [
+                Either, Rise, Rise, Nothing, Nothing, Either, Nothing, Nothing,
+            ],
+            Call::Funding | Call::WindDownStart => [
+                Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Either, Nothing,
+            ],
+            Call::Liquidate => [Either, Fall, Either, Either, Either, Nothing, Nothing, Rise],
+            Call::WindDownSettle => [Rise, Fall, Fall, Nothing, Nothing, Nothing, Nothing, Rise],
+        }
+    }
+}
+
+/// The seats a call names.
+#[derive(Clone, Debug, Default)]
+pub struct Roles {
+    pub actor: Option<u32>,
+    pub target: Option<u32>,
+    pub house: Option<u32>,
+    pub counterparties: Vec<u32>,
+}
+
+impl Roles {
+    pub fn of(actor: u32) -> Roles {
+        Roles {
+            actor: Some(actor),
+            ..Roles::default()
+        }
+    }
+
+    /// `actor`'s call with `fills`: every other seat a fill names is a counterparty.
+    pub fn filled(actor: Option<u32>, fills: &[Fill]) -> Roles {
+        let counterparties = fills
+            .iter()
+            .flat_map(|fill| [fill.maker_seat, fill.taker_seat])
+            .collect();
+        Roles {
+            actor,
+            counterparties,
+            ..Roles::default()
+        }
+    }
+
+    fn class(&self, seat: u32) -> Class {
+        if self.actor == Some(seat) {
+            Class::Actor
+        } else if seat == FEE_SEAT {
+            Class::FeeSeat
+        } else if seat == INSURANCE_SEAT {
+            Class::Insurance
+        } else if self.target == Some(seat) {
+            Class::Target
+        } else if self.house == Some(seat) {
+            Class::House
+        } else if self.counterparties.contains(&seat) {
+            Class::Counterparty
+        } else {
+            Class::Bystander
+        }
+    }
+}
+
+/// Every seat's money (zero for a seat that is not open), the markets' recorded shortfall
+/// and the money paid in, as a call finds them.
+#[derive(Clone, Debug)]
+pub struct Footprint {
+    money: Vec<i128>,
+    shortfall: i128,
+    deposited: i128,
+}
+
+impl Footprint {
+    /// The money of `seat` as the footprint found it.
+    pub fn of(&self, seat: u32) -> i128 {
+        self.money.get(seat as usize).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Clone)]
 pub struct World {
     pub header: LedgerHeader,
@@ -289,6 +531,7 @@ impl World {
                     accepted_at: START,
                 },
                 clock,
+                wind_down: WindDown::default(),
             });
         }
         for reserved in [FEE_SEAT, INSURANCE_SEAT] {
@@ -325,16 +568,26 @@ impl World {
 
     pub fn deposit(&mut self, seat: u32, amount: u64) {
         if amount > 0 {
+            let before = self.footprint();
             deposit(&mut self.ledger(), seat, Asset::Collateral, amount).unwrap();
             self.deposited += i128::from(amount);
+            self.check_footprint(Call::Deposit, &Roles::of(seat), &before);
         }
     }
 
+    /// Every market's risk, a wound-down one at its settlement price.
     pub fn risks(&self) -> Vec<MarketRisk> {
         let mut risks = vec![MarketRisk::NONE; MARKETS];
         for market in &self.markets {
-            risks[usize::from(market.params.market_id)] =
-                MarketRisk::new(&market.params, &market.price, &market.book);
+            let live = MarketRisk::new(&market.params, &market.price, &market.book);
+            risks[usize::from(market.params.market_id)] = match market.wind_down.price {
+                0 => live,
+                price => MarketRisk {
+                    mark: price,
+                    wound_down: true,
+                    ..live
+                },
+            };
         }
         risks
     }
@@ -350,7 +603,49 @@ impl World {
         }
     }
 
+    /// The collateral of the fee seat and of the insurance seat, before a call whose fees
+    /// `check_fees` then counts.
+    pub fn reserved(&self) -> [i64; 2] {
+        [FEE_SEAT, INSURANCE_SEAT].map(|seat| self.seats[seat as usize].collateral)
+    }
+
+    /// RULES 5: `fills`, made on a market of `params`, paid the fee seat and the insurance
+    /// seat, whose collateral was `reserved` before, exactly the taker fee of each fill,
+    /// rounded up, the insurance seat its share rounded down and the fee seat the rest; and
+    /// the call's outcomes count `fee_paid`, every fee in full.
+    pub fn check_fees(
+        &self,
+        params: &MarketParams,
+        fills: &[Fill],
+        fee_paid: u64,
+        reserved: [i64; 2],
+    ) {
+        let (mut fees, mut shares) = (0u128, 0u128);
+        for fill in fills {
+            let notional = u128::from(fill.price) * u128::from(fill.size);
+            let fee = (notional * u128::from(params.taker_fee_bps)).div_ceil(10_000);
+            fees += fee;
+            shares += fee * u128::from(params.fee_insurance_share_bps) / 10_000;
+        }
+        let [fee_seat, insurance] = self.reserved();
+        let to_fee_seat = i128::from(fee_seat) - i128::from(reserved[0]);
+        let to_insurance = i128::from(insurance) - i128::from(reserved[1]);
+        assert!(
+            to_fee_seat == (fees - shares) as i128,
+            "the fee seat took {to_fee_seat} of fees {fees}, insurance share {shares}"
+        );
+        assert!(
+            to_insurance == shares as i128,
+            "the insurance seat took {to_insurance} of fees {fees}, its share {shares}"
+        );
+        assert!(
+            u128::from(fee_paid) == fees,
+            "the outcomes count {fee_paid} of fees {fees}"
+        );
+    }
+
     pub fn place(&mut self, market: usize, seat: u32, order: &NewOrder) -> Option<u64> {
+        let (before, reserved) = (self.footprint(), self.reserved());
         let risks = self.risks();
         let env = self.env(&risks);
         let key = self.keys[seat as usize];
@@ -362,7 +657,7 @@ impl World {
         let mut journal = Journal::new(&mut self.journal);
         let mut store = self.sidecar.as_mut().map(Sidecar::store);
         let trader = Trader { seat, owner: &key };
-        place_order_under(
+        let placed = place_order_under(
             &mut ledger,
             &mut view,
             &mut journal,
@@ -373,9 +668,20 @@ impl World {
             MinimumNotional::EveryOrderAtItsPrice,
             Trading::Open,
             &mut self.fills,
-        )
-        .ok()
-        .map(|outcome| outcome.filled)
+        );
+        let fills = self.fills.as_slice().to_vec();
+        match placed {
+            Ok(outcome) => {
+                let params = self.markets[market].params;
+                self.check_fees(&params, &fills, outcome.fee_paid, reserved);
+                self.check_footprint(Call::Place, &Roles::filled(Some(seat), &fills), &before);
+                Some(outcome.filled)
+            }
+            Err(_) => {
+                self.check_footprint(Call::Refused, &Roles::default(), &before);
+                None
+            }
+        }
     }
 
     /// `buyer` takes up to `size` lots from `seller` at the mark; whatever is not filled
@@ -386,19 +692,71 @@ impl World {
         let bid = order(Side::Bid, OrderType::ImmediateOrCancel, price, size);
         self.place(market, seller, &ask);
         let filled = self.place(market, buyer, &bid).unwrap_or(0);
-        let key = self.keys[seller as usize];
+        self.cancel_all(market, seller);
+        filled
+    }
+
+    /// Cancels every resting order of `seat` on `market`; returns how many.
+    pub fn cancel_all(&mut self, market: usize, seat: u32) -> u32 {
+        let before = self.footprint();
+        let key = self.keys[seat as usize];
         let mut view = self.markets[market].view();
         let mut ledger = LedgerMut {
             header: &mut self.header,
             seats: &mut self.seats,
         };
         let mut store = self.sidecar.as_mut().map(Sidecar::store);
-        let trader = Trader {
-            seat: seller,
-            owner: &key,
+        let trader = Trader { seat, owner: &key };
+        let cancelled =
+            cancel_all(&mut ledger, &mut view, store.as_mut(), trader, u32::MAX).unwrap();
+        self.check_footprint(Call::Cancel, &Roles::of(seat), &before);
+        cancelled
+    }
+
+    /// `seat` holds `market` in isolated margin, or in cross margin again.
+    pub fn set_margin_mode(
+        &mut self,
+        seat: u32,
+        market: usize,
+        isolated: bool,
+    ) -> EngineResult<()> {
+        let before = self.footprint();
+        let key = self.keys[seat as usize];
+        let mut ledger = LedgerMut {
+            header: &mut self.header,
+            seats: &mut self.seats,
         };
-        cancel_all(&mut ledger, &mut view, store.as_mut(), trader, u32::MAX).unwrap();
-        filled
+        let mut store = self.sidecar.as_mut().map(Sidecar::store);
+        let trader = Trader { seat, owner: &key };
+        let set = set_margin_mode(&mut ledger, store.as_mut(), trader, market as u8, isolated);
+        self.check_footprint(Call::MoveIsolated, &Roles::of(seat), &before);
+        set
+    }
+
+    /// `seat` moves `amount` of its collateral into its bucket on `market`, or out of it
+    /// when negative.
+    pub fn move_isolated(&mut self, seat: u32, market: usize, amount: i64) -> EngineResult<i64> {
+        let before = self.footprint();
+        let risks = self.risks();
+        let env = self.env(&risks);
+        let key = self.keys[seat as usize];
+        let mut ledger = LedgerMut {
+            header: &mut self.header,
+            seats: &mut self.seats,
+        };
+        let mut store = self.sidecar.as_mut().map(Sidecar::store);
+        let trader = Trader { seat, owner: &key };
+        let moved = move_isolated(
+            &mut ledger,
+            store.as_mut(),
+            &env,
+            trader,
+            market as u8,
+            amount,
+            true,
+        );
+        self.check_footprint(Call::MoveIsolated, &Roles::of(seat), &before);
+        moved
     }
 
     /// `liquidator` takes over all it may of `target` on `market` under `rules`, its worst
@@ -410,6 +768,7 @@ impl World {
         target: u32,
         rules: &LossRules,
     ) -> EngineResult<(LiquidationOutcome, LossTally)> {
+        let before = self.footprint();
         let risks = self.risks();
         let env = self.env(&risks);
         let key = self.keys[liquidator as usize];
@@ -429,7 +788,7 @@ impl World {
             seat: liquidator,
             owner: &key,
         };
-        liquidate_with(
+        let liquidated = liquidate_with(
             &mut ledger,
             &mut view,
             &mut journal,
@@ -438,12 +797,28 @@ impl World {
             trader,
             &request,
             rules,
-        )
+        );
+        let roles = Roles {
+            target: Some(target),
+            house: rules.house,
+            ..Roles::of(liquidator)
+        };
+        match liquidated {
+            Ok(_) => self.check_footprint(Call::Liquidate, &roles, &before),
+            Err(_) => self.check_footprint(Call::Refused, &roles, &before),
+        }
+        liquidated
     }
 
     /// Moves the mark of `market`, stamped now, as a feed that passed every check would,
     /// once the funding steps that ended under the old mark are written.
     pub fn set_mark(&mut self, market: usize, price: u64) {
+        let before = self.footprint();
+        self.publish(market, price);
+        self.check_footprint(Call::Funding, &Roles::default(), &before);
+    }
+
+    fn publish(&mut self, market: usize, price: u64) {
         self.markets[market].settle_funding(self.now);
         self.markets[market].price = Price {
             price,
@@ -455,15 +830,102 @@ impl World {
     /// Lets `seconds` pass, every mark published again at least once a price age so each
     /// funding step that ends in the time charges.
     pub fn pass_time(&mut self, seconds: u64) {
+        self.pass_time_with(seconds, None);
+    }
+
+    /// Lets `seconds` pass as `pass_time` does, but the feed of market `silent`, if any,
+    /// and of every wound-down market publishes nothing: their clocks are only brought up
+    /// to the same times.
+    pub fn pass_time_with(&mut self, seconds: u64, silent: Option<usize>) {
+        let before = self.footprint();
         let end = self.now + seconds as i64;
         while self.now < end {
             let age = self.markets.iter().map(|m| m.params.max_price_age).min();
             self.now = (self.now + age.unwrap_or(1).max(1)).min(end);
             for market in 0..self.markets.len() {
-                let price = self.markets[market].price.price;
-                self.set_mark(market, price);
+                let wound = self.markets[market].wind_down.price != 0;
+                if wound || Some(market) == silent {
+                    self.markets[market].settle_funding(self.now);
+                } else {
+                    let price = self.markets[market].price.price;
+                    self.publish(market, price);
+                }
             }
         }
+        self.check_footprint(Call::Funding, &Roles::default(), &before);
+    }
+
+    /// Starts the wind-down of `market` at `price` for `starter`, the funding clock
+    /// settled first as the caller must. A refused start changes nothing; a start moves
+    /// money only as its row allows.
+    pub fn start_wind_down(
+        &mut self,
+        market: usize,
+        feed: &DeadFeed,
+        price: u64,
+        starter: Starter,
+    ) -> EngineResult<()> {
+        self.markets[market].settle_funding(self.now);
+        let (bytes, before) = (self.bytes(), self.footprint());
+        let held = &mut self.markets[market];
+        let mut view = MarketMut {
+            params: &mut held.params,
+            book: &mut held.book,
+            bids: &mut held.bids,
+            asks: &mut held.asks,
+            price: &held.price,
+        };
+        let started = start_wind_down(&mut view, &mut held.wind_down, feed, price, starter);
+        match started {
+            Ok(()) => self.check_footprint(Call::WindDownStart, &Roles::default(), &before),
+            Err(_) => assert!(bytes == self.bytes(), "a refused start changed state"),
+        }
+        started
+    }
+
+    /// Settles `seat` on the wound-down `market` under `room`. A refusal, of the call or
+    /// of the seat, and a settlement of nothing change nothing; a settlement moves money
+    /// only as its row allows.
+    pub fn settle_wound_down(
+        &mut self,
+        market: usize,
+        seat: u32,
+        room: Option<u64>,
+    ) -> EngineResult<Result<WindDownSettlement, EngineError>> {
+        let (bytes, before) = (self.bytes(), self.footprint());
+        let held = &mut self.markets[market];
+        let mut view = MarketMut {
+            params: &mut held.params,
+            book: &mut held.book,
+            bids: &mut held.bids,
+            asks: &mut held.asks,
+            price: &held.price,
+        };
+        let mut ledger = LedgerMut {
+            header: &mut self.header,
+            seats: &mut self.seats,
+        };
+        let mut journal = Journal::new(&mut self.journal);
+        let mut store = self.sidecar.as_mut().map(Sidecar::store);
+        let settled = settle_wound_down(
+            &mut ledger,
+            &mut view,
+            &mut journal,
+            store.as_mut(),
+            &mut held.wind_down,
+            seat,
+            room,
+        );
+        match settled {
+            Ok(Ok(done)) if done != WindDownSettlement::default() => {
+                self.check_footprint(Call::WindDownSettle, &Roles::of(seat), &before)
+            }
+            _ => assert!(
+                bytes == self.bytes(),
+                "a settlement that did nothing changed state"
+            ),
+        }
+        settled
     }
 
     pub fn insurance(&self) -> i128 {
@@ -498,8 +960,105 @@ impl World {
         }
     }
 
+    /// Every seat as `wide` reads it, through one copy of the sidecar; none for a seat
+    /// that is not open.
+    pub fn wides(&self) -> Vec<Option<Wide>> {
+        let mut sidecar = self.sidecar.clone();
+        self.wides_through(sidecar.as_mut())
+    }
+
+    /// Every seat as `wide` reads it, through `sidecar`, which only loading reads.
+    fn wides_through(&self, sidecar: Option<&mut Sidecar>) -> Vec<Option<Wide>> {
+        let store = sidecar.map(Sidecar::store);
+        let seats = self.seats.iter().enumerate();
+        seats
+            .map(|(at, stored)| {
+                stored.is_open().then(|| match &store {
+                    None => Wide::inline(*stored),
+                    Some(store) => Wide {
+                        overflow: store.load(at as u32, stored).unwrap(),
+                        ..Wide::inline(*stored)
+                    },
+                })
+            })
+            .collect()
+    }
+
     pub fn equity(&self, seat: u32) -> i128 {
         self.wide(seat).equity(&self.risks()).unwrap()
+    }
+
+    /// RULES 13.1: the seat's money: collateral, the cash of every bucket, and every
+    /// position's quote less the funding it owes at its market's index, a position on a
+    /// wound-down market also at the settlement price.
+    pub fn money_of(&self, wide: &Wide) -> i128 {
+        let cash: i128 = wide
+            .overflow
+            .cash
+            .iter()
+            .map(|cash| i128::from(*cash))
+            .sum();
+        let positions: i128 = wide
+            .positions()
+            .map(|(market, slot)| {
+                let market = &self.markets[market];
+                let base = i128::from(slot.base);
+                let owed =
+                    i128::from(market.book.funding_index) - i128::from(slot.funding_checkpoint);
+                i128::from(slot.quote) - base * owed + base * i128::from(market.wind_down.price)
+            })
+            .sum();
+        i128::from(wide.seat.collateral) + cash + positions
+    }
+
+    /// What every seat holds and the record, read through the world's own sidecar, which
+    /// is held aside for the reading, never copied, so a footprint costs no allocation of
+    /// the pool pages.
+    pub fn footprint(&mut self) -> Footprint {
+        let mut sidecar = self.sidecar.take();
+        let wides = self.wides_through(sidecar.as_mut());
+        self.sidecar = sidecar;
+        let money = wides
+            .iter()
+            .map(|wide| wide.as_ref().map_or(0, |wide| self.money_of(wide)))
+            .collect();
+        let shortfall = self
+            .markets
+            .iter()
+            .map(|market| i128::from(market.params.uncovered_shortfall))
+            .sum();
+        Footprint {
+            money,
+            shortfall,
+            deposited: self.deposited,
+        }
+    }
+
+    /// The call moved every seat's money, and the record, only as `call`'s row allows for
+    /// the class `roles` puts it in, and what the seats hold changed by exactly what was
+    /// deposited since `before`.
+    pub fn check_footprint(&mut self, call: Call, roles: &Roles, before: &Footprint) {
+        let after = self.footprint();
+        let allowed = call.allowed();
+        for (at, (was, now)) in before.money.iter().zip(&after.money).enumerate() {
+            let class = roles.class(at as u32);
+            let moved = now - was;
+            assert!(
+                allowed[class as usize].admits(moved),
+                "{call:?} moved seat {at}, its {class:?}, by {moved}"
+            );
+        }
+        let recorded = after.shortfall - before.shortfall;
+        assert!(
+            allowed[Class::Shortfall as usize].admits(recorded),
+            "{call:?} moved the recorded shortfall by {recorded}"
+        );
+        let held: i128 = after.money.iter().sum::<i128>() - before.money.iter().sum::<i128>();
+        let paid_in = after.deposited - before.deposited;
+        assert!(
+            held == paid_in,
+            "{call:?} moved {held} with {paid_in} paid in"
+        );
     }
 
     pub fn bytes(&self) -> Vec<u8> {
@@ -510,6 +1069,7 @@ impl World {
             bytes.extend_from_slice(bytemuck::bytes_of(&market.book));
             bytes.extend_from_slice(bytemuck::cast_slice(&market.bids));
             bytes.extend_from_slice(bytemuck::cast_slice(&market.asks));
+            bytes.extend_from_slice(bytemuck::bytes_of(&market.wind_down));
         }
         if let Some(sidecar) = &self.sidecar {
             bytes.extend_from_slice(&sidecar.bytes());
@@ -517,41 +1077,41 @@ impl World {
         bytes
     }
 
-    /// RULES 13.1 and 13.6: the money held across every open seat, collateral, bucket cash
-    /// and settled position quote, is exactly what was deposited; every market is as long
-    /// as it is short; and what flat seats and buckets owe is recorded as shortfall.
+    /// RULES 13.1 and 13.6: the money held across every open seat (`money_of`) is exactly
+    /// what was deposited; every market's open interest is the sum of its longs, and its
+    /// shorts are as many, or on a wound-down market the short lots it has not settled;
+    /// and what flat seats and buckets owe is recorded as shortfall.
     pub fn check_conserved(&self) {
         let mut held = 0i128;
         let mut owed = 0u128;
-        let mut net = vec![(0i128, 0i128); self.markets.len()];
-        for (at, seat) in self.seats.iter().enumerate() {
-            if !seat.is_open() {
-                continue;
-            }
-            let wide = self.wide(at as u32);
-            held += i128::from(seat.collateral);
+        let mut sides = vec![(0u128, 0u128); self.markets.len()];
+        for wide in self.wides().iter().flatten() {
+            held += self.money_of(wide);
             for cash in wide.overflow.cash {
-                held += i128::from(cash);
                 owed += u128::from(cash.min(0).unsigned_abs());
             }
             let mut flat = true;
             for (market, slot) in wide.positions() {
-                let index = self.markets[market].book.funding_index;
-                let unpaid = i128::from(slot.base)
-                    * (i128::from(index) - i128::from(slot.funding_checkpoint));
-                held += i128::from(slot.quote) - unpaid;
-                net[market].0 += i128::from(slot.base);
-                net[market].1 += i128::from(slot.base.max(0));
+                let lots = u128::from(slot.base.unsigned_abs());
+                if slot.base > 0 {
+                    sides[market].0 += lots;
+                } else {
+                    sides[market].1 += lots;
+                }
                 flat &= slot.base == 0;
             }
             if flat {
-                owed += u128::from(seat.collateral.min(0).unsigned_abs());
+                owed += u128::from(wide.seat.collateral.min(0).unsigned_abs());
             }
         }
         assert_eq!(held, self.deposited, "money appeared or vanished");
-        for (market, (sum, long)) in self.markets.iter().zip(net) {
-            assert_eq!(sum, 0, "a market is not as long as it is short");
-            assert_eq!(long, i128::from(market.book.open_interest), "open interest");
+        for (market, (long, short)) in self.markets.iter().zip(sides) {
+            assert_eq!(long, u128::from(market.book.open_interest), "open interest");
+            let unsettled = match market.wind_down.price {
+                0 => long,
+                _ => u128::from(market.wind_down.short_lots),
+            };
+            assert_eq!(short, unsettled, "a market is not as long as it is short");
         }
         let recorded: u128 = self
             .markets
