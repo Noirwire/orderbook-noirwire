@@ -357,6 +357,7 @@ import {
 } from "../ops/keeper-reads";
 import {
   FIRE_COMPUTE_UNITS,
+  NEXT_LAYOUT_FIRES_PER_PASS,
   REAPS_PER_TRANSACTION,
   firePass,
   keeperCalls,
@@ -375,9 +376,6 @@ import {
   heapRoomAlerts,
   isComputeFailure,
   oneAtATime,
-  passHalving,
-  passMemoryAt,
-  passWithSyncFailed,
   startReaps,
   syncedWithPass,
 } from "../ops/upkeep";
@@ -3281,7 +3279,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(keeper).to.include("calls.repage(ids, poolOn, extended)");
       const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
       expect(crank, "the crank's own trigger passes").to.include(
-        "firePass(on.instructions, marketId, max, perp, null, withExt)",
+        "firePass( on.instructions, marketId, NEXT_LAYOUT_FIRES_PER_PASS, perp, null, withExt, )",
       );
       expect(crank).to.include(
         "firePass( on.instructions, id, max, perp, sync, extended.includes(id), )",
@@ -4558,42 +4556,6 @@ describe("what the ops scripts decide and report, without a network", () => {
     ).to.deep.equal([1, 3, 7]);
   });
 
-  it("sends a pass of fewer fires after each that runs out of compute, down to one, and throws any other failure at once", async () => {
-    const outOfCompute = new Error(
-      "Error processing Instruction 1: Computational budget exceeded",
-    );
-    const tried: number[] = [];
-    const sending =
-      (failUntil: number, failure: Error = outOfCompute) =>
-      async (instructions: number[]) => {
-        tried.push(instructions[0]);
-        if (instructions[0] > failUntil) throw failure;
-      };
-    expect(await passHalving(sending(1), (max) => [max], 4)).to.equal(1);
-    expect(tried).to.deep.equal([4, 2, 1]);
-    tried.length = 0;
-    expect(await passHalving(sending(4), (max) => [max], 4)).to.equal(4);
-    expect(tried).to.deep.equal([4]);
-    tried.length = 0;
-    const refused = new Error(
-      "Error processing Instruction 1: custom program error: 0x177e",
-    );
-    let thrown: unknown = null;
-    await passHalving(sending(0, refused), (max) => [max], 4).catch(
-      (error) => (thrown = error),
-    );
-    expect([thrown, tried]).to.deep.equal([refused, [4]]);
-    tried.length = 0;
-    thrown = null;
-    await passHalving(sending(0), (max) => [max], 4).catch(
-      (error) => (thrown = error),
-    );
-    expect([thrown, tried], "one fire still out of compute").to.deep.equal([
-      outOfCompute,
-      [4, 2, 1],
-    ]);
-  });
-
   describe("a price sync beside a trigger pass, through the sender the crank uses", () => {
     const payer = Keypair.generate();
     const FIRE_NOT_ALONE = 6206;
@@ -4773,10 +4735,11 @@ describe("what the ops scripts decide and report, without a network", () => {
         "a pass on its own for market 1 only: market 2's went with its sync",
       ).to.deep.equal([1]);
       let answered = false;
-      const hanging = passHalving(
+      const hanging = firePasses(
         () => new Promise<never>(() => {}),
-        () => [first.pass],
-        MAX_FIRES_PER_PASS,
+        async () => 0n,
+        NEXT_LAYOUT_FIRES_PER_PASS,
+        () => {},
       ).finally(() => (answered = true));
       void hanging;
       await sleep(0);
@@ -4786,7 +4749,7 @@ describe("what the ops scripts decide and report, without a network", () => {
         "const rounds = await Promise.all( found.map((source) =>",
       );
       const started = crank.indexOf(
-        "startFire(rig, fires, marketId, perp, layout, deadlineSeconds);",
+        "startFire( rig, fires, marketId, perp, layout, deadlineSeconds, sentWithSync, );",
       );
       expect(
         [syncs > 0, started > syncs],
@@ -4794,9 +4757,6 @@ describe("what the ops scripts decide and report, without a network", () => {
       ).to.deep.equal([true, true]);
       expect(crank).to.not.include("await startFire(");
       expect(crank).to.include("passed: result.passed");
-      expect(crank).to.include(
-        "passHalving( sending, build, passMemoryOf(marketId).fires, )",
-      );
     });
 
     it("sends the sync alone once the pair has had no answer for half the round's deadline, inside the deadline, and the late pair changes nothing it reports", async () => {
@@ -4832,31 +4792,26 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(sent.length, "nothing more once the pair answers").to.equal(2);
     });
 
-    it("keeps the fires of each market's last pass that landed, and sends the next sync alone after a pair that failed for its pass, until a pass on its own lands", () => {
-      const fresh = passMemoryAt(MAX_FIRES_PER_PASS);
-      expect(fresh).to.deep.equal({
-        fires: MAX_FIRES_PER_PASS,
-        withSyncFailed: false,
-      });
-      const failed = passWithSyncFailed(passMemoryAt(2));
-      expect(failed, "the fires that last landed are kept").to.deep.equal({
-        fires: 2,
-        withSyncFailed: true,
-      });
-      expect(passMemoryAt(1), "a pass of one on its own landed").to.deep.equal({
-        fires: 1,
-        withSyncFailed: false,
-      });
+    it("sends the next sync alone after a pair that failed for its pass, until a pass on its own lands", () => {
       const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
       for (const wired of [
-        "besidePass && passMemory !== null && !passMemory.withSyncFailed ? source.withPass : null",
-        "bundled(fires), bundleWaitMs(deadlineSeconds),",
-        "passMemories.set(marketId, passMemoryAt(fires));",
-        "passMemories.set(marketId, passWithSyncFailed(passMemory));",
+        "besidePass && marketId !== null && !syncsAlone.has(marketId) ? source.withPass : null",
+        "syncsAlone.add(marketId);",
+        "syncsAlone.delete(marketId);",
       ]) {
         expect(crank, wired).to.include(wired);
       }
-      expect(crank).to.not.include("source.withPass?.(MAX_FIRES_PER_PASS)");
+    });
+
+    it("asks for one fire in every next-layout pass, so no pass can fail on what the exits behind it hold", () => {
+      expect(NEXT_LAYOUT_FIRES_PER_PASS).to.equal(1);
+      const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
+      for (const wired of [
+        "bundled(NEXT_LAYOUT_FIRES_PER_PASS), bundleWaitMs(deadlineSeconds),",
+        "firePass( on.instructions, marketId, NEXT_LAYOUT_FIRES_PER_PASS, perp, null, withExt, )",
+      ]) {
+        expect(crank, wired).to.include(wired);
+      }
     });
 
     it("names the sync and not the pass when the program refused the sync inside the pair", () => {
@@ -4881,7 +4836,7 @@ describe("what the ops scripts decide and report, without a network", () => {
       expect(bundle.indexOf(sync), "the sync's place in the pair").to.equal(1);
     });
 
-    it("sends a market whose pass went with its sync no other pass that round, and on the next layout one pass a market, which reads no public counter", async () => {
+    it("sends a market whose pass with its sync filled nothing no other pass that round, and follows one that filled with more, told by the public volume alone", () => {
       expect(
         marketsToFire(
           [
@@ -4895,21 +4850,15 @@ describe("what the ops scripts decide and report, without a network", () => {
         "market 1's pass went with its sync",
       ).to.deep.equal([2]);
 
-      let sent = 0;
-      const passes = await firePasses(
-        async () => {
-          sent += 1;
-        },
-        null,
-        MAX_FIRES_PER_PASS,
-        () => expect.fail("no counter, no alert"),
-      );
-      expect([passes, sent], "one pass, whatever it fired").to.deep.equal([
-        1, 1,
-      ]);
       const crank = readFileSync("ops/crank.ts", "utf8").replace(/\s+/g, " ");
-      expect(crank).to.include("next ? null : () => passCounter(on),");
-      expect(crank).to.not.include("stats4");
+      for (const wired of [
+        "passFired = volume > heard; passed = !passFired;",
+        "NEXT_LAYOUT_PASSES_PER_ROUND - sentWithSync",
+        "() => passCounter(on, marketId, next),",
+        "decodeStats4(account.data).volume[marketId]",
+      ]) {
+        expect(crank, wired).to.include(wired);
+      }
     });
   });
 
@@ -7522,13 +7471,14 @@ describe("what the mainnet build check refuses", () => {
     ]);
   });
 
-  it("refuses the test networks' risk page, sidecar, pool reserve, meter and cursor instructions by name and by discriminator", () => {
+  it("refuses the test networks' risk page, sidecar, pool reserve, meter, cursor and claim book instructions by name and by discriminator", () => {
     const seams = [
       "dev_create_risk_page_v4",
       "dev_sidecar_v4",
       "dev_pool_reserve_v4",
       "dev_meter_v4",
       "dev_cursor_v4",
+      "dev_claim_book_v4",
     ];
     expect(faults([...syncs, ...seams])).to.deep.equal(
       seams.map((name) => `has ${name}`),
@@ -9439,7 +9389,7 @@ describe("the crank's funding updates on the next layout, without a network", ()
       "syncPrice(id, binding.account, extended.includes(id))",
     );
     const passes = crank.indexOf(
-      "startFire(rig, fires, marketId, perp, layout, deadlineSeconds);",
+      "startFire( rig, fires, marketId, perp, layout, deadlineSeconds, sentWithSync, );",
     );
     const funding = crank.indexOf(
       "for (const target of fundingDue(funding, fundingSentAtMs, now))",

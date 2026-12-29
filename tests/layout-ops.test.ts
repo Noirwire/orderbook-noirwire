@@ -1,10 +1,15 @@
+import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { expect } from "chai";
 import {
+  AddressesV4,
+  InstructionsV4,
   MAX_FIRES_PER_PASS,
   MAX_SEATS,
   PERP_TRIGGER_BOOK_LEN,
+  SIDE,
   SWEEP_TRIGGER_SLOTS_PER_CALL,
   TRIGGER_BOOK_VERSION,
+  VaultInstructionsV4,
 } from "../sdk/dist/index.js";
 import {
   activationRefusal,
@@ -24,12 +29,14 @@ import {
 } from "../ops/triggerbooks";
 import {
   MAX_PASSES_PER_ROUND,
+  NEXT_LAYOUT_PASSES_PER_ROUND,
   SWEEP_CLEAN_BEFORE_GROWING,
   afterOutcome,
   afterPass,
   afterSweepCall,
   firePasses,
   futurePrintAlert,
+  heapRecordReport,
   initialSweepWindow,
   isComputeFailure,
   refusalOutcome,
@@ -39,6 +46,108 @@ import {
   withIncident,
   type SweepWindow,
 } from "../ops/upkeep";
+import { NEXT_LAYOUT_FIRES_PER_PASS } from "../ops/keeper-layout";
+
+describe("the next layout's order builders and the market's trigger heap", () => {
+  const programId = PublicKey.unique();
+  const heap = new AddressesV4(programId).heap(3);
+  const order = {
+    side: SIDE.bid,
+    orderType: 0,
+    price: 100n,
+    size: 1n,
+    secret: new Uint8Array(16),
+    reduceOnly: false,
+  };
+  const keyed = {
+    orderKey: PublicKey.unique(),
+    owner: PublicKey.unique(),
+    botKey: PublicKey.unique(),
+    expiresAt: 1n,
+    replacement: PublicKey.unique(),
+    clientOrderId: 1n,
+    marketId: 3,
+    riskPages: [0],
+  };
+  const lastOf = ({ keys }: TransactionInstruction) => keys.at(-1)!;
+  const builders = [
+    [
+      "placeOrder",
+      (withHeap: boolean) =>
+        new InstructionsV4(programId).placeOrder({ ...keyed, withHeap }, order),
+    ],
+    [
+      "vaultPlace",
+      (withHeap: boolean) =>
+        new VaultInstructionsV4(programId).vaultPlace(
+          { ...keyed, withHeap },
+          order,
+        ),
+    ],
+  ] as const;
+
+  for (const [name, build] of builders) {
+    it(`${name} names the heap last and writable for a market that has one, with no exits`, () => {
+      const last = lastOf(build(true));
+      expect(last.pubkey.toBase58()).to.equal(heap.toBase58());
+      expect(last.isWritable).to.equal(true);
+      expect(build(true).keys.length).to.equal(build(false).keys.length + 1);
+      expect(
+        build(false).keys.some(({ pubkey }) => pubkey.equals(heap)),
+      ).to.equal(false);
+    });
+  }
+});
+
+describe("the read of every heap's records before an upgrade", () => {
+  const perps = (ids: number[]) =>
+    ids.reduce((mask, id) => mask | (1n << BigInt(id)), 0n);
+  const root = (heaped: number[]) => ({
+    createdMask: perps([1, 2, 9]),
+    perpMask: perps([1, 2, 9]),
+    heapCapacities: Array.from({ length: 56 }, (_, id) =>
+      heaped.includes(id) ? 195 : 0,
+    ),
+  });
+
+  it("passes when every published heap holds no record, and names each perp market", () => {
+    const report = heapRecordReport(
+      root([1, 9]),
+      new Map([
+        [1, 0],
+        [9, 0],
+      ]),
+    );
+    expect(report.refusal).to.equal(null);
+    expect(report.lines).to.deep.equal([
+      "market 1 trigger heap: 0 records",
+      "market 2 trigger heap: none published",
+      "market 9 trigger heap: 0 records",
+    ]);
+  });
+
+  it("refuses while any published heap holds a record", () => {
+    const report = heapRecordReport(
+      root([1, 9]),
+      new Map([
+        [1, 0],
+        [9, 1],
+      ]),
+    );
+    expect(report.lines).to.include("market 9 trigger heap: 1 records");
+    expect(report.refusal).to.include("market 9");
+    expect(report.refusal).to.not.include("market 1");
+  });
+
+  it("refuses a published heap it could not read, which is not a count of zero", () => {
+    const report = heapRecordReport(root([2]), new Map([[2, null]]));
+    expect(report.lines).to.include("market 2 trigger heap: NOT READABLE here");
+    expect(report.refusal).to.include("market 2");
+    expect(heapRecordReport(root([2]), new Map()).refusal).to.include(
+      "market 2",
+    );
+  });
+});
 
 const failed = (code: number) =>
   `{"InstructionError":[0,{"Custom":${code}}]}\nProgram log: ...`;
@@ -98,21 +207,48 @@ describe("the crank's trigger passes", () => {
     expect([passes, sent]).to.deep.equal([1, 1]);
   });
 
-  it("sends one pass with no public counter to read, whatever it fired, and checks for an abort before it", async () => {
+  it("sends another pass of one fire after each that fired, and none after one that fired nothing, checking for an abort before each", async () => {
+    let filled = 0n;
     let sent = 0;
     let checked = 0;
+    const moved = [900n, 40n, 0n];
     const passes = await firePasses(
       async () => {
+        filled += moved[sent] ?? 0n;
         sent += 1;
       },
-      null,
-      MAX_FIRES_PER_PASS,
-      () => expect.fail("no counter, no alert"),
+      async () => filled,
+      NEXT_LAYOUT_FIRES_PER_PASS,
+      () => expect.fail("the round was not saturated"),
       () => {
         checked += 1;
       },
+      NEXT_LAYOUT_PASSES_PER_ROUND,
     );
-    expect([passes, sent, checked]).to.deep.equal([1, 1, 1]);
+    expect([passes, sent, checked]).to.deep.equal([3, 3, 3]);
+  });
+
+  it("stops at the given cap while every pass of one fire keeps firing", async () => {
+    expect(NEXT_LAYOUT_PASSES_PER_ROUND).to.equal(8);
+    for (const cap of [
+      NEXT_LAYOUT_PASSES_PER_ROUND,
+      NEXT_LAYOUT_PASSES_PER_ROUND - 1,
+    ]) {
+      let filled = 0n;
+      let sent = 0;
+      const passes = await firePasses(
+        async () => {
+          filled += 1n;
+          sent += 1;
+        },
+        async () => filled,
+        NEXT_LAYOUT_FIRES_PER_PASS,
+        () => {},
+        () => {},
+        cap,
+      );
+      expect([passes, sent]).to.deep.equal([cap, cap]);
+    }
   });
 
   it("stops at the round's limit when every pass is full, and says so once", async () => {

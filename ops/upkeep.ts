@@ -1001,8 +1001,8 @@ export function marketsOwed(
 /**
  * A source after a round's sync: the perp market it feeds, or null for the
  * USDC guard, whether its sync landed, which moved the mark, and whether a
- * trigger pass went in the sync's transaction, which is then the market's
- * pass for the round.
+ * trigger pass in the sync's transaction landed and left no sign of more work,
+ * which is then the market's only pass of the round.
  */
 export type SyncedSource = {
   marketId: number | null;
@@ -1012,8 +1012,8 @@ export type SyncedSource = {
 
 /**
  * The least time between two trigger passes on a perp market whose mark did
- * not move. The book and the heap are sealed and on the next layout no public
- * byte says what a pass fired, so a pass cannot say whether it left triggers
+ * not move. The book and the heap are sealed and the public counters move for
+ * fills alone, so a round cannot tell for certain that it left no trigger
  * behind (a cascade, a retry that came due, the fairness cursor's turn); a
  * pass a second drains them with no new price.
  */
@@ -1023,8 +1023,9 @@ export const FIRE_EVERY_MS = 1_000;
  * The perp markets that get one trigger pass this round: those whose sync
  * landed, which moved the mark, and those whose last pass was at least
  * `FIRE_EVERY_MS` ago (`firedAtMs` holds the start of each market's last pass;
- * a market with none is due), except a market whose pass went in its sync's
- * transaction this round. The guard has no triggers. Each market appears once.
+ * a market with none is due), except a market whose pass in its sync's
+ * transaction was its only one this round (`passed`). The guard has no
+ * triggers. Each market appears once.
  */
 export function marketsToFire(
   sources: SyncedSource[],
@@ -1068,37 +1069,15 @@ const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
 /**
- * One trigger pass on the next layout, sent as one transaction by `send`:
- * `build(max)` gives its instructions for at most `max` fires. A pass that runs
- * out of compute changed nothing and is sent again at half its `max`, down to
- * one fire. Resolves to the `max` that went through; any other failure, or a
- * pass of one fire still out of compute, throws.
- */
-export async function passHalving<T>(
-  send: (instructions: T[]) => Promise<unknown>,
-  build: (max: number) => T[],
-  max: number,
-): Promise<number> {
-  for (let fires = max; ; fires = Math.floor(fires / 2)) {
-    try {
-      await send(build(fires));
-      return fires;
-    } catch (error) {
-      if (fires <= 1 || !isComputeFailure(messageOf(error))) throw error;
-    }
-  }
-}
-
-/**
  * The price sync of a perp market and a trigger pass on it, in one transaction
  * (`bundle`), so that nobody acts between the mark the sync sets and the pass
  * that fires on it. The transaction is sent once. On any failure of it, the
  * program's refusal of the pass, the pass running out of compute or a send that
  * got no answer within `waitMs`, `sync` is sent alone at once, so a price never
  * waits on a pass longer than that, and the transaction's error is returned:
- * the pass is then the caller's to send on its own, after the round's syncs
- * (`passHalving`). Null when the transaction landed, which was the market's
- * pass. A failure of the sync sent alone throws, as the sync's own outcome. A
+ * the pass is then the caller's to send on its own, after the round's syncs.
+ * Null when the transaction landed, which was the market's first pass of the
+ * round. A failure of the sync sent alone throws, as the sync's own outcome. A
  * transaction given up on may still land later; then the sync sent alone finds
  * its observation taken, or lands first and the late one is refused whole.
  */
@@ -1146,27 +1125,6 @@ export function failedInstruction(message: string): number | null {
   const found = /"InstructionError":\[(\d+),/.exec(message);
   return found ? Number(found[1]) : null;
 }
-
-/**
- * What the crank keeps of one market's trigger passes between rounds: the fires
- * its next pass asks for, the count its last pass that landed asked for, with its
- * sync or on its own (the most a pass may before any has); and whether its last
- * pass sent with its sync failed, so its next sync goes alone at once and the pass
- * follows on its own, until one on its own lands.
- */
-export type PassMemory = { fires: number; withSyncFailed: boolean };
-
-/** The memory of a market none of whose passes has landed yet (the most fires a pass may ask for), or of one whose last pass to land asked for `fires`. */
-export const passMemoryAt = (fires: number): PassMemory => ({
-  fires,
-  withSyncFailed: false,
-});
-
-/** The memory once a pass sent with its sync failed for the pass: the sync went alone. */
-export const passWithSyncFailed = (memory: PassMemory): PassMemory => ({
-  ...memory,
-  withSyncFailed: true,
-});
 
 /**
  * Starts `reaps` and returns at once, so a reap that fails, throws or never
@@ -1232,53 +1190,61 @@ export const mayPing = (roundGood: boolean, failing: ReadonlySet<number>) =>
 export const MAX_PASSES_PER_ROUND = 4;
 
 /**
- * What to do after a current-layout trigger pass of `full` fires, from the
- * stats account's orders read around it (`Stats.orders`), which every order a
- * pass places counts. The book is sealed, so the counter is all a crank sees.
- * Other passes and orders in the same moment count too, which can only send
- * one more pass than needed: `again` while the pass may have left work and
- * fewer than `MAX_PASSES_PER_ROUND` have gone, `saturated` when the last
- * allowed pass may have left work too (more is due than a round may send, so
- * an alert is logged and the next round carries on), `done` otherwise.
+ * The most trigger passes a next-layout market is sent in one round, the one
+ * with its sync counted, each of `NEXT_LAYOUT_FIRES_PER_PASS` fires.
+ */
+export const NEXT_LAYOUT_PASSES_PER_ROUND = 8;
+
+/**
+ * What to do after a trigger pass of `full` fires, from a public counter read
+ * around it. On the current layout it is the stats account's orders
+ * (`Stats.orders`), which every order a pass places counts. On the next layout
+ * it is the market's traded volume in the public statistics, which only a
+ * fired order that filled moves. Other calls in the same moment count too,
+ * which can only send one more pass than needed: `again` while the pass may
+ * have left work and fewer than `maxPasses` have gone, `saturated` when the
+ * last allowed pass may have left work too (the next round carries on), `done`
+ * otherwise.
  */
 export function afterPass(
   countedBefore: bigint,
   countedAfter: bigint,
   passesSent: number,
   full: number,
+  maxPasses: number = MAX_PASSES_PER_ROUND,
 ): "done" | "again" | "saturated" {
   const counted = countedAfter - countedBefore;
   if (counted < BigInt(full)) return "done";
-  return passesSent < MAX_PASSES_PER_ROUND ? "again" : "saturated";
+  return passesSent < maxPasses ? "again" : "saturated";
 }
 
 /**
  * One round's trigger passes on a market: `pass` sends one of `maxFires`
- * fires. With `counter`, which reads the public counter `afterPass` reads (the
- * current layout), it sends a pass, then another while `afterPass` says the
- * last one may have left work, and reports a saturated round through `alert`.
- * With no counter (the next layout, where no public byte says what a pass
- * fired) it sends the one pass, so the passes a round sends say nothing either.
- * Resolves to the passes sent in all. A send that throws ends it and the error
- * goes to the caller, so a failing pass is never sent again in a loop.
+ * fires, and another follows while `afterPass`, reading `counter` around each,
+ * says the last one may have left work, up to `maxPasses`. A saturated round is
+ * reported through `alert`. Resolves to the passes sent in all. A send that
+ * throws ends it and the error goes to the caller, so a failing pass is never
+ * sent again in a loop.
  */
 export async function firePasses(
   pass: () => Promise<unknown>,
-  counter: (() => Promise<bigint>) | null,
+  counter: () => Promise<bigint>,
   maxFires: number,
   alert: (passes: number) => void,
   beforeEach: () => void = () => {},
+  maxPasses: number = MAX_PASSES_PER_ROUND,
 ): Promise<number> {
-  if (counter === null) {
-    beforeEach();
-    await pass();
-    return 1;
-  }
   for (let passes = 1; ; passes += 1) {
     beforeEach();
     const before = await counter();
     await pass();
-    const next = afterPass(before, await counter(), passes, maxFires);
+    const next = afterPass(
+      before,
+      await counter(),
+      passes,
+      maxFires,
+      maxPasses,
+    );
     if (next === "saturated") alert(passes);
     if (next !== "again") return passes;
   }
@@ -1314,6 +1280,34 @@ export function heapRoomAlerts(
         `${spare < 0 ? "its exits are refused HeapShort. " : ""}Grow it with grow_heap_v4, ${HEAP_GROW_ENTRIES} entries a call`,
     ];
   });
+}
+
+/**
+ * A line for each perp market of the root record saying how many records its published
+ * trigger heap holds, from `records` by market id (null for a heap that could not be
+ * read), and why that is not every heap empty, or null when it is. A heap that could not
+ * be read is refused: its count is unknown, not zero.
+ */
+export function heapRecordReport(
+  root: Pick<Root4, "createdMask" | "perpMask" | "heapCapacities">,
+  records: ReadonlyMap<number, number | null>,
+): { lines: string[]; refusal: string | null } {
+  const perps = root.createdMask & root.perpMask;
+  const markets = root.heapCapacities.flatMap((capacity, id) => {
+    if (((perps >> BigInt(id)) & 1n) === 0n) return [];
+    return [{ id, heaped: capacity > 0, held: records.get(id) ?? null }];
+  });
+  const lines = markets.map(({ id, heaped, held }) => {
+    const found =
+      held === null ? "NOT READABLE here" : `${held.toString()} records`;
+    return `market ${id} trigger heap: ${heaped ? found : "none published"}`;
+  });
+  const kept = markets.filter(({ heaped, held }) => heaped && held !== 0);
+  const refusal =
+    kept.length === 0
+      ? null
+      : `Not every trigger heap is read as empty: ${kept.map(({ id, held }) => `market ${id} (${held === null ? "not readable" : `${held} records`})`).join(", ")}`;
+  return { lines, refusal };
 }
 
 /** The slots a `sweep_triggers` call reads when the keeper starts: the most a call may. */

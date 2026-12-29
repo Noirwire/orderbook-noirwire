@@ -16,6 +16,7 @@ import {
   Instructions,
   InstructionsV4,
   LIQUIDATION_STATUS,
+  ORACLE_HEALTH,
   SESSION,
   UPGRADEABLE_LOADER_ID,
   type MeterState,
@@ -85,9 +86,11 @@ import {
 } from "../ops/session-calendar";
 import {
   afterDisagreement,
+  announceLateCloses,
   announceWoundDown,
   authorityRefusal,
   disagreements,
+  lateCloseLine,
   marketHours,
   sessionPlan,
   refusedCall,
@@ -323,14 +326,14 @@ describe("the session bot's rounds", () => {
     ]);
   });
 
-  it("alerts on a refused close and leaves it to be tried again, and reads a refused open as done already", () => {
-    const close = refusedCall(
-      { marketId: 4, to: SESSION.closed },
-      SESSION_TRANSITION_INVALID,
-      "custom program error",
-    );
-    expect(close.landed).to.equal(false);
-    expect(close.line).to.match(/^ALERT market 4: the close was refused/);
+  it("reads a close refused SessionTransitionInvalid as closed already, and an open the same way", () => {
+    expect(
+      refusedCall(
+        { marketId: 4, to: SESSION.closed },
+        SESSION_TRANSITION_INVALID,
+        "custom program error",
+      ),
+    ).to.deep.equal({ landed: true, line: "market 4: already closed" });
     expect(
       refusedCall(
         { marketId: 4, to: SESSION.open },
@@ -348,6 +351,49 @@ describe("the session bot's rounds", () => {
       landed: false,
       line: "market 4: set_session_v4 failed: the rollup did not answer",
     });
+  });
+
+  it("says once that a market closed with no frozen mark, and why", () => {
+    const closed = {
+      session: SESSION.closed,
+      mark: 100n,
+      publishTime: 1_000n,
+      sessionChangedAt: 1_200n,
+      maxPriceAge: 60,
+      oracleHealth: ORACLE_HEALTH.healthy,
+      woundDown: 0,
+    };
+    expect(lateCloseLine(4, closed)).to.equal(
+      "ALERT market 4: closed with no frozen mark (its mark was 200 s old at the close). Its holders' withdrawals are refused until its feed publishes again, at the open at the latest",
+    );
+    expect(
+      lateCloseLine(4, {
+        ...closed,
+        publishTime: 1_190n,
+        oracleHealth: ORACLE_HEALTH.dislocated,
+      }),
+    ).to.match(/its health was dislocated at the close/);
+    expect(
+      lateCloseLine(4, { ...closed, publishTime: 1_190n, mark: 0n }),
+    ).to.match(/it had no mark at the close/);
+    for (const fine of [
+      { ...closed, publishTime: 1_140n },
+      { ...closed, publishTime: 1_300n },
+      { ...closed, session: SESSION.open },
+      { ...closed, woundDown: 1 },
+    ]) {
+      expect(lateCloseLine(4, fine)).to.equal(null);
+    }
+
+    const rows = new Map([[4, closed]]);
+    const first = announceLateCloses(new Map(), rows);
+    expect(first.lines).to.deep.equal([lateCloseLine(4, closed)]);
+    expect(announceLateCloses(first.said, rows).lines).to.deep.equal([]);
+    const again = announceLateCloses(
+      first.said,
+      new Map([[4, { ...closed, sessionChangedAt: 90_000n }]]),
+    );
+    expect(again.lines).to.have.length(1);
   });
 
   it("sends nothing in steady state, so any number of restarts sends only what is due", () => {
@@ -1360,6 +1406,7 @@ describe("the bots' health", () => {
     lossCapped: 0,
     debtWaits: 0,
     woundDown: 0,
+    owing: 0,
     insuranceSpent: 0n,
     settledAt: 0n,
   });

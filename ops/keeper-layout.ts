@@ -373,13 +373,15 @@ export function nextReaps(
   return { pairs, cursor: { seat, market } };
 }
 
-/**
- * The compute a trigger pass on the next layout asks for: the whole budget. A pass
- * of four fires whose orders each take their six fills (the engine's `FIRED_ORDER_FILLS`)
- * against makers at twelve positions needs more than a transaction may have, so the pass is
- * sent again with fewer fires until it fits (`passHalving`).
- */
+/** The compute a trigger pass on the next layout asks for: the whole budget. */
 export const FIRE_COMPUTE_UNITS = MAX_COMPUTE_UNITS;
+
+/**
+ * The fires a trigger pass of the next layout asks for. Exits are private, so how much
+ * a pass of several costs cannot be told beforehand, and only a pass of one is known to
+ * fit a transaction whatever the exits behind it hold. Exits due together go one a pass.
+ */
+export const NEXT_LAYOUT_FIRES_PER_PASS = 1;
 
 /**
  * One trigger pass of the next layout on perp market `marketId` of at most `max`
