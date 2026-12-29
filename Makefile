@@ -47,7 +47,14 @@
 #                       the margin functions on random seats, and the slot pool on random
 #                       operation sequences, and the funding rate rule on random
 #                       settings and skews (needs Lean and lake)
-#   make sdk            build the client and pack it into its one release file
+#   make mutants-<module>
+#                       mutation testing of one engine module against its tests: pool,
+#                       liquidation, loss, isolated, sizing, vault, inbox, overflow,
+#                       orders, exits, margin, wind_down or funding (needs cargo-mutants)
+#   make coverage-<module>
+#                       line and region coverage of the same module by the same tests;
+#                       coverage-pool also runs the Lean comparison (needs cargo-llvm-cov)
+#   make sdk           build the client and pack it into its one release file
 #   make mcp            build the client, then the MCP server for AI agents (devnet only)
 #   make image-amd64    build the operator image (crank and keeper, docs/LAUNCH.md) for
 #   make image-arm64    linux/amd64 or linux/arm64 and load it into the local Docker as
@@ -287,6 +294,9 @@
 #                          create-market, heap, market-ext, custody-cap, inbox-skip,
 #                          sizing, loss-settings, insurance-spent, session-authority,
 #                          market-access, seat-access, fund-insurance, shared-budget,
+#                          vault-init, vault-mode, vault-bot, vault-allow, vault-limits,
+#                          vault-bootstrap (APPLY=yes also takes FUNDER_KEY=<the funder's
+#                          key file>),
 #                          inbox-setup, inbox, inbox-mark, inbox-sweep, inbox-sweep-seen,
 #                          inbox-mode, inbox-refund, wind-down. ACTION=help prints one line on each,
 #                          claim-book and legacy-claims among them,
@@ -369,6 +379,7 @@ UNIT_TESTS += tests/inbox-bot.test.ts
 UNIT_TESTS += tests/wind-down.test.ts
 UNIT_TESTS += tests/next-layout-held.test.ts
 UNIT_TESTS += tests/claim-book-budget.test.ts
+UNIT_TESTS += tests/sdk-abi.test.ts
 MOCHA := NODE_OPTIONS=--no-experimental-strip-types npx ts-mocha -p ./tsconfig.json
 RUN := node_modules/.bin/ts-node -P tsconfig.json
 # lsof exits non-zero when any one of the ports is free, so its output is what counts.
@@ -754,6 +765,8 @@ LEAN_VAULT_ACCOUNT = $(abspath lean/.lake/build/bin/noirwire-vault-account)
 LEAN_MIGRATION = $(abspath lean/.lake/build/bin/noirwire-migration)
 LEAN_ISOLATED = $(abspath lean/.lake/build/bin/noirwire-isolated)
 LEAN_LOSS = $(abspath lean/.lake/build/bin/noirwire-loss)
+LEAN_PERP = $(abspath lean/.lake/build/bin/noirwire-perp)
+LEAN_EXIT_FIRE = $(abspath lean/.lake/build/bin/noirwire-exit-fire)
 
 lean:
 	cd lean && lake build
@@ -771,6 +784,8 @@ lean:
 	NOIRWIRE_LEAN_MIGRATION=$(LEAN_MIGRATION) cargo test --locked -p noirwire-orderbook-engine --test lean_migration -- --ignored --nocapture
 	NOIRWIRE_LEAN_ISOLATED=$(LEAN_ISOLATED) cargo test --locked -p noirwire-orderbook-engine --test lean_isolated -- --ignored --nocapture
 	NOIRWIRE_LEAN_LOSS=$(LEAN_LOSS) cargo test --locked -p noirwire-orderbook-engine --test lean_loss -- --ignored --nocapture
+	NOIRWIRE_LEAN_PERP=$(LEAN_PERP) cargo test --locked -p noirwire-orderbook-engine --test lean_perp -- --ignored --nocapture
+	NOIRWIRE_LEAN_EXIT_FIRE=$(LEAN_EXIT_FIRE) cargo test --locked -p noirwire-orderbook-engine --test lean_exit_fire -- --ignored --nocapture
 
 # Bounded model checking of the slot pool: each operation keeps a sound pool of
 # four slots sound, so every sequence of any length does, and arbitrary bytes
@@ -820,30 +835,44 @@ fuzz-vault:
 
 # Fuzzing of orders of every class against random books under the uniform fill bound,
 # and of exits set, replaced, cancelled, listed, fired and given back with their seats,
-# on nightly: `make fuzz-orders FUZZ_SECONDS=300`. Needs cargo-fuzz.
-.PHONY: fuzz-orders fuzz-exits
+# and of wind-downs from their start to the last seat settled, on nightly:
+# `make fuzz-orders FUZZ_SECONDS=300`. Needs cargo-fuzz.
+.PHONY: fuzz-orders fuzz-exits fuzz-wind-down
 fuzz-orders:
 	cd crates/engine && cargo +nightly fuzz run orders -- -max_total_time=$(FUZZ_SECONDS)
 fuzz-exits:
 	cd crates/engine && cargo +nightly fuzz run exits -- -max_total_time=$(FUZZ_SECONDS)
+fuzz-wind-down:
+	cd crates/engine && cargo +nightly fuzz run wind_down -- -max_total_time=$(FUZZ_SECONDS)
 
-# Mutation testing of the newer engine modules, each against the tests that cover
-# it. Results land in target/mutants.out.
-.PHONY: mutants-liquidation mutants-loss mutants-isolated mutants-sizing mutants-vault mutants-inbox mutants-overflow
-mutants-liquidation:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/liquidation.rs --output target --cap-lints true -- --test liquidation_accounts --test liquidation_range --test liquidation_rows
-mutants-loss:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/loss.rs --output target --cap-lints true -- --test loss
-mutants-isolated:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/isolated.rs --output target --cap-lints true -- --test isolated
-mutants-sizing:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/sizing.rs --output target --cap-lints true -- --test sizing
-mutants-vault:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/vault.rs --file crates/engine/src/vault_account.rs --output target --cap-lints true -- --test vault --test vault_account
-mutants-inbox:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/inbox.rs --output target --cap-lints true -- --test inbox
-mutants-overflow:
-	cargo mutants -p noirwire-orderbook-engine --file crates/engine/src/overflow.rs --output target --cap-lints true -- --test overflow
+# Mutation testing and coverage of the newer engine modules, each against the
+# tests that cover it: `make mutants-<module>` and `make coverage-<module>`. A
+# module is its own source file unless FILES_<module> names several. Mutation
+# results land in target/mutants.out. Needs cargo-mutants and cargo-llvm-cov.
+ENGINE_MODULES := liquidation loss isolated sizing vault inbox overflow orders exits margin wind_down funding
+FILES_vault := vault vault_account
+FILES_funding := funding funding_clock funding_rate
+TESTS_liquidation := liquidation_accounts liquidate_accounts_calls liquidation_range liquidation_rows
+TESTS_loss := loss shortfall_range
+TESTS_isolated := isolated
+TESTS_sizing := sizing
+TESTS_vault := vault vault_account vault_round_trip rounding_sinks
+TESTS_inbox := inbox
+TESTS_overflow := overflow
+TESTS_orders := exchange_rules shared_orders shared_fill shared_budget_total full_book stale_fills venue_rules spot_rules perp_rules open_interest claims rounding_sinks properties differential
+TESTS_exits := exits trigger_heap
+TESTS_margin := perp_rules margin_scenarios closed_valuation frozen_withdrawals bucket_isolation isolated liquidation_rounding reconcile_sweep shared_budget_total properties
+TESTS_wind_down := wind_down wind_down_edges
+TESTS_funding := funding_rate funding_clock funding_bounds funding_conservation funding_carry_identity rounding_sinks perp_rules
+module_files = $(or $(FILES_$(1)),$(1))
+module_tests = $(addprefix --test ,$(TESTS_$(1)))
+MUTANTS_TARGETS := $(addprefix mutants-,$(ENGINE_MODULES))
+COVERAGE_TARGETS := $(addprefix coverage-,$(ENGINE_MODULES))
+.PHONY: $(MUTANTS_TARGETS) $(COVERAGE_TARGETS)
+$(MUTANTS_TARGETS): mutants-%:
+	cargo mutants -p noirwire-orderbook-engine $(foreach file,$(call module_files,$*),--file crates/engine/src/$(file).rs) --output target --cap-lints true -- $(call module_tests,$*)
+$(COVERAGE_TARGETS): coverage-%:
+	cargo llvm-cov --locked -p noirwire-orderbook-engine $(call module_tests,$*) --summary-only | grep -E -e Filename $(foreach file,$(call module_files,$*),-e '^$(file)\.rs')
 
 sdk-build:
 	npm run build --workspace sdk
