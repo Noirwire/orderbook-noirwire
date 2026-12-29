@@ -14,11 +14,15 @@ A state holds the clock, the wait (the setting, never below `MIN_WAIT`), the ris
 each perp market and each seat. A row carries what the wait reads of it: the mark, when it
 was published and how old it may be, the health, the recorded shortfall, the session, the
 operator's pause (`halted`, the row's status), the wind-down (`wound`, the row's
-`wound_down` byte), the debt mark and `settledAt`. Every write of a row goes through
+`wound_down` byte), the debt mark, the owing mark and `settledAt`. A wound-down row's mark
+is its settlement price, so it is never fresh. Every write of a row goes through
 `writeRow`, which, as the program's `refresh_row` does, writes only a row that changed, and
-then stamps it (`stamped`): the mark goes when the row's mark may act (`mayAct`: open, not
-paused, healthy, not wound down and fresh), and `settledAt` becomes the time of the write
-when the row was unsettled before or after it.
+then stamps it (`stamped`): the debt mark goes when the row's mark may act (`mayAct`: open,
+not paused, healthy, not wound down and fresh) and becomes an owing mark; the owing mark
+lapses at a write that finds the stored row's mark acting `OWING_LAPSE` seconds after its
+`settledAt`; and `settledAt` becomes the time of the write when the row was unsettled at
+that moment before or after it (`unsettledAt`: an incident open, a shortfall recorded, a
+debt marked, or an owing mark while the mark may not act).
 
 A seat carries its collateral, one spot balance, its principal and one position (`lots`
 lots on market `pm` with its `quote`), which is its unrealized profit. Three figures are
@@ -27,8 +31,8 @@ took out of custody, and `released`, the most profit (what it holds and took out
 it paid in) seen at a moment when nothing waited. `observe` updates `released` after every
 operation; a retake starts the three again from zero for the new owner.
 
-Profit waits (`waiting`) while any row is unsettled, or until `wait` seconds after the
-latest `settledAt`, as `withdraw_loss` reads the rows. While it waits a collateral
+Profit waits (`waiting`) while any row is unsettled at the moment, or until `wait` seconds
+after the latest `settledAt`, as `withdraw_loss` reads the rows. While it waits a collateral
 withdrawal above the smaller of the principal and the collateral is refused; at or below
 it, and always when nothing waits, the withdrawal needs a fresh mark on the position's
 market, collateral that covers it, and equity after it of at least initial margin, the
@@ -38,15 +42,23 @@ amount that passes (`withdrawOk_iff`).
 A takeover or a settlement names the markets it leaves a debt on, and every one of them
 that is a market of the book, not wound down and whose mark may not act takes the mark,
 whatever its state: a closed, paused, stale, settling or dislocated row is marked, and no
-row's state refuses the call. That covers all `debt_waits_on` ever returns: it marks only
-legs that are not wound down and whose mark may not act.
+row's state refuses the call. That covers all the `debt_waits` that `debt_marks_on` ever
+returns: it marks only legs that are not wound down and whose mark may not act. An arming
+(`owe`) names the markets on which a takeover or a settlement left a debt on a leg that may
+still act, and every one of them that is a market of the book and not wound down takes the
+owing mark (`RiskRow::owed`), whatever its state, which stamps `settledAt`. That covers all
+the `owing` that `debt_marks_on` ever returns, which names only legs that are not wound
+down; the model may arm any such market.
+
+The start of a wind-down is two writes, as the program makes it: the market paused with the
+health its open interest calls for, then wound down with both marks cleared.
 
 Left out: margin from orders, funding, fees, more than one position a seat, the overflow
 pool and isolated buckets, the frozen-mark and edge valuations of a leg whose mark may not
 act (every position here needs a fresh mark to withdraw), the insurance and fee seats, the
 wind-down's own settlement price (here a leg settles at the row's mark, which no price moves
 once the market is wound down), the choice of markets a takeover or a settlement names
-(`debt_waits_on` reads the seat's other legs, which the model does not hold), and any
+(`debt_marks_on` reads the seat's other legs, which the model does not hold), and any
 refusal of a session change, a price, a health change, a pause or a resume that the program
 makes on its own: here each is refused only on a wound-down market, and a trade only on a
 paused one. The counterparty of every trade result and position is outside the model. The
@@ -57,6 +69,10 @@ namespace NoirWire.Loss
 
 /-- The shortest wait that applies, `MIN_PROFIT_WAIT`. -/
 def MIN_WAIT : Nat := 3600
+
+/-- `OWING_LAPSE`: how long, in one stretch, a market's mark must act before its owing mark
+lapses. -/
+def OWING_LAPSE : Nat := 900
 
 inductive Health where
   | healthy
@@ -76,13 +92,16 @@ structure Row where
   halted : Bool
   wound : Bool
   debt : Bool
+  owing : Bool
   settledAt : Nat
   deriving DecidableEq, Repr
 
-/-- `MarketRisk::is_fresh`: a mark, not dislocated, published no later than `now` and no
+/-- `MarketRisk::is_fresh`: not wound down (a wound-down market's mark is its settlement
+price, never a live mark), a mark, not dislocated, published no later than `now` and no
 longer than `maxAge` before it. -/
 def Row.fresh (r : Row) (now : Nat) : Bool :=
-  decide (0 < r.mark ∧ r.health ≠ .dislocated ∧ r.published ≤ now ∧ now - r.published ≤ r.maxAge)
+  decide (r.wound = false ∧ 0 < r.mark ∧ r.health ≠ .dislocated ∧ r.published ≤ now ∧
+    now - r.published ≤ r.maxAge)
 
 /-- The row's mark may act at `now`, as `RiskRow::stamped` tests it: the session open, the
 market not paused, healthy, not wound down, and the mark fresh. -/
@@ -94,12 +113,32 @@ def Row.mayAct (r : Row) (now : Nat) : Bool :=
 def Row.unsettled (r : Row) : Bool :=
   decide (r.health ≠ .healthy ∨ r.shortfall ≠ 0 ∨ r.debt = true)
 
-/-- `RiskRow::stamped`: `r`, about to replace `stored` at `now`, loses its mark when its mark
-may act, and its `settledAt` is `now` when the market is unsettled in either, else
-`stored`'s. -/
+/-- `RiskRow::is_unsettled_at`: unsettled, or an owing mark while the mark may not act, read
+at `now`, since a feed that stops writes nothing. -/
+def Row.unsettledAt (r : Row) (now : Nat) : Bool :=
+  decide (r.unsettled = true ∨ (r.owing = true ∧ r.mayAct now = false))
+
+/-- `RiskRow::owed`: the owing mark armed at `now`, which stamps `settledAt`. -/
+def Row.owed (r : Row) (now : Nat) : Row :=
+  { r with owing := true, settledAt := max r.settledAt now }
+
+/-- Whether the owing mark lapses at a write at `now`: `stored`'s mark may act and
+`OWING_LAPSE` has passed since `since`. -/
+def lapses (stored : Row) (since now : Nat) : Bool :=
+  decide (stored.mayAct now = true ∧ OWING_LAPSE ≤ now - since)
+
+/-- `RiskRow::stamped`: `r`, about to replace `stored` at `now`, loses its debt mark when its
+mark may act, which turns it into an owing mark; the owing mark lapses when `stored`'s mark
+may act and `OWING_LAPSE` has passed since the later of the two `settledAt`; and its
+`settledAt` is `now` when the market is unsettled at `now` in either, else that later one. -/
 def stamped (r stored : Row) (now : Nat) : Row :=
-  let r1 := { r with debt := decide (r.debt = true ∧ r.mayAct now = false) }
-  { r1 with settledAt := if stored.unsettled = true ∨ r1.unsettled = true then now else stored.settledAt }
+  let since := max stored.settledAt r.settledAt
+  let r1 := { r with
+    debt := decide (r.debt = true ∧ r.mayAct now = false)
+    owing := decide ((r.owing = true ∨ (r.debt = true ∧ r.mayAct now = true)) ∧
+      lapses stored since now = false) }
+  { r1 with
+    settledAt := if stored.unsettledAt now = true ∨ r1.unsettledAt now = true then now else since }
 
 structure Seat where
   isOpen : Bool
@@ -136,7 +175,7 @@ structure MarketConfig where
 def initRow (now : Nat) (c : MarketConfig) : Row :=
   { mark := c.mark, published := now, maxAge := c.maxAge, imBps := c.imBps, health := .healthy,
     shortfall := 0, closed := false, halted := false, wound := false, debt := false,
-    settledAt := 0 }
+    owing := false, settledAt := 0 }
 
 /-- `nS` seats, each just taken by an owner, and `nM` open, healthy markets priced at `now`. -/
 def init (nS nM setting now : Nat) (cfg : Nat → MarketConfig) : State :=
@@ -149,14 +188,14 @@ def lastSettled (row : Nat → Row) : Nat → Nat
   | 0 => 0
   | k + 1 => max (lastSettled row k) (row k).settledAt
 
-def anyUnsettled (row : Nat → Row) : Nat → Bool
+def anyUnsettled (row : Nat → Row) (now : Nat) : Nat → Bool
   | 0 => false
-  | k + 1 => anyUnsettled row k || (row k).unsettled
+  | k + 1 => anyUnsettled row now k || (row k).unsettledAt now
 
-/-- Profit waits: a row is unsettled, or `wait` has not passed since the latest
-`settledAt` (`withdraw_loss`, `require_transfer_free`). -/
+/-- Profit waits: a row is unsettled at the moment, or `wait` has not passed since the
+latest `settledAt` (`withdraw_loss`, `require_transfer_free`). -/
 def waiting (st : State) : Bool :=
-  anyUnsettled st.row st.nM || decide (st.now < lastSettled st.row st.nM + st.wait)
+  anyUnsettled st.row st.now st.nM || decide (st.now < lastSettled st.row st.nM + st.wait)
 
 /-! ## A seat's withdrawal -/
 
@@ -248,6 +287,14 @@ def markDebts (st : State) : List Nat → State
     markDebts (if m < st.nM ∧ (st.row m).wound = false ∧ (st.row m).mayAct st.now = false then
       writeRow st m (fun r => { r with debt := true }) else st) ms
 
+/-- `mark_debts` for an owing mark: each market named that is a market of the book and not
+wound down is armed (`RiskRow::owed`). -/
+def armOwing (st : State) : List Nat → State
+  | [] => st
+  | m :: ms =>
+    armOwing (if m < st.nM ∧ (st.row m).wound = false then
+      writeRow st m (fun r => r.owed st.now) else st) ms
+
 /-- Whether an open seat among the first `k` holds lots on market `m`. -/
 def holds (st : State) (m : Nat) : Nat → Bool
   | 0 => false
@@ -277,6 +324,7 @@ inductive Op where
   | health (m : Nat) (h : Health)
   | record (m x : Nat)
   | takeover (ms : List Nat)
+  | owe (ms : List Nat)
   | windDown (m : Nat)
   | settle (s : Nat) (ms : List Nat)
   deriving Repr
@@ -421,11 +469,12 @@ def core (st : State) : Op → Option State
   | .record m x =>
     if m < st.nM then some (writeRow st m (fun r => { r with shortfall := x })) else none
   | .takeover ms => some (markDebts st ms)
+  | .owe ms => some (armOwing st ms)
   | .windDown m =>
     if m < st.nM ∧ (st.row m).wound = false ∧ (st.row m).closed = false then
       let h := if held st m = true then Health.settling else Health.healthy
-      some (writeRow st m (fun r =>
-        { r with halted := true, wound := true, health := h, debt := false }))
+      let paused := writeRow st m (fun r => { r with halted := true, health := h })
+      some (writeRow paused m (fun r => { r with wound := true, debt := false, owing := false }))
     else none
   | .settle s ms =>
     let x := st.seat s

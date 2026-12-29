@@ -216,11 +216,13 @@ Caveat: `initial_implies_maintenance` needs `mm_bps <= im_bps` and nonnegative m
 every position; `holdsPosition_iff` needs a well-formed seat (distinct market ids that fit
 the four slots); the counted-equity theorems need nonnegative marks, and
 `unpriced_leg_never_shields` a nonnegative maintenance rate on the added position. Which
-marks may act and each position's gap are inputs of the model. A wound-down leg, which the
-engine counts at its settlement price with no gap, is not claimed here: `MarginMain.lean`
-raises every gap to `MIN_GAP_BPS` and `lean_margin.rs` sends no wound-down leg, so that
-branch is compared nowhere in this suite (the engine's own test is
-`a_wound_down_leg_never_shields_the_seat` in `crates/engine/tests/wind_down.rs`).
+marks may act and each position's gap are inputs of the model. A wound-down leg is a leg
+whose mark may not act and whose gap is zero: the engine counts it at its settlement price,
+a loss in full and a profit as zero, whatever its health and the age of its mark, and its
+market is never the one liquidated. `lean_margin.rs` compares that branch: it sends
+wound-down legs (`Feed::Wound`, settling or healthy, inside their price age or past it) with
+a flag on which `MarginMain.lean` keeps the gap at zero instead of raising it to
+`MIN_GAP_BPS` (the engine's own tests are in `crates/engine/tests/wind_down.rs`).
 
 **10. A liquidation takes no more than needed, and the penalty is capped.**
 A liquidation never takes more than the position, and (unless the minimum-size rule takes
@@ -295,7 +297,8 @@ its market id and is looked up by it, as the engine looks a slot up by its tag; 
 well formed (`Seat.Wf`) when its market ids are distinct and fit the engine's four slots.
 A liquidation reads counted equity: whether each market's mark may act (`live`) and the
 gap each position is counted across (`Mkt.gapBps`) are inputs, and `MarginMain.lean`
-takes the gap at no less than `MIN_GAP_BPS`, as the engine does. The engine's
+takes the gap at no less than `MIN_GAP_BPS`, and at zero on a wound-down market, as the
+engine does. The engine's
 `lots_that_restore_margin` is private, so the sizing theorems are proofs about the model
 only, not compared against the engine.
 
@@ -551,7 +554,9 @@ Model of `crates/engine/src/shared_fill.rs`: `passes` is `shared_fill_passes`, `
 Model of the room exits claim in one market's trigger heap (`reserve`,
 `reserve_best_effort`, `best_effort_room` and the releases in `trigger_heap.rs`, and `rooms`
 and `release` in `exits.rs`). A cancel, a fire, a reap and a release all remove one record.
-`noirwire-exit-room` runs it (protocol at the top of `ExitRoomMain.lean`).
+A record is armed while it holds a heap entry and parked while it waits for its order's
+fills; arming and parking move no counter. `noirwire-exit-room` runs the counting (protocol
+at the top of `ExitRoomMain.lean`).
 
 | Theorem                 | Promise                                                                                                                       |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -560,6 +565,8 @@ and `release` in `exits.rs`). A cancel, a fire, a reap and a release all remove 
 | `first_never_refused`   | with a capacity of two entries per seat, a seat's first exit of a kind is never refused for room                              |
 | `grow_counterexample`   | growing the ledger when the heap holds two entries per seat of the grown ledger is not enough: a new seat's first is refused  |
 | `growSafe_inv`          | a grow that also needs the best-effort count to fit the grown ledger's room keeps every promise above                         |
+| `arm_inv`, `park_inv`   | taking or giving back a record's heap entry keeps every promise above, and armed records are never more than records          |
+| `arm_never_refused`     | a parked record always finds the heap entry it was reserved for, also when every place of the heap is reserved                |
 
 ### Deposit inbox and rollup cursor (`Inbox.lean`)
 
@@ -682,19 +689,25 @@ Stronger statements that are false, and what is proven instead:
 Model of the profit wait of `docs/next-layout/08-loss-bounds.md`, section 4, as
 `crates/engine/src/loss.rs`, `risk_page.rs` and `seats.rs` build it: each seat's principal,
 moved by deposits, withdrawals and moves between balances; each perp risk row's mark,
-health, shortfall, session, pause, wind-down, debt mark and `settledAt`, every write stamped
-as `RiskRow::stamped` stamps it; the collateral withdrawal under the wait; and a seat given
-back with its principal set to zero, then taken again. Profit waits while any row is
-unsettled, or until the wait has passed since the latest `settledAt`; while it waits, a
-collateral withdrawal above the smaller of the principal and the collateral is refused. A
-takeover or a settlement names the markets it leaves a debt on, and each of them that is not
-wound down and whose mark may not act takes the mark. `noirwire-loss` runs it one operation
-per line (protocol at the top of `LossMain.lean`).
+health, shortfall, session, pause, wind-down, debt mark, owing mark and `settledAt`, every
+write stamped as `RiskRow::stamped` stamps it; the collateral withdrawal under the wait; and
+a seat given back with its principal set to zero, then taken again. A wound-down row's mark
+is its settlement price and never fresh. Profit waits while any row is unsettled at the
+moment (`RiskRow::is_unsettled_at`: an owing mark counts while its market's mark may not
+act, read with no write), or until the wait has passed since the latest `settledAt`; while
+it waits, a collateral withdrawal above the smaller of the principal and the collateral is
+refused. A takeover or a settlement names the markets it leaves a debt on, and each of them
+that is not wound down and whose mark may not act takes the mark; an arming names the
+markets on which it left a debt on a leg that may still act, and each of them that is not
+wound down takes the owing mark, which stamps `settledAt`. A write that clears a debt mark
+leaves the owing mark in its place; the owing mark lapses at a write that finds the market
+acting `OWING_LAPSE` after its stamp, and both marks go at the start of the wind-down.
+`noirwire-loss` runs it one operation per line (protocol at the top of `LossMain.lean`).
 
 Left out: margin from orders, funding, fees, more than one position a seat, the overflow
 pool and isolated buckets, the frozen-mark and edge valuations of a leg whose mark may not
 act, the wind-down's own settlement price, and which markets a takeover or a settlement
-names (`debt_waits_on` reads the seat's other legs, which the model does not hold).
+names (`debt_marks_on` reads the seat's other legs, which the model does not hold).
 
 | Theorem                                                                                       | Promise                                                                                                                                                                                                                                                                                                      |
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -709,6 +722,9 @@ names (`debt_waits_on` reads the seat's other legs, which the model does not hol
 | `marked_waits`                                                                                | while a market carries a mark, profit waits                                                                                                                                                                                                                                                                  |
 | `step_clears_debt`, `wait_runs_from_clear`                                                    | a mark clears only by a write after which the mark may act, or by the start of the wind-down; the write stamps the moment, and profit waits its full wait from it                                                                                                                                            |
 | `live_no_debt`, `wound_no_debt`, `debt_clearable`, `debt_not_forever`                         | no mark sits on a market whose mark may act or that is wound down, every mark can be cleared, and none survives a run in which its mark keeps coming back able to act                                                                                                                                        |
+| `owing_waits`                                                                                 | while a market carries an owing mark and its mark may not act, profit waits, read at that moment with no write                                                                                                                                                                                               |
+| `step_converts_debt`                                                                          | a write that clears a mark, other than the start of the wind-down, leaves an owing mark in its place                                                                                                                                                                                                         |
+| `wound_no_owing`, `owing_lapses`, `owing_not_forever`                                         | no owing mark sits on a wound-down market; it clears only at the start of the wind-down or at a write that finds the market acting `OWING_LAPSE` after its stamp, and none survives a run in which the market keeps acting that long with a price written                                                    |
 
 ## What this does not prove
 
@@ -770,8 +786,8 @@ names (`debt_waits_on` reads the seat's other legs, which the model does not hol
   (freeze, clearing, census, meter, switch and abort over the current layout's accounts), its
   invariant and promises. `MigrationMain.lean` runs it as a program.
 - `NoirWire/Loss.lean`, `NoirWire/LossProofs.lean`: the principal and the profit wait (the
-  risk rows' stamps and debt marks, the withdrawal under the wait, a seat given back and
-  taken again), its invariant and promises. `LossMain.lean` runs it as a program.
+  risk rows' stamps, debt marks and owing marks, the withdrawal under the wait, a seat given
+  back and taken again), its invariant and promises. `LossMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
 - `Hygiene.lean`: the axiom audit and the check that every cited name exists.

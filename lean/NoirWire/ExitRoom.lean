@@ -18,6 +18,12 @@ records (`set_inv`, `remove_inv`); a seat holds at most one first of each kind, 
 are at most two firsts per seat (`firsts_le`); and with a capacity of at least two entries
 per seat, a seat's first of a kind is never refused for room (`first_never_refused`).
 
+A record claims its room when it is made and holds a heap entry only while it is armed:
+an exit that waits for its order's fills is parked. `arm` takes the entry and `park` gives
+it back; neither moves a counter. Both keep `Inv` and leave no more armed records than
+records (`arm_inv`, `park_inv`), and arming a parked record is never refused for room
+(`arm_never_refused`).
+
 The ledger is fixed here. `grow_counterexample` shows that growing it under the condition
 the layout contract names for a future grow (every heap holds two entries per seat of the
 grown ledger) is not enough: best-effort records claimed beside the smaller ledger keep
@@ -42,6 +48,7 @@ structure Rec where
   seat : Nat
   kind : Kind
   room : Room
+  armed : Bool
   deriving DecidableEq, Repr
 
 structure Heap where
@@ -81,15 +88,15 @@ def set (h : Heap) (s : Nat) (k : Kind) : Except Refusal Heap :=
     | .best =>
       if bestRoom h < h.best + 1 then .error .bestEffortFull
       else if h.cap < h.records + 1 then .error .heapFull
-      else .ok { h with recs := ⟨s, k, .best⟩ :: h.recs, records := h.records + 1,
+      else .ok { h with recs := ⟨s, k, .best, false⟩ :: h.recs, records := h.records + 1,
                         best := h.best + 1 }
     | .place =>
       if h.cap < h.records + 1 then .error .heapFull
-      else .ok { h with recs := ⟨s, k, .place⟩ :: h.recs, held := h.held.erase (s, k),
+      else .ok { h with recs := ⟨s, k, .place, false⟩ :: h.recs, held := h.held.erase (s, k),
                         records := h.records + 1 }
     | .guaranteed =>
       if h.cap < h.records + 1 then .error .heapFull
-      else .ok { h with recs := ⟨s, k, .guaranteed⟩ :: h.recs, records := h.records + 1 }
+      else .ok { h with recs := ⟨s, k, .guaranteed, false⟩ :: h.recs, records := h.records + 1 }
 
 /-- Cancel, fire, reap or release the record at position `i`. -/
 def remove (h : Heap) (i : Nat) : Except Refusal Heap :=
@@ -243,7 +250,7 @@ theorem set_inv (h h' : Heap) (s : Nat) (k : Kind) (hi : Inv h) (hs : set h s k 
       · intro s' k'
         rw [countFirst_cons]
         have := hi.one s' k'
-        by_cases hf : firstOf s' k' ⟨s, k, .place⟩ = true
+        by_cases hf : firstOf s' k' ⟨s, k, .place, false⟩ = true
         · simp only [hf, ↓reduceIte]
           simp only [firstOf, isBest, Bool.and_eq_true, beq_iff_eq] at hf
           obtain ⟨⟨e1, e2⟩, _⟩ := hf
@@ -279,7 +286,7 @@ theorem set_inv (h h' : Heap) (s : Nat) (k : Kind) (hi : Inv h) (hs : set h s k 
       · intro s' k'
         rw [countFirst_cons]
         have := hi.one s' k'
-        by_cases hf : firstOf s' k' ⟨s, k, .guaranteed⟩ = true
+        by_cases hf : firstOf s' k' ⟨s, k, .guaranteed, false⟩ = true
         · simp only [hf, ↓reduceIte]
           simp only [firstOf, isBest, Bool.and_eq_true, beq_iff_eq] at hf
           obtain ⟨⟨e1, e2⟩, _⟩ := hf
@@ -387,7 +394,7 @@ theorem first_never_refused (h : Heap) (s : Nat) (k : Kind) (hi : Inv h)
     have := List.any_eq_false.mp hf x hx
     simp [hx'] at this
   have hfit : h.records + 1 ≤ h.cap := by
-    let r : Rec := ⟨s, k, .guaranteed⟩
+    let r : Rec := ⟨s, k, .guaranteed, false⟩
     have hb2 := firsts_le h.seats (r :: h.recs)
       (by
         intro x hx
@@ -427,6 +434,121 @@ theorem first_never_refused (h : Heap) (s : Nat) (k : Kind) (hi : Inv h)
     · omega
     · exact ⟨_, rfl⟩
   · exact absurd hr hroom
+
+/-! ## Armed and parked records -/
+
+/-- The heap entries exits hold: one an armed record. -/
+def entries (h : Heap) : Nat := (h.recs.filter (·.armed)).length
+
+/-- Takes the heap entry of record `i`; an armed record already holds one. -/
+def arm (h : Heap) (i : Nat) : Except Refusal Heap :=
+  match h.recs[i]? with
+  | none => .error .noRecord
+  | some r =>
+    if r.armed then .ok h
+    else if h.cap < entries h + 1 then .error .heapFull
+    else .ok { h with recs := h.recs.set i { r with armed := true } }
+
+/-- Gives back the heap entry of record `i`; the record keeps its room. -/
+def park (h : Heap) (i : Nat) : Except Refusal Heap :=
+  match h.recs[i]? with
+  | none => .error .noRecord
+  | some r => .ok { h with recs := h.recs.set i { r with armed := false } }
+
+theorem filter_set_same {α : Type} (p : α → Bool) (l : List α) (i : Nat) (x y : α)
+    (h : l[i]? = some x) (e : p y = p x) :
+    ((l.set i y).filter p).length = (l.filter p).length := by
+  induction l generalizing i with
+  | nil => simp at h
+  | cons a l ih =>
+    cases i with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+      subst h
+      simp only [List.set_cons_zero, List.filter_cons, e]
+      split <;> simp
+    | succ j =>
+      simp only [List.getElem?_cons_succ] at h
+      simp only [List.set_cons_succ, List.filter_cons]
+      have := ih j h
+      split <;> simp [this]
+
+theorem set_armed_inv (h : Heap) (i : Nat) (r : Rec) (b : Bool) (hi : Inv h)
+    (hr : h.recs[i]? = some r) : Inv { h with recs := h.recs.set i { r with armed := b } } := by
+  have hmem : r ∈ h.recs := List.mem_of_getElem? hr
+  have hbest := filter_set_same isBest h.recs i r { r with armed := b } hr rfl
+  refine ⟨?_, ?_, hi.bestRoom, hi.full, ?_, ?_⟩
+  · simpa using hi.records
+  · exact hi.best.trans hbest.symm
+  · intro x hx
+    rcases List.mem_or_eq_of_mem_set hx with hx | hx
+    · exact hi.seats x hx
+    · subst hx; exact hi.seats r hmem
+  · intro s k
+    have := filter_set_same (firstOf s k) h.recs i r { r with armed := b } hr rfl
+    have := hi.one s k
+    unfold countFirst at *
+    show ((h.recs.set i { r with armed := b }).filter (firstOf s k)).length ≤ 1
+    omega
+
+theorem entries_le_records (h : Heap) (hi : Inv h) : entries h ≤ h.records := by
+  rw [hi.records]
+  exact List.length_filter_le ..
+
+theorem arm_inv (h h' : Heap) (i : Nat) (hi : Inv h) (ha : arm h i = .ok h') :
+    Inv h' ∧ entries h' ≤ h'.records := by
+  have keeps : Inv h' := by
+    unfold arm at ha
+    split at ha
+    · simp at ha
+    · rename_i r hr
+      split at ha
+      · simp only [Except.ok.injEq] at ha
+        subst ha
+        exact hi
+      · split at ha
+        · simp at ha
+        · simp only [Except.ok.injEq] at ha
+          subst ha
+          exact set_armed_inv h i r true hi hr
+  exact ⟨keeps, entries_le_records h' keeps⟩
+
+theorem park_inv (h h' : Heap) (i : Nat) (hi : Inv h) (hp : park h i = .ok h') :
+    Inv h' ∧ entries h' ≤ h'.records := by
+  have keeps : Inv h' := by
+    unfold park at hp
+    split at hp
+    · simp at hp
+    · rename_i r hr
+      simp only [Except.ok.injEq] at hp
+      subst hp
+      exact set_armed_inv h i r false hi hr
+  exact ⟨keeps, entries_le_records h' keeps⟩
+
+theorem filter_length_lt {α : Type} (p : α → Bool) (l : List α) (i : Nat) (x : α)
+    (h : l[i]? = some x) (hx : p x = false) : (l.filter p).length < l.length := by
+  have split := filter_eraseIdx p l i x h
+  have shorter := List.length_filter_le p (l.eraseIdx i)
+  have hlt : i < l.length := (List.getElem?_eq_some_iff.mp h).1
+  rw [List.length_eraseIdx] at shorter
+  simp only [hlt, ↓reduceIte] at shorter
+  simp only [hx, Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at split
+  omega
+
+/-- A parked record always finds the entry it was reserved for, also with every place of
+the heap reserved. -/
+theorem arm_never_refused (h : Heap) (i : Nat) (r : Rec) (hi : Inv h)
+    (hr : h.recs[i]? = some r) (hp : r.armed = false) : ∃ h', arm h i = .ok h' := by
+  have hfit : entries h < h.cap := by
+    have := filter_length_lt (·.armed) h.recs i r hr hp
+    have := hi.records
+    have := hi.full
+    unfold entries
+    omega
+  refine ⟨{ h with recs := h.recs.set i { r with armed := true } }, ?_⟩
+  unfold arm
+  simp only [hr, hp, Bool.false_eq_true, ↓reduceIte,
+    show ¬ h.cap < entries h + 1 by omega]
 
 /-! ## Growing the ledger -/
 

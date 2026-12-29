@@ -34,6 +34,8 @@ price <m> <x>            a fresh price x, published now
 health <m> <healthy|settling|dislocated>
 record <m> <x>           the market's recorded shortfall becomes x
 takeover <ids>           a takeover leaves a debt on these markets (comma separated, - for none)
+owe <ids>                a takeover or a settlement leaves a debt on a leg that may still act
+                         on these markets, which take the owing mark
 winddown <m>             the market's wind-down starts
 settle <s> <ids>         the seat's leg on its wound-down market is settled at the mark,
                          leaving a debt on these markets
@@ -43,12 +45,13 @@ Each answers `ok` (or `ok <seat>`) or `refused`, which changes nothing. The stat
 
 ```
 state <now> <waiting 0|1>
-      then per market <m>:<closed>:<paused>:<wound>:<debt>:<fresh>:<unsettled>:<settledAt>
+      then per market <m>:<closed>:<paused>:<wound>:<debt>:<owing>:<fresh>:<unsettled>:<settledAt>
       then per seat <s>:<open>:<collateral>:<spot>:<principal>:<limit>
 ```
 
-on one line, flags as 0 or 1, `paused` the market's status, `wound` its wind-down, `limit`
-the largest collateral withdrawal the seat may make.
+on one line, flags as 0 or 1, `paused` the market's status, `wound` its wind-down,
+`unsettled` read at the moment (`unsettledAt`), `limit` the largest collateral withdrawal
+the seat may make.
 A line that is not an operation, or a first line that is not a configuration, answers
 `error <line>` and no state line.
 -/
@@ -87,6 +90,7 @@ def parseOp : List String → Option Op
   | ["health", m, h] => do some (.health (← m.toNat?) (← parseHealth h))
   | ["record", m, x] => do some (.record (← m.toNat?) (← x.toNat?))
   | ["takeover", ids] => do some (.takeover (← parseIds ids))
+  | ["owe", ids] => do some (.owe (← parseIds ids))
   | ["winddown", m] => do some (.windDown (← m.toNat?))
   | ["settle", s, ids] => do some (.settle (← s.toNat?) (← parseIds ids))
   | _ => none
@@ -108,8 +112,8 @@ def parseConfig : List String → Option State
 
 def marketField (st : State) (m : Nat) : String :=
   let r := st.row m
-  s!"{m}:{flag r.closed}:{flag r.halted}:{flag r.wound}:{flag r.debt}:{flag (r.fresh st.now)}:" ++
-    s!"{flag r.unsettled}:{r.settledAt}"
+  s!"{m}:{flag r.closed}:{flag r.halted}:{flag r.wound}:{flag r.debt}:{flag r.owing}:" ++
+    s!"{flag (r.fresh st.now)}:{flag (r.unsettledAt st.now)}:{r.settledAt}"
 
 def seatField (st : State) (s : Nat) : String :=
   let x := st.seat s

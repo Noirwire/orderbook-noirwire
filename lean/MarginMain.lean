@@ -9,13 +9,15 @@ Reads one seat per line from stdin and answers each with a block of lines ending
 ```
 seat <collateral> <target|-> <count> then per position, in slot order:
   <market> <base> <quote> <checkpoint> <open bids> <open asks> <mark> <im bps> <mm bps>
-  <funding index> <usable 0|1> <gap bps>
+  <funding index> <usable 0|1> <gap bps> <wound 0|1>
 ```
 
 `usable` is 1 when the position's market is healthy with a fresh mark, so its mark may
 act. `gap bps` is its group's planned gap; a liquidation counts a position whose mark may
-not act across that gap, never less than `MIN_GAP_BPS`. `target` is the market a
-liquidation is asked about, or `-` for none. The answer:
+not act across that gap, never less than `MIN_GAP_BPS`. `wound` is 1 when the market is
+wound down: its mark is the settlement price, which never acts, and the position counts at
+it across no gap, a loss in full and a profit as zero. `target` is the market a liquidation
+is asked about, or `-` for none. The answer:
 
 ```
 equity <value> <magnitude> <unpriced>
@@ -108,11 +110,15 @@ def usableMarket (rows : List Row) (market : Nat) : Bool :=
 
 def flag (b : Bool) : String := if b then "1" else "0"
 
+/-- The gap a position whose mark may not act is counted across: none on a wound-down
+market, else its group's planned gap, never less than `MIN_GAP_BPS`. -/
+def countedGap (gap : Nat) (wound : Bool) : Nat := if wound then 0 else max gap minGapBps
+
 def parseRow (t : List String) : Option Row := do
   match t with
-  | [market, base, quote, checkpoint, bid, ask, mark, im, mm, index, usable, gap] =>
+  | [market, base, quote, checkpoint, bid, ask, mark, im, mm, index, usable, gap, wound] =>
     let mkt : Mkt := ⟨← mark.toInt?, ← im.toInt?, ← mm.toInt?, ← index.toInt?,
-      max (← gap.toNat?) minGapBps⟩
+      countedGap (← gap.toNat?) (wound == "1")⟩
     let slot : Slot := ⟨← base.toInt?, ← quote.toInt?, ← checkpoint.toInt?, ← bid.toInt?,
       ← ask.toInt?⟩
     some ⟨usable == "1", ⟨← market.toNat?, slot, mkt⟩⟩
@@ -121,8 +127,8 @@ def parseRow (t : List String) : Option Row := do
 partial def parseRows : List String → Option (List Row)
   | [] => some []
   | t => do
-    let head ← parseRow (t.take 12)
-    let rest ← parseRows (t.drop 12)
+    let head ← parseRow (t.take 13)
+    let rest ← parseRows (t.drop 13)
     some (head :: rest)
 
 def answer (collateral : Int) (target : Option Nat) (rows : List Row) : List String :=
