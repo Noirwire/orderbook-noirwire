@@ -39,6 +39,7 @@ import {
   RECORD_STATE,
   RISK_ROWS_PER_PAGE,
   SIZING,
+  GROUP_WAIT,
   SIZING_GROUPS,
   VaultInstructionsV4,
   claimOf,
@@ -112,6 +113,8 @@ import {
   deadAfterRefusal,
   gateNames,
   gatesAfter,
+  groupWaitOpenRefusal,
+  opensGroupWait,
   inboxModeRefusal,
   inboxSkipRefusal,
   limitsRefusal,
@@ -448,6 +451,23 @@ async function viewRead(
   );
 }
 
+/** Refuses to open the group wait where the program would, from every perp market's row at the rollup's clock. */
+async function refuseGroupWait(
+  ctx: AdminContext,
+  request: RequestOf<"features">,
+): Promise<void> {
+  const opens = opensGroupWait(request, ctx.root.gates);
+  if (!opens && (request.open & GROUP_WAIT) === 0) return;
+  const refusal = groupWaitOpenRefusal(
+    request,
+    ctx.root.gates,
+    await listedRows(ctx),
+    lossSettingsOf(ctx.rootData).profitWait,
+    BigInt(await clockOf(ctx.on.rollup)),
+  );
+  if (refusal) throw new Error(refusal);
+}
+
 const features: AdminStep<RequestOf<"features">> = {
   async build(ctx, request) {
     const gates = gatesAfter(ctx.root.gates, request);
@@ -461,11 +481,15 @@ const features: AdminStep<RequestOf<"features">> = {
       lossSettingsOf(ctx.rootData).deadAfter,
     );
     if (refusal) throw new Error(refusal);
+    await refuseGroupWait(ctx, request);
     shown(
       "gates",
       `${ctx.root.gates} (${namesOf(ctx.root.gates)}) to ${gates} (${namesOf(gates)})`,
     );
-    return [ctx.next.setFeatures(ctx.signer, gates)];
+    const pages = opensGroupWait(request, ctx.root.gates)
+      ? riskPagesOf(ctx.perps)
+      : [];
+    return [ctx.next.setFeatures(ctx.signer, gates, pages)];
   },
   async readBack(ctx, request) {
     const sent = gatesAfter(ctx.root.gates, request);
@@ -1005,9 +1029,9 @@ function refuseDeadAfter(deadAfter: number, assetClasses: number[]): void {
   if (refusal) throw new Error(refusal);
 }
 
-/** The asset class of every listed perp market, from its risk row. */
-async function listedClasses(ctx: AdminContext): Promise<number[]> {
-  const classes: number[] = [];
+/** Every listed perp market with its risk row. */
+async function listedRows(ctx: AdminContext) {
+  const markets: { marketId: number; row: RiskRow }[] = [];
   for (const id of ctx.perps) {
     const { rows } = decodeRiskPage(
       await accountData(
@@ -1017,14 +1041,15 @@ async function listedClasses(ctx: AdminContext): Promise<number[]> {
       ),
     );
     const row = rows[id % RISK_ROWS_PER_PAGE];
-    if (row) classes.push(row.assetClass);
+    if (row) markets.push({ marketId: id, row });
   }
-  return classes;
+  return markets;
 }
 
 const lossSettings: AdminStep<RequestOf<"loss-settings">> = {
   async build(ctx, request) {
-    refuseDeadAfter(request.settings.deadAfter, await listedClasses(ctx));
+    const classes = (await listedRows(ctx)).map(({ row }) => row.assetClass);
+    refuseDeadAfter(request.settings.deadAfter, classes);
     const before = lossSettingsOf(ctx.rootData);
     shown(
       "loss settings",
@@ -1573,7 +1598,7 @@ const windDown: AdminStep<RequestOf<"wind-down">> = {
     for (const line of notice) shown("users are told", line);
     return [
       startWindDown(marketId, price, {
-        admin: ctx.signer,
+        starter: ctx.signer,
         oraclePrice: feed.binding.account,
         programId: ctx.on.instructions.programId,
       }),

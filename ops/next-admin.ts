@@ -37,6 +37,9 @@
  * `features` opens the feature `OPEN` names or closes those `CLOSE` names, by the
  * contract's feature names, and changes no other bit of the root record's gates
  * (`set_features_v4`: one newly set bit a call, each with its prerequisites).
+ * A change that opens `group_wait`, by its own name or by a gate under it, is
+ * refused first while a gate under it is closed or profit waits on any perp
+ * market, and names every perp market's risk page, which the program reads.
  * `update-market` writes a market's limits back with the figures given
  * (`update_market_v4`), refusing first a figure that makes no sense, a margin
  * change the program refuses (on an active market, maintenance up more than 100

@@ -10,6 +10,7 @@ import {
   CORE4,
   EXCHANGE_LAYOUT_NEXT,
   GROUP_CAPS,
+  GROUP_WAIT,
   HOUSE_FIRST,
   INBOX_CREDIT,
   INBOX_MODE,
@@ -20,11 +21,13 @@ import {
   MAX_PROFIT_WAIT,
   MAX_DEAD_AFTER,
   MIN_DEAD_AFTER,
+  MIN_PROFIT_WAIT,
   NEW_CLAIMS,
   NEW_FUNDING,
   ORACLE_HEALTH,
   PROFIT_WAIT,
   RECORD_STATE,
+  SESSION,
   SESSIONS,
   SHARED_BUDGET,
   SIZING,
@@ -39,6 +42,7 @@ import {
   type InboxState,
   type LossSettings,
   type MeterState,
+  type RiskRow,
   type Root4,
   type Seat,
   type SizingSettings,
@@ -1070,6 +1074,83 @@ export function windDownOpenRefusal(
   return `The stored dead-feed age is ${deadAfter} seconds, so the program would refuse to open wind_down (LossSettingsInvalid): first store one of ${MIN_DEAD_AFTER} to ${MAX_DEAD_AFTER} seconds with ACTION=loss-settings. Nothing was sent.`;
 }
 
+/** The gates the group wait needs open before it, by their names. */
+const UNDER_GROUP_WAIT = {
+  sizing: SIZING,
+  group_caps: GROUP_CAPS,
+  profit_wait: PROFIT_WAIT,
+};
+
+/** Whether the row's mark may act at `now`, as the program's `may_act` reads it. */
+function mayAct(row: RiskRow, now: bigint): boolean {
+  const age = now - row.publishTime;
+  return (
+    row.session !== SESSION.closed &&
+    row.status !== MARKET_STATUS.paused &&
+    row.oracleHealth === ORACLE_HEALTH.healthy &&
+    row.woundDown === 0 &&
+    row.mark > 0n &&
+    age >= 0n &&
+    age <= BigInt(row.maxPriceAge)
+  );
+}
+
+/** Whether profit waits across the exchange because of this market at `now`, a `wait` after it settled included. */
+function holdsProfit(row: RiskRow, wait: number, now: bigint): boolean {
+  return (
+    row.incidentOpen !== 0 ||
+    row.uncoveredShortfall !== 0n ||
+    row.debtWaits !== 0 ||
+    (row.owing !== 0 && !mayAct(row, now)) ||
+    now < row.settledAt + BigInt(Math.max(wait, MIN_PROFIT_WAIT))
+  );
+}
+
+const GROUP_WAIT_OPEN = Object.values(UNDER_GROUP_WAIT).reduce(
+  (bits, bit) => bits | bit,
+  GROUP_WAIT,
+);
+
+/**
+ * Whether the features `change` to `gates` opens the group wait: its bit and every gate
+ * under it set where they were not all set before.
+ */
+export function opensGroupWait(
+  change: { open: number; close: number },
+  gates: number,
+): boolean {
+  const open = (word: number) => (word & GROUP_WAIT_OPEN) === GROUP_WAIT_OPEN;
+  return !open(gates) && open(gatesAfter(gates, change));
+}
+
+/**
+ * Why the features `change` cannot open the group wait, or null: its bit is set only over
+ * the profit wait and the gates under that, and the program refuses
+ * (`GroupWaitUnsettled`) a change that opens it while profit waits across the exchange,
+ * since no page was stamped while it was closed. `markets` are the perp markets' risk
+ * rows, read now.
+ */
+export function groupWaitOpenRefusal(
+  change: { open: number; close: number },
+  gates: number,
+  markets: { marketId: number; row: RiskRow }[],
+  profitWait: number,
+  now: bigint,
+): string | null {
+  const closed = Object.entries(UNDER_GROUP_WAIT)
+    .filter(([, bit]) => (gates & bit) === 0)
+    .map(([name]) => name);
+  if ((change.open & GROUP_WAIT) !== 0 && closed.length > 0) {
+    return `group_wait opens over ${Object.keys(UNDER_GROUP_WAIT).join(", ")}: open ${closed.join(", ")} first, one a run. Nothing was sent.`;
+  }
+  if (!opensGroupWait(change, gates)) return null;
+  const holding = markets
+    .filter(({ row }) => holdsProfit(row, profitWait, now))
+    .map(({ marketId }) => `market ${marketId}`);
+  if (holding.length === 0) return null;
+  return `Profit waits across the exchange for ${holding.join(", ")}, so the program would refuse to open group_wait (GroupWaitUnsettled): an incident, a recorded loss or the profit wait after one is still running. Send it again once it has passed. Nothing was sent.`;
+}
+
 /** A public key named by `name`, refused unless it reads as one. */
 function publicKeyNamed(
   name: string,
@@ -1167,6 +1248,7 @@ export const FEATURE_BITS: Record<string, number> = {
   profit_wait: PROFIT_WAIT,
   house_first: HOUSE_FIRST,
   wind_down: WIND_DOWN,
+  group_wait: GROUP_WAIT,
 };
 
 const featureNames = () => Object.keys(FEATURE_BITS).join(", ");

@@ -45,6 +45,9 @@ import {
   ROOT4_LEN,
   ROOT4_TAG,
   SESSIONS,
+  SIZING,
+  SESSION,
+  GROUP_WAIT,
   decodeExchange,
   decodeMarketExt,
   decodeRoot4,
@@ -53,6 +56,7 @@ import {
   wireTransaction,
   type InboxState,
   type MigrationState,
+  type RiskRow,
 } from "../sdk/dist/index.js";
 import {
   activateRefusal,
@@ -111,6 +115,8 @@ import {
   windDownOpenRefusal,
   windDownRefusal,
   deadAfterRefusal,
+  groupWaitOpenRefusal,
+  opensGroupWait,
   type CreditRead,
   type PendingRecord,
   type ResumeFacts,
@@ -1933,6 +1939,149 @@ describe("the admin command's wind-down", () => {
     expect(step).to.include("short lots to settle");
     expect(step).to.include("seats still hold a position or an order on it");
     expect(NEXT_ADMIN_STEPS["wind-down"].readBack).to.be.a("function");
+  });
+});
+
+describe("the admin command's group wait", () => {
+  const NOW = 1_800_000_000n;
+  const WAIT = 7_200;
+  const open = { open: 1 << 15, close: 0 };
+  const under = SIZING | GROUP_CAPS | PROFIT_WAIT;
+  const quiet: RiskRow = {
+    mark: 100_000n,
+    publishTime: NOW,
+    uncoveredShortfall: 0n,
+    fundingIndex: 0n,
+    reopenUntil: 0n,
+    sessionChangedAt: 0n,
+    maxPriceAge: 60,
+    imBps: 1_000,
+    mmBps: 500,
+    closeGuardBps: 0,
+    kind: 2,
+    status: MARKET_STATUS.active,
+    oracleHealth: ORACLE_HEALTH.healthy,
+    session: SESSION.open,
+    incidentOpen: 0,
+    assetClass: ASSET_CLASS.crypto,
+    openInterestCap: 0n,
+    liqPenaltyBps: 0,
+    lossCapped: 0,
+    debtWaits: 0,
+    woundDown: 0,
+    owing: 0,
+    insuranceSpent: 0n,
+    settledAt: 0n,
+  };
+  const refusal = (row: Partial<RiskRow>, now = NOW) =>
+    groupWaitOpenRefusal(
+      open,
+      under,
+      [
+        { marketId: 2, row: quiet },
+        { marketId: 9, row: { ...quiet, ...row } },
+      ],
+      WAIT,
+      now,
+    );
+
+  it("names the gate group_wait, bit 15", () => {
+    expect(GROUP_WAIT).to.equal(32_768);
+    expect(gateNames(1 << 15)).to.deep.equal(["group_wait"]);
+    expect(
+      nextAdminRequest({ ACTION: "features", OPEN: "group_wait" }),
+    ).to.deep.include(open);
+  });
+
+  it("checks the markets' rows, at the rollup's clock, before it sends the opening", () => {
+    const steps = readFileSync("ops/next-admin-steps.ts", "utf8");
+    const check = steps.slice(
+      steps.indexOf("async function refuseGroupWait"),
+      steps.indexOf("const features: AdminStep"),
+    );
+    expect(check).to.include("groupWaitOpenRefusal(");
+    expect(check).to.include("clockOf(ctx.on.rollup)");
+    const step = steps.slice(
+      steps.indexOf("const features: AdminStep"),
+      steps.indexOf("const checkedLimits"),
+    );
+    expect(step.indexOf("refuseGroupWait(")).to.be.above(-1);
+    expect(step.indexOf("refuseGroupWait(")).to.be.below(
+      step.indexOf("setFeatures("),
+    );
+  });
+
+  it("checks the rows as well when a gate under a stored group_wait opens again, which opens the group wait", () => {
+    const reopen = { open: PROFIT_WAIT, close: 0 };
+    const stored = SIZING | GROUP_CAPS | GROUP_WAIT;
+    const markets = [{ marketId: 9, row: { ...quiet, debtWaits: 1 } }];
+    expect(opensGroupWait(reopen, stored)).to.equal(true);
+    expect(opensGroupWait(reopen, SIZING | GROUP_CAPS)).to.equal(false);
+    expect(opensGroupWait({ open: 1 << 13, close: 0 }, under)).to.equal(false);
+    expect(groupWaitOpenRefusal(reopen, stored, markets, WAIT, NOW)).to.match(
+      /market 9\b/,
+    );
+  });
+
+  it("names every perp market's risk page to the program when the change opens the group wait", () => {
+    const steps = readFileSync("ops/next-admin-steps.ts", "utf8");
+    const step = steps.slice(
+      steps.indexOf("const features: AdminStep"),
+      steps.indexOf("const checkedLimits"),
+    );
+    expect(step).to.match(
+      /opensGroupWait\(request, ctx\.root\.gates\)\s*\?\s*riskPagesOf\(ctx\.perps\)/,
+    );
+  });
+
+  it("refuses to open the group wait before the gates under it, naming those still closed", () => {
+    expect(groupWaitOpenRefusal(open, SIZING, [], WAIT, NOW)).to.match(
+      /group_caps, profit_wait/,
+    );
+    expect(groupWaitOpenRefusal(open, under, [], WAIT, NOW)).to.equal(null);
+  });
+
+  it("refuses to open the group wait while any market records a loss or has an incident, naming the market", () => {
+    for (const row of [
+      { incidentOpen: 1 },
+      { uncoveredShortfall: 1n },
+      { debtWaits: 1 },
+      { owing: 1, session: SESSION.closed },
+      { owing: 1, status: MARKET_STATUS.paused },
+      { owing: 1, oracleHealth: ORACLE_HEALTH.settling },
+      { owing: 1, woundDown: 1 },
+      { owing: 1, publishTime: NOW - 61n },
+      { owing: 1, mark: 0n },
+    ]) {
+      expect(refusal(row)).to.match(/market 9\b/);
+    }
+  });
+
+  it("lets an owing market that may still act through, and the two other gates of the call", () => {
+    expect(refusal({ owing: 1 })).to.equal(null);
+    expect(
+      groupWaitOpenRefusal({ open: 1 << 13, close: 0 }, 0, [], WAIT, NOW),
+    ).to.equal(null);
+    expect(
+      groupWaitOpenRefusal({ open: 0, close: 1 << 15 }, 0, [], WAIT, NOW),
+    ).to.equal(null);
+  });
+
+  it("refuses to open the group wait inside the profit wait after a market settled, which is never below an hour", () => {
+    expect(refusal({ settledAt: NOW - BigInt(WAIT) + 1n })).to.match(
+      /market 9\b/,
+    );
+    expect(refusal({ settledAt: NOW - BigInt(WAIT) })).to.equal(null);
+    const short = (settledAt: bigint) =>
+      groupWaitOpenRefusal(
+        open,
+        under,
+        [{ marketId: 9, row: { ...quiet, settledAt } }],
+        0,
+        NOW,
+      );
+    expect(short(NOW - 3_599n)).to.match(/market 9\b/);
+    expect(short(NOW - 3_600n)).to.equal(null);
   });
 });
 
