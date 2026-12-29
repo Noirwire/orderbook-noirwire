@@ -1,10 +1,10 @@
 /**
- * Audit against a census of hacks on perpetuals venues: the accounts a
- * trader passes to value its own cross-margin account. `withdraw`, a perp
- * `place_order`, `liquidate` and `transfer_between_balances` read every perp
- * market's market, book and price feed from the remaining accounts the caller
- * chooses. A substituted price feed that were accepted would let a seat
- * withdraw, trade or liquidate at a mark of its own choosing.
+ * Audit, price feed: substituted accounts among those a trader passes to
+ * value its own cross-margin account. `withdraw`, a perp `place_order`,
+ * `liquidate` and `transfer_between_balances` read every perp market's
+ * market, book and price feed from the remaining accounts the caller chooses.
+ * A substituted price feed that were accepted would let a seat withdraw,
+ * trade or liquidate at a mark of its own choosing.
  *
  * A trader with a long on the perp market tries each instruction with the
  * perp market left out, given twice, given with another market's book or

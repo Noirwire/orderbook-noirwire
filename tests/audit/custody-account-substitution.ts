@@ -1,10 +1,10 @@
 /**
- * Audit against a census of hacks on perpetuals venues: the custody side of
- * every token movement. `deposit`, `withdraw` and `fund_insurance` name the
- * custody account, its custody authority and the token program themselves. A
- * deposit into an account that is not custody would credit a seat with
- * nothing moved into custody, and a withdrawal from another token's custody
- * would pay a balance out of the wrong account.
+ * Audit, custody area: substituted accounts on the custody side of every
+ * token movement. `deposit`, `withdraw` and `fund_insurance` name the custody
+ * account, its custody authority and the token program themselves. A deposit
+ * into an account that is not custody would credit a seat with nothing moved
+ * into custody, and a withdrawal from another token's custody would pay a
+ * balance out of the wrong account.
  *
  * Each instruction is built as the client builds it and then one account is
  * replaced: the custody account by another token's custody or by a lookalike

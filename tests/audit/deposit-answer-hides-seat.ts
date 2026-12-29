@@ -1,5 +1,6 @@
 /**
- * Audit round 4, limits. Needs the local network.
+ * Audit, what a deposit's answer says about the seat it names. Needs the
+ * local network.
  *
  * RULES 11: a deposit's answer does not depend on the seat it names.
  * `deposit_tokens` moves the tokens before it reads the seat, then checks
@@ -8,8 +9,8 @@
  * collateral token and knows two traders' wallets gets the token program's
  * refusal for every deposit of `2^62 - x` into either seat, whatever `x`
  * and whatever each seat holds: never `BalanceCapExceeded`, which a binary
- * search over `x` once turned into a seat's exact collateral. Nothing
- * changes in the ledger or in custody.
+ * search over `x` could turn into a seat's exact collateral. Nothing changes
+ * in the ledger or in custody.
  *
  * Runs after the story in `tests/orderbook.test.ts`.
  */
@@ -59,7 +60,7 @@ const depositFor = (depositor: Trader, owner: PublicKey, amount: bigint) =>
 const answerOf = (message: string) =>
   SEAT_ANSWERS.find((name) => message.includes(name)) ?? "token program";
 
-describe("audit r4: limits", () => {
+describe("audit: what a deposit's answer says about the seat it names", () => {
   it("answers a stranger's deposits alike whatever the seat they name holds", async () => {
     const small = await openedTrader();
     await fundedWith(small, mints.nUSD, 7n * USD);
