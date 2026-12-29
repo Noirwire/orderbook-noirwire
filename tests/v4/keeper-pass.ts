@@ -74,6 +74,7 @@ import { bid, measured, offer, reportedUnits } from "./markets";
 import { ledgerSeats, perpsOnChain } from "./protection-support";
 import { seatedWith } from "./seats";
 import {
+  heapedMarkets,
   keyedCall,
   marketOf,
   next,
@@ -193,6 +194,7 @@ async function ordering(filler: Filler, id: number, sample: OrderInput) {
           riskPages: story.pages,
           poolPages: POOL_PAGE_NUMBERS,
           withExt: story.extended.includes(id),
+          withHeap: heapedMarkets.has(id),
         },
         sample,
       ),

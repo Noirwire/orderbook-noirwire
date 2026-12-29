@@ -367,6 +367,7 @@ function nextCall(
     riskPages: PAGES,
     poolPages: POOL_PAGE_NUMBERS,
     withExt: true,
+    withHeap: true,
   };
 }
 
@@ -696,6 +697,7 @@ async function moved(
       );
     },
     custodyNow: async () => `${await custodyHolds()} atoms, read now`,
+    chains: { solana, rollup },
   };
   try {
     await stepsToSwitch(

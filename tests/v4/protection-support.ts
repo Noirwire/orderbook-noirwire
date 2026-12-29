@@ -65,6 +65,7 @@ import {
 import { bid, offer } from "./markets";
 import {
   gatesOnChain,
+  heapedMarkets,
   keyedCall,
   next,
   nextAddresses,
@@ -643,6 +644,7 @@ export async function grownForTheLedger(marketId: number) {
   if ((await publishedHeap(marketId)) === 0) {
     await send(rollup, next.addHeap(admin.publicKey, marketId), admin);
   }
+  heapedMarkets.add(marketId);
   for (;;) {
     const { capacity } = decodeHeap(
       await throughThePort(nextAddresses.heap(marketId)),

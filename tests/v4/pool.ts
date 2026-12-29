@@ -376,15 +376,15 @@ const BLOCKING_MAKERS = 2;
 const BIDS_PER_BLOCKING_MAKER = 4;
 const WALL_BIDS = BLOCKING_MAKERS * BIDS_PER_BLOCKING_MAKER;
 /**
- * A fill costs a call its step and half a step for the walk of its maker's exits, whatever
- * the maker's order carries (the engine's `WALKS_PER_STEP`).
+ * A fill costs a call two steps, its own and one for the walk and arms of its maker's
+ * exits, whatever the maker's order carries (the engine's `WALK_UNITS`).
  */
-const STEPS_A_FILL = 1.5;
-/** The fills of a fired order's steps: 6. */
+const STEPS_A_FILL = 2;
+/** The fills of a fired order's steps: 5. */
 const FIRED_ORDER_FILLS = Math.floor(FIRED_ORDER_STEPS / STEPS_A_FILL);
 /**
  * The bids behind the wall a fired order on a reduce-only market fills at each attempt,
- * what the rest of its step budget buys beside the wall: 5. Once it fills behind the
+ * what the rest of its step budget buys beside the wall: 4. Once it fills behind the
  * bids it could only grow, it leaves them, as any reduce-only order does.
  */
 const FILLED_BEHIND_THE_WALL = Math.floor(
@@ -414,13 +414,13 @@ const VICTIM_FALL = PRICE - 2_500n;
  * they hold in the pool, each rest a one-lot bid at `ATTACHED_BID` carrying a stop and set
  * seven exits more on the position, `EXIT_LIMIT` in all; a stop at `VICTIM_STOP` fires
  * into those bids, and an order of an order's whole step bound sells into them. Every fill
- * costs a call a step and a half (`STEPS_A_FILL`), its own and the walk's, whether or not
- * the maker's order carries exits.
+ * costs a call two steps (`STEPS_A_FILL`), its own and the walk's, whether or not the
+ * maker's order carries exits.
  */
 const ATTACHED_MAKERS = 10;
 /** The steps of an order on a market without an extension, whatever its class: 13. */
 const ORDER_STEPS = NEXT_LAYOUT_MAX_STEPS - 2;
-/** The fills they buy: 8. */
+/** The fills they buy: 6. */
 const ORDER_FILLS = Math.floor(ORDER_STEPS / STEPS_A_FILL);
 const ATTACHED_BID = PRICE + 1_200n;
 const SET_BESIDE = EXIT_LIMIT - 1;
@@ -2827,7 +2827,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
   });
 
-  it("charges a call a step and a half for every fill, whether or not the maker's order carries exits, so a stop fired into bids of ten makers at twelve positions, each with the most exits a list holds, fills six and an order of its whole step bound fills eight, each within the compute a transaction may have, measured", async function () {
+  it("charges a call two steps for every fill, whether or not the maker's order carries exits, so a stop fired into bids of ten makers at twelve positions, each with the most exits a list holds, fills five and an order of its whole step bound fills six, each within the compute a transaction may have, measured", async function () {
     this.timeout(1_800_000);
     const { dealer, crowd } = story;
     const marketId = FIRED_POOLED;
@@ -2965,7 +2965,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     expect(units).to.be.below(FIRE_COMPUTE_UNITS);
     expect(
       await lotsOn(holder, marketId),
-      "a step and a half of the fired order's ten for each maker it credited",
+      "two steps of the fired order's ten for each maker it credited",
     ).to.equal(holderLots - BigInt(fired));
     const gained = (await lotsOf(makers)).map(
       (lots, at) => lots - makerLots[at],
@@ -2973,7 +2973,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
     const credited = makers.filter((_, at) => gained[at] === ONE);
     expect(
       [credited.length, gained.filter((lots) => lots === 0n).length],
-      "one bid each of six makers, the others' left",
+      "one bid each of five makers, the others' left",
     ).to.deep.equal([fired, ATTACHED_MAKERS - fired]);
     expect(
       (await heapOn(marketId)).records,
@@ -3023,7 +3023,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       );
       expect(
         [sold.result.status, sold.result.filled],
-        `the order's step bound, a step and a half a fill`,
+        `the order's step bound, two steps a fill`,
       ).to.deep.equal([
         RESULT_STATUS.remainderCancelledStepLimit,
         BigInt(taken),

@@ -445,12 +445,12 @@ describe("liquidations, shortfalls and funding on the next layout", () => {
      * ceil((100 * 121,262 * (500 + 100) - 606,215 * 10,000) / (121,262 * 600 - 1,213 * 10,000))
      *   = ceil(1,213,570,000 / 60,627,200) = 21 lots,
      * at 121,262 less the penalty of ceil(1% of 121,262) = 1,213: 120,049. Half the
-     * penalty, floor(21 * 1,213 / 2) = 12,736, goes to the insurance seat.
+     * penalty, ceil(21 * 1,213 / 2) = 12,737, goes to the insurance seat.
      */
     const signature = await tookOver(longA, {
       lots: 21n,
       price: 120_049n,
-      toInsurance: 12_736n,
+      toInsurance: 12_737n,
     });
     await reportedUnits("liquidate_v4", signature);
     const seat = await seatOf(longA);

@@ -5,8 +5,10 @@
  * docs/next-layout/08-loss-bounds.md, 6.1). Two markets with no taker
  * fee and a quarter of each liquidation penalty to the insurance seat: L, open, and C, a
  * stock market with an extension. The victim is long 10 lots on each at 100,000 with
- * 340,000 of collateral. A close of C is refused while its mark is stale and while it is
- * paused, and changes nothing. C then closes with its mark fresh and goes stale: no call
+ * 340,000 of collateral. A close of C is recorded whatever its mark: on a stale one the
+ * row's mark is older than its max price age at the close, so it holds no frozen mark,
+ * and on a paused market at a fresh mark it holds one; C opens again after each, and a
+ * second close is refused. C then closes with its mark fresh and goes stale: no call
  * may act on C, and its leg counts at most zero, at the edge of the stocks' planned gap,
  * 12% under the frozen mark of 100,000, a loss of 120,000. L falls to 80,000: the account
  * counts 20,000 against 90,000 of maintenance. The pass takes the whole L leg at 79,200 (a
@@ -196,14 +198,19 @@ const sessionState = async () => ({
   feed: await throughThePort(addresses.priceFeed(C)),
 });
 
-async function closeRefused(why: string): Promise<void> {
+const settingSession = (session: number) =>
+  send(rollup, next.setSession(admin.publicKey, C, session), admin);
+
+/** Closes C and reads its row, then expects a second close refused with every account as it was, and opens C again. */
+async function closedAndOpened() {
+  await settingSession(SESSION.closed);
+  const row = await riskRowOnChain(C);
+  expect(row.session).to.equal(SESSION.closed);
   const before = await sessionState();
-  await refuses(
-    send(rollup, next.setSession(admin.publicKey, C, SESSION.closed), admin),
-    "SessionTransitionInvalid",
-    why,
-  );
+  await refuses(settingSession(SESSION.closed), "SessionTransitionInvalid");
   expect(await sessionState()).to.deep.equal(before);
+  await settingSession(SESSION.open);
+  return row;
 }
 
 describe("a seat with a leg on a closed market, liquidated account-wide", () => {
@@ -273,21 +280,32 @@ describe("a seat with a leg on a closed market, liquidated account-wide", () => 
     );
   });
 
-  it("refuses a close on a stale or paused mark, and leaves the market and its row as they were", async () => {
+  it("records a close on a stale mark with no frozen mark, and one on a paused market at a fresh mark with it, opening C again after each", async () => {
     await updatingMarket(C, { maxPriceAge: CLOSED_PRICE_AGE }, true);
     const { publishTime } = await riskRowOnChain(C);
     await until(
       async () => BigInt(await rollupNow()) > publishTime + CLOSED_PRICE_AGE,
       "C's mark to go stale",
     );
-    await closeRefused("a stale mark");
+    const late = await closedAndOpened();
+    expect(
+      late.sessionChangedAt - late.publishTime > CLOSED_PRICE_AGE,
+      "stale when it closed",
+    ).to.equal(true);
+
     await updatingMarket(C, { maxPriceAge: OPEN_PRICE_AGE }, true);
+    await pricedAt(C, ENTRY, story.pages, true);
     await send(
       rollup,
       next.restrictMarket(admin.publicKey, C, MARKET_STATUS.paused, true),
       admin,
     );
-    await closeRefused("a paused market");
+    const paused = await closedAndOpened();
+    expect(paused.mark).to.equal(ENTRY);
+    expect(
+      paused.sessionChangedAt - paused.publishTime <= OPEN_PRICE_AGE,
+      "fresh when it closed",
+    ).to.equal(true);
     await pricedAt(C, ENTRY, story.pages, true);
   });
 

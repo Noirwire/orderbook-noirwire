@@ -113,12 +113,7 @@ import { permissionPdaFromAccount } from "@magicblock-labs/ephemeral-rollups-sdk
 import { firePass, priceSync, riskPagesOf } from "../../ops/keeper-layout";
 import { finishedPerps, marketsWithHeaps } from "../../ops/keeper-reads";
 import { send as sentAsTheCrankSends } from "../../ops/sending";
-import {
-  bundleWaitMs,
-  firesToStart,
-  passHalving,
-  syncedWithPass,
-} from "../../ops/upkeep";
+import { bundleWaitMs, firesToStart, syncedWithPass } from "../../ops/upkeep";
 import { NEXT_FEEDS, PUBLISH_TIME_AT } from "../upgrade/price-fixtures";
 import { nextFixturesOnSolana, sentWith } from "../upgrade/served-prices";
 import {
@@ -234,6 +229,7 @@ import {
   afterLastAccepted,
   exchangePausing,
   gatesOnChain,
+  heapedMarkets,
   keyedCall,
   movedTo,
   next,
@@ -358,13 +354,13 @@ const RUNTIME_LOG =
 /** The flat seats that rest every bid they may on G to wall a fired stop. */
 const WALL_SEATS = 4;
 /** The orders a fired order passes under a stop and still fills behind (the engine's `FIRED_ORDER_PASSES`). */
-const FIRED_ORDER_PASSES = 82;
+const FIRED_ORDER_PASSES = 76;
 /** The held-back orders one attempt of a fired order removes at most (the engine's `FIRED_ORDER_REMOVALS`). */
 const FIRED_ORDER_REMOVALS = 10;
 /** Ticks under G's mark: the bid a seat rests with two exits and cancels, and the bids that fill the side below it. */
 const PARENT_TICKS_UNDER = 2n;
 const WALL_TICKS_UNDER = 3n;
-/** What the look for an order exits rode on, through a full side, and the releases of eight exits add to an order at most (file 07 3.6, derived). */
+/** What the searches by price for an order exits rode on and the releases of eight exits add to an order at most, however full the side. */
 const LOOKS_AND_RELEASES = 66_800;
 /** The seats that fill a side of bids at once. */
 const WALL_BATCH = 8;
@@ -461,6 +457,7 @@ describe("take profits and stop losses on the next layout", () => {
     expect(heapLen(HEAP_CREATE_ENTRIES), "64 + 195 * 52 + 36").to.equal(10_240);
     const before = await exchangeBalance();
     await send(rollup, next.addHeap(admin.publicKey, G), admin);
+    heapedMarkets.add(G);
     expect(before - (await exchangeBalance()), "the heap's rent").to.equal(
       rollupRent(heapLen(HEAP_CREATE_ENTRIES)) +
         rollupRent(SEALED_PERMISSION_LEN),
@@ -1975,13 +1972,11 @@ describe("take profits and stop losses on the next layout", () => {
       (await ordered(maker, restingBid(CRANK_FALL, 2n * LOTS))).status,
     ).to.equal(RESULT_STATUS.rested);
     await freshOthers();
-    const fires = await passHalving(
-      (transaction: TransactionInstruction[]) =>
-        sentAsTheCrankSends(rollup, transaction, stranger),
-      (max) => firePass(instructions, G, max, perps),
-      MAX_FIRES_PER_PASS,
+    await sentAsTheCrankSends(
+      rollup,
+      firePass(instructions, G, MAX_FIRES_PER_PASS, perps),
+      stranger,
     );
-    expect(fires, "a pass of four fits").to.equal(MAX_FIRES_PER_PASS);
     expect(
       [(await held(inline)).base, (await exitsOf(inline)).list.count],
       "the inline position closed and its stop released",
@@ -2354,6 +2349,7 @@ describe("take profits and stop losses on the next layout", () => {
       admin,
     );
     await send(rollup, next.addHeap(admin.publicKey, BOUND), admin);
+    heapedMarkets.add(BOUND);
     const dealer = await seatedWith(5n * USD);
     const holder = await seatedWith(USD);
     await roomOnHomePage(dealer);
@@ -2777,7 +2773,74 @@ describe("take profits and stop losses on the next layout", () => {
     );
   });
 
-  it("fires a stop on a reduce-only market through a wall of every bid four flat seats may rest, which a fill could only open: each attempt the wall stops removes the first ten it held back, filling nothing, nobody rests them again, and the sixth attempt fills the reducing bid behind them at its own price, measured", async function () {
+  it("names G's heap last on every order of G, refuses one without it as a market mismatch before the book is read, against a resting bid with exits and one without, and lets a reduce-only order of that seat reach matching", async function () {
+    this.timeout(600_000);
+    const { maker } = story;
+    await clearedOnG(maker);
+    const price = ((await riskRowOnChain(G)).mark / G_TICK) * G_TICK;
+    const carrier = await seatedWith(2n * USD);
+    const plain = await seatedWith(2n * USD);
+    const seller = await seatedWith(2n * USD);
+    await roomOnHomePage(carrier);
+    await bought(maker, seller, LOTS, price);
+    const under = price - G_TICK;
+    const onG = (trader: Trader, sample: OrderInput, exits: ExitSpec[] = []) =>
+      ((use, clientOrderId, expiresAt) =>
+        next.placeOrder(
+          {
+            ...keyedCall(trader, use, G, clientOrderId, expiresAt),
+            riskPages: story.pages,
+            poolPages: POOL_PAGE_NUMBERS,
+          },
+          sample,
+          exits,
+        )) as Parameters<typeof resultsOnRollupOf>[1];
+    const withoutHeap =
+      (build: Parameters<typeof resultsOnRollupOf>[1]) =>
+      (...call: Parameters<Parameters<typeof resultsOnRollupOf>[1]>) => {
+        const built = build(...call);
+        expect(built.keys.at(-1)?.pubkey.toBase58()).to.equal(
+          nextAddresses.heap(G).toBase58(),
+        );
+        return new TransactionInstruction({
+          programId: built.programId,
+          keys: built.keys.slice(0, -1),
+          data: built.data,
+        });
+      };
+    const stop = stopLoss(under - 2n * G_TICK);
+    await resultsOnRollupOf(
+      carrier,
+      onG(carrier, restingBid(under, 1n), [stop]),
+      2,
+    );
+    for (const resting of ["with exits", "without exits"]) {
+      if (resting === "without exits") {
+        await clearedOnG(carrier);
+        expect(
+          (await ordered(plain, restingBid(under, 1n))).status,
+          "a bid that carries none",
+        ).to.equal(RESULT_STATUS.rested);
+      }
+      const before = await throughThePort(addresses.book(G));
+      await refuses(
+        resultOf(seller, withoutHeap(onG(seller, reduceOnlySell(under, 1n)))),
+        "MarketMismatch",
+        `an order without the heap, the resting bid ${resting}`,
+      );
+      expect(
+        await throughThePort(addresses.book(G)),
+        "the book as it was",
+      ).to.deep.equal(before);
+    }
+    const sold = await ordered(seller, reduceOnlySell(under, 1n));
+    expect(sold.filled, "a reduce-only order reaches matching").to.equal(1n);
+    await clearedOnG(plain);
+    await clearedOnG(carrier);
+    await reaped(carrier);
+  });
+
+  it("fires a stop on a reduce-only market through a wall of every bid four flat seats may rest, which a fill could only open: each attempt the wall stops removes the first ten it held back, filling nothing, nobody rests them again, and the seventh attempt fills the reducing bid behind them at its own price, measured", async function () {
     this.timeout(1_800_000);
     const { maker } = story;
     await clearedOnG(maker);
@@ -2892,7 +2955,7 @@ describe("take profits and stop losses on the next layout", () => {
     await reaped(holder);
   });
 
-  it(`measures an order carrying eight exits from a seat whose stop loss and take profit rode on a bid it cancelled with nothing filled, against a side of ${ORDERS_PER_SIDE} bids: the order looks for that bid once through the whole side, releases both exits before it runs and sets its eight, and costs at most the bound on that look and the releases more than the same order from a seat with no exit`, async function () {
+  it(`measures an order carrying eight exits from a seat whose stop loss and take profit rode on a bid it cancelled with nothing filled, against a side of ${ORDERS_PER_SIDE} bids: the order finds by price that the bid is gone, releases both exits before it runs and sets its eight, and costs at most the bound on those searches and releases more than the same order from a seat with no exit`, async function () {
     this.timeout(3_600_000);
     const { maker } = story;
     let gates = await gatesOnChain();
@@ -3029,14 +3092,14 @@ describe("take profits and stop losses on the next layout", () => {
     );
     const looked = await measuredOrder(
       holder,
-      `place_order_v4 with eight exits on a position whose two exits rode on a bid it cancelled, looked for through a side of ${ORDERS_PER_SIDE} bids`,
+      `place_order_v4 with eight exits on a position whose two exits rode on a bid it cancelled, searched for by price on a side of ${ORDERS_PER_SIDE} bids`,
     );
     expect(
       (await bucket(holder)).count,
       "both exits released before the order ran, and its eight set",
     ).to.equal(EXIT_LIMIT);
     console.log(
-      `      the look and the releases: ${looked - none} units, at most ${LOOKS_AND_RELEASES} derived`,
+      `      the searches and the releases: ${looked - none} units, at most ${LOOKS_AND_RELEASES}`,
     );
     expect(looked - none).to.be.at.most(LOOKS_AND_RELEASES);
     expect(looked).to.be.below(MAX_COMPUTE_UNITS);

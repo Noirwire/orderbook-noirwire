@@ -110,10 +110,16 @@ export const nextAddresses = new AddressesV4(PROGRAM_ID);
  */
 export const TRADING = CORE4 | NEW_CLAIMS;
 
-/** An order key's call as the next layout takes it, which names no risk market. */
+/** The markets the stories have given a trigger heap, which every order on them names. */
+export const heapedMarkets = new Set<number>();
+
+/**
+ * An order key's call as the next layout takes it, which names no risk market, and names
+ * the market's heap while it has one.
+ */
 export const keyedCall = (...args: Parameters<typeof call>) => {
   const { riskMarkets: _, ...keyed } = call(...args);
-  return keyed;
+  return { ...keyed, withHeap: heapedMarkets.has(keyed.marketId) };
 };
 
 /** An order on `marketId` by `trader` on the next layout, naming the risk pages in `riskPages`. */

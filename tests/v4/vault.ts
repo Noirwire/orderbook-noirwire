@@ -67,6 +67,7 @@ import { seatedWith } from "./seats";
 import {
   exchangePausing,
   gatesOnChain,
+  heapedMarkets,
   keyedCall,
   next,
   resultOf,
@@ -375,6 +376,7 @@ describe("the maker vault and shared-budget orders on the next layout", () => {
             marketId: A,
             riskPages: story.pages,
             poolPages: POOL_PAGE_NUMBERS,
+            withHeap: heapedMarkets.has(A),
           },
           sample,
         ),

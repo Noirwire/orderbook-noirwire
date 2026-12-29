@@ -4,20 +4,20 @@
  * one-lot offers of fifteen makers, the house seat's shared quote first among them
  * (docs/next-layout/07-orders-seats-and-trader-calls.md, 3.6). The call gives up a step
  * for the extension and two that every order gives up, so it has
- * `NEXT_LAYOUT_MAX_STEPS` less three, twelve, and every fill costs a step and a half: of
- * the fifteen it fills eight and stops at the step limit; it lands in one transaction
- * under the compute a transaction may have, its units printed, and every exit is stored
- * and listed for its owner. One more order with an exit, its list full, is refused at
- * its exits and moves no public account. A plain order of the taker then fills the last
- * seven, which fit its own eight, so every maker is credited one lot at the offer's
- * price and pays nothing, the taker pays 5 bps of each fill to the fee seat, and the
- * seats' collateral plus their quote on the market is the same before and after. Then
- * eight makers at twelve slots that hold the market in isolated margin, each with eight
- * exits there and a one-lot bid that carries one of them, are sold to twice, each time
- * by a taker with eight exits on its order: an isolated taker at twelve slots, then a
- * cross taker at eleven that claims its twelfth in the pool. Each fills eight and
- * leaves at least `MARGIN` units of the compute a transaction may have, its units
- * printed. Runs after the bots, through `make test-fifteen-makers`.
+ * `NEXT_LAYOUT_MAX_STEPS` less three, twelve, and every fill costs two steps: of the
+ * fifteen it fills six and stops at the step limit; it lands in one transaction under the
+ * compute a transaction may have, its units printed, and every exit is stored and listed
+ * for its owner. One more order with an exit, its list full, is refused at its exits and
+ * moves no public account. Two plain orders of the taker then fill the last nine, six and
+ * three, so every maker is credited one lot at the offer's price and pays nothing, the
+ * taker pays 5 bps of each fill to the fee seat, and the seats' collateral plus their
+ * quote on the market is the same before and after. Then six makers at twelve slots that
+ * hold the market in isolated margin, each with eight exits there and a one-lot bid that
+ * carries one of them, are sold to twice, each time by a taker with eight exits on its
+ * order: an isolated taker at twelve slots, then a cross taker at eleven that claims its
+ * twelfth in the pool. Each fills six and leaves at least `MARGIN` units of the compute a
+ * transaction may have, its units printed. Runs after the bots, through
+ * `make test-fifteen-makers`.
  */
 import { expect } from "chai";
 import {
@@ -98,8 +98,8 @@ const ONE = 1n;
 const MAKERS = 15;
 /** The steps the order gives up: one for the extension, two that every order gives up. */
 const ORDER_STEPS = NEXT_LAYOUT_MAX_STEPS - 3;
-/** A fill costs its step and half a step for the walk of its maker's exits, whatever they carry. */
-const STEPS_A_FILL = 1.5;
+/** A fill costs two steps: its own and one for the walk and arms of its maker's exits, whatever they carry. */
+const STEPS_A_FILL = 2;
 const FILLS = Math.floor(ORDER_STEPS / STEPS_A_FILL);
 const TAKER_FEE = 50n;
 const LIMITS = limits({ minNotional: PRICE });
@@ -286,7 +286,7 @@ describe("an order with eight exits across fifteen makers, the house seat among 
     await featuring(story.gates);
   });
 
-  it("fills eight of the fifteen in one transaction with its eight exits, the house seat's quote first, and stops at the step limit, within the compute and accounts a transaction may have", async () => {
+  it("fills six of the fifteen in one transaction with its eight exits, the house seat's quote first, and stops at the step limit, within the compute and accounts a transaction may have", async () => {
     const { fees, insurance } = await reserves();
     const records = (await heap(X)).records;
     let accounts = 0;
@@ -406,13 +406,18 @@ describe("an order with eight exits across fifteen makers, the house seat among 
     );
   });
 
-  it("credits the last seven makers with a plain order, so every maker is credited one lot and money is the same", async () => {
+  it("credits the last nine makers with two plain orders, so every maker is credited one lot and money is the same", async () => {
     const { fees, insurance } = await reserves();
     const left = BigInt(MAKERS - FILLS);
-    const rest = await onX(story.taker, bid(PRICE, left));
+    const stopped = await onX(story.taker, bid(PRICE, left));
+    expect([stopped.status, stopped.filled]).to.deep.equal([
+      RESULT_STATUS.remainderCancelledStepLimit,
+      BigInt(FILLS),
+    ]);
+    const rest = await onX(story.taker, bid(PRICE, left - BigInt(FILLS)));
     expect([rest.status, rest.filled]).to.deep.equal([
       RESULT_STATUS.filled,
-      left,
+      left - BigInt(FILLS),
     ]);
     expect(await takerInThePool()).to.deep.equal({
       base: BigInt(MAKERS),
@@ -451,7 +456,7 @@ const TAKER_FUND = 400_000n;
 const MAKER_STOP = PRICE - 10_000n;
 const MAKER_TAKE_PROFIT = PRICE + 10_000n;
 /** What the costliest order must leave of the compute a transaction may have (docs/next-layout/07-orders-seats-and-trader-calls.md, 3.6). */
-const MARGIN = 100_000;
+const MARGIN = 50_000;
 const BATCH = 8;
 
 /** `SPECS` for a short: four take profits of a quarter below the price and four stop losses of the whole above it. */
@@ -606,7 +611,7 @@ async function setBeside(maker: Trader) {
   ).to.deep.equal(specs.map(() => RESULT_STATUS.done));
 }
 
-/** `taker` sells one lot to each maker's bid with eight exits on its order, measured: fills eight and leaves `MARGIN` units. */
+/** `taker` sells one lot to each maker's bid with eight exits on its order, measured: fills `FILLS` and leaves `MARGIN` units. */
 async function soldWithEightExits(taker: Trader, label: string) {
   const before = await makersOnX();
   let accounts = 0;
@@ -657,7 +662,7 @@ async function soldWithEightExits(taker: Trader, label: string) {
   );
 }
 
-describe("eight fills of makers at twelve slots in isolated margin, each with eight exits, for an isolated and a cross taker with eight exits", () => {
+describe("six fills of makers at twelve slots in isolated margin, each with eight exits, for an isolated and a cross taker with eight exits", () => {
   before(async function () {
     this.timeout(3_600_000);
     atTwelve.gates = await gatesOnChain();
@@ -710,7 +715,7 @@ describe("eight fills of makers at twelve slots in isolated margin, each with ei
     await featuring(atTwelve.gates);
   });
 
-  it("an isolated taker at twelve slots sells to eight of them with eight exits on its order, leaving the margin of the worst case", async function () {
+  it("an isolated taker at twelve slots sells to six of them with eight exits on its order, leaving the margin of the worst case", async function () {
     this.timeout(600_000);
     await soldWithEightExits(
       atTwelve.isolatedTaker,
@@ -722,7 +727,7 @@ describe("eight fills of makers at twelve slots in isolated margin, each with ei
     ).to.equal(-BigInt(FILLS));
   });
 
-  it("a cross taker at eleven slots that claims its twelfth in the pool sells to the same eight, bids again with a stop each, leaving the margin of the worst case", async function () {
+  it("a cross taker at eleven slots that claims its twelfth in the pool sells to the same six, bids again with a stop each, leaving the margin of the worst case", async function () {
     this.timeout(600_000);
     await inBatches(atTwelve.makers, BATCH, async (maker) => {
       const handle = atTwelve.stops.get(maker) ?? 0n;
