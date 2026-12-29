@@ -18,6 +18,7 @@
 
 mod book;
 mod bytes;
+mod claim_book;
 mod claims;
 mod error;
 mod exits;
@@ -50,21 +51,24 @@ mod vault;
 mod vault_account;
 mod wind_down;
 
+pub use claim_book::{
+    claim_book_len, AddPlan, ClaimBook, ClaimBookRefusal, TakePlan, CLAIM_BOOK_HEADER_LEN,
+    CLAIM_BOOK_MAX_ENTRIES, CLAIM_CREATE_ENTRIES, CLAIM_ENTRY_LEN, CLAIM_GROW_ENTRIES,
+};
 pub use claims::order_may_claim;
 pub use error::{EngineError, EngineResult};
 pub use exits::FIRED_ORDER_FILLS;
-pub use exits::PARENT_ORDERS_PER_CALL;
 pub use exits::{
     attach_exits, audit_heap_range, check_attached, check_attached_specs, exit_body_of, AttachPlan,
     AttachedExit, Parents, COMPANIONS_PER_PASS, EXIT_LIMIT, ORDER_FLAG_ATTACHED, RECORD_GUARANTEED,
-    RECORD_PARENT_DONE,
+    RECORD_PARENT_DONE, RECORD_PARENT_PRICE,
 };
 pub use exits::{
     audit_exits, cancel_exit, check_specs, fire_exits, handle_from_stored, reap_exits, set_exits,
     stored_handle, ExitIdle, ExitPass, ExitRecord, ExitSpec, EXITS_PER_CALL, EXITS_PER_POSITION,
     EXIT_SPEC_LEN, EXIT_STOP_LOSS, EXIT_TAKE_PROFIT, FIRED_ORDER_STEPS, MAX_LIST, PROMOTE_PER_PASS,
     RECORD_BELOW, RECORD_BLOCKED, RECORD_PLACE, RECORD_UNFILLABLE, RECORD_WHOLE, SPEC_WHOLE,
-    STALE_POPS_PER_PASS, SUBTYPE_EXIT, SUBTYPE_PLACE, WAITING_POPS_PER_PASS,
+    STALE_POPS_PER_PASS, SUBTYPE_EXIT, SUBTYPE_PLACE,
 };
 pub use exits::{
     cancel_exits, exit_views, lay_exit_views, replace_exit, ExitView, ExitViews, EXITS_LISTED,
@@ -72,16 +76,15 @@ pub use exits::{
     EXIT_VIEW_RETRY, EXIT_VIEW_UNFILLABLE, EXIT_VIEW_WAITING, EXIT_VIEW_WHOLE,
 };
 pub use exits::{
-    fire_journal_entries, CHORES_PER_PASS, FIRED_ORDER_PASSES, FIRED_ORDER_REMOVALS,
-    HOLDS_PER_STEP, PARENT_ORDERS_PER_PASS,
+    fire_journal_entries, CHORES_PER_PASS, FIRED_ORDER_PASSES, FIRED_ORDER_REMOVALS, HOLDS_PER_STEP,
 };
 pub use funding::update_funding;
 pub use funding_clock::{
     apply_steps, change_session, check_rate_settings, check_settings_change, holds_house_position,
-    house_lots, house_moved, may_close, require_closable, saw_last_pause_change, session_trading,
-    settle_clock, start_clock, step_units, stop_clock, touch_clock, FundingClock, HouseSeat,
-    PauseRecord, StepInputs, ASSET_INDEX, CLOCK_IDLE, CLOCK_RUNNING, HOUSE_OWNER_PREFIX,
-    MULT_PPM_MAX, STEP_DENOMINATOR,
+    house_lots, house_moved, may_close, saw_last_pause_change, session_trading, settle_clock,
+    start_clock, step_units, stop_clock, touch_clock, FundingClock, HouseSeat, PauseRecord,
+    StepInputs, ASSET_INDEX, CLOCK_IDLE, CLOCK_RUNNING, HOUSE_OWNER_PREFIX, MULT_PPM_MAX,
+    STEP_DENOMINATOR,
 };
 pub use funding_rate::{
     funding_rate_micro_bp, hourly_index_step, hourly_rate_micro_bp, FundingRateParams,
@@ -103,7 +106,6 @@ pub use liquidation::{
     LiquidationOutcome, LiquidationRequest, LiquidationStatus, RangeOutcome, RangeRequest,
     SeatWork,
 };
-pub use loss::settlement_debt_waits;
 pub use loss::PlannedGaps;
 pub use loss::{
     cover_shortfall_range_with, cover_shortfall_with, group_room, liquidate_accounts_metered,
@@ -112,6 +114,7 @@ pub use loss::{
     CoverTally, Hold, LossRules, LossTally, ProfitWait, NO_GROUP, PRINCIPAL_HIGH_AT,
     PRINCIPAL_LOW_AT,
 };
+pub use loss::{settlement_debt_marks, DebtMarks};
 pub use margin::MarketRisk;
 pub use meter::{
     apply_sweep, page_markets, scan_shortfall, Meter, Scan, BOOKED_CEILING, LAST_STAGE,
@@ -125,13 +128,13 @@ pub use migration::{
     STEP_STATS4,
 };
 pub use orders::place_journal_entries;
-pub use orders::WALKS_PER_STEP;
 pub use orders::{
     cancel_all, cancel_order, place_order, place_order_under, receipt, Fill, Fills,
     MinimumNotional, NewOrder, OrderType, PlaceOutcome, PlaceStatus, Trading, ROLE_MAKER,
     ROLE_TAKER,
 };
 pub use orders::{place_order_within, SKIPS_PER_STEP};
+pub use orders::{FILL_UNITS, HOLD_UNITS, REMOVAL_UNITS, SKIP_UNITS, STEP_UNITS, WALK_UNITS};
 pub use overflow::{
     exit_slots_of, home_page, release_listing, BodyUndo, Overflow, OverflowStore, Wide, HOME_PAGES,
     MAX_POSITIONS, NO_OVERFLOW, OVERFLOW_SLOTS, OVERFLOW_UNDO_ENTRIES, SIDECAR_ROW_LEN,
@@ -145,6 +148,7 @@ pub use price::{
     check_quote, observed_mark, price_scale, publish_price, reset_price, sync_source, Observation,
     QuoteRules, QuoteVerdict, MAX_PRICE_SCALE,
 };
+pub use risk_page::OWING_LAPSE;
 pub use risk_page::{
     each_risk_row, has_market, init_page as init_risk_page, market_bit,
     page_header as risk_page_header, read_risk_rows, risk_location, risk_pages_of, row as risk_row,
