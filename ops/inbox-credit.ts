@@ -8,7 +8,11 @@
  * the next final records the inbox admin has marked, in cursor order, up to
  * eight, naming the sidecar once the pool is on; or `inbox_claim_v4` for a
  * record bound for credit at which the last credit stopped, so a depositor
- * with no usable view or seat holds nobody up. It then pays one refund on
+ * with no usable view or seat holds nobody up; a claim goes to the claim book,
+ * and one the program refuses because the book is full or because nothing is
+ * stuck is said as that, the credit being tried again. It reads the claim
+ * book's count and capacity and says an ALERT once it is three quarters full,
+ * or is not there while the intake or the route is open. It then pays one refund on
  * Solana, `refund_deposit`, for a record the inbox admin marked refundable.
  * Anyone may send these three, so its key holds no power: it never marks,
  * sweeps, acknowledges a sweep, skips or changes the route, which are the
@@ -32,7 +36,7 @@
  * `HEALTHCHECK_URL` when set, and writes its health to
  * `INBOX_CREDIT_HEALTH_FILE` when set, with the records waiting, the oldest
  * one's age, what it waits on, the oldest wait for a mark, the ring's
- * occupancy, the refund that keeps failing, the credits, claims and refunds
+ * occupancy, the claim book's count, capacity and free slots, the refund that keeps failing, the credits, claims and refunds
  * sent and the failures.
  *
  * Its key is kept at the deployment's `inbox-credit` key path and made there
@@ -62,6 +66,7 @@ import {
   decodeRoot4,
 } from "../sdk/dist/index.js";
 import { Health, healthFile } from "./bot-health";
+import { claimBookReader } from "./claim-book";
 import { errorLine, keyPath, run, sendingAs, type Target } from "./deployment";
 import { at, heartbeatTo, heartbeatUrl } from "./heartbeat";
 import {
@@ -86,6 +91,9 @@ import {
   roundErrorKind,
   withDeadline,
 } from "./upkeep";
+
+/** How often the claim book is read whole, for its capacity, which only the admin's growth changes. */
+const CLAIM_BOOK_WHOLE_EVERY_MS = 300_000;
 
 /** Seconds between rounds, unless `INBOX_CREDIT_EVERY` says another. */
 const EVERY_SECONDS = 2;
@@ -124,16 +132,23 @@ function settings() {
 function inboxIo(on: Target, key: Keypair): InboxIo {
   const inboxes = new InboxInstructionsV4(on.instructions.programId);
   const meter = new MeterInstructionsV4(on.instructions.programId).meter;
+  const claimBook = claimBookReader(
+    on.rollup,
+    inboxes.claimBook,
+    CLAIM_BOOK_WHOLE_EVERY_MS,
+  );
   return {
     async read() {
-      const [exchange, root, cursor, custody, inbox, now] = await Promise.all([
-        on.rollup.getAccountInfo(inboxes.addresses.exchange),
-        on.rollup.getAccountInfo(inboxes.next.root4),
-        on.rollup.getAccountInfo(inboxes.cursor),
-        on.rollup.getAccountInfo(meter),
-        on.rollup.getAccountInfo(inboxes.inbox),
-        clockOf(on.rollup),
-      ]);
+      const [exchange, root, cursor, custody, inbox, now, book] =
+        await Promise.all([
+          on.rollup.getAccountInfo(inboxes.addresses.exchange),
+          on.rollup.getAccountInfo(inboxes.next.root4),
+          on.rollup.getAccountInfo(inboxes.cursor),
+          on.rollup.getAccountInfo(meter),
+          on.rollup.getAccountInfo(inboxes.inbox),
+          clockOf(on.rollup),
+          claimBook(),
+        ]);
       if (!exchange || !root || !cursor || !custody) return null;
       const { gates, homePages } = decodeRoot4(root.data);
       const { booked, cap } = decodeMeter(custody.data);
@@ -146,6 +161,7 @@ function inboxIo(on: Target, key: Keypair): InboxIo {
         poolOn: homePages !== 0,
         booked,
         cap,
+        claimBook: book,
       };
     },
     async readBase() {

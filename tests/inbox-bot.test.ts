@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import { PublicKey } from "@solana/web3.js";
 import {
+  CLAIM_BOOK_ERROR,
   FINAL_SECONDS,
   INBOX_MODE,
   InboxInstructionsV4,
@@ -23,6 +24,7 @@ import {
   type InboxRead,
   type InboxSend,
 } from "../ops/inbox-credit-plan";
+import { errorCode } from "./idl";
 
 const NOW = 100_000n;
 const AMOUNT = 1_000_000n;
@@ -48,6 +50,9 @@ type World = {
   breaking: Set<string>;
   /** Depositors whose refund fails. */
   unpayable: Set<string>;
+  claimBook: { count: number; capacity: number } | null;
+  /** The intake takes deposits. */
+  intakeOpen: boolean;
   /** How each sequence number was decided, written once. */
   decided: Map<bigint, "credited" | "passed" | "claimed">;
 };
@@ -84,6 +89,8 @@ const worldOf = (records: InboxRecord[], fields: Partial<World> = {}) => {
     seated: new Set(records.map((record) => record.depositor.toBase58())),
     breaking: new Set(),
     unpayable: new Set(),
+    claimBook: { count: 0, capacity: 8_192 },
+    intakeOpen: true,
     decided: new Map(),
     ...fields,
   };
@@ -105,7 +112,7 @@ function inboxOf(world: World): InboxState {
     sweptTotal: 0n,
     minDeposit: 1n,
     capacity: 128,
-    open: true,
+    open: world.intakeOpen,
     admin: PublicKey.default,
     sweepOwner: PublicKey.default,
     mint: MINT,
@@ -132,6 +139,7 @@ const readOf = (world: World): InboxRead => ({
   poolOn: world.poolOn,
   booked: world.booked,
   cap: world.cap,
+  claimBook: world.claimBook && { ...world.claimBook },
 });
 
 function decide(
@@ -155,8 +163,13 @@ function applied(world: World, send: InboxSend): void {
       world.seated.has(keyOf(record)) ||
       world.booked + record.amount > world.cap
     ) {
-      throw new Error('{"Custom":303} InboxNotStuck');
+      throw new Error('{"InstructionError":[0,{"Custom":6303}]}');
     }
+    const book = world.claimBook;
+    if (book === null || book.count >= book.capacity) {
+      throw new Error('{"InstructionError":[0,{"Custom":6380}]}');
+    }
+    book.count += 1;
     world.booked += record.amount;
     decide(world, record.seq, "claimed");
     return;
@@ -323,6 +336,119 @@ describe("the deposit inbox's crediting bot", () => {
     expect(world.booked, "the claim is booked as a credit is").to.equal(
       5n * AMOUNT,
     );
+  });
+
+  it("names the claim book in the claim it sends", () => {
+    const inboxes = new InboxInstructionsV4(PublicKey.unique());
+    const { keys } = instructionFor(inboxes, {
+      kind: "claim",
+      record: deposit(1),
+    });
+    expect(keys.some((key) => key.pubkey.equals(inboxes.claimBook))).to.equal(
+      true,
+    );
+  });
+
+  it("numbers the claim book's refusals and InboxNotStuck as the program does", () => {
+    expect(CLAIM_BOOK_ERROR).to.deep.equal({
+      full: errorCode("ClaimBookFull"),
+      corrupt: errorCode("ClaimBookCorrupt"),
+      inUse: errorCode("ClaimBookInUse"),
+    });
+    expect(errorCode("InboxNotStuck")).to.equal(6303);
+  });
+
+  it("reports a claim refused for a full claim book apart from other waits, counting no claim and no failure", async () => {
+    const records = deposits(2);
+    const world = worldOf(records, { claimBook: { count: 1, capacity: 1 } });
+    world.seated.delete(keyOf(records[0]));
+    const { io } = ioOf(world);
+    const memory = freshMemory();
+    const health = new Health("inbox-credit", "test");
+    await round(io, memory, health, 0);
+    const refused = await round(io, memory, health, 2_000);
+    expect(refused.said).to.include(
+      "record 1: inbox_claim_v4 found the claim book full (ClaimBookFull): the record waits for room, and the records behind it wait with it",
+    );
+    expect(memory.counts).to.deep.include({ claimsMade: 0, failures: 0 });
+    expect(inboxHealthReport(health, memory, 2_000).inbox.waitingOn).to.equal(
+      "book",
+    );
+    const late = await round(io, memory, health, 302_000);
+    expect(late.said.join("\n")).to.match(
+      /ALERT inbox: record 1 has waited .* on room in the claim book/,
+    );
+    if (world.claimBook) world.claimBook.count = 0;
+    await untilQuiet(io, memory);
+    expect([...world.decided.values()]).to.deep.equal(["claimed", "credited"]);
+  });
+
+  it("reports a claim the program finds nothing stuck for as an eligibility change, tries the credit again, and alerts if that keeps failing", async () => {
+    const records = deposits(1);
+    const world = worldOf(records);
+    world.breaking.add(keyOf(records[0]));
+    const { io, calls } = ioOf(world);
+    const memory = freshMemory();
+    const health = new Health("inbox-credit", "test");
+    await round(io, memory, health, 0);
+    const refused = await round(io, memory, health, 2_000);
+    expect(refused.said).to.include(
+      "record 1: the program finds nothing stuck (InboxNotStuck), so it can be credited now: the credit is tried again",
+    );
+    expect(refused.outcome.backOff).to.equal(true);
+    expect(memory.counts).to.deep.include({ claimsMade: 0, failures: 1 });
+    expect(inboxHealthReport(health, memory, 2_000).duties.claim).to.equal(
+      undefined,
+    );
+    await round(io, memory, health, 4_000);
+    expect(kinds(calls.sent)).to.deep.equal(["credit", "claim", "credit"]);
+    const late = await round(io, memory, health, 304_000);
+    expect(late.said.join("\n")).to.match(
+      /ALERT inbox: record 1 has waited .* on a credit that keeps failing/,
+    );
+    world.breaking.clear();
+    await untilQuiet(io, memory);
+    expect(world.decided.get(1n)).to.equal("credited");
+  });
+
+  it("shows the claim book's count, capacity and free slots, and alerts from three quarters full", async () => {
+    const world = worldOf([], { claimBook: { count: 158, capacity: 212 } });
+    const { io } = ioOf(world);
+    const memory = freshMemory();
+    const health = new Health("inbox-credit", "test");
+    const under = await round(io, memory, health, 0);
+    expect(under.said).to.deep.equal([]);
+    expect(inboxHealthReport(health, memory, 0).inbox.claimBook).to.deep.equal({
+      count: 158,
+      capacity: 212,
+      slots: 54,
+    });
+    if (world.claimBook) world.claimBook.count = 159;
+    const full = await round(io, memory, health, 1_000);
+    expect(full.said).to.have.length(1);
+    expect(full.said[0]).to.match(
+      /^ALERT inbox: the claim book holds 159 of 212 entries, at or past 75 percent/,
+    );
+    expect(full.outcome.healthy).to.equal(false);
+  });
+
+  it("says nothing of a missing claim book while the intake and the route are closed, and alerts otherwise", async () => {
+    for (const [intakeOpen, mode, alerts] of [
+      [false, INBOX_MODE.closed, false],
+      [true, INBOX_MODE.closed, true],
+      [false, INBOX_MODE.readsInbox, true],
+    ] as const) {
+      const world = worldOf([], { claimBook: null, intakeOpen, mode });
+      const { io } = ioOf(world);
+      const memory = freshMemory();
+      const health = new Health("inbox-credit", "test");
+      const { said, outcome } = await round(io, memory, health, 0);
+      expect(said.some((line) => /no claim book/.test(line))).to.equal(alerts);
+      expect(outcome.healthy).to.equal(!alerts);
+      expect(inboxHealthReport(health, memory, 0).inbox.claimBook).to.equal(
+        null,
+      );
+    }
   });
 
   it("stops at a record that is not final or not marked, and names nothing past it", () => {
@@ -584,6 +710,7 @@ describe("the deposit inbox's crediting bot", () => {
       waitingOn: "mark",
       markWaitSeconds: FINAL_SECONDS + 10,
       occupancy: 4,
+      claimBook: { count: 1, capacity: 8_192, slots: 8_189 },
       refundFailing: null,
       creditsSent: 2,
       claimsMade: 1,

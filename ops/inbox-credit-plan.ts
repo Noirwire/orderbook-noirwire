@@ -11,10 +11,12 @@
  * never asks for a record to be decided twice. Then it pays at most one refund
  * on Solana, `refund_deposit`, for a record the inbox admin marked
  * refundable. It never marks, sweeps or skips: those are the inbox admin's and
- * the exchange admin's.
+ * the exchange admin's. A claim it sends is only a probe: the program decides
+ * again whether the record is stuck and refuses one that is not.
  */
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
+  CLAIM_BOOK_ERROR,
   FINAL_SECONDS,
   INBOX_MODE,
   MAX_CREDITS_PER_CALL,
@@ -25,8 +27,15 @@ import {
   type InboxState,
 } from "../sdk/dist/index.js";
 import type { Health, HealthReport } from "./bot-health";
+import { claimSlots, type ClaimBookRoom } from "./claim-book";
 import { errorLine } from "./deployment";
-import { standing, type Standing } from "./upkeep";
+import { errorCode, standing, type Standing } from "./upkeep";
+
+/** `InboxNotStuck`: the record a claim named can be credited, or waits on something no claim passes. */
+const INBOX_NOT_STUCK = 6303;
+
+/** How full the claim book is, in percent, when the bot alerts, so it is grown or emptied before it is full. */
+export const CLAIM_BOOK_ALERT_PERCENT = 75;
 
 /** Seconds a record the bot has read marked may wait to be decided, and a refund may keep failing, before an alert: finality's 60 s, the rollup's read of Solana and a few rounds. */
 export const WAIT_ALERT_SECONDS = 300;
@@ -47,6 +56,8 @@ export type WaitOn =
   | "credit"
   | "depositor"
   | "cap"
+  | "book"
+  | "failing"
   | "closed"
   | "paused"
   | "gap"
@@ -66,6 +77,8 @@ export type InboxRead = {
   poolOn: boolean;
   booked: bigint;
   cap: bigint;
+  /** The claim book's count and capacity; null before it is created. */
+  claimBook: ClaimBookRoom | null;
 };
 
 /** The one call a round sends in the rollup. */
@@ -176,6 +189,33 @@ export function ringWatch(read: Pick<InboxRead, "inbox" | "now">): RingWatch {
           },
     occupancy: Number(inbox.nextSeq - 1n - inbox.released),
     capacity: inbox.capacity,
+  };
+}
+
+/** What the bot watches of the claim book. */
+export type ClaimWatch = {
+  claimBook: (ClaimBookRoom & { slots: number }) | null;
+  /** There is no book while the intake or the route is open. */
+  claimBookMissing: boolean;
+};
+
+export function claimWatch(
+  read: Pick<InboxRead, "claimBook" | "inbox" | "cursor">,
+): ClaimWatch {
+  const { claimBook, inbox, cursor } = read;
+  if (claimBook === null) {
+    return {
+      claimBook: null,
+      claimBookMissing:
+        inbox?.open === true || cursor.mode !== INBOX_MODE.closed,
+    };
+  }
+  return {
+    claimBook: {
+      ...claimBook,
+      slots: claimSlots(claimBook, inbox?.records ?? [], cursor.nextSeq),
+    },
+    claimBookMissing: false,
   };
 }
 
@@ -294,7 +334,11 @@ export type InboxAlerts = {
   mark?: Standing<Waiting>;
   refund?: Standing<RefundStuck>;
   ring?: Standing<RingWatch>;
+  claimBook?: Standing<ClaimWatch>;
 };
+
+/** Why the program last refused the claim of the record heading the queue. */
+export type ClaimRefused = { seq: bigint; on: "book" | "failing" };
 
 /** What the bot keeps between rounds. */
 export type InboxMemory = {
@@ -306,9 +350,10 @@ export type InboxMemory = {
   counts: InboxCounts;
   /** The record heading the queue once it was read marked, and when the bot first read it so. */
   heldSince: { seq: bigint; atMs: number } | null;
+  claimRefused: ClaimRefused | null;
   alerts: InboxAlerts;
-  /** What the last round read of the queue and the ring. */
-  last: Pick<InboxPlan, "waiting" | "oldest"> & RingWatch;
+  /** What the last round read of the queue, the ring and the claim book. */
+  last: Pick<InboxPlan, "waiting" | "oldest"> & RingWatch & ClaimWatch;
 };
 
 const nothingRead = (): InboxMemory["last"] => ({
@@ -317,6 +362,8 @@ const nothingRead = (): InboxMemory["last"] => ({
   markWait: null,
   occupancy: 0,
   capacity: 0,
+  claimBook: null,
+  claimBookMissing: false,
 });
 
 export const freshMemory = (): InboxMemory => ({
@@ -325,6 +372,7 @@ export const freshMemory = (): InboxMemory => ({
   refundFailing: new Map(),
   counts: { creditsSent: 0, claimsMade: 0, refundsSent: 0, failures: 0 },
   heldSince: null,
+  claimRefused: null,
   alerts: {},
   last: nothingRead(),
 });
@@ -343,6 +391,9 @@ const WAITS_ON: Record<WaitOn, string> = {
   depositor:
     "on its depositor or a free seat, and its claim has not landed: see the lines before",
   cap: "on the custody cap: a credit waits until the exchange admin raises it (ACTION=custody-cap)",
+  book: "on room in the claim book, which is full: an owner that credits or takes back its claim makes room, and the exchange admin grows a book below its most (ACTION=claim-book)",
+  failing:
+    "on a credit that keeps failing while the program finds nothing stuck (InboxNotStuck), so no claim takes it: see the lines before",
   closed:
     "with the route closed (the cursor's mode is 0 or gate bit 8 is clear): nothing credits it until the route opens",
   paused:
@@ -362,6 +413,34 @@ const sentLine = (send: InboxSend) =>
   send.kind === "credit"
     ? `inbox_credit_v4 landed, naming ${named(send.records)}${send.principal ? " and keeping the principal" : ""}`
     : `record ${send.record.seq} waits on its depositor or a seat: inbox_claim_v4 moved it to ${send.record.depositor.toBase58()}'s claim`;
+
+/**
+ * A claim the program refused for what it found, which is no failure of the
+ * bot's: the book is full, or the record is not stuck. Null for any other error.
+ */
+function claimRefusal(
+  send: InboxSend,
+  error: unknown,
+): (ClaimRefused & { line: string }) | null {
+  if (send.kind !== "claim") return null;
+  const { seq } = send.record;
+  const code = errorCode(errorLine(error));
+  if (code === CLAIM_BOOK_ERROR.full) {
+    return {
+      seq,
+      on: "book",
+      line: `record ${seq}: inbox_claim_v4 found the claim book full (ClaimBookFull): the record waits for room, and the records behind it wait with it`,
+    };
+  }
+  if (code === INBOX_NOT_STUCK) {
+    return {
+      seq,
+      on: "failing",
+      line: `record ${seq}: the program finds nothing stuck (InboxNotStuck), so it can be credited now: the credit is tried again`,
+    };
+  }
+  return null;
+}
 
 const failedLine = (send: InboxSend, error: unknown) =>
   send.kind === "credit"
@@ -474,6 +553,7 @@ export async function inboxRound(
   const plan = inboxPlan(read, memory.queue);
   let landed = false;
   let failed = false;
+  let refused = false;
   if (plan.send !== null) {
     const duty = plan.send.kind;
     signal?.throwIfAborted();
@@ -483,11 +563,19 @@ export async function inboxRound(
       memory.counts[duty === "credit" ? "creditsSent" : "claimsMade"] += 1;
       health.duty(duty, true, nowMs);
       say(sentLine(plan.send));
+      if (duty === "claim") memory.claimRefused = null;
     } catch (error) {
-      failed = true;
-      memory.counts.failures += 1;
-      health.duty(duty, false, nowMs);
-      say(failedLine(plan.send, error));
+      const claim = claimRefusal(plan.send, error);
+      if (claim) {
+        refused = true;
+        memory.claimRefused = { seq: claim.seq, on: claim.on };
+        say(claim.line);
+      } else {
+        failed = true;
+        memory.counts.failures += 1;
+        health.duty(duty, false, nowMs);
+        say(failedLine(plan.send, error));
+      }
     }
   }
   memory.queue = queueAfter(memory.queue, plan, read.cursor.nextSeq, landed);
@@ -495,17 +583,34 @@ export async function inboxRound(
     read.inbox === null
       ? { failed: false, moved: false }
       : await refundRound(io, memory, read.inbox, health, nowMs, say, signal);
+  const oldest = withClaimRefusal(memory, plan.oldest);
   memory.last = {
     waiting: plan.waiting,
-    oldest: plan.oldest,
+    oldest,
     ...ringWatch(read),
+    ...claimWatch(read),
   };
-  const alerting = inboxAlerts(memory, plan.oldest, options);
+  const alerting = inboxAlerts(memory, oldest, options);
   return {
-    backOff: failed,
+    backOff: failed || refused,
     healthy: !failed && !refunds.failed && !alerting,
     moved: landed || refunds.moved,
   };
+}
+
+/** The oldest record, waiting on why the program refused its claim while it still heads the queue. */
+function withClaimRefusal(
+  memory: InboxMemory,
+  oldest: Waiting | null,
+): Waiting | null {
+  const { claimRefused } = memory;
+  if (claimRefused === null) return oldest;
+  if (oldest?.seq !== claimRefused.seq) {
+    memory.claimRefused = null;
+    return oldest;
+  }
+  const passed = oldest.on === "credit" || oldest.on === "depositor";
+  return passed ? { ...oldest, on: claimRefused.on } : oldest;
 }
 
 /**
@@ -612,8 +717,26 @@ function inboxAlerts(
       `ALERT inbox: ${detail.occupancy} of the ring's ${detail.capacity} slots hold records not yet released${again ? ", still" : ""}, at or past the ${SWEEP_AT_OCCUPANCY} at which the inbox admin sweeps (ACTION=inbox-sweep) and the refunds are paid; at ${detail.capacity} every deposit is refused`,
     `the ring holds fewer than ${SWEEP_AT_OCCUPANCY} records not yet released`,
   );
+  alerts.claimBook = alerted(
+    alerts.claimBook,
+    claimBookWants(last) ? last : null,
+    nowMs,
+    say,
+    (detail, again) => {
+      const book = detail.claimBook;
+      return book === null
+        ? `ALERT inbox: there is no claim book${again ? ", still," : ""} while the intake or the route is open: a record no credit can pass would hold the queue (ACTION=claim-book)`
+        : `ALERT inbox: the claim book holds ${book.count} of ${book.capacity} entries, at or past ${CLAIM_BOOK_ALERT_PERCENT} percent${again ? ", still" : ""}: at ${book.capacity} a record that needs a new entry waits (ACTION=claim-book grows a book below its most)`;
+    },
+    `the claim book is there and under ${CLAIM_BOOK_ALERT_PERCENT} percent full, or nothing needs it`,
+  );
   return Object.values(alerts).some((alert) => alert !== undefined);
 }
+
+const claimBookWants = ({ claimBook, claimBookMissing }: ClaimWatch) =>
+  claimBook === null
+    ? claimBookMissing
+    : claimBook.count * 100 >= claimBook.capacity * CLAIM_BOOK_ALERT_PERCENT;
 
 /** One alert's standing after this round, said as it began, goes on or ended. */
 function alerted<T>(
@@ -642,6 +765,8 @@ export type InboxHealth = InboxCounts & {
   markWaitSeconds: number | null;
   /** The ring's records not yet released, `next_seq - 1 - released`. */
   occupancy: number;
+  /** The claim book's entries, its room and the records that may still be marked bound for credit; null where there is none. */
+  claimBook: ClaimWatch["claimBook"];
   /** The refund that has failed longest, while one does. */
   refundFailing: {
     seq: number;
@@ -660,7 +785,7 @@ export function inboxHealthReport(
   memory: InboxMemory,
   nowMs: number,
 ): InboxHealthReport {
-  const { waiting, oldest, markWait, occupancy } = memory.last;
+  const { waiting, oldest, markWait, occupancy, claimBook } = memory.last;
   const stuck = longestFailingRefund(memory, nowMs);
   return {
     ...health.report(nowMs),
@@ -670,6 +795,7 @@ export function inboxHealthReport(
       waitingOn: oldest?.on ?? null,
       markWaitSeconds: markWait?.ageSeconds ?? null,
       occupancy,
+      claimBook,
       refundFailing:
         stuck === null
           ? null
