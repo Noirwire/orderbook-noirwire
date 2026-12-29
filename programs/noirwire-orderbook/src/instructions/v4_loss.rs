@@ -5,8 +5,8 @@
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     group_of, group_room, market_bit, principal_after_deposit, principal_after_withdrawal,
-    principal_of, set_principal, spent_by_group, Hold, LossRules, LossTally, PlannedGaps,
-    ProfitWait, RiskRow, Seat, GROUPS, MARKET_IDS, NO_GROUP, STATUS_PAUSED,
+    principal_of, set_principal, spent_by_group, DebtMarks, Hold, LossRules, LossTally,
+    PlannedGaps, ProfitWait, RiskRow, Seat, GROUPS, MARKET_IDS, NO_GROUP, STATUS_PAUSED,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -38,6 +38,16 @@ pub struct LiquidationLoss {
     pub tally: LossTally,
     /// The call recorded a shortfall while the group cap applied.
     pub capped: bool,
+}
+
+impl LiquidationLoss {
+    /// The markets whose rows the call marks for a debt (08, 4.5).
+    pub(crate) fn debt_marks(&self) -> DebtMarks {
+        DebtMarks {
+            debt_waits: self.tally.debt_waits,
+            owing: self.tally.owing,
+        }
+    }
 }
 
 /// The loss rules of a liquidation of `market_id`: with `GROUP_CAPS`, the room of the
@@ -210,8 +220,10 @@ impl WithdrawLoss {
 /// are read whatever the caps, so a closed market's leg is valued across its group's gap
 /// (`docs/next-layout/05-markets-risk-funding-and-sessions.md`, 7.5). Once the pool is on
 /// the seat's principal is read whatever the bits, for the withdrawal to lower it. A row
-/// still unsettled, a debt marked on it among the rest (08, 4.5), is seen unsettled now
-/// and to the end of time, so profit waits for as long as it stays so.
+/// unsettled at `now`, a debt marked on it or an `owing` mark while its mark may not act
+/// among the rest (08, 4.5), is seen unsettled now and to the end of time, so profit
+/// waits for as long as it stays so.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn withdraw_loss(
     root: &Root4Data,
     pages: &[AccountInfo],
@@ -220,6 +232,7 @@ pub(crate) fn withdraw_loss(
     ledger: &AccountInfo,
     view: &AccountInfo,
     owner: &Pubkey,
+    now: i64,
 ) -> Result<WithdrawLoss> {
     let mut loss = WithdrawLoss {
         groups: [NO_GROUP; MARKET_IDS],
@@ -250,7 +263,7 @@ pub(crate) fn withdraw_loss(
         if let Some(slot) = groups.get_mut(usize::from(id)) {
             *slot = u8::try_from(group_of(row.asset_class)?).unwrap_or(NO_GROUP);
         }
-        let seen = if row.is_unsettled() {
+        let seen = if row.is_unsettled_at(now) {
             i64::MAX
         } else {
             row.settled_at
@@ -465,7 +478,7 @@ pub(crate) fn require_transfer_free(
         let ends = row
             .settled_at
             .saturating_add(i64::from(profit_wait_of(root)));
-        waiting |= row.is_unsettled() || now < ends;
+        waiting |= row.is_unsettled_at(now) || now < ends;
         Ok(())
     })?;
     require!(!waiting, OrderbookError::ProfitWaiting);

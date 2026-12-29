@@ -5,7 +5,7 @@ use noirwire_orderbook_engine::{
     self as engine_api, AccountsOutcome, AccountsRequest, Asset, EngineError, Env, Fill, Fills,
     Journal, JournalEntry, LiquidationOutcome, LiquidationRequest, LiquidationStatus, MarketKind,
     MarketMut, MinimumNotional, NewOrder, OrderType, OverflowStore, RangeOutcome, RangeRequest,
-    Seat, SeatSnapshot, SeatWork, Side, Trader, Trading, LIQUIDATION_JOURNAL_ENTRIES,
+    Seat, SeatSnapshot, SeatWork, Side, Trader, Trading, TriggerHeap, LIQUIDATION_JOURNAL_ENTRIES,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -231,14 +231,15 @@ pub fn place_order(
         stats: &mut *stats,
         view: &mut view,
         overflow: None,
-        skips_per_step: 0,
+        metered: false,
+        heap: None,
     };
     matched(&mut placement)
 }
 
 /// Everything the match needs, handed over by reference so the frame that
 /// holds the fills is its own: the runtime allows 4 KB per frame.
-pub(crate) struct Placement<'a, 'b, 'l, 'o> {
+pub(crate) struct Placement<'a, 'b, 'l, 'o, 'h> {
     pub env: &'a Env<'a>,
     pub trader: Trader<'a>,
     pub order: &'a NewOrder,
@@ -254,13 +255,16 @@ pub(crate) struct Placement<'a, 'b, 'l, 'o> {
     /// The pool, on the next layout once it is on: every seat the match touches is read
     /// with its overflow positions, and a fifth market takes a slot.
     pub overflow: Option<&'a mut OverflowStore<'o>>,
-    /// Skips under a stop that spend one step of `env.max_steps`; 0 leaves them free of it
+    /// Whether the match spends the unit budget of `env.max_steps` steps
     /// (`engine_api::place_order_within`).
-    pub skips_per_step: u32,
+    pub metered: bool,
+    /// The market's heap, on the next layout once the root record publishes one: a fill
+    /// arms its maker's exits there.
+    pub heap: Option<&'a mut TriggerHeap<'h>>,
 }
 
 #[inline(never)]
-pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_>) -> Result<()> {
+pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_, '_>) -> Result<()> {
     let is_perp = placement.loaded.is_perp();
     let market_id = placement.market_id;
     let mut entries = vec![
@@ -287,7 +291,8 @@ pub(crate) fn matched(placement: &mut Placement<'_, '_, '_, '_>) -> Result<()> {
             placement.order,
             placement.minimum,
             placement.trading,
-            placement.skips_per_step,
+            placement.metered,
+            placement.heap.as_deref_mut(),
             &mut fills,
         )
         .map_err(engine)?

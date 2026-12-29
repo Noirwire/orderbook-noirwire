@@ -23,6 +23,7 @@ use crate::growth_tests::{
 };
 use crate::instructions::price_source::rebind_to_feed;
 use crate::instructions::v4_funding::{update_market_ext, MarketExtData, MarketExtSettings};
+use crate::instructions::v4_sessions::{set_session, SetSessionV4};
 use crate::instructions::v4_wind_down::{
     settle_wound_down, settle_wound_down_range, start_wind_down, SettleWoundDownV4, StartWindDownV4,
 };
@@ -50,6 +51,8 @@ use crate::withdraw_tests::read_only;
 const ID: u8 = 0;
 /// When the mark was last published, a multiple of the funding interval.
 const NOW: i64 = 278 * 3_600;
+/// The stock asset class.
+const STOCK: u8 = 1;
 const DEAD_AFTER: u32 = 3_600;
 /// The first second at which a feed last heard from at `NOW` is silent.
 const DEAD: i64 = NOW + DEAD_AFTER as i64;
@@ -547,6 +550,29 @@ fn the_start_refuses_in_its_order_and_changes_nothing_when_it_does() {
     assert_eq!(started, desk.snapshot());
 }
 
+/// The silence limit is shorter than this market's price age: the start waits until the
+/// mark is older than that age, and the row it then writes never reads fresh.
+#[test]
+fn a_start_is_refused_while_the_mark_is_inside_its_price_age() {
+    let desk = Desk::new(false);
+    let age = i64::from(DEAD_AFTER) + 600;
+    load_mut::<MarketData>(&desk.market, Scope::Market(ID))
+        .unwrap()
+        .params
+        .max_price_age = age;
+    let before = desk.snapshot();
+    refused(desk.start(PRICE, DEAD), OrderbookError::WindDownEarly);
+    refused(desk.start(PRICE, NOW + age), OrderbookError::WindDownEarly);
+    assert_eq!(before, desk.snapshot(), "no refusal wrote a byte");
+
+    let started_at = NOW + age + 1;
+    desk.start(PRICE, started_at).unwrap();
+    let row = desk.row();
+    for t in [started_at, NOW, started_at + age] {
+        assert!(!row.market_risk().is_fresh(t), "fresh at {t}");
+    }
+}
+
 #[test]
 fn an_observation_the_bound_oracle_account_holds_keeps_the_feed_alive() {
     let desk = Desk::new(false);
@@ -672,6 +698,41 @@ fn a_closed_session_refuses_the_start_and_silence_counts_from_the_last_opening()
     desk.start(PRICE, opened_at + i64::from(DEAD_AFTER))
         .unwrap();
     assert_eq!(desk.record().price, PRICE);
+}
+
+/// A stock market's close sent after its mark went stale is recorded, so outside its hours
+/// the market reads closed, and a closed session is never silent.
+#[test]
+fn a_market_closed_late_is_never_silent_outside_its_hours() {
+    let desk = Desk::new(false);
+    desk.root(|root| root.gates = WIND_DOWN | SESSIONS);
+    load_mut::<MarketExtData>(&desk.ext, Scope::Market(ID))
+        .unwrap()
+        .asset_class = STOCK;
+    refresh_row(&desk.page, ID, 0, |row| {
+        Ok(RiskRow {
+            asset_class: STOCK,
+            ..row
+        })
+    })
+    .unwrap();
+    let late = NOW + perp_params(ID).max_price_age + 1;
+    let accounts = SetSessionV4 {
+        authority: Signer::try_from(leak(signer(ADMIN))).unwrap(),
+        exchange: Account::try_from(leak(exchange_account(desk.exchange.clone()))).unwrap(),
+        root4: unchecked(&desk.root4),
+        market: unchecked(&desk.market),
+        book: unchecked(&desk.book),
+        price_feed: unchecked(&desk.price),
+        market_ext: unchecked(&desk.ext),
+        risk_page: unchecked(&desk.page),
+    };
+    set_session(&accounts, ID, SESSION_CLOSED, late).unwrap();
+    let closed = desk.snapshot();
+    for now in [DEAD, NOW + 100_000] {
+        refused(desk.start(PRICE, now), OrderbookError::WindDownEarly);
+    }
+    assert_eq!(closed, desk.snapshot(), "no refusal wrote a byte");
 }
 
 /// The market bound to no source, as a test network's build alone creates it, named by
@@ -1008,7 +1069,8 @@ fn the_start_clears_the_mark_of_its_market_and_its_settling_holds_profit() {
             session_changed_at: closed_at,
             debt_waits: 1,
             ..row
-        })
+        }
+        .owed(closed_at))
     })
     .unwrap();
     let opened_at = NOW + 600;
@@ -1020,14 +1082,19 @@ fn the_start_clears_the_mark_of_its_market_and_its_settling_holds_profit() {
         })
     })
     .unwrap();
-    assert_eq!(desk.row().debt_waits, 1, "an open with the feed silent");
+    let opened = desk.row();
+    assert_eq!(
+        (opened.debt_waits, opened.owing),
+        (1, 1),
+        "an open with the feed silent"
+    );
 
     let started_at = opened_at + i64::from(DEAD_AFTER);
     desk.start(PRICE, started_at).unwrap();
     let row = desk.row();
     assert_eq!(
-        (row.debt_waits, row.incident_open, row.settled_at),
-        (0, 1, started_at)
+        (row.debt_waits, row.owing, row.incident_open, row.settled_at),
+        (0, 0, 1, started_at)
     );
     assert!(row.is_unsettled(), "the settling market holds profit");
 
@@ -1187,6 +1254,63 @@ fn a_settlement_marks_the_closed_markets_it_leaves_a_debt_on() {
         OrderbookError::DebtMarkUnnamed,
     );
     assert_eq!(bytes_of(&page), before, "a refused mark wrote the page");
+}
+
+/// With bit 12 set a settlement naming a risk page read only is refused before any seat is
+/// valued, whatever the seat holds: the refusal depends on the accounts alone. With the bit
+/// clear the same calls run.
+#[test]
+fn a_call_naming_a_risk_page_read_only_is_refused_before_any_seat_is_valued() {
+    let marking = WIND_DOWN | with_prerequisites(PROFIT_WAIT);
+    for (gates, refusal) in [(marking, true), (WIND_DOWN | SIZING | GROUP_CAPS, false)] {
+        let desk = Desk::new(false);
+        let long = desk.funded(1, FUNDS);
+        let short = desk.funded(2, FUNDS);
+        let bystander = desk.funded(3, FUNDS);
+        desk.trade((long, 1), (short, 2), LOTS);
+        let page = desk.leg_beside(gates, long, |row| row);
+        desk.start(PRICE, DEAD).unwrap();
+        let named = read_only(&page);
+        let before = (bytes_of(&page), bytes_of(&desk.ledger));
+        for seat in [bystander, long] {
+            let single = desk.settle_beside(seat, &named);
+            let range = desk.settle_range_beside(seat, 1, &named);
+            if refusal {
+                refused(single, OrderbookError::DebtMarkUnnamed);
+                refused(range.map(drop), OrderbookError::DebtMarkUnnamed);
+                assert_eq!(before, (bytes_of(&page), bytes_of(&desk.ledger)));
+            } else {
+                single.unwrap();
+                range.unwrap();
+            }
+        }
+    }
+}
+
+/// Both a liquidation and a wind-down's settlement check that their risk pages are writable
+/// after the loss rules are read and before the engine values any seat.
+#[test]
+fn every_liquidation_checks_its_risk_pages_writable_before_valuing() {
+    let cases = [
+        (
+            include_str!("instructions/v4_liquidation.rs"),
+            "fn liquidated_v4(",
+            "liquidate(&mut liquidation)",
+        ),
+        (
+            include_str!("instructions/v4_wind_down.rs"),
+            "fn settled<",
+            "engine_settle_wound_down(",
+        ),
+    ];
+    for (source, name, engine_call) in cases {
+        let body = body_of(source, name);
+        let order = ["liquidation_rules(", "require_markable_pages(", engine_call].map(|call| {
+            body.find(call)
+                .unwrap_or_else(|| panic!("{name} never calls {call}"))
+        });
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{name}");
+    }
 }
 
 #[test]

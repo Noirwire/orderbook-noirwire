@@ -14,9 +14,10 @@ use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
     deposit as engine_deposit, init_risk_page, place_order_under, principal_after_deposit,
     principal_after_withdrawal, principal_of, risk_row, set_principal, take_seat, Asset,
-    BookHeader, Fills, Hold, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price,
-    ProfitWait, RiskRow, Side, Trader, Trading, CLOSED_VALUATION_MAX, GROUPS, MAX_FILLS,
-    ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
+    BookHeader, DebtMarks, Fills, Hold, Journal, JournalEntry, MinimumNotional, NewOrder,
+    OrderType, Price, ProfitWait, RiskRow, Side, Trader, Trading, CLOSED_VALUATION_MAX, GROUPS,
+    MAX_FILLS, ORACLE_SETTLING, OWING_LAPSE, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED,
+    SESSION_OPEN, STATUS_PAUSED,
 };
 
 use crate::errors::OrderbookError;
@@ -252,6 +253,7 @@ impl Desk {
             &self.ledger,
             &self.ledger,
             &owner,
+            now,
         )?;
         let planned = loss.hold();
         let hold = Hold {
@@ -447,6 +449,32 @@ fn a_withdrawal_naming_an_extension_is_refused() {
         );
         assert_eq!(desk.collateral(), FUNDS as i64, "gates {gates:#x}");
     }
+}
+
+/// Wound down inside the price age its row holds, the mark is still never fresh: with bit 9
+/// clear a seat holding the leg takes nothing out, and nothing is written.
+#[test]
+fn a_wound_down_leg_inside_its_price_age_still_blocks_a_bit_9_clear_withdrawal() {
+    let mut desk = Desk::new(WIND_DOWN | WAITING);
+    desk.put_row(|row| {
+        wound_down_row(
+            RiskRow {
+                max_price_age: 86_400,
+                oracle_health: ORACLE_SETTLING,
+                incident_open: 1,
+                ..row
+            },
+            SETTLEMENT,
+        )
+    });
+    let page = [desk.page.clone()];
+    desk.refused(
+        LATER,
+        9_180,
+        &page,
+        waiting(LATER),
+        OrderbookError::StalePrice,
+    );
 }
 
 /// What each move between balances moves.
@@ -702,6 +730,7 @@ fn a_spot_withdrawal_under_the_profit_wait_reads_the_sidecar_read_only() {
         &desk.ledger,
         &desk.view_account(),
         &owner,
+        NOW,
     )
     .unwrap();
     assert!(loss.hold().profit_wait.is_some(), "the wait is read");
@@ -876,6 +905,7 @@ impl Desk {
             &self.ledger,
             &view_account_of(view),
             &Pubkey::new_from_array(NEXT),
+            now,
         )?;
         let risk = perp_rows(&self.root4, &pages)?;
         let env = env(&self.exchange, now, &risk.markets);
@@ -961,6 +991,7 @@ impl Desk {
             &self.ledger,
             &view_account_of(&view),
             &Pubkey::new_from_array(LEAVER),
+            NOW,
         )?;
         let risk = perp_rows(&self.root4, &pages)?;
         let env = env(&self.exchange, NOW, &risk.markets);
@@ -1041,12 +1072,122 @@ fn a_seat_given_back_leaves_its_next_owner_no_principal_to_take_while_profit_wai
     }
 }
 
+/// The marks of a takeover that left a debt on market 0 where its mark may not act.
+const DEBT_WAITING: DebtMarks = DebtMarks {
+    debt_waits: 1,
+    owing: 0,
+};
+
+/// A takeover left a debt on market 0 while it could still take a leg there.
+const OWED: DebtMarks = DebtMarks {
+    debt_waits: 0,
+    owing: 1,
+};
+
+impl Desk {
+    /// Market 0's row as it stands.
+    fn row(&self) -> RiskRow {
+        risk_row(&bytes_of(&self.page), ID).unwrap()
+    }
+
+    /// The row's feed published at `publish_time` and nothing else, written without the
+    /// stamp, as the syncs of an acting market leave it.
+    fn published(&self, publish_time: i64) {
+        let row = RiskRow {
+            publish_time,
+            ..self.row()
+        };
+        put_row(&self.page, ID, &row, publish_time).unwrap();
+    }
+}
+
+/// A takeover took part of a bankrupt target's position just before the market closed: the
+/// row holds `owing`, which holds profit while the mark may not act, read at the moment
+/// with no write, through the close and until the wait has run from the open. Once the
+/// market has acted for `OWING_LAPSE` the flag lapses and profit leaves. A mark whose page
+/// is named read only is refused and writes nothing.
+#[test]
+fn a_partial_takeover_then_a_close_still_holds_profit_until_the_rest_is_taken() {
+    const WAIT: i64 = MIN_PROFIT_WAIT as i64;
+    const CLOSE_AT: i64 = LATER + WAIT + 100;
+    const OPEN: i64 = CLOSE_AT + 2 * 86_400;
+    let mut desk = Desk::new(WAITING);
+    let sidecar = desk.pool_on();
+    let mut next = desk.next_owner_without_a_payment();
+    let waits = |desk: &Desk, next: &mut ViewData, now: i64| {
+        assert_eq!(
+            desk.next_withdrawal(next, &sidecar, 1, now)
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::ProfitWaiting),
+            "at {now}"
+        );
+    };
+    desk.put_row(|row| RiskRow {
+        session: SESSION_OPEN,
+        publish_time: LATER,
+        ..row
+    });
+    desk.next_withdrawal(&mut next, &sidecar, 1, LATER).unwrap();
+
+    let before = bytes_of(&desk.page);
+    assert_eq!(
+        mark_debts(&[read_only(&desk.page)], LATER, OWED).map_err(ProgramError::from),
+        refused_with(OrderbookError::DebtMarkUnnamed)
+    );
+    assert_eq!(
+        bytes_of(&desk.page),
+        before,
+        "a refused mark wrote the page"
+    );
+    mark_debts(core::slice::from_ref(&desk.page), LATER, OWED).unwrap();
+    assert_eq!((desk.row().owing, desk.row().settled_at), (1, LATER));
+
+    desk.published(LATER + WAIT - 10);
+    waits(&desk, &mut next, LATER + WAIT + 61);
+
+    refresh_row(&desk.page, ID, CLOSE_AT, |row| {
+        Ok(RiskRow {
+            session: SESSION_CLOSED,
+            session_changed_at: CLOSE_AT,
+            ..row
+        })
+    })
+    .unwrap();
+    assert_eq!((desk.row().owing, desk.row().settled_at), (1, CLOSE_AT));
+    waits(&desk, &mut next, CLOSE_AT + WAIT + 86_400);
+
+    refresh_row(&desk.page, ID, OPEN, |row| {
+        Ok(RiskRow {
+            session: SESSION_OPEN,
+            session_changed_at: OPEN,
+            publish_time: OPEN,
+            ..row
+        })
+    })
+    .unwrap();
+    assert_eq!((desk.row().owing, desk.row().settled_at), (1, OPEN));
+    waits(&desk, &mut next, OPEN + 30);
+
+    desk.published(OPEN + OWING_LAPSE - 10);
+    refresh_row(&desk.page, ID, OPEN + OWING_LAPSE, |row| {
+        Ok(RiskRow {
+            publish_time: OPEN + OWING_LAPSE,
+            ..row
+        })
+    })
+    .unwrap();
+    assert_eq!((desk.row().owing, desk.row().settled_at), (0, OPEN));
+    desk.next_withdrawal(&mut next, &sidecar, 1, OPEN + WAIT)
+        .unwrap();
+}
+
 /// A takeover left a debt on market 0 while it is closed, which no liquidation records
 /// before a takeover may act: `mark_debts` marks its row, and a seat whose collateral is
 /// all profit cannot take any of it out, however long the market stays closed. An open
 /// while the feed is still silent keeps the mark, since no takeover may act yet. The first
-/// fresh price clears it, and the profit waits the wait from that price, then leaves. A
-/// mark whose page is named read only is refused and writes nothing.
+/// fresh price turns it into `owing`: the profit waits the wait from that price, and while
+/// the feed is silent again it still waits, then leaves once the feed publishes. A mark
+/// whose page is named read only is refused and writes nothing.
 #[test]
 fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fresh_mark() {
     const WEEK_LATER: i64 = CLOSE + 8 * 24 * 3_600;
@@ -1059,7 +1200,7 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
 
     let before = bytes_of(&desk.page);
     assert_eq!(
-        mark_debts(&[read_only(&desk.page)], LATER, 1).map_err(ProgramError::from),
+        mark_debts(&[read_only(&desk.page)], LATER, DEBT_WAITING).map_err(ProgramError::from),
         refused_with(OrderbookError::DebtMarkUnnamed)
     );
     assert_eq!(
@@ -1067,7 +1208,7 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
         before,
         "a refused mark wrote the page"
     );
-    mark_debts(core::slice::from_ref(&desk.page), LATER, 1).unwrap();
+    mark_debts(core::slice::from_ref(&desk.page), LATER, DEBT_WAITING).unwrap();
     let marked = risk_row(&bytes_of(&desk.page), ID).unwrap();
     assert_eq!((marked.debt_waits, marked.settled_at), (1, LATER));
     for now in [LATER, WEEK_LATER] {
@@ -1107,12 +1248,19 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
     })
     .unwrap();
     let priced = risk_row(&bytes_of(&desk.page), ID).unwrap();
-    assert_eq!((priced.debt_waits, priced.settled_at), (0, FRESH));
     assert_eq!(
-        desk.next_withdrawal(&mut next, &sidecar, 1, FRESH + WAIT - 1)
-            .map_err(ProgramError::from),
-        refused_with(OrderbookError::ProfitWaiting)
+        (priced.debt_waits, priced.owing, priced.settled_at),
+        (0, 1, FRESH)
     );
+    for now in [FRESH + WAIT - 1, FRESH + WAIT] {
+        assert_eq!(
+            desk.next_withdrawal(&mut next, &sidecar, 1, now)
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::ProfitWaiting),
+            "at {now}"
+        );
+    }
+    desk.published(FRESH + WAIT - 10);
     desk.next_withdrawal(&mut next, &sidecar, 1, FRESH + WAIT)
         .unwrap();
 }
@@ -1148,7 +1296,7 @@ fn a_debt_left_on_a_paused_market_holds_profit_until_the_wait_after_its_resume()
     desk.next_withdrawal(&mut next, &sidecar, 1, PAUSED_AT)
         .unwrap();
 
-    mark_debts(core::slice::from_ref(&desk.page), PAUSED_AT, 1).unwrap();
+    mark_debts(core::slice::from_ref(&desk.page), PAUSED_AT, DEBT_WAITING).unwrap();
     let kept = priced(STILL_PAUSED, STATUS_PAUSED);
     assert_eq!(
         (kept.debt_waits, kept.settled_at),
@@ -1165,12 +1313,16 @@ fn a_debt_left_on_a_paused_market_holds_profit_until_the_wait_after_its_resume()
     }
 
     let resumed = priced(RESUMED, perp_params(ID).status);
-    assert_eq!((resumed.debt_waits, resumed.settled_at), (0, RESUMED));
+    assert_eq!(
+        (resumed.debt_waits, resumed.owing, resumed.settled_at),
+        (0, 1, RESUMED)
+    );
     assert_eq!(
         desk.next_withdrawal(&mut next, &sidecar, 1, RESUMED + WAIT - 1)
             .map_err(ProgramError::from),
         refused_with(OrderbookError::ProfitWaiting)
     );
+    desk.published(RESUMED + WAIT - 10);
     desk.next_withdrawal(&mut next, &sidecar, 1, RESUMED + WAIT)
         .unwrap();
 }

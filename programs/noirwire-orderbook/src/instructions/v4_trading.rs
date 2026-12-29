@@ -3,17 +3,17 @@
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     has_market, order_may_claim, order_needs_isolated_margin, session_trading, EngineError, Env,
-    MinimumNotional, Trader, Trading, SKIPS_PER_STEP,
+    MinimumNotional, Trader, Trading, TriggerHeap,
 };
 
 use crate::errors::engine;
 use crate::instructions::trading::{key_call_of, matched, OrderInput, Placement};
 use crate::instructions::v4_attached_exits::{
-    exits_after, exits_before, order_exits, split_heap, ExitsBefore, ExitsCall,
+    exits_after, exits_before, order_exits, split_published_heap, ExitsBefore, ExitsCall,
 };
 use crate::instructions::v4_funding::{move_house, settle_market, HouseCount};
 use crate::instructions::v4_sessions::stored_session;
-use crate::instructions::v4_triggers::ExitSpecInput;
+use crate::instructions::v4_triggers::{published_steps, ExitSpecInput};
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, exit_env, MarketAccounts};
@@ -94,9 +94,10 @@ pub struct PlaceOrderV4<'info> {
 /// seat holding no slot of the market, is refused with `FeatureGateClosed` while gate bit
 /// 1, `new_claims`, is off (docs/next-layout/06-cutover-gates-and-instruction-index.md, 3.2).
 /// An order that opens or adds to a position may carry up to eight exits, `exits`, while
-/// gate bit 2, `attached_exits`, is on; it then names the market's heap after the pool
-/// accounts, and its exits are judged before it runs and given to what it did, each
-/// sized to the lots it opens (`v4_attached_exits`).
+/// gate bit 2, `attached_exits`, is on; its exits are judged before it runs and given to
+/// what it did, each sized to the lots it opens (`v4_attached_exits`). Every order on a
+/// market with a published heap names that heap last, after the pool accounts, whether or
+/// not it carries exits, since its fills arm the exits of the makers it fills.
 pub fn place_order_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -109,7 +110,7 @@ pub fn place_order_v4(
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_order_v4")?;
     let specs = order_exits(exits, order.reduce_only)?;
-    let (created_mask, perp_mask, trading, home_pages, extended) = {
+    let (created_mask, perp_mask, trading, home_pages, extended, heaped) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !order.reduce_only {
             root.require_core()?;
@@ -130,6 +131,7 @@ pub fn place_order_v4(
             trading,
             root.home_pages,
             extended,
+            published_steps(&root, usize::from(market_id)) != 0,
         )
     };
     let (now, mut view, owner) = key_call_of(
@@ -145,6 +147,12 @@ pub fn place_order_v4(
         seat: seated_index(&view, &ledger_account.seats)?,
         owner: &owner,
     };
+    let (remaining, mut heap_data) =
+        split_published_heap(ctx.remaining_accounts, heaped, market_id)?;
+    let mut heap = heap_data
+        .as_mut()
+        .map(|data| TriggerHeap::open(data).map_err(engine))
+        .transpose()?;
     let mut loaded = MarketAccounts::load(
         &accounts.market,
         &accounts.book,
@@ -159,7 +167,6 @@ pub fn place_order_v4(
         return Err(engine(EngineError::RiskRowMissing));
     }
     let needed = if loaded.is_perp() { perp_mask } else { 0 };
-    let (remaining, heap) = split_heap(ctx.remaining_accounts, &specs)?;
     let (pages, pool_accounts) = split_remaining(remaining, home_pages);
     risk.add_pages(pages, created_mask, needed, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger_account.seats.len())?;
@@ -194,11 +201,10 @@ pub fn place_order_v4(
         view: &mut view,
         trader,
         now,
-        market_id,
         client_order_id,
     };
     let attached = match exits_before(
-        heap,
+        heap.as_mut(),
         specs,
         accounts.exchange.seat_capacity,
         &new_order,
@@ -252,7 +258,8 @@ pub fn place_order_v4(
             stats: &mut *stats,
             view: &mut view,
             overflow: overflow.as_mut(),
-            skips_per_step: SKIPS_PER_STEP,
+            metered: true,
+            heap: heap.as_mut(),
         };
         matched(&mut placement)?;
         let house_lots = house.moved(&ledger_account.seats, overflow.as_ref())?;
@@ -274,10 +281,9 @@ pub fn place_order_v4(
             view: &mut view,
             trader,
             now,
-            market_id,
             client_order_id,
         };
-        exits_after(exits, exits_call)?;
+        exits_after(exits, heap.as_mut(), exits_call)?;
     }
     refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
         loaded.mirror(row)
@@ -297,6 +303,20 @@ mod tests {
     fn at(body: &str, call: &str) -> usize {
         body.find(call)
             .unwrap_or_else(|| panic!("place_order_v4 never calls {call}"))
+    }
+
+    #[test]
+    fn place_order_v4_names_the_markets_heap_whenever_it_is_published() {
+        let body = place_order_v4();
+        assert!(body.contains("published_steps(&root, usize::from(market_id)) != 0"));
+        assert!(
+            at(body, "split_published_heap(") < at(body, "MarketAccounts::load("),
+            "the heap is checked before the book is read"
+        );
+        assert!(
+            body.contains("heap: heap.as_mut(),"),
+            "the match arms the exits its fills give lots, whatever the order carries"
+        );
     }
 
     #[test]

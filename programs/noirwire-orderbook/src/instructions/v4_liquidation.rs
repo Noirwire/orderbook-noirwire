@@ -5,8 +5,8 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    has_market, market_bit, reconcile_shortfall_named as engine_reconcile_named, EngineError,
-    LiquidationRequest, MarketRisk, RiskRow, Trader, MARKET_IDS,
+    has_market, market_bit, reconcile_shortfall_named as engine_reconcile_named, DebtMarks,
+    EngineError, LiquidationRequest, LossRules, MarketRisk, RiskRow, Trader, MARKET_IDS,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -46,8 +46,8 @@ use noirwire_orderbook_engine::{
 /// the current layout. It runs while the exchange is paused and while the core switch is
 /// closed. The liquidated market's row is then rewritten from its accounts, in the same
 /// instruction, so a shortfall the takeover recorded is in the row at once, and each
-/// market whose mark may not act that the takeover left a debt on takes its mark
-/// (`mark_debts`).
+/// market the takeover left a debt on takes its mark (`mark_debts`). While profit waits,
+/// a risk page named read only is refused before any seat is valued.
 pub fn liquidate_v4(
     ctx: Context<PlaceOrderV4>,
     expires_at: i64,
@@ -89,7 +89,7 @@ pub fn liquidate_v4(
         now,
     )?;
     record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
+    mark_debts(ctx.remaining_accounts, now, loss.debt_marks())
 }
 
 /// `liquidate_range` on the next layout: `liquidate_v4` tried against each seat of the
@@ -124,7 +124,7 @@ pub fn liquidate_range_v4(
         now,
     )?;
     record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
+    mark_debts(ctx.remaining_accounts, now, loss.debt_marks())
 }
 
 /// The account-wide sweep (docs/next-layout/02-money-margin-and-liquidation.md, 10.8):
@@ -161,19 +161,19 @@ pub fn liquidate_accounts_v4(
         now,
     )?;
     record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(ctx.remaining_accounts, now, loss.tally.debt_waits)
+    mark_debts(ctx.remaining_accounts, now, loss.debt_marks())
 }
 
-/// Marks the row of each market in `markets`, on which a takeover or a settlement left a
-/// debt no liquidation can record while the market's mark may not act
-/// (`LossTally::debt_waits`; `docs/next-layout/08-loss-bounds.md`, 4.5), from the risk
-/// pages in `pages`. A page of such a market named read only is `DebtMarkUnnamed`, before
-/// any mark is written.
-pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, markets: u64) -> Result<()> {
+/// Marks the rows `marks` names, from the risk pages in `pages`: `debt_waits` on each
+/// market where a takeover or a settlement left a debt no liquidation can record while
+/// the market's mark may not act, and `owing` on each where it left one on a leg that may
+/// still act (`docs/next-layout/08-loss-bounds.md`, 4.5). A page of such a market named
+/// read only is `DebtMarkUnnamed`, before any mark is written.
+pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, marks: DebtMarks) -> Result<()> {
     let marked = || {
         (0u8..)
             .take(MARKET_IDS)
-            .filter(|id| has_market(markets, *id))
+            .filter(|id| has_market(marks.debt_waits | marks.owing, *id))
     };
     for id in marked() {
         require!(
@@ -183,12 +183,28 @@ pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, markets: u64) -> Resul
     }
     for id in marked() {
         refresh_row(page_of(pages, id)?, id, now, |row| {
-            Ok(RiskRow {
-                debt_waits: 1,
+            let row = RiskRow {
+                debt_waits: row.debt_waits | u8::from(has_market(marks.debt_waits, id)),
                 ..row
+            };
+            Ok(if has_market(marks.owing, id) {
+                row.owed(now)
+            } else {
+                row
             })
         })?;
     }
+    Ok(())
+}
+
+/// With the debt marks on, every risk page a liquidation or a wind-down's settlement
+/// names must be writable, checked before any seat is valued (`DebtMarkUnnamed`), so that
+/// the refusal depends on the call's accounts alone and says nothing about a target.
+pub(crate) fn require_markable_pages(pages: &[AccountInfo], rules: &LossRules) -> Result<()> {
+    require!(
+        rules.debt_marks.is_none() || pages.iter().all(|page| page.is_writable),
+        OrderbookError::DebtMarkUnnamed
+    );
     Ok(())
 }
 
@@ -249,6 +265,7 @@ fn liquidated_v4(
     let house = HouseCount::before(&accounts.root4, &ledger.seats, overflow.as_ref(), market_id)?;
     let insurance = ledger.seats.get(1).map_or(0, |seat| seat.collateral);
     let rules = liquidation_rules(&root, pages, market_id, insurance)?;
+    require_markable_pages(pages, &rules)?;
     let recorded = loaded.risk().uncovered_shortfall;
     let mut liquidation = Liquidation {
         env: &env,

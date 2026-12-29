@@ -53,8 +53,8 @@ pub const MAX_MARKETS: usize = MARKETS;
 pub const MAX_STEPS_LIMIT: u8 = MAX_FILLS as u8;
 /// The most steps one call takes on the next layout, whatever `max_steps` allows. An order
 /// gives up `STEPS_FOR_ANY_ORDER` of them, and `STEPS_FOR_EXTENSION` more on a market with
-/// an extension, and a fill takes a step and a half (`WALKS_PER_STEP`), so an order fills
-/// at most eight makers. The bound is fifteen because sixteen fills against makers at
+/// an extension, and a fill takes two steps (the engine's `FILL_UNITS`), so an order fills
+/// at most six makers. The bound is fifteen because sixteen fills against makers at
 /// twelve positions ran out of one transaction's compute once the loss bounds were built
 /// (docs/next-layout/README.md, 5.1).
 pub const NEXT_LAYOUT_MAX_STEPS: u8 = 15;

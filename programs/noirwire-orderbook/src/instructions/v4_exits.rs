@@ -369,6 +369,7 @@ fn withdraw_next<'info>(
         accounts.ledger,
         accounts.view,
         owner,
+        Clock::get()?.unix_timestamp,
     )?;
     let hold = valued_hold(loss.hold(), sessions);
     let risk_of = || perp_rows(root4, pages);

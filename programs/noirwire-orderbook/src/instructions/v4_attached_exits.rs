@@ -3,10 +3,11 @@
 //! docs/next-layout/07-orders-seats-and-trader-calls.md, 3.2).
 //!
 //! An order's exits are judged before it runs, so nothing they need can be refused once it
-//! has, and given to what it did once it has: each is armed in the market's heap at once,
-//! sized to what the order opened, and an order that rests carries the rest of them to its
-//! fills. The order names the heap as its last remaining account only when it carries
-//! exits, so `liquidate_v4` and an order without exits name the accounts they always did.
+//! has, and given to what it did once it has: one with lots to close is armed in the
+//! market's heap at once, and one waiting on an order that rests is armed by the fill that
+//! gives it lots. Every order names the market's heap as its last remaining account while
+//! the root record publishes one, whether or not it carries exits, since any fill may arm
+//! a maker's exits; `liquidate_v4` names none.
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::set_return_data;
@@ -44,39 +45,46 @@ pub(crate) fn order_exits(exits: Vec<ExitSpecInput>, reduce_only: bool) -> Resul
     Ok(specs)
 }
 
-/// A call's remaining accounts and, when the order carries exits, the market's heap, which
-/// is then the last of them. A call with exits that names no account at all fails with
-/// `ChainIncomplete`; one whose last account is not the market's ready heap fails as the
-/// loader refuses it.
-pub(crate) fn split_heap<'a, 'info>(
+/// A call's remaining accounts apart from the market's heap, and the heap's data.
+type SplitHeap<'a, 'info> = (
+    &'a [AccountInfo<'info>],
+    Option<RefMut<'a, &'info mut [u8]>>,
+);
+
+/// Splits the market's heap off a call's remaining accounts and borrows its data for the
+/// call: it is the last of them while the root record publishes a heap for the market
+/// (`published`), and there is none otherwise. A call on such a market that does not name
+/// the market's ready heap there fails with `MarketMismatch`.
+pub(crate) fn split_published_heap<'a, 'info>(
     remaining: &'a [AccountInfo<'info>],
-    specs: &[ExitSpec],
-) -> Result<(&'a [AccountInfo<'info>], Option<&'a AccountInfo<'info>>)> {
-    if specs.is_empty() {
+    published: bool,
+    market_id: u8,
+) -> Result<SplitHeap<'a, 'info>> {
+    if !published {
         return Ok((remaining, None));
     }
     let (heap, rest) = remaining
         .split_last()
-        .ok_or(engine(EngineError::ChainIncomplete))?;
-    Ok((rest, Some(heap)))
+        .ok_or(OrderbookError::MarketMismatch)?;
+    let data = ready_heap(heap, market_id).map_err(|_| OrderbookError::MarketMismatch)?;
+    Ok((rest, Some(data)))
 }
 
 /// An order's exits once `exits_before` has judged them, for `exits_after`.
-pub(crate) struct OrderExits<'a, 'info> {
-    heap: RefMut<'a, &'info mut [u8]>,
+pub(crate) struct OrderExits {
     specs: Vec<ExitSpec>,
     plan: AttachPlan,
 }
 
 /// What `exits_before` decided.
-pub(crate) enum ExitsBefore<'a, 'info> {
+pub(crate) enum ExitsBefore {
     /// The order carries none.
     None,
     /// The seat's position, records, page or the heap refused them: the refusal is the
     /// call's one result in the view, and the order does not run.
     Refused,
     /// The order runs, and the exits are given to what it did.
-    Planned(OrderExits<'a, 'info>),
+    Planned(OrderExits),
 }
 
 /// The accounts and the call an order's exits are judged and given with.
@@ -87,57 +95,49 @@ pub(crate) struct ExitsCall<'c, 'm, 'v> {
     pub view: &'c mut ViewData,
     pub trader: Trader<'c>,
     pub now: i64,
-    pub market_id: u8,
     pub client_order_id: u64,
 }
 
 /// Judges the exits `specs` of the trader's `order` before it runs
-/// (`engine_api::check_attached`), on the market's ready `heap`, which must hold two
-/// entries a seat of a ledger of `seat_capacity` (`HeapShort` otherwise, a transaction
-/// error since the root record that publishes the heap's capacity is public). A missing
-/// pool is `ChainIncomplete`. A refusal that depends on the seat (`ExitOnClosingOrder`,
+/// (`engine_api::check_attached`), on the market's `heap`, which must hold two entries a
+/// seat of a ledger of `seat_capacity` (`HeapShort` otherwise, a transaction error since
+/// the root record that publishes the heap's capacity is public). A missing pool, or
+/// exits on a market with no published heap, is `ChainIncomplete`. A refusal that depends on the seat (`ExitOnClosingOrder`,
 /// `ExitInvalid`, `ExitLimit`, `PoolFull`, `PoolReserveOnly`, `PoolKindLimit`,
 /// `HeapBestEffortFull`, `HeapFull`) is written to the view as the call's one result, of
 /// kind `RESULT_PLACE`, and the order does not run; the release of the seat's own stale
 /// records on the market that came before it stays.
-pub(crate) fn exits_before<'a, 'info>(
-    heap: Option<&'a AccountInfo<'info>>,
+pub(crate) fn exits_before(
+    heap: Option<&mut TriggerHeap<'_>>,
     specs: Vec<ExitSpec>,
     seat_capacity: u32,
     order: &NewOrder,
     call: ExitsCall<'_, '_, '_>,
-) -> Result<ExitsBefore<'a, 'info>> {
-    let Some(account) = heap else {
+) -> Result<ExitsBefore> {
+    if specs.is_empty() {
         return Ok(ExitsBefore::None);
-    };
+    }
+    let heap = heap.ok_or(engine(EngineError::ChainIncomplete))?;
     let store = call.overflow.ok_or(engine(EngineError::ChainIncomplete))?;
-    let mut data = ready_heap(account, call.market_id)?;
-    let checked = {
-        let mut heap = TriggerHeap::open(&mut data).map_err(engine)?;
-        require_heap_room(heap.capacity(), seat_capacity)?;
-        let mark = call.loaded.risk().usable_mark(call.now);
-        let market = call.loaded.as_engine();
-        let parents = engine_api::Parents::of(&market, call.now);
-        engine_api::check_attached(
-            call.seats,
-            store,
-            &mut heap,
-            &*market.params,
-            mark,
-            call.now,
-            call.trader,
-            order,
-            &specs,
-            Some(&parents),
-        )
-        .map_err(engine)?
-    };
+    require_heap_room(heap.capacity(), seat_capacity)?;
+    let mark = call.loaded.risk().usable_mark(call.now);
+    let market = call.loaded.as_engine();
+    let parents = engine_api::Parents::of(&market, call.now);
+    let checked = engine_api::check_attached(
+        call.seats,
+        store,
+        heap,
+        &*market.params,
+        mark,
+        call.now,
+        call.trader,
+        order,
+        &specs,
+        Some(&parents),
+    )
+    .map_err(engine)?;
     match checked {
-        Ok(plan) => Ok(ExitsBefore::Planned(OrderExits {
-            heap: data,
-            specs,
-            plan,
-        })),
+        Ok(plan) => Ok(ExitsBefore::Planned(OrderExits { specs, plan })),
         Err(refusal) => {
             let outcome = refused(
                 call.client_order_id,
@@ -162,20 +162,20 @@ pub(crate) fn exits_before<'a, 'info>(
 /// (the order's own fills claimed on the page, or it would be best effort on an order
 /// that rests having opened nothing) is a refused result with its code; the order and its
 /// fills stand.
-pub(crate) fn exits_after(exits: OrderExits<'_, '_>, call: ExitsCall<'_, '_, '_>) -> Result<()> {
-    let OrderExits {
-        heap: mut data,
-        specs,
-        plan,
-    } = exits;
+pub(crate) fn exits_after(
+    exits: OrderExits,
+    heap: Option<&mut TriggerHeap<'_>>,
+    call: ExitsCall<'_, '_, '_>,
+) -> Result<()> {
+    let OrderExits { specs, plan } = exits;
+    let heap = heap.ok_or(engine(EngineError::ChainIncomplete))?;
     let store = call.overflow.ok_or(engine(EngineError::ChainIncomplete))?;
     let resting = resting_seq(call.view)?;
-    let mut heap = TriggerHeap::open(&mut data).map_err(engine)?;
     let mut market = call.loaded.as_engine();
     let attached = engine_api::attach_exits(
         call.seats,
         store,
-        &mut heap,
+        heap,
         &mut market,
         call.trader,
         &specs,

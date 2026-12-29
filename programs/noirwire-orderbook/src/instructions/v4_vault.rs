@@ -19,17 +19,18 @@ use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     self as engine_api, has_market, open_vault_seats, order_may_claim, order_needs_isolated_margin,
     session_trading, EngineError, Env, Fills, Journal, JournalEntry, MinimumNotional, NewOrder,
-    OverflowStore, PlaceOutcome, Trader, Trading, Vault, VaultClose, VaultLimits, VaultState,
-    MAX_OPEN_ORDERS, SKIPS_PER_STEP, VAULT_MODE_OPEN, VAULT_SHARE_MAX,
+    OverflowStore, PlaceOutcome, Trader, Trading, TriggerHeap, Vault, VaultClose, VaultLimits,
+    VaultState, MAX_OPEN_ORDERS, VAULT_MODE_OPEN, VAULT_SHARE_MAX,
 };
 
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::trading::{
     now_before, publish_open_interest, record_fills, result, OrderInput,
 };
+use crate::instructions::v4_attached_exits::split_published_heap;
 use crate::instructions::v4_funding::{move_house, settle_market, HouseCount};
 use crate::instructions::v4_sessions::stored_session;
-use crate::instructions::v4_triggers::open_places;
+use crate::instructions::v4_triggers::{open_places, published_steps};
 use crate::layout::require_gate;
 use crate::loader::{finalize, load, load_mut, load_next_ledger_mut, LedgerAccount, Scope};
 use crate::market::{env, exit_env, MarketAccounts};
@@ -592,7 +593,8 @@ pub struct VaultPlaceV4<'info> {
 /// the market's funding clock settled first, the core switch, the pause and the session for
 /// an order that opens risk, gate bit 1 for one that claims a slot, gate bit 4 for one that
 /// needs isolated margin, the seat's own margin for every fill, and the house seats' net
-/// position moved by its fills. It carries no exits, no
+/// position moved by its fills. It carries no exits, but its fills arm the exits of the
+/// makers it fills, so it names the market's published heap as `place_order_v4` does. No
 /// view is read or written, and its `OrderResult` is the return data. The bot cannot take
 /// money out this way or any other: every withdrawal and transfer needs the seat's owner,
 /// the vault's address, which no key signs for.
@@ -611,7 +613,7 @@ pub fn vault_place_v4(
         .trading_seat(&accounts.bot_key.key.to_bytes())
         .map_err(engine)?;
     let new_order = order.to_engine()?;
-    let (created_mask, perp_mask, trading, home_pages, extended) = {
+    let (created_mask, perp_mask, trading, home_pages, extended, heaped) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !new_order.reduce_only {
             root.require_core()?;
@@ -629,6 +631,7 @@ pub fn vault_place_v4(
             trading,
             root.home_pages,
             extended,
+            published_steps(&root, usize::from(market_id)) != 0,
         )
     };
     let vault_owner = accounts.vault.key().to_bytes();
@@ -637,6 +640,12 @@ pub fn vault_place_v4(
         owner: &vault_owner,
     };
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+    let (remaining, mut heap_data) =
+        split_published_heap(ctx.remaining_accounts, heaped, market_id)?;
+    let mut heap = heap_data
+        .as_mut()
+        .map(|data| TriggerHeap::open(data).map_err(engine))
+        .transpose()?;
     let mut loaded = MarketAccounts::load(
         &accounts.market,
         &accounts.book,
@@ -658,7 +667,7 @@ pub fn vault_place_v4(
         return Err(engine(EngineError::RiskRowMissing));
     }
     let needed = if loaded.is_perp() { perp_mask } else { 0 };
-    let (pages, pool_accounts) = split_remaining(ctx.remaining_accounts, home_pages);
+    let (pages, pool_accounts) = split_remaining(remaining, home_pages);
     risk.add_pages(pages, created_mask, needed, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
@@ -715,6 +724,7 @@ pub fn vault_place_v4(
             tape: &mut tape,
             stats: &mut stats,
             overflow: overflow.as_mut(),
+            heap: heap.as_mut(),
         };
         place_for_vault(&mut call)?
     };
@@ -735,7 +745,7 @@ pub fn vault_place_v4(
 }
 
 /// What one vault order needs, by reference, so the frame that holds its fills is its own.
-struct VaultOrder<'a, 'b, 'l, 'o> {
+struct VaultOrder<'a, 'b, 'l, 'o, 'h> {
     env: &'a Env<'a>,
     trader: Trader<'a>,
     order: &'a NewOrder,
@@ -746,11 +756,12 @@ struct VaultOrder<'a, 'b, 'l, 'o> {
     tape: &'a mut TapeData,
     stats: &'a mut Stats4Data,
     overflow: Option<&'a mut OverflowStore<'o>>,
+    heap: Option<&'a mut TriggerHeap<'h>>,
 }
 
 /// The vault order's outcome.
 #[inline(never)]
-fn place_for_vault(call: &mut VaultOrder<'_, '_, '_, '_>) -> Result<PlaceOutcome> {
+fn place_for_vault(call: &mut VaultOrder<'_, '_, '_, '_, '_>) -> Result<PlaceOutcome> {
     let is_perp = call.loaded.is_perp();
     let mut entries = vec![
         JournalEntry::zeroed();
@@ -774,7 +785,8 @@ fn place_for_vault(call: &mut VaultOrder<'_, '_, '_, '_>) -> Result<PlaceOutcome
         call.order,
         MinimumNotional::ClosingExempt,
         call.trading,
-        SKIPS_PER_STEP,
+        true,
+        call.heap.as_deref_mut(),
         &mut fills,
     )
     .map_err(engine)?;
@@ -934,6 +946,18 @@ mod tests {
                 "{accounts} names the vault read only"
             );
         }
+    }
+
+    #[test]
+    fn vault_place_v4_names_the_markets_heap_whenever_it_is_published() {
+        let place = body_of(SOURCE, "pub fn vault_place_v4(");
+        assert!(place.contains("published_steps(&root, usize::from(market_id)) != 0"));
+        assert!(
+            place.find("split_published_heap(") < place.find("MarketAccounts::load("),
+            "the heap is checked before the book is read"
+        );
+        assert!(place.contains("split_published_heap("));
+        assert!(body_of(SOURCE, "fn place_for_vault(").contains("call.heap.as_deref_mut(),"));
     }
 
     #[test]

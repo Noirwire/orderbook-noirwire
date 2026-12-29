@@ -552,15 +552,233 @@ fn a_dead_after_of_zero_or_above_a_week_is_refused_at_the_setting() {
     }
 }
 
-#[test]
-fn a_close_must_pass_the_closable_check_before_the_session_changes() {
-    let source = include_str!("instructions/v4_sessions.rs");
-    let body = body_of(source, "pub fn set_session_v4(");
-    let check = body
-        .find("require_closable(&market.params, &feed.price, now).map_err(engine)?;")
-        .unwrap();
-    assert!(body[..check].contains("if session == SESSION_CLOSED {"));
-    assert!(check < body.find("change_session(").unwrap());
+/// A close reads no price: it is recorded at any mark, and the mark it finds decides
+/// whether the closed market has a frozen mark its holders can be valued at.
+mod late_close {
+    use super::*;
+    use bytemuck::Zeroable;
+    use noirwire_orderbook_engine::{
+        deposit, init_risk_page, risk_row, take_seat, withdraw_held, Asset, BookHeader,
+        EngineError, Hold, MarketParams, Price, ProfitWait, RiskRow, Trader, GROUPS, MARKET_IDS,
+        ORACLE_DISLOCATED, SESSION_CLOSED, STATUS_PAUSED,
+    };
+
+    use crate::errors::engine;
+    use crate::growth_tests::ledger_of;
+    use crate::instructions::v4_exits::perp_rows;
+    use crate::instructions::v4_funding::MarketExtData;
+    use crate::instructions::v4_sessions::{set_session, SetSessionV4};
+    use crate::loader::load_next_ledger_mut;
+    use crate::market::env;
+    use crate::state::{BookData, MarketData, PriceData, RollupAccount, MIN_SEATS};
+    use crate::trigger_tests::{market_stamped, perp_params};
+    use crate::v4::{put_row, RiskPageData, SESSIONS};
+
+    const ID: u8 = 0;
+    const PRINTED: i64 = 278 * 3_600;
+    /// The market's `max_price_age`.
+    const AGE: i64 = 60;
+    const STOCK: u8 = 1;
+    const MARK: u64 = 1_000;
+    const OWNER: [u8; 32] = [7; 32];
+    const ADMIN: Pubkey = Pubkey::new_from_array([0xAD; 32]);
+
+    fn leak(info: AccountInfo<'static>) -> &'static AccountInfo<'static> {
+        Box::leak(Box::new(info))
+    }
+
+    fn unchecked(info: &AccountInfo<'static>) -> UncheckedAccount<'static> {
+        UncheckedAccount::try_from(leak(info.clone()))
+    }
+
+    /// A stock market with an extension, and a seat with collateral and a long of 10 lots
+    /// bought at `MARK`.
+    struct Desk {
+        exchange: Exchange,
+        root4: AccountInfo<'static>,
+        ledger: AccountInfo<'static>,
+        market: AccountInfo<'static>,
+        book: AccountInfo<'static>,
+        price: AccountInfo<'static>,
+        ext: AccountInfo<'static>,
+        page: AccountInfo<'static>,
+        seat: u32,
+    }
+
+    impl Desk {
+        /// The market's parameters after `change`, and `mark` published at `PRINTED`, in the
+        /// market, its feed and its risk row.
+        fn new(mark: u64, change: impl FnOnce(&mut MarketParams)) -> Desk {
+            let mut exchange = next_exchange(ADMIN);
+            exchange.quote.ok_until = i64::MAX;
+            let root4 = global::<Root4Data>();
+            {
+                let mut root = load_mut::<Root4Data>(&root4, Scope::Global).unwrap();
+                root.gates = SESSIONS;
+                root.created_mask = 1;
+                root.perp_mask = 1;
+                root.market_ext_mask = 1;
+            }
+            let mut params = perp_params(ID);
+            change(&mut params);
+            assert_eq!(params.max_price_age, AGE);
+            let market = market_stamped::<MarketData>(ID, MarketData::LEN);
+            load_mut::<MarketData>(&market, Scope::Market(ID))
+                .unwrap()
+                .params = params;
+            let book = market_stamped::<BookData>(ID, BookData::LEN);
+            let header = BookHeader {
+                market_id: ID,
+                last_funding_time: PRINTED,
+                ..BookHeader::zeroed()
+            };
+            load_mut::<BookData>(&book, Scope::Market(ID))
+                .unwrap()
+                .book
+                .header = header;
+            let observed = Price {
+                price: mark,
+                publish_time: PRINTED,
+                accepted_at: PRINTED,
+            };
+            let price = market_stamped::<PriceData>(ID, PriceData::LEN);
+            load_mut::<PriceData>(&price, Scope::Market(ID))
+                .unwrap()
+                .price = observed;
+            let ext = market_stamped::<MarketExtData>(ID, MarketExtData::LEN);
+            load_mut::<MarketExtData>(&ext, Scope::Market(ID))
+                .unwrap()
+                .asset_class = STOCK;
+            let page = market_stamped::<RiskPageData>(0, RiskPageData::LEN);
+            init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 0).unwrap();
+            let row = RiskRow {
+                asset_class: STOCK,
+                ..RiskRow::default()
+            }
+            .mirrored(&params, &observed, &header)
+            .unwrap();
+            put_row(&page, ID, &row, 0).unwrap();
+            let ledger = ledger_of(MIN_SEATS);
+            let seat = {
+                let mut ledger = load_next_ledger_mut(&exchange, &ledger).unwrap();
+                let seat = take_seat(&mut ledger.engine(), &OWNER).unwrap();
+                deposit(&mut ledger.engine(), seat, Asset::Collateral, 100_000).unwrap();
+                let held = &mut ledger.seats[seat as usize];
+                held.slot_markets[0] = ID + 1;
+                held.perp[0].base = 10;
+                held.perp[0].quote = -10_000;
+                seat
+            };
+            Desk {
+                exchange,
+                root4,
+                ledger,
+                market,
+                book,
+                price,
+                ext,
+                page,
+                seat,
+            }
+        }
+
+        fn close(&self, now: i64) -> Result<()> {
+            let accounts = SetSessionV4 {
+                authority: Signer::try_from(leak(signer(ADMIN))).unwrap(),
+                exchange: Account::try_from(leak(exchange_account(self.exchange.clone()))).unwrap(),
+                root4: unchecked(&self.root4),
+                market: unchecked(&self.market),
+                book: unchecked(&self.book),
+                price_feed: unchecked(&self.price),
+                market_ext: unchecked(&self.ext),
+                risk_page: unchecked(&self.page),
+            };
+            set_session(&accounts, ID, SESSION_CLOSED, now)
+        }
+
+        fn row(&self) -> RiskRow {
+            risk_row(&self.page.try_borrow_data().unwrap(), ID).unwrap()
+        }
+
+        /// A withdrawal of one atom of collateral at `now`, the seat's long valued from its
+        /// risk row.
+        fn withdraw(&self, now: i64) -> Result<()> {
+            let risk = perp_rows(&self.root4, core::slice::from_ref(&self.page))?;
+            let env = env(&self.exchange, now, &risk.markets);
+            let hold = Hold {
+                groups: &[STOCK; MARKET_IDS],
+                gap_bps: [2_500; GROUPS],
+                profit_wait: Some(ProfitWait {
+                    principal: u64::MAX,
+                    wait: 0,
+                    last_unsettled: now,
+                }),
+                valuation_marks: true,
+                ..Hold::default()
+            };
+            let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger)?;
+            let trader = Trader {
+                seat: self.seat,
+                owner: &OWNER,
+            };
+            withdraw_held(
+                &mut ledger.engine(),
+                None,
+                &env,
+                trader,
+                Asset::Collateral,
+                1,
+                &hold,
+            )
+            .map_err(engine)
+        }
+    }
+
+    fn assert_closed_at(desk: &Desk, now: i64) {
+        assert_eq!(desk.row().session, SESSION_CLOSED);
+        assert_eq!(desk.row().session_changed_at, now);
+    }
+
+    fn stale_price() -> Result<()> {
+        Err(engine(EngineError::StalePrice))
+    }
+
+    #[test]
+    fn a_late_close_is_recorded_whatever_the_mark() {
+        let late = PRINTED + AGE + 1;
+        let stale = Desk::new(MARK, |_| {});
+        assert_eq!(stale.close(late), Ok(()));
+        assert_closed_at(&stale, late);
+        assert_eq!(stale.withdraw(late + AGE + 1), stale_price());
+        assert_eq!(
+            stale.close(late + 1),
+            Err(engine(EngineError::SessionTransitionInvalid))
+        );
+
+        let soon = PRINTED + AGE / 2;
+        let read = soon + AGE + 1;
+        let paused = Desk::new(MARK, |params| params.status = STATUS_PAUSED);
+        assert_eq!(paused.close(soon), Ok(()));
+        assert_closed_at(&paused, soon);
+        assert_eq!(paused.withdraw(read), Ok(()), "the frozen mark");
+
+        let dislocated = Desk::new(MARK, |params| params.oracle_health = ORACLE_DISLOCATED);
+        assert_eq!(dislocated.close(soon), Ok(()));
+        assert_closed_at(&dislocated, soon);
+        assert_eq!(
+            dislocated.withdraw(read),
+            Err(engine(EngineError::OracleDislocated)),
+            "no frozen mark"
+        );
+
+        let unpriced = Desk::new(0, |_| {});
+        assert_eq!(unpriced.close(soon), Ok(()));
+        assert_closed_at(&unpriced, soon);
+        assert_eq!(
+            unpriced.withdraw(read),
+            Err(engine(EngineError::PriceUnavailable))
+        );
+    }
 }
 
 #[test]
@@ -1412,9 +1630,17 @@ fn a_next_layout_order_has_one_step_bound_whatever_its_class() {
         );
     }
     assert!(
-        include_str!("instructions/v4_trading.rs").contains("skips_per_step: SKIPS_PER_STEP"),
+        include_str!("instructions/v4_trading.rs").contains("metered: true"),
         "a next-layout order's walk shares its step limit"
     );
+    for extended in [false, true] {
+        let units = exchange.place_steps(extended) as u32 * noirwire_orderbook_engine::STEP_UNITS;
+        assert_eq!(
+            units / noirwire_orderbook_engine::FILL_UNITS,
+            6,
+            "extension {extended}: the most one order fills"
+        );
+    }
 }
 
 #[test]
@@ -1459,4 +1685,54 @@ fn a_page_publishes_only_whether_it_runs_low_and_reads_low_until_it_grows() {
         0,
         "no overflow at the largest page"
     );
+}
+
+mod place_heap {
+    use super::*;
+    use crate::instructions::v4_attached_exits::split_published_heap;
+    use crate::instructions::v4_triggers::HeapData;
+    use crate::state::RollupAccount;
+    use crate::trigger_tests::market_stamped;
+
+    fn heap_of(market_id: u8) -> AccountInfo<'static> {
+        market_stamped::<HeapData>(market_id, HeapData::LEN)
+    }
+
+    /// The accounts left beside the heap, when the call is not refused.
+    fn left(
+        remaining: &[AccountInfo<'static>],
+        published: bool,
+    ) -> core::result::Result<usize, ProgramError> {
+        split_published_heap(remaining, published, 7)
+            .map(|(rest, _)| rest.len())
+            .map_err(ProgramError::from)
+    }
+
+    #[test]
+    fn a_place_without_the_published_heap_is_refused_before_the_book_is_read() {
+        let page = at(Pubkey::new_unique());
+        for remaining in [
+            vec![],
+            vec![page.clone()],
+            vec![heap_of(8)],
+            vec![heap_of(7), page.clone()],
+        ] {
+            assert_eq!(
+                left(&remaining, true),
+                Err(ProgramError::Custom(u32::from(
+                    OrderbookError::MarketMismatch
+                ))),
+                "{} accounts",
+                remaining.len()
+            );
+        }
+        assert_eq!(left(&[page, heap_of(7)], true), Ok(1));
+    }
+
+    #[test]
+    fn a_place_on_a_market_with_no_published_heap_takes_none() {
+        let page = at(Pubkey::new_unique());
+        assert_eq!(left(&[], false), Ok(0));
+        assert_eq!(left(&[page, heap_of(7)], false), Ok(2));
+    }
 }

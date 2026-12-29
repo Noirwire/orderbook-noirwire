@@ -11,7 +11,7 @@
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
-    change_session, require_closable, risk_location, risk_row, EngineError, RiskRow, SESSION_CLOSED,
+    change_session, risk_location, risk_row, EngineError, RiskRow, SESSION_CLOSED,
 };
 
 use crate::errors::{engine, OrderbookError};
@@ -76,14 +76,25 @@ pub struct SetSessionV4<'info> {
 /// by the admin or by the root record's session authority (`SessionSignerInvalid`
 /// otherwise). Closing needs `SESSIONS` (`FeatureGateClosed`), and only a stock or metal
 /// market closes (`SessionNotAllowed`); opening is never gated, so no market is ever stuck
-/// closed. A change to the session the market has is `SessionTransitionInvalid`, and so
-/// is a close while the mark is zero, older than `max_price_age`, unhealthy or paused. The
-/// funding clock is settled up to now before the change, and the market's risk row takes
-/// the session and the time of the change. It runs while the exchange is paused. A
-/// wound-down market is `WindDownState`.
+/// closed. A change to the session the market has is `SessionTransitionInvalid`. A close
+/// reads no price: one sent at a stale, unhealthy or paused mark is recorded, and the
+/// market has no frozen mark until a print no older than `max_price_age` at the close
+/// reaches its row (05 7.1). The funding clock is settled up to now before the change, and
+/// the market's risk row takes the session and the time of the change. It runs while the
+/// exchange is paused. A wound-down market is `WindDownState`.
 pub fn set_session_v4(ctx: Context<SetSessionV4>, market_id: u8, session: u8) -> Result<()> {
-    let accounts = &ctx.accounts;
-    require_gate!(accounts.exchange, "set_session_v4")?;
+    require_gate!(ctx.accounts.exchange, "set_session_v4")?;
+    set_session(ctx.accounts, market_id, session, None)
+}
+
+/// `set_session_v4` past its layout gate, at `at`, or with `None` at the time the clock
+/// gives once the signer and the market have been checked.
+pub(crate) fn set_session(
+    accounts: &SetSessionV4,
+    market_id: u8,
+    session: u8,
+    at: impl Into<Option<i64>>,
+) -> Result<()> {
     let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
     let signer = accounts.authority.key();
     let delegated =
@@ -101,13 +112,13 @@ pub fn set_session_v4(ctx: Context<SetSessionV4>, market_id: u8, session: u8) ->
     let mut book = load_mut::<BookData>(&accounts.book, scope)?;
     let mut ext = load_mut::<MarketExtData>(&accounts.market_ext, scope)?;
     ext.require_not_wound_down()?;
-    let now = Clock::get()?.unix_timestamp;
+    let now = match at.into() {
+        Some(now) => now,
+        None => Clock::get()?.unix_timestamp,
+    };
     let call = ClockCall::of(&root, &accounts.exchange, now);
     let inputs = ext.inputs(&market.params, &feed.price, call);
     let asset_class = ext.asset_class;
-    if session == SESSION_CLOSED {
-        require_closable(&market.params, &feed.price, now).map_err(engine)?;
-    }
     change_session(
         &mut ext.clock,
         &mut book.book.header,

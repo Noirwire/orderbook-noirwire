@@ -8,7 +8,7 @@ use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::set_return_data;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
-    settle_wound_down as engine_settle_wound_down, settlement_debt_waits,
+    settle_wound_down as engine_settle_wound_down, settlement_debt_marks,
     start_wind_down as engine_start_wind_down, DeadFeed, Journal, JournalEntry, LossTally, RiskRow,
 };
 
@@ -16,7 +16,7 @@ use crate::errors::{engine, OrderbookError};
 use crate::instructions::v4_funding::{
     move_house, named_ext, settle_market, HouseCount, MarketExtData, MARKET_EXT_SEED,
 };
-use crate::instructions::v4_liquidation::mark_debts;
+use crate::instructions::v4_liquidation::{mark_debts, require_markable_pages};
 use crate::instructions::v4_loss::{liquidation_rules, record_liquidation, LiquidationLoss};
 use crate::instructions::v4_sessions::stored_row;
 use crate::layout::require_gate;
@@ -80,7 +80,7 @@ pub struct StartWindDownV4<'info> {
 /// `WindDownEarly`, `WindDownPrice`. The funding clock is settled first, the market
 /// becomes paused for good and its risk row is rewritten with the price as its mark and
 /// `wound_down` 1, so every seat is valued at the price wherever the row is read, and
-/// without a debt mark: its legs are settled at the price, never at a mark, and its
+/// without a debt or owing mark: its legs are settled at the price, never at a mark, and its
 /// settling holds profit until the last of them (`docs/next-layout/08-loss-bounds.md`,
 /// 2.5 and 4.5). The feed account is not written. It runs while the exchange is paused.
 pub fn start_wind_down_v4(ctx: Context<StartWindDownV4>, market_id: u8, price: u64) -> Result<()> {
@@ -140,11 +140,12 @@ pub(crate) fn start_wind_down(
 
 /// `row` as a wind-down at `price` leaves it: wound down, with the price as its mark,
 /// which every later write of the row keeps (`RiskRow::mirrored`), beside the dead feed's
-/// publish time, so the mark is never fresh; and without a debt mark, since its legs are
-/// settled at the price, never at a mark.
+/// publish time, so the mark is never fresh; and without a debt or owing mark, since its
+/// legs are settled at the price, never at a mark.
 pub(crate) fn wound_down_row(row: RiskRow, price: u64) -> RiskRow {
     RiskRow {
         debt_waits: 0,
+        owing: 0,
         wound_down: 1,
         mark: price,
         ..row
@@ -220,11 +221,11 @@ pub struct SettleWoundDownV4<'info> {
 /// reward. With bit 11 set the insurance seat pays at most the room of the market's group.
 /// The market's risk row is rewritten and takes the insurance spend, and a shortfall
 /// recorded under the cap marks it. With bit 12 set, a settlement that leaves the seat's
-/// cross account a debt only legs whose mark may not act carry marks those legs' markets'
-/// rows, wound-down legs aside, as a takeover does (`DebtMarkUnnamed` for such a page
-/// named read only); a leg no price values, such as one on a dislocated feed, is never an
-/// error. A seat that holds nothing on the market is a success that changes nothing.
-/// Refused with
+/// cross account a debt marks the rows of the markets of its other legs, wound-down legs
+/// aside, as a takeover does (`debt_waits` where no leg may act, else `owing`), and every
+/// risk page named must be writable (`DebtMarkUnnamed`, before any seat is valued); a leg
+/// no price values, such as one on a dislocated feed, is never an error. A seat that
+/// holds nothing on the market is a success that changes nothing. Refused with
 /// `MarketExtMissing` for a market with no extension and `WindDownState` for a market not
 /// wound down. The market's record admits it, not bit 14, so clearing the bit never
 /// strands a wind-down already started, and it runs while the exchange is paused, as a
@@ -270,7 +271,7 @@ pub(crate) fn settle_wound_down(
         now,
     )?;
     record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(remaining, now, loss.tally.debt_waits)
+    mark_debts(remaining, now, loss.debt_marks())
 }
 
 /// `settle_wound_down_v4` for each seat of `start..start + count` the ledger holds, in
@@ -325,7 +326,7 @@ pub(crate) fn settle_wound_down_range(
         now,
     )?;
     record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(remaining, now, loss.tally.debt_waits)?;
+    mark_debts(remaining, now, loss.debt_marks())?;
     Ok(passed_over)
 }
 
@@ -356,9 +357,9 @@ fn seats_in_range(seats: usize, start: u32, count: u16) -> core::ops::Range<u32>
 /// lowered by what each settlement's insurance seat paid, and the seats `seats` gives for
 /// the ledger's length settled in turn. With `pass_over` a seat the engine refuses alone,
 /// which it leaves as it was, is logged and passed over; without, its refusal is the
-/// call's. With the debt marks on, every perp market's row is read once and each seat a
-/// settlement closed a position of is checked for the markets whose mark may not act it
-/// is left in debt on (`settlement_debt_waits`). Returns what the market's row records,
+/// call's. With the debt marks on, every risk page must be writable, every perp market's
+/// row is read once, and each seat a settlement closed a position of is checked for the
+/// markets it is left in debt on (`settlement_debt_marks`). Returns what the market's row records,
 /// those markets among it, and the seats passed over. Every account it loads is let go
 /// before it returns.
 fn settled<I: Iterator<Item = u32>>(
@@ -396,9 +397,10 @@ fn settled<I: Iterator<Item = u32>>(
     )?;
     let insurance = ledger.seats.get(1).map_or(0, |seat| seat.collateral);
     let rules = liquidation_rules(&root, pages, market_id, insurance)?;
+    require_markable_pages(pages, &rules)?;
     let debt_rows = match rules.debt_marks {
         Some(_) => {
-            let mut rows = RiskTable::next_layout();
+            let mut rows = RiskTable::next_layout().with_gaps(root.gap_bps);
             rows.set(market_id, loaded.risk())?;
             rows.add_pages(pages, root.created_mask, root.perp_mask, Some(market_id))?;
             Some(rows)
@@ -449,7 +451,7 @@ fn settled<I: Iterator<Item = u32>>(
                 .checked_add(settlement.uncovered)
                 .ok_or(OrderbookError::MathOverflow)?;
             if let Some(rows) = debt_rows.as_ref().filter(|_| settlement.base != 0) {
-                tally.debt_waits |= settlement_debt_waits(
+                let marks = settlement_debt_marks(
                     &ledger.seats,
                     overflow.as_ref(),
                     &rows.markets,
@@ -459,6 +461,8 @@ fn settled<I: Iterator<Item = u32>>(
                     &rules,
                 )
                 .map_err(engine)?;
+                tally.debt_waits |= marks.debt_waits;
+                tally.owing |= marks.owing;
             }
         }
     }
