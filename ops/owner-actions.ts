@@ -361,13 +361,13 @@ run(async (on: Target) => {
         },
       );
 
-      await checked("set_order_keys_signed, off-chain envelope", async () => {
+      const gateChangesKeys = async (form: OwnerMessageForm) => {
         const next = OrderKeyManager.fresh(freshSeed());
         const expiresAt = await expiry();
         await send(
           asGate,
           [
-            replaceKeys(next.publicKeys, nonce, expiresAt, "envelope"),
+            replaceKeys(next.publicKeys, nonce, expiresAt, form),
             instructions.setOrderKeysSigned(
               owner.publicKey,
               next.publicKeys,
@@ -378,6 +378,10 @@ run(async (on: Target) => {
           gate,
         );
         await keysChangedTo(next);
+      };
+
+      await checked("set_order_keys_signed, off-chain envelope", async () => {
+        await gateChangesKeys("envelope");
         return {
           pass: true,
           detail: `order keys changed by an enveloped signature, nonce reads ${nonce}`,
@@ -387,22 +391,7 @@ run(async (on: Target) => {
       await checked(
         "set_order_keys_signed, off-chain specification header",
         async () => {
-          const next = OrderKeyManager.fresh(freshSeed());
-          const expiresAt = await expiry();
-          await send(
-            asGate,
-            [
-              replaceKeys(next.publicKeys, nonce, expiresAt, "spec"),
-              instructions.setOrderKeysSigned(
-                owner.publicKey,
-                next.publicKeys,
-                nonce,
-                expiresAt,
-              ),
-            ],
-            gate,
-          );
-          await keysChangedTo(next);
+          await gateChangesKeys("spec");
           return {
             pass: true,
             detail: `order keys changed by a signature over the specification header, nonce reads ${nonce}`,

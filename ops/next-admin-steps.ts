@@ -304,17 +304,11 @@ async function sizingReport(
 ): Promise<[string, string][]> {
   const lines: [string, string][] = [];
   const losses: [bigint, bigint, bigint] = [0n, 0n, 0n];
+  const rows = await perpRows(ctx);
   for (const id of ctx.perps) {
     const params = await paramsOf(ctx, id);
-    const page = decodeRiskPage(
-      await accountData(
-        ctx.on,
-        ctx.addresses.riskPageOf(id),
-        `The risk page of ${id}`,
-      ),
-    );
-    const row = page.rows[id % RISK_ROWS_PER_PAGE];
-    if (row === null || row === undefined) continue;
+    const row = rows.get(id);
+    if (row === undefined) continue;
     const group = groupOf(row.assetClass);
     const loss = exposureLoss(
       {
@@ -1041,19 +1035,10 @@ function refuseDeadAfter(deadAfter: number, assetClasses: number[]): void {
 
 /** Every listed perp market with its risk row. */
 async function listedRows(ctx: AdminContext) {
-  const markets: { marketId: number; row: RiskRow }[] = [];
-  for (const id of ctx.perps) {
-    const { rows } = decodeRiskPage(
-      await accountData(
-        ctx.on,
-        ctx.addresses.riskPageOf(id),
-        `The risk page of ${id}`,
-      ),
-    );
-    const row = rows[id % RISK_ROWS_PER_PAGE];
-    if (row) markets.push({ marketId: id, row });
-  }
-  return markets;
+  return [...(await perpRows(ctx))].map(([marketId, row]) => ({
+    marketId,
+    row,
+  }));
 }
 
 const lossSettings: AdminStep<RequestOf<"loss-settings">> = {
