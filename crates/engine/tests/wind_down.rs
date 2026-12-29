@@ -45,7 +45,9 @@ fn store<'a>(
         .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
     let pages: [Option<&mut [u8]>; HOME_PAGES] =
         core::array::from_fn(|_| supplied.next().flatten());
-    OverflowStore::new(rows, pages, undo).unwrap()
+    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
+    store.set_group_waits(GroupWaits::UNKNOWN);
+    store
 }
 
 fn risks_of(w: &World) -> Vec<MarketRisk> {
@@ -253,9 +255,19 @@ impl Desk {
     }
 
     fn start_on(&mut self, m: usize, feed: &DeadFeed, price: u64) -> EngineResult<()> {
+        self.start_by(Starter::Admin, m, feed, price)
+    }
+
+    fn start_by(
+        &mut self,
+        starter: Starter,
+        m: usize,
+        feed: &DeadFeed,
+        price: u64,
+    ) -> EngineResult<()> {
         let before = self.snapshot();
         let mut view = self.w.markets[m].as_mut();
-        let started = start_wind_down(&mut view, &mut self.wind_down, feed, price);
+        let started = start_wind_down(&mut view, &mut self.wind_down, feed, price, starter);
         if started.is_err() {
             assert!(before == self.snapshot(), "a refused start changed state");
         }
@@ -324,6 +336,7 @@ impl Desk {
         Wide {
             seat: stored,
             overflow: store.load(seat, &stored).unwrap(),
+            traded: false,
         }
     }
 
@@ -625,6 +638,85 @@ fn a_closed_session_proves_no_silence_and_an_opening_restarts_the_count() {
         ..desk.feed()
     };
     assert_eq!(at(&desk, opened_dead_after_ago), Ok(()));
+}
+
+/// The pair's market, its feed read `quiet` seconds after its mark.
+fn quiet_for(desk: &Desk, quiet: i64) -> DeadFeed {
+    DeadFeed {
+        now: desk.w.markets[WOUND].price.publish_time + quiet,
+        ..desk.feed()
+    }
+}
+
+#[test]
+fn anyone_may_start_after_twice_dead_after_at_the_last_mark() {
+    let (desk, _, _) = pair();
+    let feed = quiet_for(&desk, 2 * i64::from(DEAD_AFTER));
+    let started = desk.clone().start_by(Starter::Anyone, WOUND, &feed, 900);
+    assert_eq!(started, Ok(()));
+}
+
+#[test]
+fn anyone_is_refused_before_twice_dead_after() {
+    let (desk, _, _) = pair();
+    let feed = quiet_for(&desk, 2 * i64::from(DEAD_AFTER) - 1);
+    let at = |starter| desk.clone().start_by(starter, WOUND, &feed, 900);
+    assert_eq!(at(Starter::Anyone), Err(EngineError::WindDownEarly));
+    assert_eq!(at(Starter::Admin), Ok(()));
+}
+
+#[test]
+fn anyone_is_refused_at_any_price_but_the_last_mark() {
+    let (desk, _, _) = pair();
+    let feed = quiet_for(&desk, 2 * i64::from(DEAD_AFTER));
+    let at = |price| desk.clone().start_by(Starter::Anyone, WOUND, &feed, price);
+    let refused = Err(EngineError::WindDownPrice);
+    assert_eq!(at(901), refused);
+    assert_eq!(at(899), refused);
+}
+
+#[test]
+fn the_admin_still_starts_after_dead_after_inside_the_band() {
+    let (desk, _, _) = pair();
+    let feed = quiet_for(&desk, i64::from(DEAD_AFTER));
+    let started = desk.clone().start_by(Starter::Admin, WOUND, &feed, 927);
+    assert_eq!(started, Ok(()));
+}
+
+#[test]
+fn anyone_starts_a_scheduled_market_only_inside_one_session() {
+    const SESSION_DEAD_AFTER: u32 = 9_000;
+    const QUIET: i64 = 2 * SESSION_DEAD_AFTER as i64;
+    let (desk, _, _) = pair();
+    let open = desk.w.markets[WOUND].price.publish_time + 100_000;
+    let session_at = |now: i64, session: u8, changed_at: i64| {
+        let feed = DeadFeed {
+            now,
+            dead_after: SESSION_DEAD_AFTER,
+            session,
+            session_changed_at: changed_at,
+            ..desk.feed()
+        };
+        desk.clone().start_by(Starter::Anyone, WOUND, &feed, 900)
+    };
+    let refused = Err(EngineError::WindDownEarly);
+
+    assert_eq!(session_at(open + QUIET - 1, SESSION_OPEN, open), refused);
+    assert_eq!(session_at(open + QUIET, SESSION_OPEN, open), Ok(()));
+
+    let close = open + 17_000;
+    let next_open = close + 60_000;
+    for now in [close, open + QUIET, next_open - 1] {
+        assert_eq!(session_at(now, SESSION_CLOSED, close), refused);
+    }
+    assert_eq!(
+        session_at(next_open + QUIET - 1, SESSION_OPEN, next_open),
+        refused
+    );
+    assert_eq!(
+        session_at(next_open + QUIET, SESSION_OPEN, next_open),
+        Ok(())
+    );
 }
 
 #[test]

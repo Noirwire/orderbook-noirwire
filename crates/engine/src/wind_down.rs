@@ -56,6 +56,32 @@ pub struct DeadFeed {
     pub session_changed_at: i64,
 }
 
+/// Who asks for a wind-down to start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starter {
+    /// The exchange's admin: after `dead_after` of silence, at any price inside the band
+    /// of the mark.
+    Admin,
+    /// Any other signer: after twice `dead_after` of silence, at the mark itself.
+    Anyone,
+}
+
+impl Starter {
+    /// How many times `dead_after` the feed must have been silent for this starter.
+    const fn quiet_factor(self) -> i128 {
+        match self {
+            Starter::Admin => 1,
+            Starter::Anyone => 2,
+        }
+    }
+
+    /// Whether this starter may settle a market marked at `mark` at `price`, the move
+    /// band aside.
+    fn may_name(self, price: u64, mark: u64) -> bool {
+        self == Starter::Admin || price == mark
+    }
+}
+
 /// What one settlement did: all zero when the seat held nothing on the market.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindDownSettlement {
@@ -74,11 +100,12 @@ pub struct WindDownSettlement {
 /// Entries one settlement can need: the seat, the insurance seat and the fee seat.
 const SETTLEMENT_JOURNAL_ENTRIES: usize = 3;
 
-/// Whether no time the feed shows is within `dead_after` of `now`: the mark's publish
-/// time, the source's newest, the oracle account's, the opening of the last incident and
-/// the last change of session. A time after `now` is never silent, and neither is a bound
-/// source the market has taken no observation from, nor a closed session.
-fn silent(mark: &Price, feed: &DeadFeed) -> EngineResult<bool> {
+/// Whether no time the feed shows is within `starter`'s wait (`dead_after`, twice for
+/// anyone but the admin) of `now`: the mark's publish time, the source's newest, the
+/// oracle account's, the opening of the last incident and the last change of session. A
+/// time after `now` is never silent, and neither is a bound source the market has taken no
+/// observation from, nor a closed session.
+fn silent(mark: &Price, feed: &DeadFeed, starter: Starter) -> EngineResult<bool> {
     if feed.session == SESSION_CLOSED {
         return Ok(false);
     }
@@ -94,7 +121,8 @@ fn silent(mark: &Price, feed: &DeadFeed) -> EngineResult<bool> {
         .max(feed.incident_since)
         .max(feed.session_changed_at);
     let quiet = sub(i128::from(feed.now), i128::from(newest))?;
-    Ok(feed.dead_after > 0 && quiet >= i128::from(feed.dead_after))
+    let needed = mul(i128::from(feed.dead_after), starter.quiet_factor())?;
+    Ok(feed.dead_after > 0 && quiet >= needed)
 }
 
 /// Whether `price` may settle a market whose last accepted mark is `mark`: a price at
@@ -120,12 +148,14 @@ fn health_while(long_lots: u64, short_lots: u64) -> u8 {
     }
 }
 
-/// Starts the wind-down of `market` at `price`. Refused, changing nothing, with
-/// `WindDownState` for a market that is not a perp or is wound down already,
-/// `WindDownEarly` while the feed has not been silent for `dead_after` seconds, its bound
-/// source has given the market no observation, its session is closed, `dead_after` is
-/// zero, or its mark is no older than `max_price_age`, and `WindDownPrice` for a price that is zero, above `MAX_PRICE`
-/// or outside the market's `max_move_bps` of its mark, or a market with no mark.
+/// Starts the wind-down of `market` at `price` for `starter`. Refused, changing nothing,
+/// with `WindDownState` for a market that is not a perp or is wound down already,
+/// `WindDownEarly` while the feed has not been silent for `dead_after` seconds (twice
+/// that for `Starter::Anyone`), its bound source has given the market no observation, its
+/// session is closed, `dead_after` is zero, or its mark is no older than `max_price_age`,
+/// and `WindDownPrice` for a price that is zero, above `MAX_PRICE` or outside the market's
+/// `max_move_bps` of its mark, a price other than the mark from `Starter::Anyone`, or a
+/// market with no mark.
 ///
 /// The market becomes PAUSED, and SETTLING while it holds a position, and `wind_down`
 /// takes the price and, as the short lots to settle, the open interest, since total long
@@ -136,6 +166,7 @@ pub fn start_wind_down(
     wind_down: &mut WindDown,
     feed: &DeadFeed,
     price: u64,
+    starter: Starter,
 ) -> EngineResult<()> {
     if market.checked_kind()? != MarketKind::Perp || wind_down.price != 0 {
         return Err(EngineError::WindDownState);
@@ -145,10 +176,12 @@ pub fn start_wind_down(
         market.params.max_price_age,
         feed.now,
     );
-    if !silent(market.price, feed)? || mark_reads_fresh {
+    if !silent(market.price, feed, starter)? || mark_reads_fresh {
         return Err(EngineError::WindDownEarly);
     }
-    if !settles_within_band(price, market.price.price, market.params.max_move_bps)? {
+    if !starter.may_name(price, market.price.price)
+        || !settles_within_band(price, market.price.price, market.params.max_move_bps)?
+    {
         return Err(EngineError::WindDownPrice);
     }
     let open_interest = market.book.open_interest;

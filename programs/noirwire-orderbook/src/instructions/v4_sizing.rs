@@ -1,14 +1,16 @@
 //! The next layout's sizing check (`docs/next-layout/08-loss-bounds.md`, section 2): the
-//! admin's sizing settings, and the checks a perp market's creation, limit change and
-//! change of group run while gate bit 10 is set.
+//! admin's sizing settings, the checks a perp market's creation and limit change run
+//! while gate bit 10 is set, and the checks of its change of group, one of which runs
+//! whatever the bits.
 
 use anchor_lang::prelude::*;
 use noirwire_orderbook_engine::{
     check_group_change, check_margin_change, group_of, EngineError, Exposure, MarketParams,
-    SizingSettings, GROUPS, INSURANCE_SEAT, KIND_PERP, UNPLACED_CAP,
+    RiskRow, SizingSettings, GROUPS, INSURANCE_SEAT, KIND_PERP, UNPLACED_CAP,
 };
 
 use crate::errors::{engine, OrderbookError};
+use crate::instructions::v4_loss::profit_wait_of;
 use crate::layout::require_gate;
 use crate::loader::{load_mut, load_next_ledger, Scope};
 use crate::state::{Exchange, EXCHANGE_SEED};
@@ -133,22 +135,36 @@ pub(crate) fn check_limits_change(
     .map_err(engine)
 }
 
-/// A market's extension takes `asset_class` while the check is on: a class of another
-/// group than `stored` moves the market's exposure between groups, which neither group
-/// checked, so it is refused while the cap is above one lot.
+/// A perp market's extension takes `asset_class` in place of `stored`, its row being `row`
+/// at `now`; a class of the same group moves nothing. While the sizing check is on, a move
+/// takes the market's exposure between groups, which neither group checked, so it is
+/// `SizingCapUnplaced` while the cap is above one lot. Whatever the bits, a move would
+/// also take the row's pending loss out of its group's profit wait, so it is
+/// `GroupChangeUnsettled` while the row has an incident, a record, a debt mark or an
+/// `owing` mark, or is inside the wait after the last of them.
 pub(crate) fn check_group_move(
     root: &Root4Data,
     params: &MarketParams,
     stored: u8,
     asset_class: u8,
+    row: &RiskRow,
+    now: i64,
 ) -> Result<()> {
-    if root.sizing_on().is_none() || params.kind != KIND_PERP {
+    if params.kind != KIND_PERP
+        || group_of(stored).map_err(engine)? == group_of(asset_class).map_err(engine)?
+    {
         return Ok(());
     }
-    let moves = group_of(stored).map_err(engine)? != group_of(asset_class).map_err(engine)?;
-    if moves && params.open_interest_cap > UNPLACED_CAP {
+    if root.sizing_on().is_some() && params.open_interest_cap > UNPLACED_CAP {
         return Err(engine(EngineError::SizingCapUnplaced));
     }
+    let wait_ends = row
+        .settled_at
+        .saturating_add(i64::from(profit_wait_of(root)));
+    require!(
+        !row.is_unsettled() && row.owing == 0 && now >= wait_ends,
+        OrderbookError::GroupChangeUnsettled
+    );
     Ok(())
 }
 

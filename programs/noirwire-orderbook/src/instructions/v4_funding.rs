@@ -23,6 +23,7 @@ use noirwire_orderbook_engine::{
 
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::funding::{apply_funding, require_schedulable, schedule_task, Schedule};
+use crate::instructions::v4_sessions::stored_row;
 use crate::instructions::v4_sizing::check_group_move;
 use crate::layout::require_gate;
 use crate::loader::{finalize_whole, load, load_mut, load_next_ledger, Scope};
@@ -481,9 +482,13 @@ pub fn update_funding_v4(ctx: Context<UpdateFundingV4>, market_id: u8) -> Result
             market.book,
         )?;
     }
-    refresh_row(&accounts.risk_page, market_id, now, |row| {
-        loaded.mirror(row)
-    })
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        now,
+        root.page_stamp(),
+        |row| loaded.mirror(row),
+    )
 }
 
 /// The accounts of `schedule_funding_v4`: the admin, then those of `update_funding_v4`
@@ -628,7 +633,9 @@ pub struct AttachMarketExtV4<'info> {
 /// `ChainIncomplete` without them. A second attach is `AccountExists`; settings
 /// `check_ext_settings` refuses are `FundingSettingsInvalid`; a market that is not a
 /// created perp is `MarketExtRefused`. While the sizing check is on, a class outside the
-/// crypto group is `SizingCapUnplaced` for a market whose cap is above one lot.
+/// crypto group is `SizingCapUnplaced` for a market whose cap is above one lot. Such a
+/// class is `GroupChangeUnsettled` while the market's row is unsettled or inside its profit
+/// wait (`check_group_move`).
 pub fn attach_market_ext_v4(
     ctx: Context<AttachMarketExtV4>,
     market_id: u8,
@@ -655,7 +662,14 @@ pub fn attach_market_ext_v4(
             OrderbookError::MarketExtRefused
         );
         check_ext_settings(&settings, &market.params)?;
-        check_group_move(&root, &market.params, 0, settings.asset_class)?;
+        check_group_move(
+            &root,
+            &market.params,
+            0,
+            settings.asset_class,
+            &stored_row(&accounts.risk_page, market_id)?,
+            now,
+        )?;
         (
             market.params.funding_interval,
             book.book.header.funding_index,
@@ -695,12 +709,18 @@ pub fn attach_market_ext_v4(
         };
     }
     root.market_ext_mask |= bit;
-    refresh_row(&accounts.risk_page, market_id, now, |row| {
-        Ok(RiskRow {
-            asset_class: settings.asset_class,
-            ..row
-        })
-    })
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        now,
+        root.page_stamp(),
+        |row| {
+            Ok(RiskRow {
+                asset_class: settings.asset_class,
+                ..row
+            })
+        },
+    )
 }
 
 /// The accounts of `update_market_ext_v4`.
@@ -741,7 +761,9 @@ pub struct UpdateMarketExtV4<'info> {
 /// after it, is charged with the new ones. Settings `check_ext_settings` refuses are
 /// `FundingSettingsInvalid`; a class that never closes, given to a closed market, is
 /// `SessionNotAllowed`, so the market is opened first. While the sizing check is on, a
-/// class of another group is `SizingCapUnplaced` for a market whose cap is above one lot.
+/// class of another group is `SizingCapUnplaced` for a market whose cap is above one lot,
+/// and `GroupChangeUnsettled` while the market's row is unsettled or inside its profit wait
+/// (`check_group_move`).
 /// The market's risk row takes the asset class. A market with no extension is refused by
 /// the loader, and a wound-down market with `WindDownState`.
 pub fn update_market_ext_v4(
@@ -789,19 +811,32 @@ pub(crate) fn update_market_ext(
         &settings.rate(&market.params),
     )
     .map_err(engine)?;
-    check_group_move(&root, &market.params, ext.asset_class, settings.asset_class)?;
+    check_group_move(
+        &root,
+        &market.params,
+        ext.asset_class,
+        settings.asset_class,
+        &stored_row(&accounts.risk_page, market_id)?,
+        now,
+    )?;
     ext.asset_class = settings.asset_class;
     ext.base_micro_bp = settings.base_micro_bp;
     ext.skew_max_micro_bp = settings.skew_max_micro_bp;
     ext.scale_atoms = settings.scale_atoms;
     ext.mult_ppm = settings.mult_ppm;
-    refresh_row(&accounts.risk_page, market_id, now, |row| {
-        let row = row
-            .mirrored(&market.params, &feed.price, &book.book.header)
-            .map_err(engine)?;
-        Ok(RiskRow {
-            asset_class: settings.asset_class,
-            ..row
-        })
-    })
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        now,
+        root.page_stamp(),
+        |row| {
+            let row = row
+                .mirrored(&market.params, &feed.price, &book.book.header)
+                .map_err(engine)?;
+            Ok(RiskRow {
+                asset_class: settings.asset_class,
+                ..row
+            })
+        },
+    )
 }

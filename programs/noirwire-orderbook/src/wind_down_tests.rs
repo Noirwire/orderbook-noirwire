@@ -11,10 +11,10 @@ use anchor_lang::InstructionData;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
     deposit as engine_deposit, init_risk_page, move_isolated, place_order_under, risk_row,
-    set_margin_mode, start_clock, take_seat, Asset, BookHeader, Fills, FundingClock, Journal,
-    JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow, Side, Trader,
-    Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_DISLOCATED, ORACLE_HEALTHY, ORACLE_SETTLING,
-    PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
+    set_margin_mode, start_clock, take_seat, wait_bits_of, Asset, BookHeader, Fills, FundingClock,
+    GroupWaits, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow,
+    Side, Trader, Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_DISLOCATED, ORACLE_HEALTHY,
+    ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
 };
 
 use crate::errors::OrderbookError;
@@ -43,8 +43,8 @@ use crate::state::{
 };
 use crate::trigger_tests::{global, market_stamped, perp_params, stamped};
 use crate::v4::{
-    put_row, refresh_row, with_prerequisites, RiskPageData, Root4Data, GROUP_CAPS, NEW_FUNDING,
-    PROFIT_WAIT, SESSIONS, SIZING, WIND_DOWN,
+    put_row, refresh_row, with_prerequisites, PageStamp, RiskPageData, Root4Data, Stats4Data,
+    GROUP_CAPS, NEW_FUNDING, PROFIT_WAIT, SESSIONS, SIZING, WIND_DOWN,
 };
 use crate::withdraw_tests::read_only;
 
@@ -137,6 +137,7 @@ struct Desk {
     oracle: AccountInfo<'static>,
     ext: AccountInfo<'static>,
     page: AccountInfo<'static>,
+    stats: AccountInfo<'static>,
     pool: Vec<AccountInfo<'static>>,
 }
 
@@ -198,7 +199,7 @@ impl Desk {
                 &BookHeader::zeroed(),
             )
             .unwrap();
-        put_row(&page, ID, &row, 0).unwrap();
+        put_row(&page, ID, &row, 0, PageStamp::Off).unwrap();
         let pool = if pool {
             core::iter::once(sidecar())
                 .chain((1..=8).map(pool_page))
@@ -216,6 +217,7 @@ impl Desk {
             oracle: observed(NOW),
             ext: market_stamped::<MarketExtData>(ID, MarketExtData::LEN),
             page,
+            stats: global::<Stats4Data>(),
             pool,
         }
     }
@@ -250,11 +252,11 @@ impl Desk {
 
     fn start_accounts(
         &self,
-        admin: Pubkey,
+        starter: Pubkey,
         oracle: &AccountInfo<'static>,
     ) -> StartWindDownV4<'static> {
         StartWindDownV4 {
-            admin: Signer::try_from(leak(signer(admin))).unwrap(),
+            starter: Signer::try_from(leak(signer(starter))).unwrap(),
             exchange: Account::try_from(leak(exchange_account(self.exchange.clone()))).unwrap(),
             root4: unchecked(&self.root4),
             market: unchecked(&self.market),
@@ -268,12 +270,12 @@ impl Desk {
 
     fn start_by(
         &self,
-        admin: Pubkey,
+        starter: Pubkey,
         oracle: &AccountInfo<'static>,
         price: u64,
         now: i64,
     ) -> Result<()> {
-        start_wind_down(&self.start_accounts(admin, oracle), ID, price, now)
+        start_wind_down(&self.start_accounts(starter, oracle), ID, price, now)
     }
 
     fn start(&self, price: u64, now: i64) -> Result<()> {
@@ -289,7 +291,21 @@ impl Desk {
             book: unchecked(&self.book),
             price_feed: unchecked(&self.price),
             market_ext: unchecked(&self.ext),
+            stats4: unchecked(&self.stats),
         }
+    }
+
+    /// The open interest the public statistics publish for the market.
+    fn published_open_interest(&self) -> u64 {
+        load::<Stats4Data>(&self.stats, Scope::Global)
+            .unwrap()
+            .open_interest[usize::from(ID)]
+    }
+
+    fn publish_open_interest(&self, lots: u64) {
+        load_mut::<Stats4Data>(&self.stats, Scope::Global)
+            .unwrap()
+            .open_interest[usize::from(ID)] = lots;
     }
 
     fn remaining(&self) -> Vec<AccountInfo<'static>> {
@@ -327,6 +343,12 @@ impl Desk {
     fn pool_accounts(&self) -> Option<PoolAccounts<'_, 'static>> {
         let (sidecar, pages) = self.pool.split_first()?;
         Some(PoolAccounts::load_apart(sidecar, pages, MIN_SEATS).unwrap())
+    }
+
+    /// The group wait bits of `seat`, which the sidecar holds.
+    fn wait_bits(&self, seat: u32) -> u8 {
+        let sidecar = bytes_of(&self.pool[0]);
+        wait_bits_of(&sidecar[SidecarData::LEN..], seat).unwrap()
     }
 
     /// A seat of owner `key` holding `amount` of collateral.
@@ -371,6 +393,9 @@ impl Desk {
         let key = owner(key);
         let mut pool = self.pool_accounts();
         let mut store = pool.as_mut().map(|pool| pool.store().unwrap());
+        if let Some(store) = store.as_mut() {
+            store.set_group_waits(GroupWaits::known(0));
+        }
         let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
         let mut loaded = MarketAccounts::load(&self.market, &self.book, &self.price, ID).unwrap();
         let mut risk = RiskTable::next_layout();
@@ -459,7 +484,7 @@ impl Desk {
 
     fn row(&self) -> RiskRow {
         let mut seen = RiskRow::default();
-        refresh_row(&self.page, ID, 0, |row| {
+        refresh_row(&self.page, ID, 0, PageStamp::Off, |row| {
             seen = row;
             Ok(row)
         })
@@ -477,6 +502,7 @@ impl Desk {
             &self.price,
             &self.ext,
             &self.page,
+            &self.stats,
         ]
         .into_iter()
         .chain(self.pool.iter())
@@ -491,7 +517,7 @@ fn refused(result: Result<()>, error: OrderbookError) {
 
 #[test]
 fn the_start_refuses_in_its_order_and_changes_nothing_when_it_does() {
-    let desk = Desk::new(false);
+    let mut desk = Desk::new(false);
     desk.root(|root| {
         root.gates = 0;
         root.market_ext_mask = 0;
@@ -502,17 +528,19 @@ fn the_start_refuses_in_its_order_and_changes_nothing_when_it_does() {
     let early = DEAD - 1;
     let outside = MARK + 31;
 
-    let attempt =
-        |admin, oracle: &AccountInfo<'static>, price, now| desk.start_by(admin, oracle, price, now);
     refused(
-        attempt(stranger, &wrong_oracle, outside, early),
+        desk.start_by(stranger, &wrong_oracle, outside, early),
         OrderbookError::FeatureGateClosed,
     );
     desk.root(|root| root.gates = WIND_DOWN);
+    desk.exchange.paused = true;
     refused(
-        attempt(stranger, &wrong_oracle, outside, early),
-        OrderbookError::NotAdmin,
+        desk.start_by(stranger, &wrong_oracle, outside, early),
+        OrderbookError::ExchangePaused,
     );
+    desk.exchange.paused = false;
+    let attempt =
+        |admin, oracle: &AccountInfo<'static>, price, now| desk.start_by(admin, oracle, price, now);
     refused(
         attempt(ADMIN, &wrong_oracle, outside, early),
         OrderbookError::MarketExtMissing,
@@ -670,7 +698,7 @@ fn a_change_of_source_is_never_counted_as_silence() {
 fn a_closed_session_refuses_the_start_and_silence_counts_from_the_last_opening() {
     let desk = Desk::new(false);
     let stored = |session: u8, changed_at: i64| {
-        refresh_row(&desk.page, ID, 0, |row| {
+        refresh_row(&desk.page, ID, 0, PageStamp::Off, |row| {
             Ok(RiskRow {
                 session,
                 session_changed_at: changed_at,
@@ -709,7 +737,7 @@ fn a_market_closed_late_is_never_silent_outside_its_hours() {
     load_mut::<MarketExtData>(&desk.ext, Scope::Market(ID))
         .unwrap()
         .asset_class = STOCK;
-    refresh_row(&desk.page, ID, 0, |row| {
+    refresh_row(&desk.page, ID, 0, PageStamp::Off, |row| {
         Ok(RiskRow {
             asset_class: STOCK,
             ..row
@@ -822,6 +850,137 @@ fn the_settlements_run_while_the_exchange_is_paused_as_a_liquidation_does() {
     desk.settle_range(0, u16::MAX).unwrap();
     assert_eq!(desk.base(short), 0);
     assert_eq!((desk.open_interest(), desk.record().short_lots), (0, 0));
+}
+
+#[test]
+fn a_settlement_publishes_the_markets_open_interest() {
+    for range in [false, true] {
+        let desk = Desk::new(false);
+        let long = desk.funded(1, FUNDS);
+        let short = desk.funded(2, FUNDS);
+        desk.trade((long, 1), (short, 2), LOTS);
+        desk.publish_open_interest(LOTS);
+        desk.start(PRICE, DEAD).unwrap();
+        assert_eq!(desk.published_open_interest(), LOTS);
+        if range {
+            desk.settle_range(0, u16::MAX).unwrap();
+        } else {
+            desk.settle(long).unwrap();
+        }
+        assert_eq!(desk.published_open_interest(), desk.open_interest());
+        assert_eq!(desk.published_open_interest(), 0);
+    }
+}
+
+/// Every instruction that fills an order, takes a position over or settles one moves a
+/// market's open interest, which the public statistics publish, so it names them.
+#[test]
+fn every_instruction_that_moves_open_interest_names_stats4() {
+    let moves = [
+        "matched(",
+        "place_order_within(",
+        "place_shared_order(",
+        "fire_exits(",
+        "liquidate(&mut",
+        "engine_settle_wound_down(",
+    ];
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/instructions");
+    let mut moving = Vec::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("v4_") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        if moves.iter().any(|call| source.contains(call)) {
+            let named = ["pub stats4: UncheckedAccount", "accounts.stats4"];
+            assert!(named.iter().any(|use_| source.contains(use_)), "{name}");
+            moving.push(name);
+        }
+    }
+    moving.sort();
+    assert_eq!(
+        moving,
+        [
+            "v4_liquidation.rs",
+            "v4_shared.rs",
+            "v4_trading.rs",
+            "v4_triggers.rs",
+            "v4_vault.rs",
+            "v4_wind_down.rs",
+        ]
+    );
+}
+
+/// Anyone but the admin starts a wind-down after twice the silence, at the last accepted
+/// mark, and never while the exchange is paused.
+#[test]
+fn anyone_starts_after_twice_dead_after_at_the_last_mark() {
+    let desk = Desk::new(false);
+    let stranger = Pubkey::new_from_array([0x55; 32]);
+    let twice = NOW + 2 * i64::from(DEAD_AFTER);
+    let before = desk.snapshot();
+    refused(
+        desk.start_by(stranger, &desk.oracle, MARK, twice - 1),
+        OrderbookError::WindDownEarly,
+    );
+    refused(
+        desk.start_by(stranger, &desk.oracle, MARK + 1, twice),
+        OrderbookError::WindDownPrice,
+    );
+    assert_eq!(before, desk.snapshot(), "no refusal wrote a byte");
+    desk.start_by(stranger, &desk.oracle, MARK, twice).unwrap();
+    assert_eq!(desk.record().price, MARK);
+}
+
+#[test]
+fn anyone_is_refused_while_the_exchange_is_paused() {
+    let mut desk = Desk::new(false);
+    desk.exchange.paused = true;
+    let stranger = Pubkey::new_from_array([0x55; 32]);
+    let twice = NOW + 2 * i64::from(DEAD_AFTER);
+    let before = desk.snapshot();
+    refused(
+        desk.start_by(stranger, &desk.oracle, MARK, twice),
+        OrderbookError::ExchangePaused,
+    );
+    assert_eq!(before, desk.snapshot(), "the refusal wrote no byte");
+}
+
+#[test]
+fn the_admin_starts_while_the_exchange_is_paused() {
+    let mut desk = Desk::new(false);
+    desk.exchange.paused = true;
+    desk.start(PRICE, DEAD).unwrap();
+    assert_eq!(desk.record().price, PRICE);
+}
+
+/// The wait bits a settlement writes into the seat it settles: the settling market's group,
+/// read from every perp market's row, and every group while the call does not name them.
+#[test]
+fn a_settlement_binds_the_settled_seat_to_the_waiting_groups() {
+    for (gates, bits) in [(WIND_DOWN | SIZING | GROUP_CAPS, 0b001), (WIND_DOWN, 0b111)] {
+        for range in [false, true] {
+            let desk = Desk::new(true);
+            desk.root(|root| root.gates = gates);
+            let long = desk.funded(1, FUNDS);
+            let short = desk.funded(2, FUNDS);
+            desk.trade((long, 1), (short, 2), LOTS);
+            desk.start(PRICE, DEAD).unwrap();
+            assert_eq!(desk.wait_bits(long), 0);
+            if range {
+                desk.settle_range(0, u16::MAX).unwrap();
+            } else {
+                desk.settle(long).unwrap();
+            }
+            assert_eq!(
+                desk.wait_bits(long),
+                bits,
+                "gates {gates:#x}, range {range}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1063,7 +1222,7 @@ fn the_start_clears_the_mark_of_its_market_and_its_settling_holds_profit() {
     let short = desk.funded(2, FUNDS);
     desk.trade((long, 1), (short, 2), LOTS);
     let closed_at = NOW + 10;
-    refresh_row(&desk.page, ID, closed_at, |row| {
+    refresh_row(&desk.page, ID, closed_at, PageStamp::Off, |row| {
         Ok(RiskRow {
             session: SESSION_CLOSED,
             session_changed_at: closed_at,
@@ -1074,7 +1233,7 @@ fn the_start_clears_the_mark_of_its_market_and_its_settling_holds_profit() {
     })
     .unwrap();
     let opened_at = NOW + 600;
-    refresh_row(&desk.page, ID, opened_at, |row| {
+    refresh_row(&desk.page, ID, opened_at, PageStamp::Off, |row| {
         Ok(RiskRow {
             session: SESSION_OPEN,
             session_changed_at: opened_at,
@@ -1145,7 +1304,7 @@ impl Desk {
                 &BookHeader::zeroed(),
             )
             .unwrap();
-        put_row(&page, OTHER, &state(row), 0).unwrap();
+        put_row(&page, OTHER, &state(row), 0, PageStamp::Off).unwrap();
         let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
         let held = &mut ledger.seats[seat as usize];
         let slot = held.slot_markets.iter().position(|id| *id == 0).unwrap();
@@ -1465,27 +1624,7 @@ fn every_call_that_would_move_a_wound_down_market_refuses_it() {
 
     desk.root(|root| root.gates = WIND_DOWN | SESSIONS);
     let opened = desk.snapshot();
-    let accounts = UpdateMarketExtV4 {
-        admin: Signer::try_from(leak(signer(ADMIN))).unwrap(),
-        exchange: Account::try_from(leak(exchange())).unwrap(),
-        root4: unchecked(&desk.root4),
-        market: unchecked(&desk.market),
-        book: unchecked(&desk.book),
-        price_feed: unchecked(&desk.price),
-        market_ext: unchecked(&desk.ext),
-        risk_page: unchecked(&desk.page),
-    };
-    let settings = MarketExtSettings {
-        asset_class: 0,
-        base_micro_bp: 0,
-        skew_max_micro_bp: 0,
-        scale_atoms: 1_000_000_000,
-        mult_ppm: 0,
-    };
-    refused(
-        update_market_ext(&accounts, ID, settings, DEAD),
-        OrderbookError::WindDownState,
-    );
+    refused(change_class(&desk, 0, DEAD), OrderbookError::WindDownState);
     assert_eq!(opened, desk.snapshot());
     assert_eq!(before[1..], opened[1..], "no refusal wrote a byte");
 }
@@ -1515,6 +1654,98 @@ fn with_bit_14_clear_no_start_runs_and_a_wind_down_already_started_still_settles
     assert_eq!(desk.base(short), 0);
     assert_eq!((desk.open_interest(), desk.record().short_lots), (0, 0));
     assert_eq!(desk.status(), (STATUS_PAUSED, ORACLE_HEALTHY));
+}
+
+/// The exchange's own profit wait, which a zero setting waits.
+const WAIT: i64 = 3_600;
+
+/// `update_market_ext_v4` moving market 0 to `asset_class` at `now`.
+fn change_class(desk: &Desk, asset_class: u8, now: i64) -> Result<()> {
+    let accounts = UpdateMarketExtV4 {
+        admin: Signer::try_from(leak(signer(ADMIN))).unwrap(),
+        exchange: Account::try_from(leak(exchange_account(desk.exchange.clone()))).unwrap(),
+        root4: unchecked(&desk.root4),
+        market: unchecked(&desk.market),
+        book: unchecked(&desk.book),
+        price_feed: unchecked(&desk.price),
+        market_ext: unchecked(&desk.ext),
+        risk_page: unchecked(&desk.page),
+    };
+    let settings = MarketExtSettings {
+        asset_class,
+        base_micro_bp: 0,
+        skew_max_micro_bp: 0,
+        scale_atoms: 1_000_000_000,
+        mult_ppm: 1_000_000,
+    };
+    update_market_ext(&accounts, ID, settings, now)
+}
+
+/// Writes market 0's row as `change` makes it, stamping nothing.
+fn set_row(desk: &Desk, change: impl FnOnce(RiskRow) -> RiskRow) {
+    put_row(&desk.page, ID, &change(desk.row()), 0, PageStamp::Off).unwrap();
+}
+
+#[test]
+fn a_market_changes_group_only_while_its_row_has_no_incident_or_record() {
+    let unsettled: [fn(RiskRow) -> RiskRow; 3] = [
+        |row| RiskRow {
+            oracle_health: ORACLE_DISLOCATED,
+            incident_open: 1,
+            ..row
+        },
+        |row| RiskRow {
+            uncovered_shortfall: 1,
+            ..row
+        },
+        |row| RiskRow {
+            debt_waits: 1,
+            ..row
+        },
+    ];
+    for state in unsettled {
+        let desk = Desk::new(false);
+        desk.root(|root| root.gates = SESSIONS);
+        set_row(&desk, state);
+        let before = desk.snapshot();
+        refused(
+            change_class(&desk, STOCK, NOW + 10 * WAIT),
+            OrderbookError::GroupChangeUnsettled,
+        );
+        assert_eq!(before, desk.snapshot(), "the refusal wrote no byte");
+        change_class(&desk, 0, NOW).unwrap();
+    }
+}
+
+#[test]
+fn a_market_changes_group_once_its_profit_wait_has_passed() {
+    let desk = Desk::new(false);
+    desk.root(|root| root.gates = SESSIONS);
+    let settled_at = NOW + 100;
+    set_row(&desk, |row| RiskRow { settled_at, ..row });
+    refused(
+        change_class(&desk, STOCK, settled_at + WAIT - 1),
+        OrderbookError::GroupChangeUnsettled,
+    );
+    change_class(&desk, STOCK, settled_at + WAIT).unwrap();
+    assert_eq!(desk.row().asset_class, STOCK);
+}
+
+#[test]
+fn group_change_is_refused_while_owing_is_set() {
+    for session in [SESSION_CLOSED, SESSION_OPEN] {
+        let desk = Desk::new(false);
+        desk.root(|root| root.gates = SESSIONS);
+        set_row(&desk, |row| RiskRow { session, ..row }.owed(NOW));
+        let read_at = NOW + 1;
+        assert_eq!(desk.row().may_act(read_at), session == SESSION_OPEN);
+        refused(
+            change_class(&desk, STOCK, NOW + 10 * WAIT),
+            OrderbookError::GroupChangeUnsettled,
+        );
+        set_row(&desk, |row| RiskRow { owing: 0, ..row });
+        change_class(&desk, STOCK, NOW + WAIT).unwrap();
+    }
 }
 
 /// The body of `name` in `source`, up to the end of the item.
