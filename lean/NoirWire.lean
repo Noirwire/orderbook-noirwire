@@ -14,6 +14,7 @@ import NoirWire.FundingClock
 import NoirWire.SharedFill
 import NoirWire.Isolated
 import NoirWire.ExitRoom
+import NoirWire.ExitFire
 import NoirWire.Inbox
 import NoirWire.VaultAccountPromises
 import NoirWire.MigrationProofs

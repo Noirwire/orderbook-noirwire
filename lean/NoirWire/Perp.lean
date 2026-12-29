@@ -731,9 +731,10 @@ theorem liquidationSize_restores (live : Nat → Bool) (s : Seat) (hwf : s.Wf) (
 
 /-! ## Penalty -/
 
-/-- liquidation.rs: `penalty_per_lot`: the full penalty, but no more than the target's
-positive equity shared over the lots taken, rounded down. `lots` is at least one on the
-Rust path, which refuses zero lots. -/
+/-- liquidation.rs: `penalty`: the full penalty, but no more than the target's positive
+equity shared over `lots`, rounded down. The engine shares it over the whole target
+position, not over the lots one call takes, so a later call on the rest of the position
+finds the same penalty per lot; `lots` is that position, at least one on the Rust path. -/
 def penaltyPerLot (equity : Int) (mark penaltyBps lots : Nat) : Nat :=
   min (fullPenalty mark penaltyBps) (equity.toNat / lots)
 
@@ -742,7 +743,8 @@ theorem penalty_le_full (equity : Int) (mark penaltyBps lots : Nat) :
     penaltyPerLot equity mark penaltyBps lots ≤ fullPenalty mark penaltyBps :=
   Nat.min_le_left _ _
 
-/-- The target never pays more than its positive equity over the lots taken. -/
+/-- The target never pays more than its positive equity over the lots the equity is shared
+over, and so never more over the fewer lots one call takes. -/
 theorem penalty_total_le_equity (equity : Int) (mark penaltyBps lots : Nat) :
     penaltyPerLot equity mark penaltyBps lots * lots ≤ equity.toNat := by
   have h : penaltyPerLot equity mark penaltyBps lots ≤ equity.toNat / lots :=
@@ -778,24 +780,24 @@ theorem maintenance_ge_position (s : Seat) (hwf : s.Wf) (p : Position) (hp : p �
     split <;> exact Int.mul_nonneg (Int.mul_nonneg (Int.natCast_nonneg _) hr'.1) hr'.2
   omega
 
-/-- RULES 8: at the size that restores margin, the target's counted equity pays the full
-penalty on every lot, so the cap on the penalty does not bind there. -/
+/-- RULES 8: when the lots that restore margin fit in the position, the target's counted
+equity pays the full penalty on every lot of the whole position, so the cap, which shares
+that equity over the whole position as the engine does, does not bind. -/
 theorem penalty_uncapped_at_restore (live : Nat → Bool) (s : Seat) (hwf : s.Wf) (p : Position)
     (hp : p ∈ s.positions) (hnn : ∀ q ∈ s.positions, 0 ≤ q.mkt.mark ∧ 0 ≤ q.mkt.mmBps)
     (bufferBps penaltyBps n : Nat) (hn : restoreLots live s p bufferBps penaltyBps = some n)
-    (hpos : n ≤ p.slot.base.natAbs) (hl : 0 < n) :
-    penaltyPerLot (countedEquity live s) p.mkt.mark.toNat penaltyBps n =
+    (hpos : n ≤ p.slot.base.natAbs) (hl : 0 < p.slot.base.natAbs) :
+    penaltyPerLot (countedEquity live s) p.mkt.mark.toNat penaltyBps p.slot.base.natAbs =
       fullPenalty p.mkt.mark.toNat penaltyBps := by
   obtain ⟨hfr, hle, _⟩ := restoreLots_spec live s p bufferBps penaltyBps n hn
-  unfold shortfall freedPerLot at hle
-  unfold freedPerLot at hfr
+  unfold shortfall at hle
   have hM := maintenance_ge_position s hwf p hp hnn
-  have hmk := (hnn p hp).1
-  have hmm := (hnn p hp).2
   have e : absLots p.slot = (p.slot.base.natAbs : Int) := rfl
-  have hprod : 0 ≤ ((p.slot.base.natAbs : Int) - n) * (p.mkt.mark * (p.mkt.mmBps + bufferBps)) :=
-    Int.mul_nonneg (by omega) (Int.mul_nonneg hmk (by omega))
-  have hcap : ((fullPenalty p.mkt.mark.toNat penaltyBps * n : Nat) : Int) ≤ countedEquity live s := by
+  have hprod : 0 ≤ ((p.slot.base.natAbs : Int) - n) * freedPerLot p bufferBps penaltyBps :=
+    Int.mul_nonneg (by omega) (by omega)
+  unfold freedPerLot at hle hprod
+  have hcap : ((fullPenalty p.mkt.mark.toNat penaltyBps * p.slot.base.natAbs : Nat) : Int) ≤
+      countedEquity live s := by
     push_cast
     generalize (fullPenalty p.mkt.mark.toNat penaltyBps : Int) = pen at *
     grind

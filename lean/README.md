@@ -14,7 +14,8 @@ these steps:
 
 1. `lake build` builds the model and checks every proof.
 2. `lake env lean Hygiene.lean` fails if any declaration uses an axiom beyond Lean's
-   standard three, or if a theorem name cited in a table below does not exist.
+   standard three, or if a theorem name cited in a table below is not declared by its full
+   name, the namespace its section states followed by the name.
 3. `crates/engine/tests/lean_model.rs` sends the engine and the model the same random
    streams of orders and cancels, and fails on the first difference in an order's outcome,
    any fill, any line of the book, or any seat's cash and base.
@@ -34,11 +35,21 @@ these steps:
 8. `crates/engine/tests/lean_funding_clock.rs`, `lean_shared_fill.rs`, `lean_exit_room.rs`,
    `lean_inbox.rs`, `lean_vault_account.rs`, `lean_migration.rs`, `lean_isolated.rs` and
    `lean_loss.rs` do the same for the funding clock, the shared fill, the exit room, the
-   deposit inbox, the vault account, the move to the next layout, isolated margin and the
-   principal with the profit wait: named vectors for the
+   deposit inbox, the vault account, the move to the next layout, isolated margin, and the
+   principal with the profit wait and the loss bounds: named vectors for the
    edges the theorems single out, then random sequences, each step sent to the engine and
    to the model's executable, failing on the first difference in an answer, a refusal or
    the state line. What each leaves out is at the top of its file.
+9. `crates/engine/tests/lean_perp.rs` settles funding on random seats through a
+   withdrawal and liquidates random seats through `liquidate`, and fails on the first
+   difference from `noirwire-perp` in a settled quote or checkpoint, a market's total
+   claim, the lots a liquidation takes or its penalty per lot.
+10. `crates/engine/tests/lean_exit_fire.rs` trades, sets exits, places resting orders that
+    carry exits, fills and cancels them and runs passes at moving marks, on the engine and
+    on `noirwire-exit-fire`, and fails on the first difference in a seat's lots, a live
+    exit's kind, trigger, state, lots closed, lots armed, opening lots counted, size or
+    share, a refused set or order, which of an order's exits got a record, the order a
+    fill met, or the records a pass fired and the lots they closed.
 
 ## Read this first
 
@@ -59,8 +70,12 @@ these steps:
   test uses a spot market with no fee and limits no stream can reach, so none of these can
   bind there. Perpetuals: the funding index update, settling a whole seat, fees and
   pending-order exposure, position and open-interest caps, closing to flat, the
-  liquidation price and its worst-price check, cancelling the target's orders, the
-  liquidator's margin, the insurance split and the payment of a shortfall.
+  liquidation price and its worst-price check, cancelling the target's orders, and the
+  liquidator's margin; the insurance split and the payment of a shortfall are modelled
+  only apart, as loss bounds in `Loss.lean`. Exits: the retry lane, a pass's budgets,
+  partial fills and refused closes, worst prices and bands, the minimum size, expiry,
+  orders that fill when placed, and the heap or pool running out of room. Which engine
+  module each model covers, and what it leaves, is under "Engine modules and the model".
 - **Outside every theorem.** The on-chain program, the price oracle, the Solana runtime,
   who orders the transactions (the model takes the order of operations as given), and the
   custody of funds.
@@ -187,7 +202,10 @@ Rules out: funding paid twice by settling twice; funding that creates or destroy
 across a market's positions.
 Theorems: `settle_claim`, `settle_checkpoint`, `settle_idempotent`, `sumClaims_shift`,
 `funding_zero_sum`, `funding_zero_sum_settled`.
-Engine: model only; the funding update and whole-seat settling are not modelled.
+Engine: `lean_perp.rs` opens positions by trades, moves the funding indexes, settles each
+seat through a withdrawal and compares every settled quote and checkpoint with `settle`, a
+refusal for overflow with a settled quote outside `i64`, and each market's sum of settled
+quotes with the model's total claim. The funding update itself is not modelled.
 Caveat: zero-sum needs the bases to sum to zero.
 
 **9. Margin behaves sensibly, and a healthy seat cannot be liquidated.**
@@ -238,18 +256,51 @@ Theorems: `liquidationSize_le`, `liquidationSize_le_requested`, `countedEquity_a
 `maintenance_afterTakeover`, `liquidationSize_restores`, `penalty_uncapped_at_restore`,
 `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`,
 `penalty_full_of_affordable`.
-Engine: model only. The engine's `lots_that_restore_margin` is private, so these sizing
-and penalty theorems are not compared against it.
+Engine: `lean_perp.rs` liquidates random seats, a stale leg beside the target among
+them, through the public `liquidate` and compares the lots taken with `liquidationSize`
+and the penalty per lot (the distance of the liquidation price from the mark) with
+`penaltyPerLot` of the counted equity shared over the whole position, and a refusal as not
+liquidatable with `canLiquidate`. The takeover and restore theorems are model only.
 Caveat: the takeover and restore theorems need a well-formed seat and a position settled
 to the current funding index on a market whose mark may act; `liquidationSize_restores`
 also needs the restoring size to be within the request, within the position, and not cut
 by the minimum-size rule.
-`penalty_uncapped_at_restore` needs nonnegative marks and rates.
+`penalty_uncapped_at_restore` needs nonnegative marks and rates, and the restoring lots
+within the position; it shares the equity over the whole position, as the engine does.
+
+### Exits
+
+**11. An exit fires only once the mark crosses it, at most once a pass, and closes no more
+than its order filled.**
+A pass fires only exits the mark has crossed, live and in the heap, and none twice. A take
+profit and a stop loss that close the same side of one position are never both crossed at
+one mark, so the exits one pass fires on one side of one position are all of one kind. An
+exit that rides an order has closed, and arms, no more than its share of the lots that
+order's fills opened, and stays in the heap only while it is owed more.
+Rules out: an exit firing before its trigger; one exit closing twice in one pass; a take
+profit and a stop loss of one position both closing it at one mark; an exit closing lots
+its order never filled.
+Theorems: `pass_fires_crossed`, `pass_never_twice`, `take_profit_and_stop_never_both_crossed`,
+`pass_one_kind_per_position`, `sides_hold`, `lots_hold`, `armed_within_filled`.
+Engine: `lean_exit_fire.rs` runs random trades, sets, orders carrying exits, fills, cancels
+and passes on one market and compares every seat's lots and live exits after each step,
+and each answer, with `noirwire-exit-fire`.
+Caveat: the engine gives a stop loss no priority over a take profit. What keeps them apart
+is the rule a set or an order's exits must pass, every take profit of a long above every
+stop loss and of a short below, which `sides_hold` proves holds over every exit in every
+reachable state. Across positions a pass takes the deepest crossing first, then the oldest
+exit. `pass_never_twice` is within one pass: an exit parked or tried again may fire in a
+later pass. The model assumes every close fills in full and leaves out the retry lane and
+the pass's budgets; the engine test runs where none of these binds.
 
 ## Theorem index
 
-Every theorem the promises above rest on, with the rule it supports. The build checks that
-each name in the first column exists.
+Every theorem the promises above rest on, with the rule it supports. Each section states the
+namespace its names are in, and the build checks that each name in the first column is
+declared by its full name, that namespace, a dot and the name; a declaration elsewhere that
+only ends with the name does not count.
+
+Names in this section are in `NoirWire`.
 
 | Theorem                                             | Promise                                                                                                                                                                                                                                                                                                                                       | Rule                             |
 | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
@@ -289,6 +340,8 @@ or position quote split: the settlement rows speak of that pair only.
 
 ### Perpetuals money (`Perp.lean`)
 
+Names in this section are in `NoirWire.Perp`.
+
 Pure functions over unbounded integers, with the engine's public `equity`,
 `initial_margin`, `maintenance_margin` and `is_liquidatable` checked against them by
 `crates/engine/tests/lean_margin.rs`. The engine fails on overflow where the model does
@@ -298,9 +351,10 @@ well formed (`Seat.Wf`) when its market ids are distinct and fit the engine's fo
 A liquidation reads counted equity: whether each market's mark may act (`live`) and the
 gap each position is counted across (`Mkt.gapBps`) are inputs, and `MarginMain.lean`
 takes the gap at no less than `MIN_GAP_BPS`, and at zero on a wound-down market, as the
-engine does. The engine's
-`lots_that_restore_margin` is private, so the sizing theorems are proofs about the model
-only, not compared against the engine.
+engine does. `crates/engine/tests/lean_perp.rs` checks the engine's funding settlement,
+liquidation size and penalty per lot against `PerpMain.lean` through the engine's public
+calls; the engine's `lots_that_restore_margin` is private, so the restoring lots are
+compared only through the size a liquidation takes.
 
 | Theorem                                                                                                   | Promise                                                                                                                                                                                 | Rule                                     |
 | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -323,6 +377,8 @@ only, not compared against the engine.
 | `penalty_le_full`, `penalty_total_le_equity`, `penalty_zero_of_nonpositive`, `penalty_full_of_affordable` | the penalty per lot is at most the full penalty, the target never pays more than its positive equity, a target with none pays nothing, and one that can afford the full penalty pays it | [8](../docs/RULES.md#8-liquidation)      |
 
 ### Slot pool (`Slab.lean`, `SlabProofs.lean`)
+
+Names in this section are in `NoirWire.Slab`.
 
 A pool of fixed-size slots handed out one at a time, with a free list of released slots,
 a generation per slot that rises on every release, a live count and a limit per kind, and
@@ -358,6 +414,8 @@ only a grow below the current capacity.
 | `refused_unchanged`                       | a refused operation returns the pool it was given                                                                                                                       |
 
 ### Funding rate rule (`FundingRate.lean`)
+
+Names in this section are in `NoirWire.FundingRate`.
 
 The rate per eight hours is `clamp(m * (I + S_max * clamp(skew / scale, -1, 1)), -cap, cap)`
 in micro-basis-points (1,000,000 is one basis point of the mark), charged in hourly steps
@@ -397,6 +455,8 @@ not paid to anyone, it stays in the carry and is charged later.
 | `totalPayment_eq`, `totalPayment_zero`                                      | every seat settles against the same index movement, so when the bases in a market sum to zero (equal user longs and shorts and no house position, or users and house together) the payments sum to exactly zero |
 
 ### Deposit vault shares (`Vault.lean`, `VaultProofs.lean`, `VaultPromises.lean`)
+
+Names in this section are in `NoirWire.Vault`.
 
 Integer model of a pooled USDC vault. Holders make requests during an epoch (deposit cash,
 cancel a pending deposit, escrow shares to withdraw); `sealEpoch` then prices the whole
@@ -482,6 +542,8 @@ still be sealed.
 
 ### Funding clock (`FundingClock.lean`)
 
+Names in this section are in `NoirWire.FundingClock`.
+
 Model of `crates/engine/src/funding_clock.rs` on unbounded integers: one market's clock
 (the step due, the last touch, the seconds counted open, the time-weighted skew) and its
 book header (funding index, carry, rate). A reference clock steps one interval at a time;
@@ -517,6 +579,8 @@ Stronger statements that are false, and what is proven instead:
 
 ### Isolated margin (`Isolated.lean`)
 
+Names in this section are in `NoirWire.Isolated`.
+
 Model of `crates/engine/src/isolated.rs` with one isolated slot: the trader's collateral
 and bucket, the insurance and fee seats, every other seat together, and the market's
 recorded shortfall. Operations are funding and removal (`move_isolated`), results of fills,
@@ -537,6 +601,8 @@ enter as flags. `noirwire-isolated` runs it (protocol at the top of `IsolatedMai
 
 ### Shared budget (`SharedFill.lean`)
 
+Names in this section are in `NoirWire.SharedFill`.
+
 Model of `crates/engine/src/shared_fill.rs`: `passes` is `shared_fill_passes`, `interval` is
 `max_fill_interval`, `clip` is `shared_clip`. `noirwire-shared-fill` runs the three
 (protocol at the top of `SharedFillMain.lean`). Marks do not move between fills.
@@ -550,6 +616,8 @@ Model of `crates/engine/src/shared_fill.rs`: `passes` is `shared_fill_passes`, `
 | `clip_sequence`           | after any sequence of clipped fills on any markets, the seat is untouched or meets initial margin                       |
 
 ### Exit room in the trigger heap (`ExitRoom.lean`)
+
+Names in this section are in `NoirWire.ExitRoom`.
 
 Model of the room exits claim in one market's trigger heap (`reserve`,
 `reserve_best_effort`, `best_effort_room` and the releases in `trigger_heap.rs`, and `rooms`
@@ -568,7 +636,30 @@ at the top of `ExitRoomMain.lean`).
 | `arm_inv`, `park_inv`   | taking or giving back a record's heap entry keeps every promise above, and armed records are never more than records          |
 | `arm_never_refused`     | a parked record always finds the heap entry it was reserved for, also when every place of the heap is reserved                |
 
+### Exit firing (`ExitFire.lean`)
+
+Names in this section are in `NoirWire.ExitFire`.
+
+Model of how the exits of one perpetual market are set, attached to resting orders, armed by
+their fills and fired (`set_exits`, `check_attached`, `attach_exits`, `credit_parent_fills`,
+`judge` and `fire_exits` in `exits.rs`). A state is reachable from the empty market by mark
+moves, trades, sets, orders carrying exits, fills, cancels and passes (`Reachable`).
+`noirwire-exit-fire` runs it (protocol at the top of `ExitFireMain.lean`).
+
+| Theorem                                   | Promise                                                                                                                                                                         |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pass_fires_crossed`                      | every exit a pass fires is crossed by the mark, in the heap and due                                                                                                             |
+| `pass_never_twice`                        | no exit fires twice in one pass                                                                                                                                                 |
+| `take_profit_and_stop_never_both_crossed` | a take profit and a stop loss that close the same side, with the take profit beyond the stop, are never both crossed at one mark                                                |
+| `sides_hold`                              | in every reachable state, of any two exits of one seat closing the same side, every take profit sits beyond every stop loss                                                     |
+| `pass_one_kind_per_position`              | from a reachable state, the exits one pass fires on one side of one seat's position are all of one kind                                                                         |
+| `lots_hold`                               | in every reachable state an exit that is not whole has closed no more than it is owed, and one riding an order is in the heap only while owed more                              |
+| `armed_within_filled`                     | in every reachable state, what an exit riding an order has closed and what it would close now are within its share of the lots its order's fills opened, no more than it filled |
+| `reachable_inv`                           | the invariant `sides_hold`, `lots_hold` and `armed_within_filled` rest on holds in every reachable state                                                                        |
+
 ### Deposit inbox and rollup cursor (`Inbox.lean`)
+
+Names in this section are in `NoirWire.Inbox`.
 
 Model of `crates/engine/src/inbox.rs`: the base chain's deposits, marks, sweeps, releases
 and refunds, and the rollup cursor's credits and skips, as one state any interleaving of
@@ -585,6 +676,8 @@ out. `noirwire-inbox` runs it (protocol at the top of `InboxMain.lean`).
 | `cursor_le_base`, `booked_le_cursor`, `booked_eq` | the cursor passes no more than the base marked; `booked` is exactly the sum credited to seats, part of what was passed     |
 
 ### Vault account (`VaultAccount.lean`, `VaultAccountProofs.lean`, `VaultAccountPromises.lean`)
+
+Names in this section are in `NoirWire.VaultAccount`.
 
 Model of `crates/engine/src/vault_account.rs` around the share accounting above: the table
 of owners (one entry per owner, a free entry reused by the next new owner, an allow flag),
@@ -639,6 +732,8 @@ Stronger statements that are false, and what is proven instead:
 
 ### The move to the next layout (`Migration.lean`, `MigrationProofs.lean`)
 
+Names in this section are in `NoirWire.Migration`.
+
 Model of the move as `crates/engine/src/migration.rs` and the program's `v4_migration.rs`
 make it. The current layout's accounts are its seats (collateral, the collateral token's
 spot balance, the overflow count and isolated byte, and per slot the market tag, base, quote,
@@ -685,6 +780,8 @@ Stronger statements that are false, and what is proven instead:
 | `demo_switch`, `census_catches_open_interest`                                      | a two-seat move is accepted end to end and books 150; an open interest the positions do not add up to stops the census                                                                                                                                                                                  |
 
 ### Principal and the profit wait (`Loss.lean`, `LossProofs.lean`)
+
+Names in this section are in `NoirWire.Loss`.
 
 Model of the profit wait of `docs/next-layout/08-loss-bounds.md`, section 4, as
 `crates/engine/src/loss.rs`, `risk_page.rs` and `seats.rs` build it: each seat's principal,
@@ -781,6 +878,121 @@ Stronger statements that are false, and what is proven instead:
 | `stopped_feed_holds_unbound_seat`                                                             | a run: a stock feed that stops after an arming holds a seat bound to no group with no row written                                                                                                                                                                                                            |
 | `owing_write_ends_with_todays_wait`, `lapsing_pause_does_not_stamp`                           | two runs: a price written on a row that owes after the second of its arming does not stamp its page, nor does a pause past the lapse, which holds a record only before the stamp, so neither holds a seat past today's wait                                                                                  |
 
+The loss bounds (the end of `Loss.lean`, sections 13 to 15 of `LossProofs.lean`) need no
+state and sit beside the model above: the margin rule and the group rule of the sizing check
+(`sizing.rs`), the group cap on the insurance seat's spend (`group_room`), a shortfall's
+payment, cover and reconcile, the house's bankruptcy price and take, the takeover penalty,
+the wind-down's settlement, and the value of a leg no live mark confirms. Where a bound reads
+seats, a seat may hold any number of legs. `noirwire-loss` answers a `bound` line with one of
+them, and `lean_loss.rs` asks the engine's own functions every bound but the edge value.
+
+| Theorem                                                                | Promise                                                                                                                                                                                                                                                             |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `margin_rule_keeps_the_penalty`                                        | a market the margin rule passes keeps a seat that starts at maintenance holding at least its liquidation penalty after `k` prints of the largest accepted move either way, with every funding charge the window can reach                                           |
+| `gap_costs_at_most_group_loss`                                         | when a group's markets move within its gap and no other market moves, every seat holding the penalty on each leg and each side within its open interest cap, the seats' deficits sum to no more than the group's loss as the sizing check counts it                 |
+| `gap_costs_at_most_allowance`                                          | so a group whose loss fits its allowance costs the fund no more than its share of insurance on such a move                                                                                                                                                          |
+| `groupChange_unfit_only_worse`                                         | the group rule refuses only a change after which some group's loss is above both its allowance and its loss before, so lowering a cap is never refused for it                                                                                                       |
+| `spend_never_above_share`                                              | payments within the room and any income keep every group's spend within its share of the fund as it stood before any spend                                                                                                                                          |
+| `payShortfall_order`                                                   | a shortfall's parts sum to the debt; the insurance seat pays no more than it may and has, the fee seat only once the insurance seat has paid all it may, and a debt is left uncovered only once both have                                                           |
+| `settleShortfall_own_loss`, `settleShortfall_sums`                     | under a room the insurance seat pays a flat account's debt only up to the room and the loss of this call; what the payers give and what is left uncovered is the debt                                                                                               |
+| `cover_within_record`                                                  | a cover pays no more than the seat owes and the market records, the insurance seat no more than its room, the fee seat only what the insurance seat could not                                                                                                       |
+| `reconcile_to_owed`                                                    | a sweep that read every seat only lowers records and leaves them summing to the smaller of what they held and what the seats with no position owe                                                                                                                   |
+| `bankruptcy_long`, `bankruptcy_short`, `house_pays_at_most_deficit`    | at the bankruptcy price a full close leaves the target at zero or fewer than its lots below zero, a short's price stays above zero, and the house pays no more than the deficit                                                                                     |
+| `houseTake_keeps_maintenance`                                          | the house's take never leaves it below maintenance                                                                                                                                                                                                                  |
+| `penalty_within_equity`, `penalty_same_for_the_rest`                   | on any mark a takeover acts on, a settling one included, the penalty and what rounding leaves to the insurance seat stay within the target's equity above zero, no lot pays more than the full penalty, and the rest of the position finds the same penalty per lot |
+| `settled_keeps_worth`, `settled_idem`, `settle_run`, `settle_zero_sum` | a wind-down's settlement keeps each seat's worth at its price, settling twice is settling once, any run settles each seat it names once, and over a book whose lots and quotes sum to zero the credits sum to zero                                                  |
+| `edgeValue_le`, `edge_equity_le`                                       | a leg no live mark confirms counts at its edge no more than at any price within its gap, and never above zero                                                                                                                                                       |
+| `no_wait_breaks_paid_and_released`                                     | a run: without the wait a seat's own checks would let it take out 1,010 against 1,000 paid in and nothing released                                                                                                                                                  |
+
+## Engine modules and the model
+
+Each module of `crates/engine/src`, the model that covers it and the test that compares the
+two, and what no theorem covers. The engine's own tests may still check what no model does.
+Every model uses unbounded integers, so no module's overflow refusals are modelled.
+
+- `book.rs`: each side in price-time order and the crossing test are in `Book.lean`
+  (`lean_model.rs`). Not modelled: book capacity, and evicting a dead or the worst order
+  from a full side.
+- `bytes.rs`: bounds-checked slice reads. Not modelled.
+- `claim_book.rs`: what is owed to depositors whose record reached no seat. Not modelled.
+- `claims.rs`: which orders claim a market slot, and so need the new-claims gate. Not
+  modelled.
+- `error.rs`: not modelled; `Slab.lean` names its refusals as the pool's errors.
+- `exits.rs`: setting exits, exits riding resting orders, arming by fills, judging and
+  firing are in `ExitFire.lean` (`lean_exit_fire.rs`); the room exits take in the heap is in
+  `ExitRoom.lean` (`lean_exit_room.rs`). Not modelled: the retry lane, a pass's budgets,
+  partial fills and refused closes, worst prices and bands, the minimum size, expiry, the
+  seat's epoch, reaps, orders that fill when placed, the byte layout of records and lists,
+  and more than one market.
+- `funding.rs`: the funding index update. Not modelled: `Perp.lean` takes the index as
+  given.
+- `funding_clock.rs`: in `FundingClock.lean` (`lean_funding_clock.rs`). Not modelled: a
+  stopped clock.
+- `funding_rate.rs`: in `FundingRate.lean` (`lean_funding_rate.rs`).
+- `inbox.rs`: in `Inbox.lean` (`lean_inbox.rs`). Not modelled: the ring's window,
+  finality on the rollup clock, call sizes and the custody check of a sweep's
+  acknowledgment.
+- `isolated.rs`: one isolated slot in `Isolated.lean` (`lean_isolated.rs`). Not modelled:
+  a bucket on a pooled slot, exits on it, and prices and holds, which enter as flags.
+- `journal.rs`: the undo log that makes a refused call change nothing. Not modelled; in
+  the models a refused operation returns the state unchanged.
+- `lib.rs`: exports only.
+- `liquidation.rs`: the gate, the size and the penalty per lot are in `Perp.lean`
+  (`lean_margin.rs`, `lean_perp.rs`); a shortfall's payment, the house's bankruptcy price
+  and take, and the penalty on a settling mark are loss bounds in `Loss.lean`
+  (`lean_loss.rs`). Not modelled: the liquidation price and its worst-price check,
+  cancelling the target's orders, the liquidator's margin, and what a takeover moves
+  between the seats.
+- `loss.rs`: the principal, the profit wait and the group cap on the insurance seat's spend
+  are in `Loss.lean` (`lean_loss.rs`). Not modelled: what its section leaves out, among it
+  margin from orders, funding, fees, and more than one position a seat.
+- `margin.rs`: equity, initial and maintenance margin, the liquidatable answer with counted
+  legs, and settling one slot's funding are in `Perp.lean` (`lean_margin.rs`,
+  `lean_perp.rs`); the value of a leg no live mark confirms is a loss bound. Not modelled:
+  settling a whole seat, pending-order exposure, fees, and position and open-interest caps.
+- `math.rs`: notional, rounding against the payer, spot locks and holding caps. Not
+  modelled: the matching model has no fees and no locks.
+- `meter.rs`: the custody meter's scan and apply and its shortfall sweep. Not modelled;
+  `Migration.lean` holds only the meter written at the switch.
+- `migration.rs`: in `Migration.lean` (`lean_migration.rs`). Not modelled: what its
+  section leaves out, among it the six new accounts' content and the census's counters.
+- `orders.rs`: placing and cancelling on a spot market with no fee is in `Book.lean`,
+  `Proofs.lean`, `Valid.lean`, `Trace.lean`, `Liveness.lean` and `Fairness.lean`
+  (`lean_model.rs`); a shared-budget maker's fill rule is in `SharedFill.lean`
+  (`lean_shared_fill.rs`). Not modelled: fees, locked funds, price bands, expiry, fill
+  checks, the step limit, access lists, post-only, reduce-only, margin checks while
+  matching a perp, and receipts.
+- `overflow.rs`: positions beyond a seat's inline slots. Not modelled; only the pool their
+  slots come from is (`pool.rs`).
+- `pool.rs`: in `Slab.lean` (`lean_slab.rs`).
+- `price.rs`: reading the oracle, accepting a mark and the move limit. Not modelled; the
+  margin rule's bound takes prints within the move limit as given.
+- `risk_page.rs`: the rows' stamps, debt and owing marks and each page's `wide_at` are in
+  `Loss.lean` (`lean_loss.rs`). Not modelled: the byte layout and the rows' other fields.
+- `seats.rs`: deposits, withdrawals and the seat lookup. The withdrawal under the profit
+  wait and a shortfall's cover are in `Loss.lean`; `lean_perp.rs` settles funding through a
+  withdrawal. Not modelled: the seat's byte layout and the deposit caps.
+- `session.rs`: a closed session enters `FundingRate.lean` and `FundingClock.lean` as an
+  input. Not modelled: the purpose table and moving between sessions.
+- `shared_fill.rs`: in `SharedFill.lean` (`lean_shared_fill.rs`).
+- `sizing.rs`: the margin rule and the group rule are loss bounds in `Loss.lean`
+  (`lean_loss.rs`).
+- `snapshot.rs`: a trader's private view of a seat. Not modelled.
+- `state.rs`: account layouts and constants. Not modelled.
+- `trigger_heap.rs`: the room counters are in `ExitRoom.lean` (`lean_exit_room.rs`); which
+  exit is due first is in `ExitFire.lean`. Not modelled: the heap's entries and regions.
+- `triggers.rs`, `triggers/`: the current layout's sealed triggers. Clearing them for the
+  move is in `Migration.lean`; `FireRules` is shared with exits. Not modelled: setting,
+  reconciling and firing them.
+- `vault.rs`: in `Vault.lean`, `VaultProofs.lean` and `VaultPromises.lean` (`lean_vault.rs`).
+- `vault_account.rs`: in `VaultAccount.lean` and its proofs (`lean_vault_account.rs`). Not
+  modelled: the pause, seat ownership, margin and the debit check, and positions on the
+  vault seat.
+- `wind_down.rs`: the settlement of each seat at the wind-down price is a loss bound in
+  `Loss.lean` (`lean_loss.rs`), and a wound-down leg's value is in `Perp.lean`
+  (`lean_margin.rs`). Not modelled: choosing the settlement price and releasing the
+  seat's orders.
+
 ## What this does not prove
 
 - The Rust engine is not proven. The engine tests check it against the model on random
@@ -807,7 +1019,8 @@ Stronger statements that are false, and what is proven instead:
   follow from it.
 - `NoirWire/Fairness.lean`: renaming seats changes nothing about matching or settlement.
 - `NoirWire/Perp.lean`: the perpetuals money arithmetic: funding settlement, margin, the
-  liquidation gate, liquidation size and penalty. `MarginMain.lean` runs it as a program.
+  liquidation gate, liquidation size and penalty. `MarginMain.lean` runs its margin and
+  `PerpMain.lean` its funding settlement, liquidation size and penalty as programs.
 - `NoirWire/Trace.lean`: what any number of operations, by anyone or by the owner itself,
   can do to one resting order, and what other seats' operations can do to one seat's
   account.
@@ -833,6 +1046,9 @@ Stronger statements that are false, and what is proven instead:
   shared budget clip rule, exit room in the trigger heap, and the deposit inbox with the
   rollup cursor. `FundingClockMain.lean`, `IsolatedMain.lean`, `SharedFillMain.lean`,
   `ExitRoomMain.lean` and `InboxMain.lean` run them as programs.
+- `NoirWire/ExitFire.lean`: exit firing (sets, exits riding resting orders, arming by
+  their fills, passes) with its invariant and promises. `ExitFireMain.lean` runs it as a
+  program.
 - `NoirWire/VaultAccount.lean`, `NoirWire/VaultAccountProofs.lean`,
   `NoirWire/VaultAccountPromises.lean`: the vault account around the share accounting (the
   owner table, the door, the cutoff, the strike, the two seats), its invariant, and the
@@ -846,4 +1062,5 @@ Stronger statements that are false, and what is proven instead:
   and taken again), its invariant and promises. `LossMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
-- `Hygiene.lean`: the axiom audit and the check that every cited name exists.
+- `Hygiene.lean`: the axiom audit and the check that every cited name is declared by its
+  full name.
