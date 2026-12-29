@@ -12,17 +12,10 @@
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { expect } from "chai";
-import {
-  Keypair,
-  SystemProgram,
-  Transaction,
-  type Connection,
-  type PublicKey,
-  type TransactionInstruction,
-} from "@solana/web3.js";
+import { Keypair, type Connection } from "@solana/web3.js";
 import { OrderKeyManager } from "../../sdk/dist/index.js";
 import { ensureExchange } from "../../ops/exchange";
-import { airdropped, sleep } from "../../ops/sending";
+import { airdropped } from "../../ops/sending";
 import {
   VALIDATOR,
   addresses,
@@ -31,28 +24,23 @@ import {
   rollup,
   solana,
 } from "../support";
+import {
+  attempted,
+  seenOn,
+  transferred,
+  type Seen,
+  type Sent,
+} from "./attempted";
 
 const OUTPUT = join(
   process.cwd(),
   "target/probes/create-at-funded-address.json",
 );
 const FLOAT_LAMPORTS = 50_000_000;
-/** Above the base chain's rent-exempt minimum for an account with no data (890 880), so the transfer itself is not refused for rent. */
-const SENT_LAMPORTS = 1_000_000;
-const CONFIRM_MS = 30_000;
 
 const gate = Keypair.generate();
 const oracle = Keypair.generate();
 const funder = Keypair.generate();
-
-type Sent = {
-  signature: string | null;
-  landed: boolean;
-  error: string | null;
-  logs: string[];
-};
-
-type Seen = { owner: string; dataLength: number; lamports: number } | null;
 
 type Case = {
   name: string;
@@ -63,68 +51,6 @@ type Case = {
   baseChain: Seen;
   rollup: Seen;
 };
-
-const errorText = (error: unknown) =>
-  error instanceof Error ? error.message : JSON.stringify(error);
-
-/** Sends `steps` with no preflight and waits for a verdict, keeping whatever the network says. */
-async function attempted(
-  connection: Connection,
-  steps: TransactionInstruction[],
-  feePayer: Keypair,
-  signers: Keypair[] = [],
-): Promise<Sent> {
-  const transaction = new Transaction({
-    feePayer: feePayer.publicKey,
-    ...(await connection.getLatestBlockhash("confirmed")),
-  }).add(...steps);
-  transaction.sign(feePayer, ...signers);
-  let signature: string;
-  try {
-    signature = await connection.sendRawTransaction(transaction.serialize(), {
-      skipPreflight: true,
-    });
-  } catch (error) {
-    const logs = (error as { logs?: string[] }).logs ?? [];
-    return { signature: null, landed: false, error: errorText(error), logs };
-  }
-  const deadline = Date.now() + CONFIRM_MS;
-  while (Date.now() < deadline) {
-    const { value } = await connection.getSignatureStatus(signature);
-    if (value && value.confirmationStatus !== "processed") {
-      const shown = await connection
-        .getTransaction(signature, {
-          commitment: "confirmed",
-          maxSupportedTransactionVersion: 0,
-        })
-        .catch(() => null);
-      return {
-        signature,
-        landed: !value.err,
-        error: value.err ? JSON.stringify(value.err) : null,
-        logs: shown?.meta?.logMessages ?? [],
-      };
-    }
-    await sleep(100);
-  }
-  return {
-    signature,
-    landed: false,
-    error: `no verdict within ${CONFIRM_MS} ms`,
-    logs: [],
-  };
-}
-
-async function seenOn(connection: Connection, address: PublicKey) {
-  const account = await connection.getAccountInfo(address).catch(() => null);
-  return account
-    ? {
-        owner: account.owner.toBase58(),
-        dataLength: account.data.length,
-        lamports: account.lamports,
-      }
-    : null;
-}
 
 const opening = (owner: Keypair) =>
   attempted(
@@ -142,19 +68,6 @@ const opening = (owner: Keypair) =>
     [owner],
   );
 
-const sendingTo = (connection: Connection, to: PublicKey) =>
-  attempted(
-    connection,
-    [
-      SystemProgram.transfer({
-        fromPubkey: funder.publicKey,
-        toPubkey: to,
-        lamports: SENT_LAMPORTS,
-      }),
-    ],
-    funder,
-  );
-
 async function probed(
   name: string,
   transferOn: Connection | null,
@@ -162,7 +75,9 @@ async function probed(
   const owner = Keypair.generate();
   const view = addresses.view(owner.publicKey);
   expect(await seenOn(solana, view), `${name}: never opened`).to.equal(null);
-  const transfer = transferOn ? await sendingTo(transferOn, view) : null;
+  const transfer = transferOn
+    ? await transferred(transferOn, funder, view)
+    : null;
   const open = await opening(owner);
   const probe = {
     name,

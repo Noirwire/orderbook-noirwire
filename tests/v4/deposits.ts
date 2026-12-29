@@ -13,8 +13,9 @@
  * bound for credit to the depositor's seat once and passes each refundable one, which is
  * refunded on Solana to a token account its depositor holds. The exchange admin skips a
  * record bound for credit that no credit can pass while the route is closed; while it is
- * open anyone moves one that waits on its depositor to that depositor's claim, which the
- * depositor alone takes back. Runs after the funding story.
+ * open anyone moves one that waits on its depositor to that depositor's entry of the claim
+ * book, which the depositor alone takes back. The admin makes the book before the route
+ * opens. Runs after the funding story.
  */
 import { expect } from "chai";
 import {
@@ -31,6 +32,8 @@ import {
   createTransferInstruction,
 } from "@solana/spl-token";
 import {
+  CLAIM_BOOK_CREATE_ENTRIES,
+  CLAIM_BOOK_GROW_ENTRIES,
   DISPOSITION,
   FINAL_SECONDS,
   INBOX_CREDIT,
@@ -44,13 +47,13 @@ import {
   SCAN_SEATS_PER_CALL,
   associatedTokenAddress,
   decodeCursor,
-  decodeDepositClaim,
   decodeInbox,
   decodeMeter,
   dispositionOf,
   nextSweepPage,
   packedMarks,
   perpMarketsOfPage,
+  rollupRent,
   transactionBytes,
   type OrderInput,
 } from "../../sdk/dist/index.js";
@@ -72,6 +75,7 @@ import {
 } from "../support";
 import {
   custodyOf,
+  exchangeBalance,
   funded,
   fundedWith,
   mints,
@@ -81,6 +85,7 @@ import {
   tokenAccount,
   type Trader,
 } from "../orderbook/world";
+import { claimBookOnChain, claimedBy } from "./claim-book";
 import { reportedUnits, writableWithPayer } from "./markets";
 import { perpsOnChain, restingBid } from "./protection-support";
 import { creating, grownAndFinalised } from "./risk-pages";
@@ -227,6 +232,36 @@ async function anotherAccountOf(owner: PublicKey): Promise<PublicKey> {
     [account],
   );
   return account.publicKey;
+}
+
+/**
+ * The claim book as the admin makes it before the route opens: created ready with the
+ * entries one creation takes, then grown by one step, the exchange paying each step's
+ * rent. A step of no entry or of more than one step is refused.
+ */
+async function makingTheClaimBook(): Promise<void> {
+  const growing = (entries: number) =>
+    send(rollup, inbox.growClaimBook(admin.publicKey, entries), admin);
+  await refuses(
+    send(rollup, inbox.addClaimBook(stranger.publicKey), stranger),
+    "NotAdmin",
+  );
+  const lamports = await exchangeBalance();
+  await send(rollup, inbox.addClaimBook(admin.publicKey), admin);
+  const created = await claimBookOnChain();
+  expect(
+    [created.ready, created.count, created.capacity],
+    "ready and empty from the first call",
+  ).to.deep.equal([true, 0, CLAIM_BOOK_CREATE_ENTRIES]);
+  await refuses(growing(0), "InvalidGrowth");
+  await refuses(growing(CLAIM_BOOK_GROW_ENTRIES + 1), "InvalidGrowth");
+  await growing(CLAIM_BOOK_GROW_ENTRIES);
+  expect((await claimBookOnChain()).capacity).to.equal(
+    CLAIM_BOOK_CREATE_ENTRIES + CLAIM_BOOK_GROW_ENTRIES,
+  );
+  expect(lamports - (await exchangeBalance())).to.equal(
+    rollupRent((await throughThePort(inbox.claimBook)).length),
+  );
 }
 
 /** Waits until the rollup sees `records` records and the last of them is final on its clock. */
@@ -539,11 +574,20 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
       ),
       "NotAdmin",
     );
-    await send(
-      rollup,
-      inbox.setInboxMode(admin.publicKey, INBOX_MODE.readsInbox),
-      admin,
+    const opening = () =>
+      send(
+        rollup,
+        inbox.setInboxMode(admin.publicKey, INBOX_MODE.readsInbox),
+        admin,
+      );
+    expect(await rollup.getAccountInfo(inbox.claimBook)).to.equal(null);
+    await refuses(
+      opening(),
+      "WrongOwner",
+      "the route does not open before its claim book exists",
     );
+    await makingTheClaimBook();
+    await opening();
     expect((await cursorOnChain()).mode).to.equal(INBOX_MODE.readsInbox);
     await crediting(views);
     expect(
@@ -733,7 +777,7 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
     );
   });
 
-  it("skips to its depositor's claim, with the cursor closed and signed by the exchange admin, a record bound for credit that no credit can pass, so the deposit is never forfeit", async () => {
+  it("skips to its depositor's entry of the claim book, with the cursor closed and signed by the exchange admin, a record bound for credit that no credit can pass, so the deposit is never forfeit", async () => {
     const viewless = Keypair.generate();
     await minted(solana, admin, mints.nUSD, viewless.publicKey, DEPOSIT);
     await depositing(viewless, DEPOSIT);
@@ -767,12 +811,9 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
       (await meterOnChain()).booked,
       "booked as the claim's, as a credit is",
     ).to.equal(booked + DEPOSIT);
-    const claim = decodeDepositClaim(
-      await throughThePort(inbox.depositClaim(viewless.publicKey)),
-    );
     expect(
-      [String(claim.depositor), claim.amount, claim.records],
-      "the deposit waits in its depositor's claim",
+      await claimedBy(viewless.publicKey),
+      "the deposit waits in its depositor's entry",
     ).to.deep.equal([String(viewless.publicKey), DEPOSIT, 1n]);
     await refuses(skipping(admin), "InboxNotStuck");
     await send(
@@ -780,9 +821,19 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
       inbox.setInboxMode(admin.publicKey, INBOX_MODE.readsInbox),
       admin,
     );
+
+    const payee = await funded(viewless, mints.nUSD, 1n);
+    await send(
+      rollup,
+      inbox.refundClaim(viewless.publicKey, payee, custodyOf(mints.nUSD)),
+      viewless,
+    );
+    expect(await balanceOf(payee)).to.equal(1n + DEPOSIT);
+    expect(await claimedBy(viewless.publicKey)).to.equal(null);
+    expect((await meterOnChain()).booked, "booked out once").to.equal(booked);
   });
 
-  it("moves to its depositor's claim, by anyone and with the route open, a record bound for credit whose depositor holds no view, and pays the claim out only to that depositor, booked once into the meter and once out", async () => {
+  it("moves to its depositor's entry of the claim book, by anyone and with the route open, a record bound for credit whose depositor holds no view, and pays it out only to that depositor, booked once into the meter and once out", async () => {
     const viewless = Keypair.generate();
     await minted(solana, admin, mints.nUSD, viewless.publicKey, DEPOSIT);
     await depositing(viewless, DEPOSIT);
@@ -802,7 +853,11 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
     );
     const booked = (await meterOnChain()).booked;
     const creditedTotal = (await cursorOnChain()).creditedTotal;
+    const lamports = await exchangeBalance();
     await claiming(viewless.publicKey);
+    expect(await exchangeBalance(), "a claim creates nothing").to.equal(
+      lamports,
+    );
     const cursor = await cursorOnChain();
     expect(cursor.nextSeq).to.equal(6n);
     expect(dispositionOf(cursor, 5n)).to.equal(DISPOSITION.credited);
@@ -811,14 +866,11 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
       (await meterOnChain()).booked,
       "booked as it leaves the queue",
     ).to.equal(booked + DEPOSIT);
-    const claim = decodeDepositClaim(
-      await throughThePort(inbox.depositClaim(viewless.publicKey)),
-    );
-    expect([
-      String(claim.depositor),
-      claim.amount,
-      claim.records,
-    ]).to.deep.equal([String(viewless.publicKey), DEPOSIT, 1n]);
+    expect(await claimedBy(viewless.publicKey)).to.deep.equal([
+      String(viewless.publicKey),
+      DEPOSIT,
+      1n,
+    ]);
     await refuses(claiming(viewless.publicKey), "InboxNotStuck");
 
     const payee = await funded(viewless, mints.nUSD, 1n);
@@ -829,19 +881,10 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
         inbox.refundClaim(owner.publicKey, to, custodyOf(mints.nUSD)),
         owner,
       );
-    const forged = inbox.refundClaim(
-      stranger.publicKey,
-      strangers,
-      custodyOf(mints.nUSD),
-    );
-    forged.keys[3] = {
-      ...forged.keys[3],
-      pubkey: inbox.depositClaim(viewless.publicKey),
-    };
     await refuses(
-      send(rollup, forged, stranger),
-      "ConstraintSeeds",
-      "only the depositor signs for its claim",
+      refunding(stranger, strangers),
+      "DepositClaimEmpty",
+      "an entry is its depositor's alone to take",
     );
     await refuses(
       refunding(viewless, strangers),
@@ -851,14 +894,14 @@ describe("the custody meter, slot claims and the deposit inbox on the next layou
     await refunding(viewless, payee);
     expect(await balanceOf(payee)).to.equal(1n + DEPOSIT);
     expect((await meterOnChain()).booked, "booked out once").to.equal(booked);
-    expect(
-      await rollup.getAccountInfo(inbox.depositClaim(viewless.publicKey)),
-      "the emptied claim is closed, its rent back to the exchange",
-    ).to.equal(null);
+    expect(await claimedBy(viewless.publicKey), "the entry is gone").to.equal(
+      null,
+    );
+    expect((await claimBookOnChain()).count).to.equal(0);
     await refuses(
       refunding(viewless, payee),
-      "WrongOwner",
-      "a closed claim pays nothing again",
+      "DepositClaimEmpty",
+      "a taken claim pays nothing again",
     );
   });
 });
