@@ -689,9 +689,10 @@ Stronger statements that are false, and what is proven instead:
 Model of the profit wait of `docs/next-layout/08-loss-bounds.md`, section 4, as
 `crates/engine/src/loss.rs`, `risk_page.rs` and `seats.rs` build it: each seat's principal,
 moved by deposits, withdrawals and moves between balances; each perp risk row's mark,
-health, shortfall, session, pause, wind-down, debt mark, owing mark and `settledAt`, every
-write stamped as `RiskRow::stamped` stamps it; the collateral withdrawal under the wait; and
-a seat given back with its principal set to zero, then taken again. A wound-down row's mark
+health, shortfall, session, pause, wind-down, debt mark, owing mark, group and `settledAt`,
+every write stamped as `RiskRow::stamped` stamps it; each risk page's `wide_at`; the
+collateral withdrawal under the wait; and a seat given back with its principal and wait bits
+set to zero, then taken again. A wound-down row's mark
 is its settlement price and never fresh. Profit waits while any row is unsettled at the
 moment (`RiskRow::is_unsettled_at`: an owing mark counts while its market's mark may not
 act, read with no write), or until the wait has passed since the latest `settledAt`; while
@@ -702,21 +703,57 @@ markets on which it left a debt on a leg that may still act, and each of them th
 wound down takes the owing mark, which stamps `settledAt`. A write that clears a debt mark
 leaves the owing mark in its place; the owing mark lapses at a write that finds the market
 acting `OWING_LAPSE` after its stamp, and both marks go at the start of the wind-down.
-`noirwire-loss` runs it one operation per line (protocol at the top of `LossMain.lean`).
+
+With gate bit 15 open the wait is scoped by group (section 4.2). Every seat waits while a
+row has an incident or a record at the moment (a shortfall, a debt mark, or an owing mark
+while the mark may not act), and for the wait after its page's `wide_at`; a seat also waits
+while a group it is bound to waits (an incident or a record on a row of the group, or the
+wait after its `settledAt`). While bit 15 is open a row write stamps its page's `wide_at`
+when the stored row, or the row written once stamped, holds a record at that moment, or the
+row written carries an owing mark stamped at that moment, as the arming and every write in
+its second do (`RiskRow::stamps_page`). Each such write leaves the row's `settledAt` at the
+moment, so the group wait is never stricter than the exchange-wide one. A trade
+result, a settlement and a vault claim bind the seat to the groups then waiting (a claim to
+every group), on any market; a collateral withdrawal or a move to spot under bit 15 keeps
+the bits of the groups still waiting. Bit 15 opens only while today's wait does not hold,
+and a market moves to another group only while its row is settled, carries no owing mark
+and is out of its wait. `noirwire-loss` runs it one operation per line (protocol at the top
+of `LossMain.lean`).
 
 Left out: margin from orders, funding, fees, more than one position a seat, the overflow
 pool and isolated buckets, the frozen-mark and edge valuations of a leg whose mark may not
-act, the wind-down's own settlement price, and which markets a takeover or a settlement
-names (`debt_marks_on` reads the seat's other legs, which the model does not hold).
+act, the wind-down's own settlement price, which markets a takeover or a settlement names
+(`debt_marks_on` reads the seat's other legs, which the model does not hold), a call that
+cannot read every perp row (`GroupWaits::UNKNOWN`), the seats a takeover moves, and the
+sizing checks.
+
+Stronger statements that are false, and what is proven instead:
+
+- **"With bit 15 open, every seat waits for the wait after the last write of a row that
+  carries an owing mark."** False: a write after the second of the arming, while the
+  market's mark acts, leaves `settledAt` at the arming and does not stamp its page, so a
+  price written 600 seconds after an arming holds no seat once the exchange-wide wait is
+  over (`owing_write_ends_with_todays_wait`); stamping it would hold every seat past that
+  wait. Proven: every seat waits for the wait after an arming (`owe_holds_every_seat`) and
+  while the market's mark may not act (`owing_holds_every_seat`).
+- **"A write of a row that holds a record at that moment, as written, stamps its page."**
+  False: a pause written past the lapse carries an owing mark whose mark may not act, but
+  the stamp ends the mark and leaves `settledAt` at the arming, so the write does not stamp
+  (`lapsing_pause_does_not_stamp`). Proven: a write stamps its page only when it leaves its
+  row's `settledAt` at the moment (`stampsWide_settled`, `stamp_settles_row`), so with bit 15
+  open no seat waits where the exchange-wide wait lets it out (`seatWaits_imp_waiting`,
+  `open_never_stricter`).
 
 | Theorem                                                                                       | Promise                                                                                                                                                                                                                                                                                                      |
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `reachable_inv`                                                                               | in every reachable state each row's stamps are not in the future, no row whose mark may act or that is wound down carries a mark, a closed seat holds no principal and no spot, and what each owner took out, with the principal and spot it holds, is within what it paid in plus the profit released to it |
-| `limit_waiting_le_principal`, `withdraw_waiting_le_principal`                                 | while profit waits, a seat can withdraw no more collateral than its principal                                                                                                                                                                                                                                |
+| `reachable_inv`                                                                               | in each reachable state no stamp is in the future, no row whose mark may act or that is wound down carries a mark, each page's `wide_at` covers its rows', each at most its `settledAt`; a closed seat holds no principal, spot or bits, and no owner took out more than it paid in plus its released profit |
+| `limit_waiting_le_principal`, `withdraw_waiting_le_principal`                                 | while a seat's profit waits, it can withdraw no more collateral than its principal                                                                                                                                                                                                                           |
 | `withdrawOk_iff`                                                                              | `limit` is exactly the largest collateral withdrawal the checks pass                                                                                                                                                                                                                                         |
-| `moveOut_refused_while_waiting`                                                               | while profit waits, nothing moves from collateral to spot                                                                                                                                                                                                                                                    |
-| `withdrawn_le_paid_and_released`, `released_frozen_while_waiting`                             | what an owner takes out never exceeds what it paid in plus the profit it held at a moment when nothing waited, and only such a moment raises that figure                                                                                                                                                     |
+| `moveOut_refused_while_waiting`                                                               | while a seat's profit waits, nothing moves from its collateral to spot                                                                                                                                                                                                                                       |
+| `withdrawn_le_paid_and_released`, `released_frozen_while_bound`                               | what an owner takes out never exceeds what it paid in plus the profit it held at a moment when its profit did not wait, and only such a moment raises that figure                                                                                                                                            |
+| `released_frozen_while_waiting`                                                               | with bit 15 closed, that figure stays put across every step after which profit waits                                                                                                                                                                                                                         |
 | `giveBack_no_principal`, `closed_no_principal`, `retake_no_principal`, `retake_waiting_limit` | a seat given back holds no principal, and its next owner starts with none and can withdraw nothing while profit waits until it pays in                                                                                                                                                                       |
+| `giveBack_no_bits`, `leave_gives_back`, `closed_no_bits`, `retake_no_bits`                    | a seat given back, by itself or by the withdrawal that empties it, is closed with no principal and no wait bits, and its next owner starts with none                                                                                                                                                         |
 | `takeover_marks`, `settle_marks`                                                              | a takeover is never refused, and it and a settlement mark every market named that is not wound down and whose mark may not act, whether closed, paused, unhealthy or stale                                                                                                                                   |
 | `debt_marked_unpriced`, `markDebts_spares`                                                    | a mark is set only on a market that is not wound down and whose mark may not act                                                                                                                                                                                                                             |
 | `marked_waits`                                                                                | while a market carries a mark, profit waits                                                                                                                                                                                                                                                                  |
@@ -725,6 +762,24 @@ names (`debt_marks_on` reads the seat's other legs, which the model does not hol
 | `owing_waits`                                                                                 | while a market carries an owing mark and its mark may not act, profit waits, read at that moment with no write                                                                                                                                                                                               |
 | `step_converts_debt`                                                                          | a write that clears a mark, other than the start of the wind-down, leaves an owing mark in its place                                                                                                                                                                                                         |
 | `wound_no_owing`, `owing_lapses`, `owing_not_forever`                                         | no owing mark sits on a wound-down market; it clears only at the start of the wind-down or at a write that finds the market acting `OWING_LAPSE` after its stamp, and none survives a run in which the market keeps acting that long with a price written                                                    |
+| `realize_binds`, `bits_kept`, `waitG_kept`                                                    | value a seat realizes while a group waits, on any market, binds the seat to that group; the bit survives every step that starts while the group waits unless the seat is given back, and only the clock ends a group's wait                                                                                  |
+| `bound_while_group_waits`                                                                     | so for as long as a group waits, a seat bound to it has its profit wait, its released figure stays where it was, and it can withdraw no more than its principal                                                                                                                                              |
+| `incident_holds_every_seat`, `record_holds_every_seat`, `marked_holds_every_seat`             | an incident, a shortfall or a debt mark on any market holds every seat, whatever bit 15 holds                                                                                                                                                                                                                |
+| `owing_holds_every_seat`                                                                      | an owing mark holds every seat while its market's mark may not act, read at that moment, so a feed that stops holds them with no row written                                                                                                                                                                 |
+| `wide_holds_every_seat`, `stamped_holds_every_seat`                                           | with bit 15 open every seat waits for the wait after a page's `wide_at`; a row whose `settledAt`, and while bit 15 is open its page, is stamped at a moment holds every seat for the wait after it, whatever bit 15 holds later                                                                              |
+| `step_clears_record`, `record_clear_holds_every_seat`                                         | a step that clears a record stamps the row's `settledAt` and, with bit 15 open, its page, and every seat waits for the wait after it, whatever bit 15 holds                                                                                                                                                  |
+| `owe_holds_every_seat`                                                                        | an arming of a market that carried no owing mark holds every seat for the wait after it, whatever bit 15 holds                                                                                                                                                                                               |
+| `waitAll_pages_rows`, `wide_is_page_max`                                                      | a page's `wide_at` is the latest stamp of its rows, so reading the pages gives the same answer as reading every row                                                                                                                                                                                          |
+| `seatWaits_imp_waiting`, `stampsWide_settled`, `stamp_settles_row`                            | a write stamps its page only when it leaves its row's `settledAt` at the moment, so with bit 15 open a seat waits only while today's exchange-wide wait holds                                                                                                                                                |
+| `open_never_stricter`, `seatWaits_closed`                                                     | with bit 15 open no collateral withdrawal or move to spot is refused that the same state with bit 15 closed lets out, and the limit is never smaller                                                                                                                                                         |
+| `seatWaits_of_waitG`, `seatWaits_of_bits`, `seatWaits_all_bits`                               | a seat bound to a group waits whenever that group waits, wherever today's wait holds it on the group's markets, and one bound to every group exactly when today's wait holds                                                                                                                                 |
+| `seatWaits_trailing`                                                                          | the check reads only the trailing wait of each group a seat is bound to, since an incident or a record holds every seat                                                                                                                                                                                      |
+| `seatWaits_off`, `limit_off`, `withdrawOk_off`, `moveOutOk_off`, `observe_off`                | with bit 15 closed every seat waits on today's exchange-wide wait, and the limit, the withdrawal, the move to spot and the released figure follow today's rules                                                                                                                                              |
+| `step_off_wide`, `gate_opens_only_when_settled`                                               | with bit 15 closed no page byte is written, and the bit opens only at a moment when today's wait does not hold                                                                                                                                                                                               |
+| `off_ignores_new_fields`                                                                      | with bit 15 closed every operation of the model before the group wait gives the same answer, or the same refusal, on two states that differ only in groups, stamps, bits and pages                                                                                                                           |
+| `market_group_binding_lets_out`, `trailing_mask_lets_out`, `unguarded_opening_lets_out`       | three runs: binding a seat only to its traded market's group, a mask of trailing waits alone, or opening bit 15 inside the wait after a cleared record would each let a profit out                                                                                                                           |
+| `stopped_feed_holds_unbound_seat`                                                             | a run: a stock feed that stops after an arming holds a seat bound to no group with no row written                                                                                                                                                                                                            |
+| `owing_write_ends_with_todays_wait`, `lapsing_pause_does_not_stamp`                           | two runs: a price written on a row that owes after the second of its arming does not stamp its page, nor does a pause past the lapse, which holds a record only before the stamp, so neither holds a seat past today's wait                                                                                  |
 
 ## What this does not prove
 
@@ -786,8 +841,9 @@ names (`debt_marks_on` reads the seat's other legs, which the model does not hol
   (freeze, clearing, census, meter, switch and abort over the current layout's accounts), its
   invariant and promises. `MigrationMain.lean` runs it as a program.
 - `NoirWire/Loss.lean`, `NoirWire/LossProofs.lean`: the principal and the profit wait (the
-  risk rows' stamps, debt marks and owing marks, the withdrawal under the wait, a seat given
-  back and taken again), its invariant and promises. `LossMain.lean` runs it as a program.
+  risk rows' stamps, debt marks and owing marks, the pages' `wide_at`, the group-scoped wait
+  under bit 15 with each seat's wait bits, the withdrawal under the wait, a seat given back
+  and taken again), its invariant and promises. `LossMain.lean` runs it as a program.
 - `Main.lean`: the model as a program, one order or cancel per line on stdin, for the
   matching test.
 - `Hygiene.lean`: the axiom audit and the check that every cited name exists.

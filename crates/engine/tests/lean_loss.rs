@@ -17,6 +17,22 @@
 //! `settled_at` of each row, and the principal and the largest collateral withdrawal
 //! `withdraw_held` accepts of each seat.
 //!
+//! The group-scoped wait (bit 15) the same way: each market's group is its row's asset
+//! class (`group_of`); a row write stamps its page's `wide_at` through `PageStamp::apply`,
+//! the written row read before `stamped`, only while bit 15 is open; the waits are
+//! `wait_scope` over every row with its page's `wide_at` (`RowWait`), read at the moment,
+//! and a collateral withdrawal under bit 15 reads them through `ProfitWait::scope`. A seat's
+//! wait bits are read and written through `wait_bits_of` and `set_wait_bits`: a trade result
+//! or a settlement leaves the groups waiting before it, as `GroupWaits::known` writes them
+//! into a seat whose position changed; a collateral withdrawal or a move to spot under bit
+//! 15 keeps those of groups still waiting, and a vault claim sets every group, as the
+//! program writes them (`rewrite_seat`, `bind_to_every_group`). The withdrawal that empties
+//! a seat is `withdraw_held` then `close_seat_pooled`, both or neither. A group change and
+//! the opening of bit 15 are refused as the program refuses them (`check_group_move`,
+//! `require_group_wait_may_open`). The state line adds bit 15, `wait_scope`'s answer, each
+//! market's group, each page's `wide_at`, and each seat's bits and whether its profit
+//! waits.
+//!
 //! What the model takes as given is applied to the seat bytes directly, as the model
 //! applies it: a trade result credited or debited to collateral, one position per seat in
 //! slot 0, closed into collateral when it returns to flat, and a wound-down market's leg
@@ -35,11 +51,14 @@ mod common;
 use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
 use common::{ledger, sha, World, START};
 use noirwire_orderbook_engine::{
-    close_seat_pooled, deposit, principal_after_deposit, principal_after_withdrawal, principal_of,
-    set_principal, settlement_debt_marks, take_seat, withdraw, withdraw_held, Asset, Env, Hold,
-    LedgerHeader, LossRules, MarketRisk, PlannedGaps, ProfitWait, RiskRow, Seat, Trader, GROUPS,
-    MARKETS, MIN_GAP_BPS, ORACLE_DISLOCATED, ORACLE_HEALTHY, ORACLE_SETTLING, OWING_LAPSE,
-    RESERVED_SEATS, SESSION_CLOSED, SESSION_OPEN, SIDECAR_ROW_LEN, STATUS_ACTIVE, STATUS_PAUSED,
+    close_seat_pooled, deposit, group_of, init_risk_page, principal_after_deposit,
+    principal_after_withdrawal, principal_of, risk_page_header, set_principal, set_wait_bits,
+    settlement_debt_marks, take_seat, wait_bits_of, wait_scope, withdraw, withdraw_held, Asset,
+    Env, Hold, LedgerHeader, LossRules, MarketRisk, PageStamp, PlannedGaps, ProfitWait, RiskRow,
+    RowWait, Seat, Trader, WaitScope, GROUPS, MARKETS, MIN_GAP_BPS, ORACLE_DISLOCATED,
+    ORACLE_HEALTHY, ORACLE_SETTLING, OWING_LAPSE, RESERVED_SEATS, RISK_PAGE_SIZE,
+    RISK_ROWS_PER_PAGE, SESSION_CLOSED, SESSION_OPEN, SIDECAR_ROW_LEN, STATUS_ACTIVE,
+    STATUS_PAUSED,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -55,12 +74,27 @@ const MIN_PROFIT_WAIT: u32 = 3_600;
 const LAPSE: u64 = OWING_LAPSE.unsigned_abs();
 const PERP: u8 = 2;
 const SPOT_TOKEN: u8 = 0;
+/// The bits of every group, as a vault claim binds a seat.
+const EVERY_GROUP: u8 = (1 << GROUPS) - 1;
 
 #[derive(Clone, Debug)]
 struct Market {
     max_age: u32,
     im_bps: u16,
     mark: u64,
+    group: u8,
+}
+
+/// An asset class of group `group` as `group_of` reads it: crypto, a stock, a metal.
+fn class_of(group: u8) -> u8 {
+    let class = [0, 1, 3][usize::from(group)];
+    assert_eq!(group_of(class), Ok(usize::from(group)));
+    class
+}
+
+/// The flags of the groups in `mask`, group 0 first.
+fn group_flags(mask: u8) -> String {
+    (0..GROUPS).map(|g| flag(mask >> g & 1 == 1)).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -142,9 +176,19 @@ enum Op {
     /// The markets `settlement_debt_marks` marks or arms for the seat as it stands: a
     /// `Takeover` of its debt marks, else an `Owe` of its owing marks.
     ArmHeld(usize),
+    /// A vault claim credited to collateral.
+    Claim(usize, u64),
+    /// The collateral withdrawal that empties the seat, which is given back with it.
+    Leave(usize, u64),
+    /// `Leave` of the seat's whole collateral.
+    LeaveAll(usize),
+    /// The market moved to a group.
+    Group(usize, u8),
+    /// Bit 15 set or cleared.
+    Gate(bool),
 }
 
-const CLASSES: usize = 33;
+const CLASSES: usize = 38;
 
 impl Op {
     fn class(&self) -> usize {
@@ -182,6 +226,11 @@ impl Op {
             Op::Resume(..) => 30,
             Op::Owe(..) => 31,
             Op::ArmHeld(..) => 32,
+            Op::Claim(..) => 33,
+            Op::Leave(..) => 34,
+            Op::LeaveAll(..) => 35,
+            Op::Group(..) => 36,
+            Op::Gate(..) => 37,
         }
     }
 
@@ -222,7 +271,7 @@ impl Op {
             }
             Op::SpotOutAll(s) => Op::SpotOut(*s, engine.seat(*s).spot[0].available),
             Op::TickToEnd(delta) => {
-                let ends = engine.last_settled().saturating_add(i64::from(engine.wait));
+                let ends = engine.last_stamp().saturating_add(i64::from(engine.wait));
                 let gap = ends.saturating_sub(engine.now).max(0);
                 Op::Tick(shifted(u64::try_from(gap).unwrap_or(0), *delta))
             }
@@ -249,6 +298,9 @@ impl Op {
                 Op::Settle(held.unwrap_or(0), ids.clone())
             }
             Op::ArmHeld(s) => engine.armed(*s),
+            Op::LeaveAll(s) => {
+                Op::Leave(*s, u64::try_from(engine.seat(*s).collateral).unwrap_or(0))
+            }
             Op::Vacate(..) => panic!("an operation is expanded before it is resolved"),
             other => other.clone(),
         }
@@ -279,6 +331,10 @@ impl Op {
             Op::Owe(ids) => format!("owe {}", id_list(ids)),
             Op::WindDown(m) => format!("winddown {m}"),
             Op::Settle(s, ids) => format!("settle {s} {}", id_list(ids)),
+            Op::Claim(s, a) => format!("claim {s} {a}"),
+            Op::Leave(s, a) => format!("leave {s} {a}"),
+            Op::Group(m, g) => format!("group {m} {g}"),
+            Op::Gate(on) => format!("gate {}", if *on { "on" } else { "off" }),
             Op::WithdrawNear(..)
             | Op::OutNear(..)
             | Op::Flatten(..)
@@ -288,7 +344,8 @@ impl Op {
             | Op::CloseOut(..)
             | Op::SettleHeld(..)
             | Op::Vacate(..)
-            | Op::ArmHeld(..) => panic!("an operation is resolved before it is sent"),
+            | Op::ArmHeld(..)
+            | Op::LeaveAll(..) => panic!("an operation is resolved before it is sent"),
         }
     }
 }
@@ -328,6 +385,10 @@ struct Engine {
     index: Vec<u32>,
     keys: Vec<[u8; 32]>,
     rows: Vec<RiskRow>,
+    /// The bytes of each risk page that holds a market, read for its `wide_at`.
+    pages: Vec<Vec<u8>>,
+    /// Bit 15, the group-scoped wait.
+    group_wait: bool,
     now: i64,
     wait: u32,
     next_key: u8,
@@ -348,7 +409,16 @@ impl Engine {
                 status: STATUS_ACTIVE,
                 session: SESSION_OPEN,
                 oracle_health: ORACLE_HEALTHY,
+                asset_class: class_of(m.group),
                 ..RiskRow::default()
+            })
+            .collect();
+        let pages = (0..settings.markets.len().div_ceil(RISK_ROWS_PER_PAGE))
+            .map(|p| {
+                let mut page = vec![0; RISK_PAGE_SIZE];
+                let number = u8::try_from(p).expect("a page number fits a byte");
+                init_risk_page(&mut page, number).expect("every market of the model has a page");
+                page
             })
             .collect();
         let mut engine = Engine {
@@ -358,6 +428,8 @@ impl Engine {
             index: Vec::new(),
             keys: Vec::new(),
             rows,
+            pages,
+            group_wait: false,
             now: START,
             wait: settings.wait.max(MIN_PROFIT_WAIT),
             next_key: 0x40,
@@ -419,8 +491,14 @@ impl Engine {
             .fold(0, i64::max)
     }
 
-    fn last_settled(&self) -> i64 {
-        self.rows.iter().map(|row| row.settled_at).fold(0, i64::max)
+    /// The latest moment a wait runs from: a row's `settled_at` or a page's `wide_at`.
+    fn last_stamp(&self) -> i64 {
+        let pages = (0..self.pages.len()).map(|p| i64::from(self.wide_at(p)));
+        self.rows
+            .iter()
+            .map(|row| row.settled_at)
+            .chain(pages)
+            .fold(0, i64::max)
     }
 
     /// `require_transfer_free`: profit waits while a row is unsettled now or until the
@@ -432,12 +510,75 @@ impl Engine {
         })
     }
 
+    fn wide_at(&self, page: usize) -> u32 {
+        risk_page_header(&self.pages[page])
+            .expect("every page of the model reads")
+            .wide_at
+    }
+
+    /// `wait_scope` over every row with its page's `wide_at`, read at the moment: whether
+    /// every seat waits, and the groups that wait.
+    fn scope(&self) -> (bool, u8) {
+        let rows = self.rows.iter().enumerate().map(|(m, row)| RowWait {
+            row: *row,
+            wide_at: self.wide_at(m / RISK_ROWS_PER_PAGE),
+        });
+        wait_scope(rows, self.now, self.wait).expect("every row of the model has a group")
+    }
+
+    fn bits(&self, s: usize) -> u8 {
+        wait_bits_of(&self.sidecar, self.index[s]).expect("every seat has a sidecar row")
+    }
+
+    fn set_bits(&mut self, s: usize, bits: u8) {
+        set_wait_bits(&mut self.sidecar, self.index[s], bits)
+            .expect("every seat has a sidecar row");
+    }
+
+    /// Whether seat `s`'s profit waits: with bit 15 open, while every seat waits or a
+    /// group it is bound to waits, as `withdraw_held` reads `WaitScope`; else `waiting`.
+    fn waits(&self, s: usize) -> bool {
+        if self.group_wait {
+            let (wide, waiting) = self.scope();
+            wide || self.bits(s) & waiting != 0
+        } else {
+            self.waiting()
+        }
+    }
+
     fn hold(&self, s: usize) -> ProfitWait {
+        let scope = self.group_wait.then(|| {
+            let (wide, waiting) = self.scope();
+            WaitScope {
+                wide,
+                waiting,
+                bits: self.bits(s),
+            }
+        });
         ProfitWait {
             principal: self.principal(s),
             wait: self.wait,
             last_unsettled: self.last_unsettled(),
+            scope,
         }
+    }
+
+    /// `rewrite_seat`: with bit 15 open, a seat that took collateral out keeps the bits of
+    /// the groups in `waiting`.
+    fn keep_waiting(&mut self, s: usize, waiting: u8) {
+        if self.group_wait {
+            let bits = self.bits(s);
+            self.set_bits(s, bits & waiting);
+        }
+    }
+
+    /// A seat whose position or collateral a call `done` changed holds the bits of the
+    /// groups `waiting` before the call, as `GroupWaits::known` writes them.
+    fn bind(&mut self, s: usize, done: bool, waiting: u8) -> bool {
+        if done {
+            self.set_bits(s, waiting);
+        }
+        done
     }
 
     /// The collateral withdrawal of `amount` from seat `s`, on these bytes, as
@@ -500,11 +641,60 @@ impl Engine {
     fn withdraw(&mut self, s: usize, amount: u64) -> bool {
         let before = self.seat(s).collateral;
         let principal = self.principal(s);
+        let (_, waiting) = self.scope();
         if !self.try_withdraw(s, amount) {
             return false;
         }
         self.set_principal(s, principal_after_withdrawal(principal, before, amount));
+        self.keep_waiting(s, waiting);
         true
+    }
+
+    /// The collateral withdrawal of `amount` that empties seat `s`, then the seat given
+    /// back (`close_seat_pooled`): both, or neither.
+    fn leave(&mut self, s: usize, amount: u64) -> bool {
+        let before = self.clone();
+        if self.withdraw(s, amount) && self.give_back(s) {
+            return true;
+        }
+        *self = before;
+        false
+    }
+
+    /// A vault claim of `amount` credited to collateral, which binds the seat to every
+    /// group (`bind_to_every_group`).
+    fn claim(&mut self, s: usize, amount: u64) -> bool {
+        let done = amount > 0 && self.credit(s, i64::try_from(amount).unwrap_or(i64::MAX));
+        self.bind(s, done, EVERY_GROUP)
+    }
+
+    /// `check_group_move`: a move of market `m` to another group is refused while its row
+    /// is unsettled, carries an owing mark or is inside the wait after its `settled_at`;
+    /// then the row takes an asset class of group `group`.
+    fn regroup(&mut self, m: usize, group: u8) -> bool {
+        let Some(row) = self.rows.get(m).copied() else {
+            return false;
+        };
+        let same = group_of(row.asset_class) == Ok(usize::from(group));
+        let settled = !row.is_unsettled()
+            && row.owing == 0
+            && self.now >= row.settled_at.saturating_add(i64::from(self.wait));
+        if !same && !settled {
+            return false;
+        }
+        let class = class_of(group);
+        self.write(m, |row| row.asset_class = class);
+        true
+    }
+
+    /// `require_group_wait_may_open`: opening bit 15 is refused while profit waits across
+    /// the exchange; any other change of it passes.
+    fn gate(&mut self, on: bool) -> bool {
+        let fits = !on || self.group_wait || !self.waiting();
+        if fits {
+            self.group_wait = on;
+        }
+        fits
     }
 
     fn deposit(&mut self, s: usize, asset: Asset, amount: u64) -> bool {
@@ -551,11 +741,13 @@ impl Engine {
     }
 
     /// `transfer_next`: refused out of collateral while profit waits, then
-    /// `move_between_balances`, then the principal moved with the money.
+    /// `move_between_balances`, then the principal moved with the money, and out of
+    /// collateral under bit 15 the bits of the groups still waiting kept.
     fn transfer(&mut self, s: usize, amount: u64, to_collateral: bool) -> bool {
-        if !to_collateral && self.waiting() {
+        if !to_collateral && self.waits(s) {
             return false;
         }
+        let (_, waiting) = self.scope();
         let (from, to) = if to_collateral {
             (Asset::Spot(SPOT_TOKEN), Asset::Collateral)
         } else {
@@ -580,6 +772,7 @@ impl Engine {
         let after = if to_collateral {
             principal_after_deposit(principal, before, amount)
         } else {
+            self.keep_waiting(s, waiting);
             principal_after_withdrawal(principal, before, amount)
         };
         self.set_principal(s, after);
@@ -641,12 +834,26 @@ impl Engine {
     }
 
     /// `refresh_row`: `change` applied to market `m`'s row, the result stamped and
-    /// written only when it differs from the row stored.
+    /// written only when it differs from the row stored, and its page's `wide_at` stamped
+    /// by `PageStamp::apply`, the result read before `stamped`, while bit 15 is open.
     fn write(&mut self, m: usize, change: impl FnOnce(&mut RiskRow)) {
         let stored = self.rows[m];
         let mut refreshed = stored;
         change(&mut refreshed);
         if refreshed != stored {
+            let stamp = if self.group_wait {
+                PageStamp::On
+            } else {
+                PageStamp::Off
+            };
+            stamp
+                .apply(
+                    &mut self.pages[m / RISK_ROWS_PER_PAGE],
+                    &stored,
+                    &refreshed,
+                    self.now,
+                )
+                .expect("every page of the model takes a stamp");
             self.rows[m] = refreshed.stamped(&stored, self.now);
         }
     }
@@ -678,14 +885,15 @@ impl Engine {
     }
 
     /// What `settlement_debt_marks` marks or arms for seat `s` as it stands, every market
-    /// of the book in one group planned to gap `MIN_GAP_BPS`, the paused ones named: a
-    /// takeover of its debt marks, else an arming of its owing marks, which is empty for
-    /// a seat that is not below zero.
+    /// of the book a seat may hold (the first `MARKETS`) in one group planned to gap
+    /// `MIN_GAP_BPS`, the paused ones named: a takeover of its debt marks, else an arming of
+    /// its owing marks, which is empty for a seat that is not below zero.
     fn armed(&self, s: usize) -> Op {
         let seat = self.seat(s);
         let market = usize::from(seat.slot_markets[0]).saturating_sub(1);
-        let book = (0..self.rows.len()).fold(0u64, |mask, m| mask | (1 << m));
-        let paused = (0..self.rows.len())
+        let held = self.rows.len().min(MARKETS);
+        let book = (0..held).fold(0u64, |mask, m| mask | (1 << m));
+        let paused = (0..held)
             .filter(|m| self.rows[*m].status == STATUS_PAUSED)
             .fold(0u64, |mask, m| mask | (1 << m));
         let mut markets = [0u64; GROUPS];
@@ -783,6 +991,7 @@ impl Engine {
     }
 
     fn run(&mut self, op: &Op) -> String {
+        let (_, waiting) = self.scope();
         let done = match op {
             Op::Deposit(s, a) => self.deposit(*s, Asset::Collateral, *a),
             Op::Spot(s, a) => self.deposit(*s, Asset::Spot(SPOT_TOKEN), *a),
@@ -790,9 +999,18 @@ impl Engine {
             Op::SpotOut(s, a) => self.spot_out(*s, *a),
             Op::Out(s, a) => self.transfer(*s, *a, false),
             Op::In(s, a) => self.transfer(*s, *a, true),
-            Op::Gain(s, a) => self.credit(*s, i64::try_from(*a).unwrap_or(i64::MAX)),
-            Op::Lose(s, a) => self.credit(*s, -i64::try_from(*a).unwrap_or(i64::MAX)),
-            Op::Trade(s, m, q, p) => self.trade(*s, *m, *q, *p),
+            Op::Gain(s, a) => {
+                let done = self.credit(*s, i64::try_from(*a).unwrap_or(i64::MAX));
+                self.bind(*s, done, waiting)
+            }
+            Op::Lose(s, a) => {
+                let done = self.credit(*s, -i64::try_from(*a).unwrap_or(i64::MAX));
+                self.bind(*s, done, waiting)
+            }
+            Op::Trade(s, m, q, p) => {
+                let done = self.trade(*s, *m, *q, *p);
+                self.bind(*s, done, waiting)
+            }
             Op::GiveBack(s) => self.give_back(*s),
             Op::Retake => {
                 return match self.retake() {
@@ -845,7 +1063,14 @@ impl Engine {
                 true
             }
             Op::WindDown(m) => self.wind_down(*m),
-            Op::Settle(s, ids) => self.settle(*s, ids),
+            Op::Settle(s, ids) => {
+                let done = self.settle(*s, ids);
+                self.bind(*s, done, waiting)
+            }
+            Op::Claim(s, a) => self.claim(*s, *a),
+            Op::Leave(s, a) => self.leave(*s, *a),
+            Op::Group(m, g) => self.regroup(*m, *g),
+            Op::Gate(on) => self.gate(*on),
             Op::WithdrawNear(..)
             | Op::OutNear(..)
             | Op::Flatten(..)
@@ -855,7 +1080,8 @@ impl Engine {
             | Op::CloseOut(..)
             | Op::SettleHeld(..)
             | Op::Vacate(..)
-            | Op::ArmHeld(..) => panic!("an operation is resolved before it runs"),
+            | Op::ArmHeld(..)
+            | Op::LeaveAll(..) => panic!("an operation is resolved before it runs"),
         };
         if done { "ok" } else { "refused" }.to_string()
     }
@@ -877,10 +1103,18 @@ impl Engine {
     }
 
     fn state_line(&self) -> String {
-        let mut fields = vec![format!("state {} {}", self.now, flag(self.waiting()))];
+        let (wide, waiting) = self.scope();
+        let mut fields = vec![format!(
+            "state {} {} {} {} {}",
+            self.now,
+            flag(self.waiting()),
+            flag(self.group_wait),
+            flag(wide),
+            group_flags(waiting)
+        )];
         for (m, row) in self.rows.iter().enumerate() {
             fields.push(format!(
-                "{m}:{}:{}:{}:{}:{}:{}:{}:{}",
+                "{m}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                 flag(row.session == SESSION_CLOSED),
                 flag(row.status == STATUS_PAUSED),
                 flag(row.wound_down != 0),
@@ -888,18 +1122,24 @@ impl Engine {
                 flag(row.owing != 0),
                 flag(row.market_risk().is_fresh(self.now)),
                 flag(row.is_unsettled_at(self.now)),
-                row.settled_at
+                row.settled_at,
+                group_of(row.asset_class).expect("every row of the model has a group")
             ));
+        }
+        for p in 0..self.pages.len() {
+            fields.push(format!("p{p}:{}", self.wide_at(p)));
         }
         for s in 0..self.index.len() {
             let seat = self.seat(s);
             fields.push(format!(
-                "{s}:{}:{}:{}:{}:{}",
+                "{s}:{}:{}:{}:{}:{}:{}:{}",
                 flag(seat.is_open()),
                 seat.collateral,
                 seat.spot[usize::from(SPOT_TOKEN)].available,
                 self.principal(s),
-                self.limit(s)
+                self.limit(s),
+                group_flags(self.bits(s)),
+                flag(self.waits(s))
             ));
         }
         fields.join(" ")
@@ -921,7 +1161,7 @@ fn config_line(settings: &Settings) -> String {
     let markets: Vec<String> = settings
         .markets
         .iter()
-        .map(|m| format!("{}:{}:{}", m.max_age, m.im_bps, m.mark))
+        .map(|m| format!("{}:{}:{}:{}", m.max_age, m.im_bps, m.mark, m.group))
         .collect();
     format!(
         "config {} {} {} {START} {}",
@@ -934,19 +1174,25 @@ fn config_line(settings: &Settings) -> String {
 
 fn settings() -> impl Strategy<Value = Settings> {
     let market = (
-        prop::sample::select(vec![0u32, 1, 60, 600]),
+        prop::sample::select(vec![0u32, 1, 60, 600, 5_000]),
         prop::sample::select(vec![0u16, 500, 1_000, 10_000]),
         prop::sample::select(vec![1u64, 1_000, 1_500]),
+        prop::sample::select(vec![0u8, 1, 2]),
     )
-        .prop_map(|(max_age, im_bps, mark)| Market {
+        .prop_map(|(max_age, im_bps, mark, group)| Market {
             max_age,
             im_bps,
             mark,
+            group,
         });
+    let markets = prop_oneof![
+        9 => prop::collection::vec(market.clone(), 1..=3),
+        1 => prop::collection::vec(market, RISK_ROWS_PER_PAGE + 1),
+    ];
     (
         1..=3usize,
         prop::sample::select(vec![0u32, 1, 3_599, 3_600, 3_601, 7_200, 604_800]),
-        prop::collection::vec(market, 1..=3),
+        markets,
     )
         .prop_map(|(seats, wait, markets)| Settings {
             seats,
@@ -960,6 +1206,7 @@ fn op(settings: &Settings) -> BoxedStrategy<Op> {
     let markets = settings.markets.len();
     let seat = move || 0..seats;
     let market = move || 0..markets;
+    let held = move || 0..markets.min(MARKETS);
     let amount = || prop_oneof![Just(0u64), 1..=50u64, 1..=5_000u64, Just(1_000u64)];
     let ids = move || prop::collection::vec(0..=markets, 0..=3);
     let price = || prop::sample::select(vec![1u64, 500, 999, 1_000, 1_001, 1_500, 2_000]);
@@ -980,7 +1227,7 @@ fn op(settings: &Settings) -> BoxedStrategy<Op> {
         2 => (seat(), amount()).prop_map(|(s, a)| Op::In(s, a)),
         2 => (seat(), amount()).prop_map(|(s, a)| Op::Gain(s, a)),
         2 => (seat(), amount()).prop_map(|(s, a)| Op::Lose(s, a)),
-        3 => (seat(), market(), prop_oneof![-5..=-1i64, 1..=5i64], price())
+        3 => (seat(), held(), prop_oneof![-5..=-1i64, 1..=5i64], price())
             .prop_map(|(s, m, q, p)| Op::Trade(s, m, q, p)),
         1 => seat().prop_map(Op::GiveBack),
         3 => Just(Op::Retake),
@@ -1023,6 +1270,12 @@ fn op(settings: &Settings) -> BoxedStrategy<Op> {
         1 => seat().prop_map(Op::Empty),
         1 => seat().prop_map(Op::SpotOutAll),
         2 => (-2..=2i8).prop_map(Op::TickToEnd),
+        2 => (seat(), amount()).prop_map(|(s, a)| Op::Claim(s, a)),
+        1 => (seat(), amount()).prop_map(|(s, a)| Op::Leave(s, a)),
+        2 => seat().prop_map(Op::LeaveAll),
+        2 => (market(), prop::sample::select(vec![0u8, 1, 2]))
+            .prop_map(|(m, g)| Op::Group(m, g)),
+        2 => prop::sample::select(vec![true, true, false]).prop_map(Op::Gate),
     ]
     .boxed()
 }
@@ -1043,14 +1296,19 @@ fn case() -> impl Strategy<Value = Case> {
                 .map(|(s, a)| Op::Deposit(s, a))
                 .collect::<Vec<_>>()
         });
-        let rest = prop::collection::vec(op(&settings), 0..=MOST_OPERATIONS - seats);
-        (Just(settings), start, rest).prop_map(|(settings, mut operations, rest)| {
-            operations.extend(rest);
-            Case {
-                settings,
-                operations,
-            }
-        })
+        let rest = prop::collection::vec(op(&settings), 0..=MOST_OPERATIONS - seats - 1);
+        (Just(settings), prop::bool::ANY, start, rest).prop_map(
+            |(settings, open, mut operations, rest)| {
+                if open {
+                    operations.insert(0, Op::Gate(true));
+                }
+                operations.extend(rest);
+                Case {
+                    settings,
+                    operations,
+                }
+            },
+        )
     })
 }
 
@@ -1098,23 +1356,35 @@ fn compare(binary: &str, case: &Case) -> Result<(), String> {
     Ok(())
 }
 
-fn named(seats: usize, wait: u32, markets: &[(u32, u16, u64)], operations: Vec<Op>) -> Case {
+fn named(seats: usize, wait: u32, markets: &[(u32, u16, u64, u8)], operations: Vec<Op>) -> Case {
     Case {
         settings: Settings {
             seats,
             wait,
             markets: markets
                 .iter()
-                .map(|&(max_age, im_bps, mark)| Market {
+                .map(|&(max_age, im_bps, mark, group)| Market {
                     max_age,
                     im_bps,
                     mark,
+                    group,
                 })
                 .collect(),
         },
         operations,
     }
 }
+
+const STOPPED_FEED: &str =
+    "a stock feed that stops with no write holds a crypto seat bound to no group";
+const OWING_WRITE: &str =
+    "a price written on a row that owes after the second of its arming does not stamp its page";
+const SAME_SECOND: &str =
+    "a price written in the second of the arming stamps the page with that second";
+const LAPSE_WRITE: &str =
+    "the write at which an owing mark lapses leaves the page stamped at the arming";
+const PAUSE_PAST_LAPSE: &str =
+    "a pause past the lapse holds a record only before the stamp and does not stamp its page";
 
 /// The edges the promises turn on, each as the shortest run that reaches it.
 fn named_cases() -> Vec<(&'static str, Case)> {
@@ -1125,7 +1395,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 1,
                 3_600,
-                &[(600, 1_000, 1_000)],
+                &[(600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 1_000),
                     Gain(0, 500),
@@ -1145,7 +1415,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 2,
                 0,
-                &[(60, 1_000, 1_000), (60, 1_000, 1_000)],
+                &[(60, 1_000, 1_000, 0), (60, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 2_000),
                     Deposit(1, 2_000),
@@ -1168,7 +1438,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 2,
                 7_200,
-                &[(600, 500, 1_500)],
+                &[(600, 500, 1_500, 0)],
                 vec![
                     Deposit(0, 3_000),
                     Deposit(1, 1_000),
@@ -1188,7 +1458,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 1,
                 3_600,
-                &[(600, 1_000, 1_000)],
+                &[(600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 1_000),
                     Gain(0, 500),
@@ -1209,7 +1479,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 1,
                 0,
-                &[(60, 1_000, 1_000), (600, 1_000, 1_000)],
+                &[(60, 1_000, 1_000, 0), (600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 1_000),
                     Gain(0, 100),
@@ -1229,7 +1499,11 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 2,
                 3_601,
-                &[(600, 1_000, 1_000), (600, 1_000, 1_000), (600, 0, 1)],
+                &[
+                    (600, 1_000, 1_000, 0),
+                    (600, 1_000, 1_000, 0),
+                    (600, 0, 1, 0),
+                ],
                 vec![
                     Deposit(0, 5_000),
                     Deposit(1, 5_000),
@@ -1251,7 +1525,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 1,
                 0,
-                &[(600, 1_000, 1_000)],
+                &[(600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 1_000),
                     Gain(0, 500),
@@ -1276,7 +1550,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 1,
                 0,
-                &[(600, 1_000, 1_000)],
+                &[(600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 1_000),
                     Gain(0, 500),
@@ -1298,7 +1572,7 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             named(
                 1,
                 0,
-                &[(600, 1_000, 1_000), (600, 1_000, 1_000)],
+                &[(600, 1_000, 1_000, 0), (600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 1_000),
                     Gain(0, 500),
@@ -1318,11 +1592,239 @@ fn named_cases() -> Vec<(&'static str, Case)> {
             ),
         ),
         (
+            "a trade result binds the seat to every group then waiting, not only its market's",
+            named(
+                1,
+                0,
+                &[(100, 1_000, 10, 0), (100, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    SetHealth(1, Health::Dislocated),
+                    Trade(0, 0, 1, 10),
+                    Trade(0, 0, -1, 20),
+                    SetHealth(1, Health::Healthy),
+                    Withdraw(0, 1_010),
+                    Withdraw(0, 1_000),
+                ],
+            ),
+        ),
+        (
+            "an incident older than the wait still binds the seat that trades during it",
+            named(
+                1,
+                0,
+                &[(100, 1_000, 10, 0), (100, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    SetHealth(1, Health::Dislocated),
+                    Tick(4_000),
+                    Trade(0, 0, 1, 10),
+                    Trade(0, 0, -1, 20),
+                    SetHealth(1, Health::Healthy),
+                    Withdraw(0, 1_010),
+                    Withdraw(0, 1_000),
+                ],
+            ),
+        ),
+        (
+            "bit 15 opens only once the wait after a cleared record has passed",
+            named(
+                2,
+                0,
+                &[(100, 1_000, 10, 0), (100, 1_000, 10, 1)],
+                vec![
+                    Deposit(1, 1_000),
+                    Gain(1, 10),
+                    Record(1, 5),
+                    Record(1, 0),
+                    Gate(true),
+                    TickToEnd(-1),
+                    Gate(true),
+                    Tick(1),
+                    Gate(true),
+                    Record(1, 5),
+                    Gate(true),
+                    Record(1, 0),
+                    Withdraw(1, 1_010),
+                    TickToEnd(0),
+                    Withdraw(1, 1_010),
+                ],
+            ),
+        ),
+        (
+            STOPPED_FEED,
+            named(
+                1,
+                0,
+                &[(100_000, 1_000, 10, 0), (5_000, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Trade(0, 0, 1, 10),
+                    Trade(0, 0, -1, 20),
+                    Owe(vec![1]),
+                    Tick(3_600),
+                    Tick(1_400),
+                    Tick(1),
+                    Withdraw(0, 1_010),
+                    Withdraw(0, 1_000),
+                ],
+            ),
+        ),
+        (
+            OWING_WRITE,
+            named(
+                1,
+                0,
+                &[(100_000, 1_000, 10, 0), (5_000, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Gain(0, 10),
+                    Owe(vec![1]),
+                    Tick(600),
+                    Price(1, 10),
+                    Tick(2_999),
+                    Withdraw(0, 1_010),
+                    Tick(1),
+                    Withdraw(0, 1_010),
+                ],
+            ),
+        ),
+        (
+            SAME_SECOND,
+            named(
+                1,
+                0,
+                &[(100_000, 1_000, 10, 0), (5_000, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Gain(0, 10),
+                    Owe(vec![1]),
+                    Price(1, 11),
+                    TickToEnd(-1),
+                    Withdraw(0, 1_010),
+                    Tick(1),
+                    Withdraw(0, 1_010),
+                ],
+            ),
+        ),
+        (
+            LAPSE_WRITE,
+            named(
+                1,
+                0,
+                &[(100_000, 1_000, 10, 0), (5_000, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Gain(0, 10),
+                    Owe(vec![1]),
+                    Tick(LAPSE),
+                    Price(1, 11),
+                    Tick(3_599 - LAPSE),
+                    Withdraw(0, 1_010),
+                    Tick(1),
+                    Withdraw(0, 1_010),
+                ],
+            ),
+        ),
+        (
+            PAUSE_PAST_LAPSE,
+            named(
+                1,
+                0,
+                &[(100_000, 1_000, 10, 0), (5_000, 1_000, 10, 1)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Gain(0, 10),
+                    Owe(vec![1]),
+                    Tick(3_599),
+                    Withdraw(0, 1_010),
+                    Tick(1),
+                    Pause(1),
+                    Withdraw(0, 1_010),
+                ],
+            ),
+        ),
+        (
+            "a claim binds every group, and the withdrawal that empties a seat gives it back bare",
+            named(
+                2,
+                0,
+                &[(600, 1_000, 1_000, 0), (600, 1_000, 1_000, 2)],
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Deposit(1, 500),
+                    SetHealth(0, Health::Dislocated),
+                    Claim(0, 50),
+                    Gain(1, 10),
+                    SetHealth(0, Health::Healthy),
+                    Leave(1, 510),
+                    Leave(1, 500),
+                    Withdraw(0, 1_050),
+                    TickToEnd(0),
+                    LeaveAll(1),
+                    Retake,
+                    WithdrawNear(0, 0),
+                ],
+            ),
+        ),
+        (
+            "a market changes group only once settled and out of its wait, or to its own group",
+            named(
+                1,
+                0,
+                &[(600, 1_000, 1_000, 0), (600, 1_000, 1_000, 1)],
+                vec![
+                    Deposit(0, 1_000),
+                    Record(0, 5),
+                    Group(0, 1),
+                    Group(0, 0),
+                    Record(0, 0),
+                    Group(0, 2),
+                    TickToEnd(0),
+                    Group(0, 2),
+                    Owe(vec![0]),
+                    TickToEnd(0),
+                    Group(0, 1),
+                    Group(0, 2),
+                ],
+            ),
+        ),
+        (
+            "a record on the second page stamps that page and holds every seat",
+            named(
+                1,
+                0,
+                &[
+                    [(600, 1_000, 1_000, 0); RISK_ROWS_PER_PAGE].as_slice(),
+                    &[(600, 1_000, 1_000, 2)],
+                ]
+                .concat(),
+                vec![
+                    Gate(true),
+                    Deposit(0, 1_000),
+                    Gain(0, 10),
+                    Record(8, 5),
+                    Record(8, 0),
+                    Withdraw(0, 1_010),
+                    TickToEnd(0),
+                    Withdraw(0, 1_010),
+                ],
+            ),
+        ),
+        (
             "a seat not below zero arms nothing, and one below zero arms its leg that may act",
             named(
                 1,
                 0,
-                &[(600, 1_000, 1_000)],
+                &[(600, 1_000, 1_000, 0)],
                 vec![
                     Deposit(0, 2_000),
                     Trade(0, 0, 1, 1_000),
@@ -1360,6 +1862,51 @@ fn a_seat_arms_its_leg_that_may_act_only_once_it_is_below_zero() {
         engine.run(&op);
     }
     assert_eq!(armed, ["owe -", "owe 0", "takeover 0"]);
+}
+
+/// The engine's replies to the named case `name`, read without the model, and after each
+/// whether seat 0's profit waits.
+fn replies(name: &str) -> (Vec<String>, Vec<bool>) {
+    let (_, case) = named_cases()
+        .into_iter()
+        .find(|(named, _)| *named == name)
+        .expect("the case is named");
+    let mut engine = Engine::new(&case.settings);
+    case.operations
+        .iter()
+        .flat_map(Op::expanded)
+        .map(|planned| {
+            let op = planned.resolve(&engine);
+            let reply = engine.run(&op);
+            (reply, engine.waits(0))
+        })
+        .unzip()
+}
+
+/// With bit 15 open: a stock feed that stops after an arming holds a seat bound to no
+/// group from the second its mark goes stale, with no row written; a write of a row that
+/// owes stamps its page only when it leaves `settled_at` at its moment, so a price written
+/// in the second of the arming leaves the stamp at that second, and neither a later price,
+/// nor the write at which the mark lapses, nor a pause past the lapse, which holds a record
+/// only before `stamped` ends the mark, holds a seat past the exchange-wide wait.
+#[test]
+fn an_owing_mark_holds_every_seat_through_its_page_and_at_the_moment() {
+    let ok = |n: usize| vec!["ok".to_string(); n];
+    let refused = || vec!["refused".to_string()];
+    let (answers, waits) = replies(STOPPED_FEED);
+    assert_eq!(answers, [ok(8), refused(), ok(1)].concat());
+    assert_eq!(
+        waits,
+        [false, false, false, false, true, false, false, true, true, true],
+        "the seat waits after the arming, not after the wait, and again once the mark is stale"
+    );
+    assert_eq!(replies(OWING_WRITE).0, [ok(7), refused(), ok(2)].concat());
+    assert_eq!(replies(SAME_SECOND).0, [ok(6), refused(), ok(2)].concat());
+    assert_eq!(replies(LAPSE_WRITE).0, [ok(7), refused(), ok(2)].concat());
+    assert_eq!(
+        replies(PAUSE_PAST_LAPSE).0,
+        [ok(5), refused(), ok(3)].concat()
+    );
 }
 
 #[test]

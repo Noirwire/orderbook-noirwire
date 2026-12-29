@@ -11,33 +11,61 @@ and debt mark (`RiskRow::stamped`, `RiskRow::is_unsettled` in
 (`close_seat_pooled`).
 
 A state holds the clock, the wait (the setting, never below `MIN_WAIT`), the risk row of
-each perp market and each seat. A row carries what the wait reads of it: the mark, when it
-was published and how old it may be, the health, the recorded shortfall, the session, the
-operator's pause (`halted`, the row's status), the wind-down (`wound`, the row's
-`wound_down` byte), the debt mark, the owing mark and `settledAt`. A wound-down row's mark
-is its settlement price, so it is never fresh. Every write of a row goes through
-`writeRow`, which, as the program's `refresh_row` does, writes only a row that changed, and
-then stamps it (`stamped`): the debt mark goes when the row's mark may act (`mayAct`: open,
-not paused, healthy, not wound down and fresh) and becomes an owing mark; the owing mark
-lapses at a write that finds the stored row's mark acting `OWING_LAPSE` seconds after its
-`settledAt`; and `settledAt` becomes the time of the write when the row was unsettled at
-that moment before or after it (`unsettledAt`: an incident open, a shortfall recorded, a
-debt marked, or an owing mark while the mark may not act).
+each perp market, each seat, gate bit 15 (`group_wait`) and the `wide_at` of each risk
+page. A row carries what the wait reads of it: the mark, when it was published and how old
+it may be, the health, the recorded shortfall, the session, the operator's pause (`halted`,
+the row's status), the wind-down (`wound`, the row's `wound_down` byte), the debt mark, the
+owing mark, the market's group (`group_of` of its asset class), `settledAt`, and `wideAt`,
+the last write that stamped the row's page. A wound-down row's mark is its settlement
+price, so it is never fresh. Every write of a row goes through `writeRow`, which, as the
+program's `refresh_row` does, writes only a row that changed, and then stamps it
+(`stamped`): the debt mark goes when the row's mark may act (`mayAct`: open, not paused,
+healthy, not wound down and fresh) and becomes an owing mark; the owing mark lapses at a
+write that finds the stored row's mark acting `OWING_LAPSE` seconds after its `settledAt`;
+`settledAt` becomes the time of the write when the row was unsettled at that moment before
+or after it (`unsettledAt`: an incident open, a shortfall recorded, a debt marked, or an
+owing mark while the mark may not act). While bit 15 is open, a write stamps its page's
+`wide_at` (page header bytes 18 to 21) with its time when the stored row, or the row it
+writes once stamped, holds a record at that moment (`recordAt`: a shortfall, a debt mark, or
+an owing mark while the mark may not act), or when the row it writes carries an owing mark
+stamped at that moment, as the arming and every write in its second do (`stampsWide`, the
+engine's `RiskRow::stamps_page`). Each of these writes leaves `settledAt` at the moment, so
+a page stamp is never later than the `settledAt` of the row that made it; a pausing write
+past the lapse holds a record before the stamp and none after, since the stamp ends the
+mark, and so does not stamp. With bit 15 closed no page byte moves.
+The engine keeps no per-row stamp; the row's `wideAt` is stamped here with its page, only to
+state that the page stamp is the latest of its rows'.
 
-A seat carries its collateral, one spot balance, its principal and one position (`lots`
-lots on market `pm` with its `quote`), which is its unrealized profit. Three figures are
-kept for the promises only and never read by an operation: what the owner paid in, what it
-took out of custody, and `released`, the most profit (what it holds and took out, less what
-it paid in) seen at a moment when nothing waited. `observe` updates `released` after every
-operation; a retake starts the three again from zero for the new owner.
+A seat carries its collateral, one spot balance, its principal, one position (`lots` lots
+on market `pm` with its `quote`), which is its unrealized profit, and its wait bits, the
+groups its profit is bound to (sidecar row flags, bits 5 to 7). Three figures are kept for
+the promises only and never read by an operation: what the owner paid in, what it took out
+of custody, and `released`, the most profit (what it holds and took out, less what it paid
+in) seen at a moment when the seat's profit did not wait. `observe` updates `released`
+after every operation; a retake starts the three again from zero for the new owner.
 
-Profit waits (`waiting`) while any row is unsettled at the moment, or until `wait` seconds
-after the latest `settledAt`, as `withdraw_loss` reads the rows. While it waits a collateral
-withdrawal above the smaller of the principal and the collateral is refused; at or below
-it, and always when nothing waits, the withdrawal needs a fresh mark on the position's
-market, collateral that covers it, and equity after it of at least initial margin, the
-requirement compared multiplied by 10,000 as the engine compares it. `limit` is the largest
-amount that passes (`withdrawOk_iff`).
+Today's exchange-wide wait (`waiting`): any row is unsettled at the moment, or `wait`
+seconds have not passed since the latest `settledAt`, as `withdraw_loss` reads the rows.
+With bit 15 open the wait is scoped by group (`seatWaits`): every seat waits while any row
+has an incident or a record at the moment, or within `wait` of a page's `wide_at`
+(`waitAll`); a seat also waits while a group it is bound to waits (`waitG`: a row of the
+group has an incident or a record at the moment, or `wait` has not passed since its
+`settledAt`). Every reader evaluates at the moment of the call, since a feed that stops
+writes nothing. A trade result, a settlement and a vault claim bind the seat to every group
+then waiting (a claim to every group), whatever market they are on; a collateral withdrawal
+or a move to spot that succeeds while bit 15 is open keeps only the bits of groups still
+waiting; a seat given back, by itself or by the withdrawal that empties it, holds no bits.
+The bits are written whatever bit 15 holds. With bit 15 closed every seat waits on
+`waiting`, as before. Bit 15 opens only while `waiting` does not hold
+(`require_group_wait_may_open`; setting it while open changes nothing), and a market
+changes group only while its row is settled, carries no owing mark and is outside its
+trailing wait (`check_group_move`; a move to its own group changes nothing).
+
+While a seat's profit waits a collateral withdrawal above the smaller of the principal and
+the collateral is refused; at or below it, and always when the seat does not wait, the
+withdrawal needs a fresh mark on the position's market, collateral that covers it, and
+equity after it of at least initial margin, the requirement compared multiplied by 10,000
+as the engine compares it. `limit` is the largest amount that passes (`withdrawOk_iff`).
 
 A takeover or a settlement names the markets it leaves a debt on, and every one of them
 that is a market of the book, not wound down and whose mark may not act takes the mark,
@@ -58,11 +86,13 @@ pool and isolated buckets, the frozen-mark and edge valuations of a leg whose ma
 act (every position here needs a fresh mark to withdraw), the insurance and fee seats, the
 wind-down's own settlement price (here a leg settles at the row's mark, which no price moves
 once the market is wound down), the choice of markets a takeover or a settlement names
-(`debt_marks_on` reads the seat's other legs, which the model does not hold), and any
-refusal of a session change, a price, a health change, a pause or a resume that the program
-makes on its own: here each is refused only on a wound-down market, and a trade only on a
-paused one. The counterparty of every trade result and position is outside the model. The
-bits are taken as set: the pool is on and the profit wait applies.
+(`debt_marks_on` reads the seat's other legs, which the model does not hold), the seats a
+takeover moves (each is a trade result here), a call that cannot read every perp row (here
+every call reads them all, so no trade binds a seat to every group for want of a row), the
+sizing checks, and any refusal of a session change, a price, a health change, a pause or a
+resume that the program makes on its own: here each is refused only on a wound-down market,
+and a trade only on a paused one. The counterparty of every trade result and position is
+outside the model. The pool is on and the profit wait applies.
 -/
 
 namespace NoirWire.Loss
@@ -73,6 +103,9 @@ def MIN_WAIT : Nat := 3600
 /-- `OWING_LAPSE`: how long, in one stretch, a market's mark must act before its owing mark
 lapses. -/
 def OWING_LAPSE : Nat := 900
+
+/-- Rows a risk page holds: market `m` is row `m % 8` of page `m / 8`. -/
+def ROWS_PER_PAGE : Nat := 8
 
 inductive Health where
   | healthy
@@ -93,7 +126,9 @@ structure Row where
   wound : Bool
   debt : Bool
   owing : Bool
+  group : Nat
   settledAt : Nat
+  wideAt : Nat
   deriving DecidableEq, Repr
 
 /-- `MarketRisk::is_fresh`: not wound down (a wound-down market's mark is its settlement
@@ -118,6 +153,15 @@ at `now`, since a feed that stops writes nothing. -/
 def Row.unsettledAt (r : Row) (now : Nat) : Bool :=
   decide (r.unsettled = true ∨ (r.owing = true ∧ r.mayAct now = false))
 
+/-- An incident open: dislocated or settling (a wind-down settles). -/
+def Row.incident (r : Row) : Bool := decide (r.health ≠ .healthy)
+
+/-- `RiskRow::has_record_at`: a shortfall recorded, a debt marked, or an owing mark while the
+mark may not act, read at `now`: a debt nobody has booked, which can back a winner in any
+group. -/
+def Row.recordAt (r : Row) (now : Nat) : Bool :=
+  decide (r.shortfall ≠ 0 ∨ r.debt = true ∨ (r.owing = true ∧ r.mayAct now = false))
+
 /-- `RiskRow::owed`: the owing mark armed at `now`, which stamps `settledAt`. -/
 def Row.owed (r : Row) (now : Nat) : Row :=
   { r with owing := true, settledAt := max r.settledAt now }
@@ -140,6 +184,19 @@ def stamped (r stored : Row) (now : Nat) : Row :=
   { r1 with
     settledAt := if stored.unsettledAt now = true ∨ r1.unsettledAt now = true then now else since }
 
+/-- `RiskRow::stamps_page`: the write of `r` over `stored` at `now` stamps its page's
+`wide_at`: `stored` holds a record at `now`, or `r` does once stamped, or `r`, read before
+the stamp, carries an owing mark stamped at `now` (`RiskRow::owed`). -/
+def stampsWide (r stored : Row) (now : Nat) : Bool :=
+  stored.recordAt now || (stamped r stored now).recordAt now ||
+    (r.owing && decide (now ≤ r.settledAt))
+
+/-- The row a write leaves: `stamped`, its `wideAt` the moment of the write when it stamps the
+page (`stampsWide` while bit 15 is open, `on`), else as it was. -/
+def written (on : Bool) (r stored : Row) (now : Nat) : Row :=
+  { stamped r stored now with
+    wideAt := if on = true ∧ stampsWide r stored now = true then now else stored.wideAt }
+
 structure Seat where
   isOpen : Bool
   collateral : Int
@@ -148,14 +205,14 @@ structure Seat where
   pm : Nat
   lots : Int
   quote : Int
+  bits : Nat → Bool
   paidIn : Nat
   withdrawn : Nat
   released : Int
-  deriving Repr
 
 def Seat.blank : Seat :=
   { isOpen := true, collateral := 0, spot := 0, principal := 0, pm := 0, lots := 0, quote := 0,
-    paidIn := 0, withdrawn := 0, released := 0 }
+    bits := fun _ => false, paidIn := 0, withdrawn := 0, released := 0 }
 
 structure State where
   now : Nat
@@ -166,21 +223,27 @@ structure State where
   seat : Nat → Seat
   /-- The free list, the seat given back last first. -/
   free : List Nat
+  /-- Gate bit 15, `group_wait`. -/
+  groupWait : Bool
+  /-- Each risk page's `wide_at`. -/
+  wide : Nat → Nat
 
 structure MarketConfig where
   maxAge : Nat
   imBps : Nat
   mark : Nat
+  group : Nat
 
 def initRow (now : Nat) (c : MarketConfig) : Row :=
   { mark := c.mark, published := now, maxAge := c.maxAge, imBps := c.imBps, health := .healthy,
     shortfall := 0, closed := false, halted := false, wound := false, debt := false,
-    owing := false, settledAt := 0 }
+    owing := false, group := c.group, settledAt := 0, wideAt := 0 }
 
-/-- `nS` seats, each just taken by an owner, and `nM` open, healthy markets priced at `now`. -/
+/-- `nS` seats, each just taken by an owner, and `nM` open, healthy markets priced at `now`,
+bit 15 closed and every page as created. -/
 def init (nS nM setting now : Nat) (cfg : Nat → MarketConfig) : State :=
   { now, wait := max setting MIN_WAIT, nS, nM, row := fun m => initRow now (cfg m),
-    seat := fun _ => Seat.blank, free := [] }
+    seat := fun _ => Seat.blank, free := [], groupWait := false, wide := fun _ => 0 }
 
 /-! ## The wait -/
 
@@ -192,10 +255,46 @@ def anyUnsettled (row : Nat → Row) (now : Nat) : Nat → Bool
   | 0 => false
   | k + 1 => anyUnsettled row now k || (row k).unsettledAt now
 
-/-- Profit waits: a row is unsettled at the moment, or `wait` has not passed since the
-latest `settledAt` (`withdraw_loss`, `require_transfer_free`). -/
+/-- Today's exchange-wide wait: a row is unsettled at the moment, or `wait` has not passed
+since the latest `settledAt` (`withdraw_loss`, `require_transfer_free`). -/
 def waiting (st : State) : Bool :=
   anyUnsettled st.row st.now st.nM || decide (st.now < lastSettled st.row st.nM + st.wait)
+
+/-- The page of market `m`. -/
+def page (m : Nat) : Nat := m / ROWS_PER_PAGE
+
+/-- `p` holds for one of the first `k` markets. -/
+def anyM (p : Nat → Bool) : Nat → Bool
+  | 0 => false
+  | k + 1 => anyM p k || p k
+
+/-- `wait` has not passed since `t`. -/
+def within (st : State) (t : Nat) : Bool := decide (st.now < t + st.wait)
+
+/-- Every seat waits: a row has an incident or a record at the moment, or `wait` has not
+passed since the `wide_at` of a page that holds a market. -/
+def waitAll (st : State) : Bool :=
+  anyM (fun m => (st.row m).incident || (st.row m).recordAt st.now ||
+    within st (st.wide (page m))) st.nM
+
+/-- Group `g` waits: a row of the group has an incident or a record at the moment, or `wait`
+has not passed since its `settledAt`. This is the mask a trade result writes into the
+seat's bits. -/
+def waitG (st : State) (g : Nat) : Bool :=
+  anyM (fun m => decide ((st.row m).group = g) &&
+    ((st.row m).incident || (st.row m).recordAt st.now || within st (st.row m).settledAt)) st.nM
+
+/-- A group seat `x` is bound to waits. -/
+def bound (st : State) (x : Seat) : Bool :=
+  anyM (fun m => x.bits (st.row m).group &&
+    ((st.row m).incident || (st.row m).recordAt st.now || within st (st.row m).settledAt)) st.nM
+
+/-- Seat `s`'s profit waits: with bit 15 open, while every seat waits or a group it is
+bound to waits; with bit 15 closed, while profit waits exchange-wide. -/
+def seatWaits (st : State) (s : Nat) : Bool :=
+  match st.groupWait with
+  | true => waitAll st || bound st (st.seat s)
+  | false => waiting st
 
 /-! ## A seat's withdrawal -/
 
@@ -231,21 +330,21 @@ instance (st : State) (x : Seat) (a : Nat) : Decidable (marginOk st x a) := by
 def limit (st : State) (s : Nat) : Nat :=
   let x := st.seat s
   if x.isOpen = true ∧ valued st x = true then
-    if waiting st = true then min (marginFree st x).toNat (cap x) else (marginFree st x).toNat
+    if seatWaits st s = true then min (marginFree st x).toNat (cap x) else (marginFree st x).toNat
   else 0
 
 /-- `withdraw_held` of collateral: the wait's cap, then the seat's own checks. -/
 def withdrawOk (st : State) (s a : Nat) : Prop :=
-  0 < a ∧ (st.seat s).isOpen = true ∧ (waiting st = true → a ≤ cap (st.seat s)) ∧
+  0 < a ∧ (st.seat s).isOpen = true ∧ (seatWaits st s = true → a ≤ cap (st.seat s)) ∧
     valued st (st.seat s) = true ∧ marginOk st (st.seat s) a
 
 instance (st : State) (s a : Nat) : Decidable (withdrawOk st s a) := by
   unfold withdrawOk; exact inferInstance
 
-/-- A move from collateral to spot: refused while profit waits, then checked as a
-collateral withdrawal (`seats::withdraw`). -/
+/-- A move from collateral to spot: refused while the seat's profit waits, then checked as
+a collateral withdrawal (`seats::withdraw`). -/
 def moveOutOk (st : State) (s a : Nat) : Prop :=
-  0 < a ∧ (st.seat s).isOpen = true ∧ waiting st = false ∧ valued st (st.seat s) = true ∧
+  0 < a ∧ (st.seat s).isOpen = true ∧ seatWaits st s = false ∧ valued st (st.seat s) = true ∧
     marginOk st (st.seat s) a
 
 instance (st : State) (s a : Nat) : Decidable (moveOutOk st s a) := by
@@ -258,6 +357,15 @@ def spotOk (st : State) (s a : Nat) : Prop :=
 
 instance (st : State) (s a : Nat) : Decidable (spotOk st s a) := by
   unfold spotOk; exact inferInstance
+
+/-- The collateral withdrawal that empties its seat: it takes all the collateral, and the
+seat holds no spot and no position. -/
+def emptiesOk (st : State) (s a : Nat) : Prop :=
+  withdrawOk st s a ∧ (a : Int) = (st.seat s).collateral ∧ (st.seat s).spot = 0 ∧
+    (st.seat s).lots = 0 ∧ (st.seat s).quote = 0
+
+instance (st : State) (s a : Nat) : Decidable (emptiesOk st s a) := by
+  unfold emptiesOk; exact inferInstance
 
 /-! ## Principal -/
 
@@ -274,10 +382,18 @@ def upd {α : Type} (f : Nat → α) (i : Nat) (v : α) : Nat → α := fun j =>
 
 def setSeat (st : State) (s : Nat) (x : Seat) : State := { st with seat := upd st.seat s x }
 
-/-- `refresh_row`: a row that changed is stamped and written; one that did not is left. -/
+/-- `refresh_row`: a row that changed is stamped and written; one that did not is left.
+While bit 15 is open, a write that stamps (`stampsWide`) stamps its page's `wide_at`
+(`PageStamp::apply`), and the row's own `wideAt` with it. -/
 def writeRow (st : State) (m : Nat) (f : Row → Row) : State :=
   if f (st.row m) = st.row m then st
-  else { st with row := upd st.row m (stamped (f (st.row m)) (st.row m) st.now) }
+  else
+    { st with
+      row := upd st.row m (written st.groupWait (f (st.row m)) (st.row m) st.now)
+      wide :=
+        if st.groupWait = true ∧ stampsWide (f (st.row m)) (st.row m) st.now = true then
+          upd st.wide (page m) st.now
+        else st.wide }
 
 /-- `mark_debts`: each market named that is a market of the book, not wound down and whose
 mark may not act takes the mark. -/
@@ -327,6 +443,10 @@ inductive Op where
   | owe (ms : List Nat)
   | windDown (m : Nat)
   | settle (s : Nat) (ms : List Nat)
+  | claim (s a : Nat)
+  | leave (s a : Nat)
+  | regroup (m g : Nat)
+  | gate (on : Bool)
   deriving Repr
 
 /-- A trade result of `q` lots at `p` on seat `x`'s position: the position closes into
@@ -376,14 +496,25 @@ def Seat.movedIn (x : Seat) (a : Nat) : Seat :=
 
 def Seat.credited (x : Seat) (a : Int) : Seat := { x with collateral := x.collateral + a }
 
-/-- A seat given back: closed, its principal zero (`close_seat_pooled`). -/
+/-- The seat bound to the groups `mask` names: a trade result, a settlement or a claim. -/
+def Seat.boundTo (x : Seat) (mask : Nat → Bool) : Seat := { x with bits := mask }
+
+/-- After a collateral withdrawal or a move to spot that succeeds: with bit 15 open, the
+seat keeps only the bits of groups still waiting. -/
+def keepWaiting (st : State) (x : Seat) : Seat :=
+  match st.groupWait with
+  | true => { x with bits := fun g => x.bits g && waitG st g }
+  | false => x
+
+/-- A seat given back: closed, its principal zero and its bits clear (`close_seat_pooled`). -/
 def Seat.givenBack (x : Seat) : Seat :=
   { x with
     isOpen := false
-    principal := 0 }
+    principal := 0
+    bits := fun _ => false }
 
-/-- A seat taken by a new owner: the engine leaves the principal as the sidecar holds it;
-the promise figures start again. -/
+/-- A seat taken by a new owner: the engine leaves the principal and the bits as the
+sidecar holds them; the promise figures start again. -/
 def Seat.retaken (x : Seat) : Seat :=
   { x with
     isOpen := true
@@ -398,6 +529,9 @@ def Seat.closedOut (x : Seat) (v : Int) : Seat :=
     lots := 0
     quote := 0 }
 
+/-- Every group: a call that reads no row (a vault claim) binds the seat to all of them. -/
+def everyGroup : Nat → Bool := fun _ => true
+
 /-- One operation; `none` is a refusal, which changes nothing. -/
 def core (st : State) : Op → Option State
   | .deposit s a =>
@@ -409,25 +543,29 @@ def core (st : State) : Op → Option State
       some (setSeat st s ((st.seat s).paidSpot a))
     else none
   | .withdraw s a =>
-    if s < st.nS ∧ withdrawOk st s a then some (setSeat st s ((st.seat s).took a)) else none
+    if s < st.nS ∧ withdrawOk st s a then
+      some (setSeat st s (keepWaiting st ((st.seat s).took a)))
+    else none
   | .withdrawSpot s a =>
     if s < st.nS ∧ spotOk st s a then some (setSeat st s ((st.seat s).tookSpot a)) else none
   | .moveOut s a =>
-    if s < st.nS ∧ moveOutOk st s a then some (setSeat st s ((st.seat s).movedOut a)) else none
+    if s < st.nS ∧ moveOutOk st s a then
+      some (setSeat st s (keepWaiting st ((st.seat s).movedOut a)))
+    else none
   | .moveIn s a =>
     if s < st.nS ∧ spotOk st s a then some (setSeat st s ((st.seat s).movedIn a)) else none
   | .gain s a =>
     if s < st.nS ∧ (st.seat s).isOpen = true then
-      some (setSeat st s ((st.seat s).credited a))
+      some (setSeat st s (((st.seat s).credited a).boundTo (waitG st)))
     else none
   | .lose s a =>
     if s < st.nS ∧ (st.seat s).isOpen = true then
-      some (setSeat st s ((st.seat s).credited (-(a : Int))))
+      some (setSeat st s (((st.seat s).credited (-(a : Int))).boundTo (waitG st)))
     else none
   | .trade s m q p =>
     if s < st.nS ∧ (st.seat s).isOpen = true ∧ m < st.nM ∧ (st.row m).halted = false ∧ q ≠ 0 ∧
         0 < p ∧ ((st.seat s).lots = 0 ∨ (st.seat s).pm = m) then
-      some (setSeat st s (traded (st.seat s) m q p))
+      some (setSeat st s ((traded (st.seat s) m q p).boundTo (waitG st)))
     else none
   | .giveBack s =>
     if s < st.nS ∧ (st.seat s).isOpen = true ∧ (st.seat s).collateral = 0 ∧
@@ -479,21 +617,37 @@ def core (st : State) : Op → Option State
   | .settle s ms =>
     let x := st.seat s
     if s < st.nS ∧ x.isOpen = true ∧ x.lots ≠ 0 ∧ x.pm < st.nM ∧ (st.row x.pm).wound = true then
-      let st1 := setSeat st s (x.closedOut (value st x))
+      let st1 := setSeat st s ((x.closedOut (value st x)).boundTo (waitG st))
       let h := if held st1 x.pm = true then Health.settling else Health.healthy
       some (markDebts (writeRow st1 x.pm (fun r => { r with health := h })) ms)
     else none
+  | .claim s a =>
+    if s < st.nS ∧ (st.seat s).isOpen = true ∧ 0 < a then
+      some (setSeat st s (((st.seat s).credited a).boundTo everyGroup))
+    else none
+  | .leave s a =>
+    if s < st.nS ∧ emptiesOk st s a then
+      some { (setSeat st s ((st.seat s).took a).givenBack) with free := s :: st.free }
+    else none
+  | .regroup m g =>
+    if m < st.nM ∧ ((st.row m).group = g ∨ ((st.row m).unsettled = false ∧
+        (st.row m).owing = false ∧ within st (st.row m).settledAt = false)) then
+      some (writeRow st m (fun r => { r with group := g }))
+    else none
+  | .gate on =>
+    if on = true ∧ st.groupWait = false ∧ waiting st = true then none
+    else some { st with groupWait := on }
 
 /-- The seat with `released` raised to the profit it holds and took out, `gain`. -/
 def Seat.observed (x : Seat) (gain : Int) : Seat := { x with released := max x.released gain }
 
-/-- `released` takes the profit the seat holds and took out at a moment when nothing waits. -/
+/-- `released` of each seat takes the profit it holds and took out at a moment when the
+seat's profit does not wait. -/
 def observe (st : State) : State :=
-  if waiting st = true then st
-  else
-    { st with
-      seat := fun i => (st.seat i).observed
-        (wealth st (st.seat i) + (st.seat i).withdrawn - (st.seat i).paidIn) }
+  { st with
+    seat := fun i =>
+      if seatWaits st i = true then st.seat i
+      else (st.seat i).observed (wealth st (st.seat i) + (st.seat i).withdrawn - (st.seat i).paidIn) }
 
 def step (st : State) (op : Op) : Option State := (core st op).map observe
 
@@ -506,5 +660,10 @@ inductive Reachable : State → Prop where
 inductive Steps : State → State → Prop where
   | refl (st : State) : Steps st st
   | cons {st st' st'' : State} (op : Op) : step st op = some st' → Steps st' st'' → Steps st st''
+
+/-- The steps in order, from `st`; `none` at the first refusal. -/
+def runOps (st : State) : List Op → Option State
+  | [] => some st
+  | op :: ops => (step st op).bind (fun st' => runOps st' ops)
 
 end NoirWire.Loss
