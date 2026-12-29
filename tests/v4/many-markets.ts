@@ -103,9 +103,9 @@ import {
   restricting,
   riskRowOnChain,
   seatOf,
+  takingOver,
   walkedTo,
   withdrawing,
-  type KeyedBuild,
 } from "./tracer";
 
 const BPS = 10_000n;
@@ -254,38 +254,26 @@ const resumingOnAll = (marketId: number) =>
   send(rollup, next.resumeMarket(admin.publicKey, marketId, PAGES), admin);
 
 /** `liquidate_v4` on id 7 against `target`, by the liquidator, naming the four pages. */
-const liquidating =
-  (target: Trader): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.liquidate(
-      {
-        ...keyedCall(
-          story.liquidator,
-          use,
-          NEXT_MARKET,
-          clientOrderId,
-          expiresAt,
-        ),
-        riskPages: PAGES,
-      },
-      target.seat,
-      ALL,
-      ANY_PRICE,
-    );
+const liquidating = (target: Trader) =>
+  takingOver(
+    story.liquidator,
+    NEXT_MARKET,
+    { riskPages: PAGES },
+    target,
+    ALL,
+    ANY_PRICE,
+  );
 
 /** `liquidate_v4` on id 55 against `target`'s short, by the liquidator, naming the four pages. */
-const liquidatingShortOn55 =
-  (target: Trader): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.liquidate(
-      {
-        ...keyedCall(story.liquidator, use, ID_55, clientOrderId, expiresAt),
-        riskPages: PAGES,
-      },
-      target.seat,
-      ALL,
-      NO_FLOOR,
-    );
+const liquidatingShortOn55 = (target: Trader) =>
+  takingOver(
+    story.liquidator,
+    ID_55,
+    { riskPages: PAGES },
+    target,
+    ALL,
+    NO_FLOOR,
+  );
 
 /**
  * `reconcile_shortfall_range_v4` over ids `first` to `last` and the whole seat table,

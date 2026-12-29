@@ -71,6 +71,7 @@ import {
   nextAddresses,
   resultOf,
   seatOf,
+  takingOver,
   type KeyedBuild,
 } from "./tracer";
 
@@ -596,19 +597,15 @@ export async function pairSet(trader: Trader, profit: bigint, loss: bigint) {
 }
 
 /** `liquidate_v4` of `target`'s short on G by `liquidator`, as much as the rule allows. */
-export const liquidating =
-  (liquidator: Trader, target: Trader): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.liquidate(
-      {
-        ...keyedCall(liquidator, use, G, clientOrderId, expiresAt),
-        riskPages: story.pages,
-        poolPages: POOL_PAGE_NUMBERS,
-      },
-      target.seat,
-      LOTS,
-      LOWEST_TAKEOVER,
-    );
+export const liquidating = (liquidator: Trader, target: Trader) =>
+  takingOver(
+    liquidator,
+    G,
+    { riskPages: story.pages, poolPages: POOL_PAGE_NUMBERS },
+    target,
+    LOTS,
+    LOWEST_TAKEOVER,
+  );
 
 /** Every perp market the root record names. */
 export async function perpsOnChain() {

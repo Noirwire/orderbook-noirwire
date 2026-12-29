@@ -24,21 +24,17 @@ import {
   ORDER_TYPE,
   RESULT_STATUS,
   SIDE,
-  decodePriceFeed,
   positionOn,
   type MarketLimits,
 } from "../../sdk/dist/index.js";
 import {
-  addresses,
   admin,
-  inPublic,
   instructions,
   ledgerThroughThePort,
   publicMarket,
   rollup,
   rollupNow,
   send,
-  until,
 } from "../support";
 import {
   COLLATERAL,
@@ -47,14 +43,12 @@ import {
   attempted,
   custodyMatchesLedger,
   custodyOf,
-  deposited,
-  fundedWith,
+  freshMark,
+  fundedTrader as trader,
   landed,
   limits,
   mints,
   openInterestMatchesBook,
-  openedTrader,
-  oracle,
   order,
   placing,
   refuses,
@@ -62,7 +56,6 @@ import {
   type Trader,
 } from "../orderbook/world";
 
-const TICK = 100n;
 const BPS = 10_000n;
 const TAKER_FEE_BPS = BigInt(limits().takerFeeBps);
 const IM_BPS = BigInt(limits().imBps);
@@ -73,8 +66,6 @@ const seatOf = async (trader: Trader) =>
   (await ledgerThroughThePort()).seats[trader.seat];
 const feeSeat = async () =>
   (await ledgerThroughThePort()).seats[FEE_SEAT].collateral;
-const feed = async () =>
-  decodePriceFeed(await inPublic(addresses.priceFeed(PERP)));
 const perpParams = async () => (await publicMarket(PERP)).params;
 
 const perpLimits = (over: Partial<MarketLimits>) =>
@@ -108,35 +99,6 @@ const withdrawn = (trader: Trader, amount: bigint) =>
     ),
     trader.owner,
   );
-
-/** The perp mark, republished at the rollup's clock so orders can use it. */
-async function freshMark(): Promise<bigint> {
-  const { price, acceptedAt } = await feed();
-  await until(
-    async () => (await rollupNow()) > Number(acceptedAt),
-    "the rollup clock to pass the last accepted price",
-    30_000,
-    50,
-  );
-  await send(
-    rollup,
-    instructions.publishPrice(
-      oracle.publicKey,
-      PERP,
-      price,
-      BigInt(await rollupNow()),
-    ),
-    oracle,
-  );
-  return price - (price % TICK);
-}
-
-async function trader(collateral: bigint): Promise<Trader> {
-  const opened = await openedTrader();
-  await fundedWith(opened, mints.nUSD, collateral);
-  await deposited(opened, mints.nUSD, COLLATERAL, collateral);
-  return opened;
-}
 
 const rests = async (seat: Trader, side: number, price: bigint, size: bigint) =>
   expect(

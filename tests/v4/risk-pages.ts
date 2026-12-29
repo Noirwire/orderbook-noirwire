@@ -4,14 +4,17 @@
  * creation, and its growth to full size and finalisation.
  */
 import {
-  ACCOUNT_LEN,
-  GROW_KIND,
   RISK_ROWS_PER_PAGE,
-  growToFullSize,
   type MarketLimits,
   type MarketSettings,
 } from "../../sdk/dist/index.js";
-import { addresses, admin, rollup, send, throughThePort } from "../support";
+import {
+  admin,
+  grownBookAndTape,
+  rollup,
+  send,
+  throughThePort,
+} from "../support";
 import { perpMarket } from "../orderbook/world";
 import { next, nextAddresses } from "./tracer";
 
@@ -46,21 +49,6 @@ export const creating = (
   );
 
 export async function grownAndFinalised(marketId: number): Promise<void> {
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.book,
-    marketId,
-    addresses.book(marketId),
-    ACCOUNT_LEN.book,
-  );
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.tape,
-    marketId,
-    addresses.tape(marketId),
-    ACCOUNT_LEN.tape,
-  );
+  await grownBookAndTape(marketId);
   await send(rollup, next.finalizeMarket(admin.publicKey, marketId), admin);
 }

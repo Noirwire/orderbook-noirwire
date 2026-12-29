@@ -9,8 +9,6 @@
 import { expect } from "chai";
 import { PublicKey } from "@solana/web3.js";
 import {
-  ACCOUNT_LEN,
-  GROW_KIND,
   INCIDENT_REASON,
   MARKET_STATUS,
   ORACLE_HEALTH,
@@ -20,7 +18,6 @@ import {
   SIDE,
   decodePriceFeed,
   decodeRoot4,
-  growToFullSize,
   positionOn,
 } from "../../sdk/dist/index.js";
 import { observationIn } from "../../sdk/dist/operator/index.js";
@@ -39,6 +36,7 @@ import {
   addresses,
   admin,
   balanceOf,
+  grownBookAndTape,
   instructions,
   ledgerThroughThePort,
   publicTape,
@@ -287,22 +285,7 @@ describe("prices on the next layout", () => {
       admin,
     );
     await stopsNothingUnfinished(NEW_MARKET);
-    await growToFullSize(
-      rollup,
-      admin,
-      GROW_KIND.book,
-      NEW_MARKET,
-      addresses.book(NEW_MARKET),
-      ACCOUNT_LEN.book,
-    );
-    await growToFullSize(
-      rollup,
-      admin,
-      GROW_KIND.tape,
-      NEW_MARKET,
-      addresses.tape(NEW_MARKET),
-      ACCOUNT_LEN.tape,
-    );
+    await grownBookAndTape(NEW_MARKET);
     await send(rollup, next.finalizeMarket(admin.publicKey, NEW_MARKET), admin);
     const feed = await feedOf(NEW_MARKET);
     expect(feed.binding.account.equals(served.threeDecimals.address)).to.equal(

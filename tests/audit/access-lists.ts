@@ -60,7 +60,6 @@ import {
   RESULT_STATUS,
   NO_SEAT,
   SIDE,
-  decodePriceFeed,
   perpMarketIdsOf,
   positionOn,
   type SeatAccess,
@@ -69,7 +68,6 @@ import {
   addresses,
   admin,
   anonymous,
-  inPublic,
   instructions,
   ledgerThroughThePort,
   publicMarket,
@@ -79,7 +77,6 @@ import {
   rollupNow,
   send,
   throughThePort,
-  until,
   viewThroughThePort,
 } from "../support";
 import {
@@ -92,12 +89,13 @@ import {
   custodyOf,
   deposited,
   exchangeOn,
+  freshMark,
   funded,
+  fundedTrader as trader,
   fundedWith,
   landed,
   mints,
   openedTrader,
-  oracle,
   order,
   placing,
   refuses,
@@ -106,37 +104,11 @@ import {
   tokenAccount,
   NOBODY,
   PERP_BIT,
+  TICK,
   type Trader,
 } from "../orderbook/world";
 
-const TICK = 100n;
-
 let perpMarketIds: number[] = [];
-
-const feed = async () =>
-  decodePriceFeed(await inPublic(addresses.priceFeed(PERP)));
-
-/** The perp mark, republished at the rollup's clock so orders can use it. */
-async function freshMark(): Promise<bigint> {
-  const { price, acceptedAt } = await feed();
-  await until(
-    async () => (await rollupNow()) > Number(acceptedAt),
-    "the rollup clock to pass the last accepted price",
-    30_000,
-    50,
-  );
-  await send(
-    rollup,
-    instructions.publishPrice(
-      oracle.publicKey,
-      PERP,
-      price,
-      BigInt(await rollupNow()),
-    ),
-    oracle,
-  );
-  return price - (price % TICK);
-}
 
 const seatAccess = (owner: PublicKey, access: SeatAccess) =>
   send(
@@ -158,13 +130,6 @@ const marketAccess = (makersListed: boolean, takersListed: boolean) =>
 /** The trader's seat as the ledger holds it; the view says which seat, since a deposit or an access write may just have taken it. */
 const seatOf = async (trader: Trader) =>
   (await ledgerThroughThePort()).seats[await seatRecorded(trader)];
-
-async function trader(collateral: bigint): Promise<Trader> {
-  const opened = await openedTrader();
-  await fundedWith(opened, mints.nUSD, collateral);
-  await deposited(opened, mints.nUSD, COLLATERAL, collateral);
-  return opened;
-}
 
 const placed = async (
   seat: Trader,

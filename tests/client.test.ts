@@ -557,6 +557,32 @@ const sameKeys = (keys: OrderKeyManager, rollup: FakeRollup) =>
     rollup.orderKeys.map(String),
   );
 
+/** Runs `call`, which must send one transaction, and reads back its program instruction and what it was built from. */
+async function sentKeyedCall(
+  rollup: FakeRollup,
+  marketId: number,
+  call: () => Promise<unknown>,
+) {
+  const before = rollup.sent.length;
+  await call();
+  expect(rollup.sent).to.have.length(before + 1);
+  const [instruction] = Transaction.from(
+    rollup.sent[before],
+  ).instructions.filter((each) => each.programId.equals(PROGRAM_ID));
+  const { data } = instruction;
+  return {
+    instruction,
+    call: {
+      orderKey: instruction.keys[0].pubkey,
+      owner: rollup.owner,
+      expiresAt: data.readBigInt64LE(8),
+      replacement: new PublicKey(data.subarray(16, 48)),
+      clientOrderId: data.readBigUInt64LE(48),
+      marketId,
+    },
+  };
+}
+
 const until = async (condition: () => boolean) => {
   while (!condition()) await sleep(5);
 };
@@ -1449,26 +1475,8 @@ describe("the client, against a fake rollup", () => {
     const next = new InstructionsV4();
     const marketId = 9;
     const spec = EIGHT_EXITS[1];
-    const sentOnce = async (call: () => Promise<unknown>) => {
-      const before = rollup.sent.length;
-      await call();
-      expect(rollup.sent).to.have.length(before + 1);
-      const [instruction] = Transaction.from(
-        rollup.sent[before],
-      ).instructions.filter((each) => each.programId.equals(PROGRAM_ID));
-      const { data } = instruction;
-      return {
-        instruction,
-        call: {
-          orderKey: instruction.keys[0].pubkey,
-          owner: rollup.owner,
-          expiresAt: data.readBigInt64LE(8),
-          replacement: new PublicKey(data.subarray(16, 48)),
-          clientOrderId: data.readBigUInt64LE(48),
-          marketId,
-        },
-      };
-    };
+    const sentOnce = (call: () => Promise<unknown>) =>
+      sentKeyedCall(rollup, marketId, call);
     const shape = ({
       keys: [orderKey, ...accounts],
       data,
@@ -1605,26 +1613,8 @@ describe("the client, against a fake rollup", () => {
     const { keys, rollup, client } = trader();
     const margin = new MarginInstructionsV4();
     const marketId = 9;
-    const sent = async (call: () => Promise<unknown>) => {
-      const before = rollup.sent.length;
-      await call();
-      expect(rollup.sent).to.have.length(before + 1);
-      const [instruction] = Transaction.from(
-        rollup.sent[before],
-      ).instructions.filter((each) => each.programId.equals(PROGRAM_ID));
-      const { data } = instruction;
-      return {
-        instruction,
-        call: {
-          orderKey: instruction.keys[0].pubkey,
-          owner: rollup.owner,
-          expiresAt: data.readBigInt64LE(8),
-          replacement: new PublicKey(data.subarray(16, 48)),
-          clientOrderId: data.readBigUInt64LE(48),
-          marketId,
-        },
-      };
-    };
+    const sent = (call: () => Promise<unknown>) =>
+      sentKeyedCall(rollup, marketId, call);
     const shape = ({
       keys: [first, ...rest],
       data,

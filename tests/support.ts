@@ -8,8 +8,11 @@ import {
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
+  ACCOUNT_LEN,
+  GROW_KIND,
   HEADER_LEN,
   Instructions,
+  growToFullSize,
   clockOf,
   decodeExchange,
   decodeLedger,
@@ -189,3 +192,23 @@ export const balanceOf = (account: PublicKey) => tokenBalance(rollup, account);
 export const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 export const rollupNow = () => clockOf(rollup);
+
+/** The book and then the tape of `marketId`, grown to full size. */
+export async function grownBookAndTape(marketId: number): Promise<void> {
+  await growToFullSize(
+    rollup,
+    admin,
+    GROW_KIND.book,
+    marketId,
+    addresses.book(marketId),
+    ACCOUNT_LEN.book,
+  );
+  await growToFullSize(
+    rollup,
+    admin,
+    GROW_KIND.tape,
+    marketId,
+    addresses.tape(marketId),
+    ACCOUNT_LEN.tape,
+  );
+}

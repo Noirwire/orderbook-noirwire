@@ -16,8 +16,6 @@ import { Keypair, type PublicKey } from "@solana/web3.js";
 import nacl from "tweetnacl";
 import {
   CORE4,
-  FEE_SEAT,
-  INSURANCE_SEAT,
   MARKET_STATUS,
   NO_SEAT,
   ORDER_TYPE,
@@ -34,11 +32,9 @@ import {
   addresses,
   admin,
   balanceOf,
-  computeUnits,
   instructions,
   ledgerThroughThePort,
   readingAs,
-  reportUnits,
   rollup,
   rollupNow,
   send,
@@ -72,6 +68,7 @@ import {
   type Trader,
 } from "../orderbook/world";
 import { PERP_WITH_SHARES, UNFINISHED_LIMITS } from "./liquidation-seats";
+import { reportedUnits, reserves } from "./markets";
 import {
   cancelled,
   cancellingOrder,
@@ -151,15 +148,6 @@ const story = {} as {
   /** Rests the orders the seats that hold one thing at a time trade against. */
   counter: Trader;
 };
-
-/** The compute units the signed call used, reported against the seat table's size. */
-async function reportedUnits(name: string, signature: string) {
-  reportUnits(
-    name,
-    (await ledgerThroughThePort()).openSeats,
-    await computeUnits(signature),
-  );
-}
 
 /** The owner's signed message that lets the gate open a view for it, and the call that opens it. */
 async function signedOpening(owner: Keypair, keys: PublicKey[]) {
@@ -280,15 +268,6 @@ const syncing = (trader: Trader) =>
 
 const cancellingAll = (trader: Trader) =>
   onPerp(trader, (keyed) => next.cancelAll(keyed, 32));
-
-/** The collateral of the insurance seat and of the fee seat. */
-async function reserves() {
-  const all = (await ledgerThroughThePort()).seats;
-  return {
-    insurance: all[INSURANCE_SEAT].collateral,
-    fees: all[FEE_SEAT].collateral,
-  };
-}
 
 /** The owner's signed key replacement, relayed by anyone; `signer` signs the message, and names itself as the owner unless it is the owner. */
 async function signedReplacement(

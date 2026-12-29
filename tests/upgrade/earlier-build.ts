@@ -12,13 +12,10 @@
  */
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
-  ACCOUNT_LEN,
-  GROW_KIND,
   Instructions,
   MARKET_KIND,
   TraderClient,
   decodePriceFeed,
-  growToFullSize,
   instructionData,
   type MarketLimits,
   type MarketSettings,
@@ -30,6 +27,7 @@ import {
   PROGRAM_ID,
   addresses,
   admin,
+  grownBookAndTape,
   inPublic,
   instructions,
   refusal,
@@ -313,22 +311,7 @@ export async function createdOnEarlierBuild(
     earlier.createEarlierMarket(admin.publicKey, marketId, settings),
     admin,
   );
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.book,
-    marketId,
-    addresses.book(marketId),
-    ACCOUNT_LEN.book,
-  );
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.tape,
-    marketId,
-    addresses.tape(marketId),
-    ACCOUNT_LEN.tape,
-  );
+  await grownBookAndTape(marketId);
   await send(rollup, earlier.finalizeMarket(admin.publicKey, marketId), admin);
 }
 

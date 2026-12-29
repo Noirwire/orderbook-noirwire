@@ -81,8 +81,8 @@ import {
   resuming,
   riskRowOnChain,
   seatOf,
+  takingOver,
   walkedTo,
-  type KeyedBuild,
 } from "./tracer";
 
 const BPS = 10_000n;
@@ -228,18 +228,8 @@ const reduceOnly = (sample: OrderInput): OrderInput => ({
 });
 
 /** `liquidate_v4` on `PERP` against `target`, by the story's liquidator. */
-const liquidating =
-  (target: Trader): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.liquidate(
-      {
-        ...keyedCall(story.liquidator, use, PERP, clientOrderId, expiresAt),
-        riskPages: [0],
-      },
-      target.seat,
-      ALL,
-      LOWEST,
-    );
+const liquidating = (target: Trader) =>
+  takingOver(story.liquidator, PERP, { riskPages: [0] }, target, ALL, LOWEST);
 
 /**
  * The syncs the keeper would send before its liquidation sweep, from the rows and the

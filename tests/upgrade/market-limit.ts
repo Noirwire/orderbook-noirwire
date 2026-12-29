@@ -4,13 +4,15 @@
  * `create_market_v2` refuses a seventh before it creates any account.
  */
 import { expect } from "chai";
+import { MAX_MARKETS } from "../../sdk/dist/index.js";
 import {
-  ACCOUNT_LEN,
-  GROW_KIND,
-  MAX_MARKETS,
-  growToFullSize,
-} from "../../sdk/dist/index.js";
-import { addresses, admin, instructions, rollup, send } from "../support";
+  addresses,
+  admin,
+  grownBookAndTape,
+  instructions,
+  rollup,
+  send,
+} from "../support";
 import { exchangeOn, perpMarket, refuses } from "../orderbook/world";
 
 const MOST_PERP_MARKETS = 6;
@@ -28,22 +30,7 @@ async function finalised(marketId: number): Promise<void> {
     instructions.createMarket(admin.publicKey, marketId, perpMarket()),
     admin,
   );
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.book,
-    marketId,
-    addresses.book(marketId),
-    ACCOUNT_LEN.book,
-  );
-  await growToFullSize(
-    rollup,
-    admin,
-    GROW_KIND.tape,
-    marketId,
-    addresses.tape(marketId),
-    ACCOUNT_LEN.tape,
-  );
+  await grownBookAndTape(marketId);
   await send(
     rollup,
     instructions.finalizeMarket(admin.publicKey, marketId),

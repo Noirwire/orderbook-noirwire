@@ -8,10 +8,8 @@
 import { expect } from "chai";
 import { Keypair, SystemProgram, type Connection } from "@solana/web3.js";
 import {
-  ACCOUNT_LEN,
   AddressesV4,
   CORE4,
-  GROW_KIND,
   InboxInstructionsV4,
   InstructionsV4,
   MARKET_STATUS,
@@ -27,7 +25,6 @@ import {
   decodeMarket,
   decodeRiskPage,
   decodeRoot4,
-  growToFullSize,
   marketsWithExt,
   positionOn,
   riskRowOf,
@@ -40,6 +37,7 @@ import {
   addresses,
   admin,
   fundingThroughThePort,
+  grownBookAndTape,
   instructions,
   ledgerThroughThePort,
   publicTape,
@@ -121,6 +119,27 @@ export const keyedCall = (...args: Parameters<typeof call>) => {
   const { riskMarkets: _, ...keyed } = call(...args);
   return { ...keyed, withHeap: heapedMarkets.has(keyed.marketId) };
 };
+
+/** `liquidate_v4` of `target` on `marketId` by `liquidator`, naming the pages in `named`. */
+export const takingOver =
+  (
+    liquidator: Trader,
+    marketId: number,
+    named: { riskPages: number[]; poolPages?: number[] },
+    target: Trader,
+    size: bigint,
+    worstPrice: bigint,
+  ): KeyedBuild =>
+  (use, clientOrderId, expiresAt) =>
+    next.liquidate(
+      {
+        ...keyedCall(liquidator, use, marketId, clientOrderId, expiresAt),
+        ...named,
+      },
+      target.seat,
+      size,
+      worstPrice,
+    );
 
 /** An order on `marketId` by `trader` on the next layout, naming the risk pages in `riskPages`. */
 export const placing =
@@ -542,22 +561,7 @@ describe("the next layout's skeleton", () => {
       ),
       admin,
     );
-    await growToFullSize(
-      rollup,
-      admin,
-      GROW_KIND.book,
-      NEXT_MARKET,
-      addresses.book(NEXT_MARKET),
-      ACCOUNT_LEN.book,
-    );
-    await growToFullSize(
-      rollup,
-      admin,
-      GROW_KIND.tape,
-      NEXT_MARKET,
-      addresses.tape(NEXT_MARKET),
-      ACCOUNT_LEN.tape,
-    );
+    await grownBookAndTape(NEXT_MARKET);
     await refuses(
       send(
         rollup,

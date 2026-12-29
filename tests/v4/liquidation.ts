@@ -17,8 +17,6 @@ import { expect } from "chai";
 import type { PublicKey } from "@solana/web3.js";
 import {
   CORE4,
-  FEE_SEAT,
-  INSURANCE_SEAT,
   LIQUIDATION_STATUS,
   MARKET_STATUS,
   ORDER_TYPE,
@@ -35,11 +33,9 @@ import {
   addresses,
   admin,
   balanceOf,
-  computeUnits,
   fundingThroughThePort,
   instructions,
   ledgerThroughThePort,
-  reportUnits,
   rollup,
   rollupNow,
   send,
@@ -71,6 +67,7 @@ import {
   UNFINISHED_LIMITS,
   seats,
 } from "./liquidation-seats";
+import { reportedUnits, reserves } from "./markets";
 import {
   NEXT_MARKET,
   cancelled,
@@ -90,9 +87,9 @@ import {
   resuming,
   riskRowOnChain,
   seatOf,
+  takingOver,
   walkedTo,
   withdrawing,
-  type KeyedBuild,
 } from "./tracer";
 
 const BPS = 10_000n;
@@ -157,15 +154,6 @@ const GROWING_BID = 119_100n;
 /** The admin's nUSD token account, from the gap on. */
 let adminUsd: PublicKey;
 
-/** The collateral of the insurance seat and of the fee seat. */
-async function reserves() {
-  const all = (await ledgerThroughThePort()).seats;
-  return {
-    insurance: all[INSURANCE_SEAT].collateral,
-    fees: all[FEE_SEAT].collateral,
-  };
-}
-
 const perpMarketIds = async () => {
   const { perpMask } = decodeRoot4(await throughThePort(nextAddresses.root4));
   return [...Array(8).keys()].filter((id) => (perpMask >> BigInt(id)) & 1n);
@@ -188,18 +176,8 @@ async function rowMatchesMarket(marketId: number): Promise<void> {
 }
 
 /** `liquidate_v4` on `PERP` against `target`, by the story's liquidator, naming `riskPages`. */
-const liquidating =
-  (target: Trader, riskPages: number[] = [0]): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.liquidate(
-      {
-        ...keyedCall(seats.liquidator, use, PERP, clientOrderId, expiresAt),
-        riskPages,
-      },
-      target.seat,
-      ALL,
-      ANY_PRICE,
-    );
+const liquidating = (target: Trader, riskPages: number[] = [0]) =>
+  takingOver(seats.liquidator, PERP, { riskPages }, target, ALL, ANY_PRICE);
 
 /** One `liquidate_v4` against `target`, its result and its signature. */
 async function liquidation(target: Trader) {
@@ -318,15 +296,6 @@ const placedAs = async (
   expect((await placed(trader, marketId, sample)).status, message).to.equal(
     status,
   );
-
-/** The compute units the signed call used, reported against the seat table's size. */
-async function reportedUnits(name: string, signature: string) {
-  reportUnits(
-    name,
-    (await ledgerThroughThePort()).openSeats,
-    await computeUnits(signature),
-  );
-}
 
 /** `reconcile_shortfall_v4` over the whole seat table, which leaves its cursor at the start again. */
 async function reconciledWhole(): Promise<void> {

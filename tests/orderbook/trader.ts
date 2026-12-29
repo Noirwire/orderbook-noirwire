@@ -116,6 +116,27 @@ async function refusesWithoutChangingView(
   expect((await rollup.getAccountInfo(address))!.data).to.deep.equal(before);
 }
 
+/** A new owner's keys, the text that asks to open its view, and the call the gate sends for it. */
+async function signedOpening() {
+  const owner = Keypair.generate();
+  const keys = newOrderKeys();
+  const expiresAt = BigInt((await clockOf(rollup)) + 90);
+  const text = ownerActionMessage(
+    "open",
+    PROGRAM_ID,
+    owner.publicKey,
+    keys,
+    expiresAt,
+  );
+  const open = instructions.openTraderSigned(
+    gate.publicKey,
+    owner.publicKey,
+    keys,
+    expiresAt,
+  );
+  return { owner, keys, expiresAt, text, open };
+}
+
 describe("a trader", () => {
   it("opens with a matching owner message and refuses a changed message without creating a view", async () => {
     const owner = Keypair.generate();
@@ -403,22 +424,7 @@ describe("a trader", () => {
   });
 
   it("opens with the owner's signature over the off-chain message envelope, and refuses every other wrapping", async () => {
-    const owner = Keypair.generate();
-    const keys = newOrderKeys();
-    const expiresAt = BigInt((await clockOf(rollup)) + 90);
-    const text = ownerActionMessage(
-      "open",
-      PROGRAM_ID,
-      owner.publicKey,
-      keys,
-      expiresAt,
-    );
-    const open = instructions.openTraderSigned(
-      gate.publicKey,
-      owner.publicKey,
-      keys,
-      expiresAt,
-    );
+    const { owner, keys, expiresAt, text, open } = await signedOpening();
     const proofOver = (bytes: Uint8Array) =>
       ownerProofInstruction(
         owner.publicKey,
@@ -476,26 +482,11 @@ describe("a trader", () => {
   });
 
   it("refuses the correct text when one byte of the signature is flipped, in the signature check itself", async () => {
-    const owner = Keypair.generate();
-    const keys = newOrderKeys();
-    const expiresAt = BigInt((await clockOf(rollup)) + 90);
-    const text = ownerActionMessage(
-      "open",
-      PROGRAM_ID,
-      owner.publicKey,
-      keys,
-      expiresAt,
-    );
+    const { owner, text, open } = await signedOpening();
     const proof = ownerProofInstruction(
       owner.publicKey,
       text,
       nacl.sign.detached(text, owner.secretKey),
-    );
-    const open = instructions.openTraderSigned(
-      gate.publicKey,
-      owner.publicKey,
-      keys,
-      expiresAt,
     );
     const failure = await send(
       rollup,
@@ -516,22 +507,7 @@ describe("a trader", () => {
   });
 
   it("opens with the owner's signature over the off-chain specification header, and refuses a header naming another signer or program", async () => {
-    const owner = Keypair.generate();
-    const keys = newOrderKeys();
-    const expiresAt = BigInt((await clockOf(rollup)) + 90);
-    const text = ownerActionMessage(
-      "open",
-      PROGRAM_ID,
-      owner.publicKey,
-      keys,
-      expiresAt,
-    );
-    const open = instructions.openTraderSigned(
-      gate.publicKey,
-      owner.publicKey,
-      keys,
-      expiresAt,
-    );
+    const { owner, keys, text, open } = await signedOpening();
     const proofOver = (bytes: Uint8Array) =>
       ownerProofInstruction(
         owner.publicKey,

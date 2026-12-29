@@ -139,6 +139,7 @@ import {
   resultOf,
   riskRowOnChain,
   seatOf,
+  takingOver,
   walkedTo,
   type KeyedBuild,
 } from "./tracer";
@@ -486,19 +487,15 @@ const ordered = (
 ) => resultOf(trader, ordering(trader, marketId, sample, poolPages));
 
 /** `liquidate_v4` of `target` on `marketId` by `liquidator`, one lot at the most. */
-const liquidating =
-  (liquidator: Trader, target: Trader, marketId: number): KeyedBuild =>
-  (use, clientOrderId, expiresAt) =>
-    next.liquidate(
-      {
-        ...keyedCall(liquidator, use, marketId, clientOrderId, expiresAt),
-        riskPages: PAGES,
-        poolPages: POOL_PAGE_NUMBERS,
-      },
-      target.seat,
-      ONE,
-      ANY_PRICE,
-    );
+const liquidating = (liquidator: Trader, target: Trader, marketId: number) =>
+  takingOver(
+    liquidator,
+    marketId,
+    { riskPages: PAGES, poolPages: POOL_PAGE_NUMBERS },
+    target,
+    ONE,
+    ANY_PRICE,
+  );
 
 /** `withdraw_v4` of `amount` collateral, naming `riskPages` and `poolPages` with the sidecar writable, or the sidecar read only and no pool page when null. */
 const withdrawingWith = (
