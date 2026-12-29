@@ -352,7 +352,9 @@ pub enum OrderbookError {
     SessionClosed = 220,
     #[msg("A crypto or index market is always open")]
     SessionNotAllowed = 221,
-    #[msg("A session changes only between open and closed, to the one the market does not have")]
+    #[msg(
+        "A session is only open or closed, and changes only to the one the market does not have"
+    )]
     SessionTransitionInvalid = 222,
     #[msg("A market extension needs a known asset class and a funding scale above zero")]
     FundingSettingsInvalid = 223,
@@ -492,7 +494,7 @@ pub enum OrderbookError {
     SizingCapUnplaced = 310,
     #[msg("Profit above the seat's principal waits until the markets have settled")]
     ProfitWaiting = 311,
-    #[msg("The loss settings are outside their bounds, or a loss feature lacks what it needs")]
+    #[msg("Loss settings out of bounds, profit wait set before the pool, or wind-down set with no dead feed limit")]
     LossSettingsInvalid = 312,
     #[msg("The pool is on and the call does not name the sidecar writable for the principal")]
     PrincipalUnnamed = 313,
@@ -502,7 +504,7 @@ pub enum OrderbookError {
     WindDownState = 315,
     #[msg("The settlement price is zero, too high, or outside the band of the market's mark")]
     WindDownPrice = 316,
-    #[msg("A takeover left a debt on a closed market whose risk page the call names read only")]
+    #[msg("While profit waits, a liquidation or settlement names a risk page read only that a debt mark may need")]
     DebtMarkUnnamed = 317,
     #[msg("Maintenance margin does not rise while the exchange is paused, since no seat can then add margin or reduce before it is liquidated")]
     MarginRiseWhilePaused = 326,
@@ -516,6 +518,12 @@ pub enum OrderbookError {
     DepositClaimEmpty = 331,
     // 332 was the refusal of an inbox that had released a record at the migration. The
     // number stays unused, never reassigned.
+    #[msg("The claim book has no free entry until a claim is redeemed or the book grows")]
+    ClaimBookFull = 380,
+    #[msg("The claim book's bytes are not a claim book")]
+    ClaimBookCorrupt = 381,
+    #[msg("The claim book still owes a claim, the route is open, or a record may still reach it")]
+    ClaimBookInUse = 382,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails

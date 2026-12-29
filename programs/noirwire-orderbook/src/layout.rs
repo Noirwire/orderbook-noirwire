@@ -196,6 +196,10 @@ pub const INSTRUCTION_GATES: &[(&str, Gate)] = &[
     ("inbox_claim_v4", Gate::NextOnly),
     ("credit_claim_v4", Gate::NextOnly),
     ("refund_claim_v4", Gate::NextOnly),
+    ("add_claim_book_v4", Gate::NextOnly),
+    ("grow_claim_book_v4", Gate::NextOnly),
+    ("close_claim_book_v4", Gate::NextOnly),
+    ("dev_claim_book_v4", Gate::NextOnly),
     ("update_market_ext_v4", Gate::NextOnly),
     ("set_sizing_v4", Gate::NextOnly),
     ("set_loss_settings_v4", Gate::NextOnly),
@@ -678,6 +682,125 @@ mod tests {
         assert!(checked >= 10, "only {checked} handlers were found");
     }
 
+    /// The calls that create an account, in the rollup or on Solana.
+    const CREATE_CALLS: [&str; 3] = [
+        "ephemeral::create",
+        "create_account",
+        "create_sized_account",
+    ];
+
+    /// What may open a line that declares a function, free or a method.
+    const FUNCTION_OPENINGS: [&str; 6] = [
+        "fn ",
+        "pub fn ",
+        "pub(crate) fn ",
+        "const fn ",
+        "pub const fn ",
+        "pub(crate) const fn ",
+    ];
+
+    /// Every function of `code`, free or a method at any indentation, with its text, which
+    /// runs to the next one.
+    fn every_function(code: &str) -> Vec<(String, String)> {
+        let mut starts = Vec::new();
+        let mut offset = 0;
+        for line in code.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if let Some(rest) = FUNCTION_OPENINGS
+                .iter()
+                .find_map(|opening| trimmed.strip_prefix(opening))
+            {
+                starts.push(offset + line.len() - rest.len());
+            }
+            offset += line.len();
+        }
+        starts
+            .iter()
+            .enumerate()
+            .map(|(index, at)| {
+                let end = starts.get(index + 1).copied().unwrap_or(code.len());
+                let text = &code[*at..end];
+                let name = text
+                    .chars()
+                    .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                    .collect();
+                (name, text.to_owned())
+            })
+            .collect()
+    }
+
+    /// Whether `text` calls a function named `callee`: the name, not the tail of a longer
+    /// one, then its arguments or its type arguments.
+    fn calls(text: &str, callee: &str) -> bool {
+        text.match_indices(callee).any(|(at, _)| {
+            let joined = text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+            let after = &text[at + callee.len()..];
+            !joined && (after.starts_with('(') || after.starts_with("::<"))
+        })
+    }
+
+    /// The names of every function of the instruction modules that creates an account,
+    /// directly or through any function of those modules it calls.
+    fn creating_functions() -> BTreeSet<String> {
+        let functions: Vec<(String, String)> = SOURCES
+            .iter()
+            .flat_map(|source| every_function(&production(source)))
+            .collect();
+        let mut creating: BTreeSet<String> = functions
+            .iter()
+            .filter(|(_, text)| CREATE_CALLS.iter().any(|call| text.contains(call)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        loop {
+            let calling: Vec<String> = functions
+                .iter()
+                .filter(|(name, text)| {
+                    !creating.contains(name) && creating.iter().any(|callee| calls(text, callee))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if calling.is_empty() {
+                return creating;
+            }
+            creating.extend(calling);
+        }
+    }
+
+    #[test]
+    fn no_call_on_the_deposit_route_creates_an_account() {
+        let creating = creating_functions();
+        for known in ["dev_cursor_v4", "open_trader_v4", "init_inbox"] {
+            assert!(
+                creating.contains(known),
+                "the scan no longer sees that {known} creates an account"
+            );
+        }
+        let handlers = declared();
+        for name in [
+            "inbox_credit_v4",
+            "inbox_claim_v4",
+            "inbox_skip_v4",
+            "credit_claim_v4",
+            "refund_claim_v4",
+        ] {
+            let (_, handler) = handlers
+                .iter()
+                .find(|(declared, _)| declared == name)
+                .unwrap_or_else(|| panic!("{name} is not declared"));
+            assert!(
+                handler_body(handler).is_some(),
+                "no handler `{handler}` for {name}"
+            );
+            assert!(
+                !creating.contains(handler),
+                "{name} creates an account, at an address anyone can fund first on Solana"
+            );
+        }
+    }
+
     #[test]
     fn the_phase_before_activation_runs_only_what_writes_no_seat_or_price_data() {
         let before: Vec<&str> = INSTRUCTION_GATES
@@ -897,7 +1020,7 @@ mod tests {
     /// mirrors (the mark and its time, the shortfall, the funding index, the price age,
     /// the margin ratios, the kind, the status, the health, the open interest cap and the
     /// liquidation penalty), and why.
-    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 84] = [
+    const CHANGES_NO_MIRRORED_FIELD: [(&str, &str); 88] = [
         (
             "finalize_market",
             "it marks the market's accounts ready and sets the book header's market id and \
@@ -1281,6 +1404,23 @@ mod tests {
             "it pays a deposit claim back to its depositor; no market account is read or \
              written",
         ),
+        (
+            "add_claim_book_v4",
+            "it creates the empty claim book; no market account is read or written",
+        ),
+        (
+            "grow_claim_book_v4",
+            "it adds free entries to the claim book; no market account is read or written",
+        ),
+        (
+            "close_claim_book_v4",
+            "it closes the empty claim book; no market account is read or written",
+        ),
+        (
+            "dev_claim_book_v4",
+            "it writes synthetic claim book entries and books them in the meter; no market \
+             account is read or written",
+        ),
     ];
 
     const ROW_WRITES: [&str; 4] = [
@@ -1427,6 +1567,10 @@ mod tests {
                 "inbox_claim_v4",
                 "credit_claim_v4",
                 "refund_claim_v4",
+                "add_claim_book_v4",
+                "grow_claim_book_v4",
+                "close_claim_book_v4",
+                "dev_claim_book_v4",
                 "update_market_ext_v4",
                 "set_sizing_v4",
                 "set_loss_settings_v4",

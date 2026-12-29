@@ -3,6 +3,8 @@
 use anchor_lang::prelude::*;
 use ephemeral_rollups_sdk::anchor::ephemeral;
 
+#[cfg(test)]
+mod collateral_custody_tests;
 pub mod custody;
 pub mod ephemeral;
 pub mod errors;
@@ -35,6 +37,8 @@ mod trigger_tests;
 pub mod v4;
 #[cfg(test)]
 mod v4_tests;
+#[cfg(test)]
+mod vault_bot_tests;
 pub mod view;
 #[cfg(test)]
 mod wind_down_tests;
@@ -1238,6 +1242,23 @@ pub mod noirwire_orderbook {
 
     pub fn refund_claim_v4(ctx: Context<RefundClaimV4>) -> Result<()> {
         instructions::refund_claim_v4(ctx)
+    }
+
+    pub fn add_claim_book_v4(ctx: Context<BuildClaimBookV4>) -> Result<()> {
+        instructions::add_claim_book_v4(ctx)
+    }
+
+    pub fn grow_claim_book_v4(ctx: Context<BuildClaimBookV4>, entries: u16) -> Result<()> {
+        instructions::grow_claim_book_v4(ctx, entries)
+    }
+
+    pub fn close_claim_book_v4(ctx: Context<CloseClaimBookV4>) -> Result<()> {
+        instructions::close_claim_book_v4(ctx)
+    }
+
+    #[cfg(feature = "test-oracle")]
+    pub fn dev_claim_book_v4(ctx: Context<DevClaimBookV4>, entries: u16) -> Result<()> {
+        instructions::dev_claim_book_v4(ctx, entries)
     }
 
     pub fn freeze_v4(ctx: Context<FreezeV4>) -> Result<()> {
