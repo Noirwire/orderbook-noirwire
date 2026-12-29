@@ -148,7 +148,7 @@ margin.setMarginMode({ ...call, poolPages }, true); // isolated; false returns t
 margin.moveIsolated({ ...call, poolPages, riskPages }, 250_000n); // into the bucket; negative takes out
 ```
 
-`setMarginMode` is refused while the seat holds a position, an order or an exit on the market. `maxRemovable`, `bucketEquity`, `isBucketLiquidatable` and `isolatedLiquidationPrice` value a bucket for a screen, `sidecarBuckets(data, seat)` reads the buckets and `bucketCashOfResult(view)` the cash a `moveIsolated` result reports.
+`setMarginMode` is refused while the seat holds a position, an order or an exit on the market. `maxRemovable`, `bucketEquity` and `isBucketLiquidatable` value a bucket for a screen, `sidecarBuckets(data, seat)` reads the buckets and `bucketCashOfResult(view)` the cash a `moveIsolated` result reports.
 
 ### Exits sent with an order
 
@@ -235,6 +235,7 @@ settleWoundDownRange(marketId, 0, 64, { riskPages, poolPages });
 - `coverShortfall` and `coverShortfallRange` on the next layout, and `InstructionsV4.clearInsuranceSpent`, name the root record read only.
 - `InstructionsV4.setFeatures(admin, gates, riskPages)` names every perp market's risk page when the change opens `GROUP_WAIT`.
 - `VaultInstructionsV4.claim(owner, seat, poolOn)` names the root record and the sidecar; pass `poolOn` once the pool is on.
+- `isolatedLiquidationPrice` is removed. `bucketEquity`, `isBucketLiquidatable` and `maxRemovable` still value a bucket.
 
 ## 0.15.0
 

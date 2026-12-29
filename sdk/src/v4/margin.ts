@@ -210,29 +210,6 @@ export function isBucketLiquidatable(
   return BPS * bucketEquity(inputs, mark) < abs(inputs.base) * mark * mmBps;
 }
 
-/**
- * The mark at which the bucket becomes liquidatable: for a long the highest liquidatable
- * mark (liquidatable at it and below), for a short the lowest (at it and above); null
- * for a flat position, or a long no mark of zero or more liquidates.
- */
-export function isolatedLiquidationPrice(
-  inputs: IsolatedInputs,
-  mmBps: bigint,
-): bigint | null {
-  const fixed = inputs.cash + inputs.quote - inputs.unpaidFunding;
-  if (inputs.base > 0n) {
-    const below = -BPS * fixed;
-    if (below <= 0n) return null;
-    return floorDiv(below - 1n, inputs.base * (BPS - mmBps));
-  }
-  if (inputs.base < 0n) {
-    const lots = -inputs.base;
-    if (fixed < 0n) return 0n;
-    return floorDiv(BPS * fixed, lots * (BPS + mmBps)) + 1n;
-  }
-  return null;
-}
-
 /** The lots of the slot's resting orders, as the seat stores them. */
 export type OpenLots = { openBidLots: bigint; openAskLots: bigint };
 
