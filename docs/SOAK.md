@@ -289,7 +289,11 @@ Switch each thing on only once the one before has run clean for at least 4 hours
 
 ### Hours 66 to 72: a wind-down, then the close
 
-23. The loss settings, the wind-down's switch, then the wind-down of a stock or metal market whose feed has published nothing for `DEAD_AFTER` seconds (one outside its hours), at a settlement price within its move band of its last mark. It cannot be undone.
+23. The loss settings, the wind-down's switch, then the wind-down of a stock or metal market whose feed has published nothing for `DEAD_AFTER` seconds, at a settlement price within its move band of its last mark. It cannot be undone.
+
+    The program refuses the start with `WindDownEarly` (314) unless the market's session is open and every time its feed shows is `DEAD_AFTER` seconds old: the mark's, the source's, the bound oracle account's, the last incident's and the last change of session. A closed session is never silent, so a market outside its hours cannot be wound down, and a feed that stops only outside its hours is live again at the open. The step needs a market whose bound oracle account has stopped publishing for good while its session is open. Name it first: read the oracle account's newest publish time, and go on only when it is more than `DEAD_AFTER` seconds old. When no stock or metal market has such a feed, this step does not run in the soak: write that down, and the wind-down is proved by `make test-wind-down` on the local network.
+
+    Keep the market's session open while it waits: stop the session bot (`make soak-down BOTS=sessions`) before the market's close, so it is not closed, and let `DEAD_AFTER` seconds pass from the last of the five times above, the last change of session included.
 
     ```sh
     make soak-next-admin ACTION=loss-settings PROFIT_WAIT=<seconds> DEAD_AFTER=3600 APPLY=yes
@@ -298,7 +302,9 @@ Switch each thing on only once the one before has run clean for at least 4 hours
     make soak-next-admin ACTION=wind-down MARKET=<id> PRICE=<settlement price, in the mark's units> APPLY=yes
     ```
 
-    The dry run prints what users are told. The read-back gives the price, the short lots and the seats left to settle, which the keeper then settles. Every seat then withdraws; the traders send their own withdrawals, since no target here withdraws on the next layout.
+    The dry run prints what users are told; it does not read the feed's silence, so a `WindDownEarly` on the last line means a time above is younger than `DEAD_AFTER`: wait and send it again. The read-back gives the price, the short lots and the seats left to settle, which the keeper then settles. Every seat then withdraws; the traders send their own withdrawals, since no target here withdraws from a seat on the next layout. What a withdrawal paid into an owner's token account in the rollup goes on to Solana with `make soak-exit KEYFILE=<the owner's key file> AMOUNT=<tokens> FROM=rollup`, which sends no seat withdrawal of its own.
+
+    Start the session bot again afterwards (`make soak-bots BOTS=sessions`). The session bot and the crank leave a wound-down market alone: the session bot says once that it is wound down and sets nothing on it, and the crank stops syncing it and no longer alerts on its silent feed, so neither holds an alert for it and the ping at the end of the soak is not held by it.
 
 24. The close:
 

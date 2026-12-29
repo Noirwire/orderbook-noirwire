@@ -646,8 +646,10 @@ observation, can change what the market records or open an incident.
    exponent. Any other stored value, or a stored value that is not the market's, is
    refused with `WrongPriceExponent`.
 8. Its price is above zero.
-9. Its publish time is not later than the rollup's clock. No skew is allowed: a
-   stamp ahead of the clock would read as stale everywhere else.
+9. Its publish time is at most `MAX_CLOCK_LEAD` (2 s) later than the rollup's
+   clock. The mark takes the earlier of the two as its publish time, so it is never
+   dated after its acceptance, and the source record keeps the stamp as published for
+   check 11.
 10. It is at most `max_price_age` old.
 11. Its publish time is later than the last observation taken from the source, so a
     repeat can neither renew freshness nor end an incident.
@@ -690,7 +692,7 @@ and the market stays dislocated until a print comes back within the limit or two
 a row agree on a side. This stops a two-print whipsaw from settling a gap; it does
 not stop one oracle account that is consistently wrong in one direction
 (`SECURITY.md`, "The price source"). The market turns settling for `settle_window`
-seconds, or until a window still running from an earlier settlement ends if that is
+seconds (a stored value below 60 s is read as 60 s), or until a window still running from an earlier settlement ends if that is
 later, and goes to reduce-only status; a paused market stays paused. A settlement
 realises the whole gap at once, which the move limit's bound on bad debt then does not
 cover (section 8, step 5; `SECURITY.md`).
@@ -818,7 +820,8 @@ check 10 and its last observation in check 11. Then:
 - an observation more than `depeg_bps` from one dollar, `|price - 10^-expo| * 10000 >
   10^-expo * depeg_bps`, trips the guard at once;
 - any other passes it until its publish time plus `max_age`, so a guard nobody
-  updates fails closed.
+  updates fails closed. A stamp ahead of the rollup's clock (check 9 allows up to
+  `MAX_CLOCK_LEAD`) counts from the clock, never from the later stamp.
 
 While the guard does not pass, tripped, stale, or not read since its source was set,
 every perp takes reduce-only orders only (`QuoteGuardTripped`), and no fill grows a
@@ -1068,7 +1071,7 @@ initial to maintenance margin.
 
 On top of these, the program refuses a market whose `funding_cap_bps` is above 100
 (per period), whose `max_age` is above one day, whose
-`settle_window` is not between one second and one day, or whose funding interval is
+`settle_window` is not between `MIN_SETTLE_WINDOW` (60 s) and one day, or whose funding interval is
 above seven days, so no clock setting can be set to never or forever. It also
 refuses a `band_bps` above 5,000 (`MAX_BAND_BPS`), a `max_move_bps` of 0 and a
 per-trader open order limit of 0.
