@@ -147,6 +147,7 @@ import {
   ledgerSeats,
   perpsOnChain,
   resultsFor,
+  resultsOnRollupOf,
 } from "./protection-support";
 
 const BPS = 10_000n;
@@ -360,7 +361,13 @@ const HELD_BACK_REMOVALS = 10n;
  * from the dealer at `DEALER_PRICE`, and ten crowd seats sell twice
  * their lots to the dealer there to go short. Their one-lot bids at `FILLED_BID`, which a
  * fill shrinks, and the long seats' at `BLOCKING_BID` above them, which a fill grows, sit
- * above every bid earlier steps leave at `PRICE`.
+ * above every bid earlier steps leave at `PRICE`. Each market is walked back to `PRICE`
+ * once measured, and the walk's wall comes down at the end of its own step: the second
+ * holder, still long 11 lots of the first at 147,000, would hold about 1,505,000 of equity
+ * against 1,281,700 of initial margin, and its 14 more lots of the second need 210,000
+ * more and cost 22,061, which leaves it short, the more so with one-lot bids of the wall
+ * still resting. Back at `PRICE` the first adds 33,000 of equity and 3,300 of margin,
+ * and the buy leaves about 20,000 to spare.
  */
 const FIRED_INLINE = A;
 const FIRED_POOLED = MEASURED_ONLY[1];
@@ -2336,6 +2343,23 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
       (await wallBids()) - restingBefore,
       "its walk ended on the wall, so the first ten it held back went with their makers' lots, as a fired close's would",
     ).to.equal(BigInt(MAX_SKIPS + 1) - HELD_BACK_REMOVALS);
+    await inBatches(makers, async (maker) => {
+      const resting = await openBidsOn(maker, WALKED);
+      if (resting === 0n) return;
+      const cancel = await resultOf(maker, (use, clientOrderId, expiresAt) =>
+        next.cancelAll(
+          {
+            ...keyedCall(maker, use, WALKED, clientOrderId, expiresAt),
+            poolPages: [homePageOf(maker.seat)],
+          },
+          Number(resting),
+        ),
+      );
+      expect(cancel.cancelled, `seat ${maker.seat}'s wall bids`).to.equal(
+        resting,
+      );
+    });
+    expect(await wallBids(), "the wall taken down").to.equal(0n);
     await updating(WALKED, { minNotional: limits().minNotional });
   });
 
@@ -2618,6 +2642,7 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
         );
       });
       await updating(marketId, { minNotional: limits().minNotional });
+      await walkedTo(marketId, PRICE);
     }
     await send(rollup, next.setFeatures(admin.publicKey, TRADING), admin);
   });
@@ -2933,10 +2958,11 @@ describe("positions beyond four markets, in the pool, on the next layout", () =>
           ? exit(EXIT_KIND.takeProfit, MAKER_TAKE_PROFIT + 1_000n * BigInt(at))
           : exit(EXIT_KIND.stopLoss, MAKER_STOP - 1_000n * BigInt(at)),
       );
-      const { clientOrderId } = await attempted(maker, (...keyed) =>
-        next.setTrigger(callOf(maker, ...keyed), ...specs),
+      const { results: sets } = await resultsOnRollupOf(
+        maker,
+        (...keyed) => next.setTrigger(callOf(maker, ...keyed), ...specs),
+        SET_BESIDE,
       );
-      const sets = await resultsFor(maker, clientOrderId, SET_BESIDE);
       expect(
         sets.map((result) => result.status),
         `seat ${maker.seat}'s exits beside the one its bid carries`,

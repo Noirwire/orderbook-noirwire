@@ -2,8 +2,8 @@
  * A seat with a leg on a closed market and a losing leg on an open one, and the keeper's
  * account-wide pass over it (`liquidate_accounts_v4`;
  * docs/next-layout/05-markets-risk-funding-and-sessions.md, 7.8, and
- * docs/next-layout/08-loss-bounds.md, 6.1). Two markets with no taker
- * fee and a quarter of each liquidation penalty to the insurance seat: L, open, and C, a
+ * docs/next-layout/08-loss-bounds.md, 6.1). Two markets with no taker fee or funding
+ * and a quarter of each liquidation penalty to the insurance seat: L, open, and C, a
  * stock market with an extension. The victim is long 10 lots on each at 100,000 with
  * 340,000 of collateral. A close of C is recorded whatever its mark: on a stale one the
  * row's mark is older than its max price age at the close, so it holds no frozen mark,
@@ -87,7 +87,11 @@ const LIQUIDATOR_COLLATERAL = 2_000_000n;
 const CLOSED_PRICE_AGE = 5n;
 const OPEN_PRICE_AGE = 3_600n;
 const TAKEOVERS_PER_CALL = 4;
-const LIMITS = limits({ takerFeeBps: 0, liqInsuranceShareBps: 2_500 });
+const LIMITS = limits({
+  takerFeeBps: 0,
+  fundingCapBps: 0,
+  liqInsuranceShareBps: 2_500,
+});
 
 /** The L leg taken at 80,000 less 1% (800 a lot); the victim keeps 340,000 - 1,000,000 + 792,000. */
 const L_PRICE = 79_200n;
@@ -235,8 +239,8 @@ describe("a seat with a leg on a closed market, liquidated account-wide", () => 
       rollup,
       next.attachMarketExt(admin.publicKey, C, {
         assetClass: ASSET_CLASS.stock,
-        baseMicroBp: 1_250_000,
-        skewMaxMicroBp: 3_000_000,
+        baseMicroBp: 0,
+        skewMaxMicroBp: 0,
         scaleAtoms: 1_000_000_000_000n,
         multPpm: 500_000,
       }),

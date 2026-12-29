@@ -313,7 +313,7 @@ const POOLED_TARGET_COLLATERAL = 205_000n;
 /** A pair on longs bought at `LIQUIDATED_PAST`, which no later price of G reaches. */
 const PLACED_TAKE_PROFIT = 150_000n;
 const PLACED_STOP = 145_000n;
-/** The smallest notional of the other markets while seats hold one lot there: one lot at 150,000 clears it. */
+/** The smallest notional of the other markets while seats hold one lot there, and of G while walls of one-lot bids rest there: one lot at 150,000 clears it. */
 const ONE_LOT_NOTIONAL = 100_000n;
 /**
  * A perp bound to no source, priced by the oracle key, with the decimals of a price
@@ -1467,7 +1467,7 @@ describe("take profits and stop losses on the next layout", () => {
     const unprotected = await exitsOf(holder);
     const places = await placesOf(holder);
 
-    const oneFiresAtOnce = await resultOf(
+    const oneFiresAtOnce = await resultOnRollupOf(
       holder,
       settingAll(holder, [stopLoss(PAIR_STOP), stopLoss(PAIR_TAKE_PROFIT)]),
     );
@@ -1483,7 +1483,7 @@ describe("take profits and stop losses on the next layout", () => {
       size: PAIR_TAKE_LOTS,
     });
     let named = 0;
-    const { clientOrderId, signature } = await attempted(
+    const { results, signature } = await resultsOnRollupOf(
       holder,
       (use, id, expiresAt) => {
         const built = settingAll(holder, [takeProfit, stopLoss(PAIR_STOP)])(
@@ -1494,6 +1494,7 @@ describe("take profits and stop losses on the next layout", () => {
         named = built.keys.length;
         return built;
       },
+      2,
     );
     await reportedUnits(
       "set_trigger_v4, a take profit and a stop loss",
@@ -1502,7 +1503,6 @@ describe("take profits and stop losses on the next layout", () => {
     expect(named, "the accounts of a set of one").to.equal(
       12 + story.pages.length + 9,
     );
-    const results = await resultsFor(holder, clientOrderId, 2);
     expect(
       results.map((result) => [result.kind, result.status, result.code]),
       "one result a spec",
@@ -2157,14 +2157,14 @@ describe("take profits and stop losses on the next layout", () => {
     const places = await Promise.all([inline, pooled].map(placesOf));
 
     const pairOf = async (holder: Trader) => {
-      const { clientOrderId } = await attempted(
+      const { results } = await resultsOnRollupOf(
         holder,
         settingAll(holder, [
           stopLoss(PLACED_TAKE_PROFIT, { kind: EXIT_KIND.takeProfit }),
           stopLoss(PLACED_STOP),
         ]),
+        2,
       );
-      const results = await resultsFor(holder, clientOrderId, 2);
       expect(
         results.map((result) => result.status),
         `seat ${holder.seat}'s pair`,
@@ -2648,6 +2648,9 @@ describe("take profits and stop losses on the next layout", () => {
       [full.shape, full.dataLength],
       "a list of eight names what a list of none names, with the same data",
     ).to.deep.equal([none.shape, none.dataLength]);
+    for (const marketId of await perpsOnChain()) {
+      await grownForTheLedger(marketId);
+    }
     const open = await gatesOnChain();
     await send(
       rollup,
@@ -2853,6 +2856,7 @@ describe("take profits and stop losses on the next layout", () => {
       ],
       admin,
     );
+    await updating(G, { minNotional: ONE_LOT_NOTIONAL });
     const stop = mark - 5n * G_TICK;
     const fall = stop - G_TICK;
     const holder = await seatedWith(2n * USD);
@@ -2953,6 +2957,7 @@ describe("take profits and stop losses on the next layout", () => {
       "the rest of the position closes",
     ).to.equal(LOTS - 1n);
     await reaped(holder);
+    await updating(G, { minNotional: perpMarket().limits.minNotional });
   });
 
   it(`measures an order carrying eight exits from a seat whose stop loss and take profit rode on a bid it cancelled with nothing filled, against a side of ${ORDERS_PER_SIDE} bids: the order finds by price that the bid is gone, releases both exits before it runs and sets its eight, and costs at most the bound on those searches and releases more than the same order from a seat with no exit`, async function () {
@@ -2976,6 +2981,7 @@ describe("take profits and stop losses on the next layout", () => {
         admin,
       );
     await pricedAtEntry();
+    await updating(G, { minNotional: ONE_LOT_NOTIONAL });
     const above = (steps: bigint) => entry + steps * 1_000n;
     const below = (steps: bigint) => entry - steps * 1_000n;
     const takeProfit = (trigger: bigint) =>
@@ -3113,5 +3119,6 @@ describe("take profits and stop losses on the next layout", () => {
       await reaped(seat);
       expect((await held(seat)).base, "the position is closed").to.equal(0n);
     }
+    await updating(G, { minNotional: perpMarket().limits.minNotional });
   });
 });

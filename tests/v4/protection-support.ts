@@ -579,16 +579,20 @@ export async function oneLotOn(maker: Trader, taker: Trader, marketId: number) {
   ).to.equal(1n);
 }
 
-/** A take profit at `profit` and a stop loss at `loss`, both of the whole position, set in one call. */
+/**
+ * A take profit at `profit` and a stop loss at `loss`, both of the whole position, set in
+ * one call, sent as a rollup transaction: with every risk page and the eight pool pages
+ * named it is larger than a base-chain packet.
+ */
 export async function pairSet(trader: Trader, profit: bigint, loss: bigint) {
-  const { clientOrderId } = await attempted(
+  const { results } = await resultsOnRollupOf(
     trader,
     settingAll(trader, [
       stopLoss(profit, { kind: EXIT_KIND.takeProfit }),
       stopLoss(loss),
     ]),
+    2,
   );
-  const results = await resultsFor(trader, clientOrderId, 2);
   expect(
     results.map((result) => result.status),
     "both set",
