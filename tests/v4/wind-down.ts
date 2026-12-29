@@ -1,8 +1,9 @@
 /**
  * A dead-feed wind-down (`start_wind_down_v4`, `settle_wound_down_v4`,
  * `settle_wound_down_range_v4`; docs/next-layout/05-markets-risk-funding-and-sessions.md,
- * 7.9). Two markets with no taker fee: W, a stock market with an extension, and O, a
- * plain perp. On W at 100,000 a cross seat buys 10 lots from the maker, an isolated seat
+ * 7.9). Two markets with no taker fee or funding: W, a stock market with an
+ * extension, and O, a plain perp. On W at 100,000 a cross seat buys 10 lots from the
+ * maker, an isolated seat
  * with 200,000 in its bucket sells 4 to it, and the maker, short 6, keeps an offer of 3
  * and a bid of 2 resting and a stop loss on its short. The dead-feed age is set to its
  * least, 3,600 seconds. A start is refused while the feed publishes; once the mark is
@@ -40,6 +41,7 @@ import {
   RESULT_MARGIN_MODE,
   RESULT_MOVE_ISOLATED,
   RESULT_STATUS,
+  SESSIONS,
   SIDE,
   WIND_DOWN,
   decodeMarketExt,
@@ -126,7 +128,11 @@ const ISOLATED_COLLATERAL = 400_000n;
 const BUCKET = 200_000n;
 const MAKER_COLLATERAL = 1_000_000n;
 const O_LOTS = 2n;
-const LIMITS = limits({ takerFeeBps: 0 });
+const LIMITS = limits({
+  takerFeeBps: 0,
+  fundingCapBps: 0,
+  minNotional: ENTRY,
+});
 
 /** Each seat after its close at 102,000: what the close moved, `base * (PRICE - ENTRY)`, landed in its money. */
 const LONG_AFTER = LONG_COLLATERAL + LONG_LOTS * (PRICE - ENTRY);
@@ -289,12 +295,13 @@ describe("a market whose feed died, wound down at one price", () => {
     story.extended = [];
     await pricedAt(W, ENTRY, story.pages);
     await pricedAt(O, ENTRY, story.pages);
+    await featuring(story.gates | SESSIONS);
     await send(
       rollup,
       next.attachMarketExt(admin.publicKey, W, {
         assetClass: ASSET_CLASS.stock,
-        baseMicroBp: 1_250_000,
-        skewMaxMicroBp: 3_000_000,
+        baseMicroBp: 0,
+        skewMaxMicroBp: 0,
         scaleAtoms: 1_000_000_000_000n,
         multPpm: 500_000,
       }),

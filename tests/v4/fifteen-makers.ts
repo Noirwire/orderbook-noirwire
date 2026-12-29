@@ -210,6 +210,7 @@ describe("an order with eight exits across fifteen makers, the house seat among 
       decodeRoot4(await throughThePort(nextAddresses.root4)).houseSeat,
       "no house seat yet",
     ).to.equal(null);
+    await featuring(story.gates | SESSIONS);
     await featuring(story.gates | SESSIONS | SHARED_BUDGET);
     await createdMarkets([X, ...FILLERS], LIMITS);
     const perps = await perpsOnChain();
@@ -440,8 +441,20 @@ describe("an order with eight exits across fifteen makers, the house seat among 
 const MORE = [14, 15, 16, 18, 19, 22, 23];
 const OTHERS = [...FILLERS, ...MORE];
 const INLINE_SLOTS = 4;
-/** The home page room a seat at twelve slots with a whole list of exits takes, and two to spare. */
-const ROOM_EACH = MAX_POSITIONS - INLINE_SLOTS + EXIT_LIMIT + 2;
+/** The places each market slot claims on its seat's home page while attached exits are open. */
+const PLACES_EACH = 2;
+/**
+ * The home page room a seat at twelve slots with a whole list of exits takes, and two to
+ * spare: its eight positions in the pool, the places of all twelve slots, and the exits
+ * of the list beyond the two that fill X's places.
+ */
+const ROOM_EACH =
+  MAX_POSITIONS -
+  INLINE_SLOTS +
+  MAX_POSITIONS * PLACES_EACH +
+  EXIT_LIMIT -
+  PLACES_EACH +
+  2;
 const ISOLATED_MAKERS = FILLS;
 const SET_BESIDE = EXIT_LIMIT - 1;
 const SEAT_COLLATERAL = 2_000_000n;
@@ -679,6 +692,7 @@ describe("eight fills of makers at twelve slots in isolated margin, each with ei
     atTwelve.stops = new Map();
     const isolated = [...atTwelve.makers, atTwelve.isolatedTaker];
     const buyers = [...isolated, atTwelve.crossTaker];
+    await featuring(atTwelve.gates | ISOLATED_MARGIN);
     await exitsOpened(atTwelve.gates | ISOLATED_MARGIN);
     await bestEffortRoomOnX((ISOLATED_MAKERS + 2) * EXIT_LIMIT);
     await roomForEvery([atTwelve.dealer, ...buyers], ROOM_EACH);
