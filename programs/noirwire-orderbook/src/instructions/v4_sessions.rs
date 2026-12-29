@@ -130,16 +130,22 @@ pub(crate) fn set_session(
     )
     .map_err(engine)?;
     ext.funding_index = book.book.header.funding_index;
-    refresh_row(&accounts.risk_page, market_id, now, |row| {
-        let row = row
-            .mirrored(&market.params, &feed.price, &book.book.header)
-            .map_err(engine)?;
-        Ok(RiskRow {
-            session,
-            session_changed_at: now,
-            ..row
-        })
-    })
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        now,
+        root.page_stamp(),
+        |row| {
+            let row = row
+                .mirrored(&market.params, &feed.price, &book.book.header)
+                .map_err(engine)?;
+            Ok(RiskRow {
+                session,
+                session_changed_at: now,
+                ..row
+            })
+        },
+    )
 }
 
 /// The accounts of `set_session_authority_v4`.

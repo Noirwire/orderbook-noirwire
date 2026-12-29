@@ -232,7 +232,10 @@ pub struct ReconcileApplyV4<'info> {
 pub fn reconcile_apply_v4(ctx: Context<ReconcileApplyV4>, page: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "reconcile_apply_v4")?;
-    let perp_mask = load::<Root4Data>(&accounts.root4, Scope::Global)?.perp_mask;
+    let (perp_mask, stamp) = {
+        let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
+        (root.perp_mask, root.page_stamp())
+    };
     let on_page = perp_mask & page_markets(page).map_err(engine)?;
     let (finished, markets) = finished_on_page(on_page, ctx.remaining_accounts)?;
     let debt_epoch = load_next_ledger(&accounts.exchange, &accounts.ledger)?
@@ -252,7 +255,7 @@ pub fn reconcile_apply_v4(ctx: Context<ReconcileApplyV4>, page: u8) -> Result<()
     };
     let now = Clock::get()?.unix_timestamp;
     for (market_id, recorded) in records {
-        refresh_row(&accounts.risk_page, market_id, now, |row| {
+        refresh_row(&accounts.risk_page, market_id, now, stamp, |row| {
             Ok(RiskRow {
                 uncovered_shortfall: recorded,
                 ..row

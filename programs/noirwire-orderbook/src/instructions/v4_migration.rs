@@ -61,8 +61,8 @@ use crate::state::{
     LEDGER_SEED, MARKET_SEED, MAX_MARKETS, PERMISSION_SEED, STATS_SEED, TRIGGER_SEED,
 };
 use crate::v4::{
-    create_account, create_sized_account, put_row, refresh_row, RiskPageData, Root4Data,
-    Stats4Data, RISK_SEED, ROOT4_SEED, STATS4_SEED,
+    create_account, create_sized_account, page_stamp_of, put_row, refresh_row, RiskPageData,
+    Root4Data, Stats4Data, RISK_SEED, ROOT4_SEED, STATS4_SEED,
 };
 
 /// The seed of the move's record.
@@ -564,6 +564,7 @@ pub(crate) fn migrate_root(ctx: &Context<MigrateRootV4>, now: i64) -> Result<()>
             init_risk_page(bytes, 0).map_err(engine)
         })?;
     }
+    let stamp = page_stamp_of(&accounts.root4)?;
     for market in &markets {
         let stored = {
             let data = ready_data(
@@ -582,7 +583,7 @@ pub(crate) fn migrate_root(ctx: &Context<MigrateRootV4>, now: i64) -> Result<()>
         let row = stored
             .mirrored(&market.params, &market.price, &market.book)
             .map_err(engine)?;
-        put_row(&accounts.risk_page, market.id, &row, now)?;
+        put_row(&accounts.risk_page, market.id, &row, now, stamp)?;
     }
     let mut record = record_mut(&accounts.migration)?;
     record.markets = u8::try_from(created).map_err(|_| OrderbookError::MigrationMarketMismatch)?;
@@ -1200,7 +1201,8 @@ pub(crate) fn migrate_market_ext(
         ..MarketExtData::zeroed()
     };
     load_mut::<Root4Data>(&accounts.root4, Scope::Global)?.market_ext_mask |= u64::from(bit);
-    refresh_row(&accounts.risk_page, market_id, now, |row| {
+    let stamp = page_stamp_of(&accounts.root4)?;
+    refresh_row(&accounts.risk_page, market_id, now, stamp, |row| {
         Ok(RiskRow {
             asset_class: settings.asset_class,
             ..row

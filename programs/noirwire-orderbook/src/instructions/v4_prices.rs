@@ -14,7 +14,7 @@ use crate::loader::{load, load_mut, Scope};
 use crate::state::{
     BookData, Exchange, MarketData, PriceData, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PRICE_SEED,
 };
-use crate::v4::{mirror_market, Root4Data, RISK_SEED, ROOT4_SEED};
+use crate::v4::{mirror_market, page_stamp_of, Root4Data, RISK_SEED, ROOT4_SEED};
 
 #[cfg(feature = "test-oracle")]
 use crate::instructions::oracle::reset;
@@ -55,7 +55,7 @@ pub struct SyncPriceV4<'info> {
 pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "sync_price_v4")?;
-    let now = {
+    let (now, stamp) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         let ext = named_ext_unless_wound_down(&root, ctx.remaining_accounts.first(), market_id)?;
         let now = Clock::get()?.unix_timestamp;
@@ -78,7 +78,7 @@ pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
             )?;
         }
         sync_observed(&accounts.oracle_price, &mut feed, &mut market.params, now)?;
-        now
+        (now, root.page_stamp())
     };
     mirror_market(
         &accounts.risk_page,
@@ -87,6 +87,7 @@ pub fn sync_price_v4(ctx: Context<SyncPriceV4>, market_id: u8) -> Result<()> {
         &accounts.price_feed,
         market_id,
         now,
+        stamp,
     )
 }
 
@@ -157,6 +158,7 @@ pub fn set_price_source_v4(ctx: Context<SetPriceSourceV4>, market_id: u8, feed: 
         &accounts.price_feed,
         market_id,
         now,
+        page_stamp_of(&accounts.root4)?,
     )
 }
 
@@ -228,5 +230,6 @@ pub fn reset_price_v4(
         &accounts.price_feed,
         market_id,
         now,
+        page_stamp_of(&accounts.root4)?,
     )
 }

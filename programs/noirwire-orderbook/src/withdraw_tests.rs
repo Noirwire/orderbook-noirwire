@@ -12,25 +12,29 @@ use anchor_lang::prelude::*;
 use anchor_lang::InstructionData;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
-    deposit as engine_deposit, init_risk_page, place_order_under, principal_after_deposit,
-    principal_after_withdrawal, principal_of, risk_row, set_principal, take_seat, Asset,
-    BookHeader, DebtMarks, Fills, Hold, Journal, JournalEntry, MinimumNotional, NewOrder,
-    OrderType, Price, ProfitWait, RiskRow, Side, Trader, Trading, CLOSED_VALUATION_MAX, GROUPS,
-    MAX_FILLS, ORACLE_SETTLING, OWING_LAPSE, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED,
-    SESSION_OPEN, STATUS_PAUSED,
+    deposit as engine_deposit, group_of, init_risk_page, place_order_under,
+    principal_after_deposit, principal_after_withdrawal, principal_of, risk_page_header, risk_row,
+    set_principal, set_wait_bits, take_seat, wait_bits_of, Asset, BookHeader, DebtMarks, Fills,
+    Hold, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price, ProfitWait, RiskRow,
+    Side, Trader, Trading, CLOSED_VALUATION_MAX, GROUPS, MAX_FILLS, ORACLE_SETTLING, OWING_LAPSE,
+    PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
 };
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
-    account, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, write,
+    account, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, signer, write,
 };
 use crate::instructions::trader::{credit_view, debit_view_held, AssetKind, SeatPool};
 use crate::instructions::trading::TransferInput;
 use crate::instructions::v4_exits::{perp_rows, transfer_next, valued_hold};
+use crate::instructions::v4_features::require_group_wait_may_open;
 use crate::instructions::v4_funding::MarketExtData;
 use crate::instructions::v4_liquidation::mark_debts;
-use crate::instructions::v4_loss::{withdraw_loss, write_principal, MIN_PROFIT_WAIT};
+use crate::instructions::v4_loss::{
+    clear_insurance_spent, withdraw_loss, write_principal, WithdrawLoss, MIN_PROFIT_WAIT,
+};
 use crate::instructions::v4_seats::close_next_seat;
+use crate::instructions::v4_treasury::require_fees_free;
 use crate::instructions::v4_wind_down::wound_down_row;
 use crate::loader::{load, load_mut, load_next_ledger_mut, Scope};
 use crate::market::{env, MarketAccounts};
@@ -43,8 +47,8 @@ use crate::state::{
 };
 use crate::trigger_tests::{global, market_stamped, perp_params, stamped};
 use crate::v4::{
-    put_row, refresh_row, with_prerequisites, RiskPageData, Root4Data, CORE4, PROFIT_WAIT,
-    SESSIONS, WIND_DOWN,
+    gates_allowed, put_row, refresh_row, with_prerequisites, PageStamp, RiskPageData, Root4Data,
+    CORE4, GROUP_WAIT, PROFIT_WAIT, SESSIONS, WIND_DOWN,
 };
 use crate::view::{record_seat, unseat};
 
@@ -208,7 +212,7 @@ impl Desk {
             session_changed_at: CLOSE,
             ..row
         };
-        put_row(&self.page, ID, &change(closed), 0).unwrap();
+        put_row(&self.page, ID, &change(closed), 0, PageStamp::Off).unwrap();
     }
 
     /// Market 0 wound down at `price` as `start_wind_down_v4` leaves it: its record holds
@@ -325,6 +329,7 @@ fn waiting(now: i64) -> Hold<'static> {
             principal: u64::MAX,
             wait: 0,
             last_unsettled: now,
+            scope: None,
         }),
         ..Hold::default()
     }
@@ -895,6 +900,35 @@ impl Desk {
         amount: u64,
         now: i64,
     ) -> Result<()> {
+        self.next_debit(view, sidecar, amount, now).map(drop)
+    }
+
+    /// `next_withdrawal` with the principal and the wait bits written back after it, as
+    /// `withdraw_next` writes them.
+    fn next_payout(
+        &self,
+        view: &mut ViewData,
+        sidecar: &AccountInfo<'static>,
+        amount: u64,
+        now: i64,
+    ) -> Result<()> {
+        self.next_debit(view, sidecar, amount, now)?.after_payout(
+            sidecar,
+            &self.ledger,
+            &self.exchange,
+            AssetKind::Collateral,
+            amount,
+        )
+    }
+
+    /// `next_withdrawal`, answering the loss bounds it read.
+    fn next_debit(
+        &self,
+        view: &mut ViewData,
+        sidecar: &AccountInfo<'static>,
+        amount: u64,
+        now: i64,
+    ) -> Result<WithdrawLoss> {
         let root = *load::<Root4Data>(&self.root4, Scope::Global)?;
         let pages = [self.page.clone()];
         let loss = withdraw_loss(
@@ -918,7 +952,8 @@ impl Desk {
             amount,
             SeatPool::Off,
             &loss.hold(),
-        )
+        )?;
+        Ok(loss)
     }
 }
 
@@ -1097,7 +1132,7 @@ impl Desk {
             publish_time,
             ..self.row()
         };
-        put_row(&self.page, ID, &row, publish_time).unwrap();
+        put_row(&self.page, ID, &row, publish_time, PageStamp::Off).unwrap();
     }
 }
 
@@ -1131,7 +1166,8 @@ fn a_partial_takeover_then_a_close_still_holds_profit_until_the_rest_is_taken() 
 
     let before = bytes_of(&desk.page);
     assert_eq!(
-        mark_debts(&[read_only(&desk.page)], LATER, OWED).map_err(ProgramError::from),
+        mark_debts(&[read_only(&desk.page)], LATER, PageStamp::Off, OWED)
+            .map_err(ProgramError::from),
         refused_with(OrderbookError::DebtMarkUnnamed)
     );
     assert_eq!(
@@ -1139,13 +1175,19 @@ fn a_partial_takeover_then_a_close_still_holds_profit_until_the_rest_is_taken() 
         before,
         "a refused mark wrote the page"
     );
-    mark_debts(core::slice::from_ref(&desk.page), LATER, OWED).unwrap();
+    mark_debts(
+        core::slice::from_ref(&desk.page),
+        LATER,
+        PageStamp::Off,
+        OWED,
+    )
+    .unwrap();
     assert_eq!((desk.row().owing, desk.row().settled_at), (1, LATER));
 
     desk.published(LATER + WAIT - 10);
     waits(&desk, &mut next, LATER + WAIT + 61);
 
-    refresh_row(&desk.page, ID, CLOSE_AT, |row| {
+    refresh_row(&desk.page, ID, CLOSE_AT, PageStamp::Off, |row| {
         Ok(RiskRow {
             session: SESSION_CLOSED,
             session_changed_at: CLOSE_AT,
@@ -1156,7 +1198,7 @@ fn a_partial_takeover_then_a_close_still_holds_profit_until_the_rest_is_taken() 
     assert_eq!((desk.row().owing, desk.row().settled_at), (1, CLOSE_AT));
     waits(&desk, &mut next, CLOSE_AT + WAIT + 86_400);
 
-    refresh_row(&desk.page, ID, OPEN, |row| {
+    refresh_row(&desk.page, ID, OPEN, PageStamp::Off, |row| {
         Ok(RiskRow {
             session: SESSION_OPEN,
             session_changed_at: OPEN,
@@ -1169,7 +1211,7 @@ fn a_partial_takeover_then_a_close_still_holds_profit_until_the_rest_is_taken() 
     waits(&desk, &mut next, OPEN + 30);
 
     desk.published(OPEN + OWING_LAPSE - 10);
-    refresh_row(&desk.page, ID, OPEN + OWING_LAPSE, |row| {
+    refresh_row(&desk.page, ID, OPEN + OWING_LAPSE, PageStamp::Off, |row| {
         Ok(RiskRow {
             publish_time: OPEN + OWING_LAPSE,
             ..row
@@ -1200,7 +1242,13 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
 
     let before = bytes_of(&desk.page);
     assert_eq!(
-        mark_debts(&[read_only(&desk.page)], LATER, DEBT_WAITING).map_err(ProgramError::from),
+        mark_debts(
+            &[read_only(&desk.page)],
+            LATER,
+            PageStamp::Off,
+            DEBT_WAITING
+        )
+        .map_err(ProgramError::from),
         refused_with(OrderbookError::DebtMarkUnnamed)
     );
     assert_eq!(
@@ -1208,7 +1256,13 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
         before,
         "a refused mark wrote the page"
     );
-    mark_debts(core::slice::from_ref(&desk.page), LATER, DEBT_WAITING).unwrap();
+    mark_debts(
+        core::slice::from_ref(&desk.page),
+        LATER,
+        PageStamp::Off,
+        DEBT_WAITING,
+    )
+    .unwrap();
     let marked = risk_row(&bytes_of(&desk.page), ID).unwrap();
     assert_eq!((marked.debt_waits, marked.settled_at), (1, LATER));
     for now in [LATER, WEEK_LATER] {
@@ -1220,7 +1274,7 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
         );
     }
 
-    refresh_row(&desk.page, ID, WEEK_LATER, |row| {
+    refresh_row(&desk.page, ID, WEEK_LATER, PageStamp::Off, |row| {
         Ok(RiskRow {
             session: SESSION_OPEN,
             session_changed_at: WEEK_LATER,
@@ -1240,7 +1294,7 @@ fn a_debt_left_on_a_closed_market_holds_profit_until_the_wait_after_its_first_fr
         refused_with(OrderbookError::ProfitWaiting)
     );
 
-    refresh_row(&desk.page, ID, FRESH, |row| {
+    refresh_row(&desk.page, ID, FRESH, PageStamp::Off, |row| {
         Ok(RiskRow {
             publish_time: FRESH,
             ..row
@@ -1280,7 +1334,7 @@ fn a_debt_left_on_a_paused_market_holds_profit_until_the_wait_after_its_resume()
     let sidecar = desk.pool_on();
     let mut next = desk.next_owner_without_a_payment();
     let priced = |now: i64, status: u8| {
-        refresh_row(&desk.page, ID, now, |row| {
+        refresh_row(&desk.page, ID, now, PageStamp::Off, |row| {
             Ok(RiskRow {
                 session: SESSION_OPEN,
                 session_changed_at: PAUSED_AT,
@@ -1296,7 +1350,13 @@ fn a_debt_left_on_a_paused_market_holds_profit_until_the_wait_after_its_resume()
     desk.next_withdrawal(&mut next, &sidecar, 1, PAUSED_AT)
         .unwrap();
 
-    mark_debts(core::slice::from_ref(&desk.page), PAUSED_AT, DEBT_WAITING).unwrap();
+    mark_debts(
+        core::slice::from_ref(&desk.page),
+        PAUSED_AT,
+        PageStamp::Off,
+        DEBT_WAITING,
+    )
+    .unwrap();
     let kept = priced(STILL_PAUSED, STATUS_PAUSED);
     assert_eq!(
         (kept.debt_waits, kept.settled_at),
@@ -1325,4 +1385,488 @@ fn a_debt_left_on_a_paused_market_holds_profit_until_the_wait_after_its_resume()
     desk.published(RESUMED + WAIT - 10);
     desk.next_withdrawal(&mut next, &sidecar, 1, RESUMED + WAIT)
         .unwrap();
+}
+
+impl Desk {
+    /// Risk page 0's `wide_at`, page bytes 18 to 22.
+    fn wide_at(&self) -> u32 {
+        risk_page_header(&bytes_of(&self.page)).unwrap().wide_at
+    }
+}
+
+/// A row write stamps its page's `wide_at` with its time when the stamp is on and the
+/// stored or the written row holds a record; with the stamp off no write moves those page
+/// bytes, and a refresh that changes nothing writes nothing. `put_row` stamps by the same
+/// rule against the row the page held.
+#[test]
+fn a_row_write_stamps_its_page_only_under_the_page_stamp() {
+    let desk = Desk::new(WAITING);
+    let shortfall = |stamp: PageStamp, now: i64, recorded: u64| {
+        refresh_row(&desk.page, ID, now, stamp, |row| {
+            Ok(RiskRow {
+                uncovered_shortfall: recorded,
+                ..row
+            })
+        })
+        .unwrap();
+    };
+    shortfall(PageStamp::Off, LATER, 5);
+    assert_eq!(desk.wide_at(), 0, "the stamp is off");
+    shortfall(PageStamp::On, LATER + 10, 4);
+    assert_eq!(desk.wide_at(), u32::try_from(LATER + 10).unwrap());
+    shortfall(PageStamp::On, LATER + 20, 4);
+    assert_eq!(
+        desk.wide_at(),
+        u32::try_from(LATER + 10).unwrap(),
+        "a refresh that changes nothing writes nothing"
+    );
+    shortfall(PageStamp::On, LATER + 30, 0);
+    assert_eq!(
+        desk.wide_at(),
+        u32::try_from(LATER + 30).unwrap(),
+        "the write that clears a record stamps its page"
+    );
+    let row = desk.row();
+    put_row(&desk.page, ID, &row, LATER + 50, PageStamp::On).unwrap();
+    assert_eq!(
+        desk.wide_at(),
+        u32::try_from(LATER + 30).unwrap(),
+        "no record, no stamp"
+    );
+    let recorded = RiskRow {
+        uncovered_shortfall: 1,
+        ..row
+    };
+    put_row(&desk.page, ID, &recorded, LATER + 60, PageStamp::Off).unwrap();
+    assert_eq!(desk.wide_at(), u32::try_from(LATER + 30).unwrap());
+    put_row(&desk.page, ID, &recorded, LATER + 70, PageStamp::On).unwrap();
+    assert_eq!(desk.wide_at(), u32::try_from(LATER + 70).unwrap());
+}
+
+/// `clear_insurance_spent_v4` on a row that still records a shortfall zeroes its spend
+/// and its capped mark and keeps the record, so its write stamps `settled_at` at the
+/// moment and, under the group wait, the page with it; with bit 15 closed the page bytes
+/// stay. A second clear changes nothing and writes nothing.
+#[test]
+fn clearing_the_insurance_spend_of_a_recorded_row_stamps_its_page_under_the_group_wait() {
+    for (gates, stamped) in [(GROUPED, 120), (WAITING, 100)] {
+        let desk = Desk::new(gates);
+        let recorded = RiskRow {
+            uncovered_shortfall: 7,
+            insurance_spent: 5,
+            loss_capped: 1,
+            settled_at: 100,
+            ..desk.row()
+        };
+        put_row(&desk.page, ID, &recorded, 100, PageStamp::On).unwrap();
+        assert_eq!(desk.wide_at(), 100);
+
+        clear_insurance_spent(&desk.root4, &desk.page, ID, 120).unwrap();
+        let cleared = desk.row();
+        assert_eq!(
+            (
+                cleared.insurance_spent,
+                cleared.loss_capped,
+                cleared.uncovered_shortfall,
+                cleared.settled_at,
+            ),
+            (0, 0, 7, 120),
+            "gates {gates:#x}"
+        );
+        assert_eq!(desk.wide_at(), stamped, "gates {gates:#x}");
+
+        clear_insurance_spent(&desk.root4, &desk.page, ID, 130).unwrap();
+        assert_eq!(desk.row(), cleared, "gates {gates:#x}");
+        assert_eq!(desk.wide_at(), stamped, "gates {gates:#x}");
+    }
+}
+
+/// The group wait with every bit it needs.
+const GROUPED: u32 = WAITING | GROUP_WAIT;
+
+impl Desk {
+    /// `set_features_v4` to `gates`, signed by the admin, naming `pages`.
+    fn set_features(
+        &self,
+        gates: u32,
+        pages: &[AccountInfo<'static>],
+    ) -> core::result::Result<(), ProgramError> {
+        let mut accounts = vec![
+            signer(ADMIN),
+            exchange_account(self.exchange.clone()),
+            self.root4.clone(),
+        ];
+        accounts.extend_from_slice(pages);
+        run(accounts, crate::instruction::SetFeaturesV4 { gates }.data())
+    }
+
+    fn gates(&self) -> u32 {
+        load::<Root4Data>(&self.root4, Scope::Global).unwrap().gates
+    }
+}
+
+/// Bit 15 opens only on top of the profit wait and every bit that one needs. Clearing the
+/// profit wait closes the group wait without touching its bit, and with it every page
+/// stamp; closing it reads no page.
+#[test]
+fn group_wait_needs_profit_wait() {
+    assert!(gates_allowed(WAITING, GROUPED));
+    let short = WAITING & !PROFIT_WAIT;
+    assert!(!gates_allowed(short, short | GROUP_WAIT));
+    assert!(!gates_allowed(CORE4, CORE4 | GROUP_WAIT));
+    let desk = Desk::new(short);
+    assert_eq!(
+        desk.set_features(short | GROUP_WAIT, core::slice::from_ref(&desk.page)),
+        refused_with(OrderbookError::InvalidSettings)
+    );
+    assert_eq!(desk.gates(), short, "a refusal writes nothing");
+    let desk = Desk::new(GROUPED);
+    assert_eq!(desk.set_features(WAITING, &[]), Ok(()));
+    assert_eq!(desk.gates(), WAITING);
+    let root = |gates| Root4Data {
+        gates,
+        ..Root4Data::zeroed()
+    };
+    assert_eq!(root(GROUPED).page_stamp(), PageStamp::On);
+    assert_eq!(root(WAITING).page_stamp(), PageStamp::Off);
+    let closed = root(GROUPED & !PROFIT_WAIT);
+    assert_eq!(closed.page_stamp(), PageStamp::Off);
+    assert_eq!(
+        closed.require_open(GROUP_WAIT).map_err(ProgramError::from),
+        refused_with(OrderbookError::FeatureGateClosed)
+    );
+}
+
+/// A clock a call that opens nothing must never read.
+fn unread_clock() -> Result<i64> {
+    panic!("the clock was read")
+}
+
+/// No page is stamped while the group wait is closed, so it opens only while profit waits
+/// nowhere across the exchange, read from every perp market's risk page at that moment:
+/// not while a market records a loss, not inside the wait after the last unsettled one,
+/// and not while an `owing` mark stands on a market whose mark may not act. An `owing`
+/// mark on a market that acts does not hold it. Opening the profit wait again under a
+/// stored bit 15 is the same opening. A change that opens nothing reads no page and no
+/// clock.
+#[test]
+fn the_group_wait_opens_only_while_profit_waits_nowhere() {
+    const WAIT: i64 = MIN_PROFIT_WAIT as i64;
+    let desk = Desk::new(WAITING);
+    let pages = [desk.page.clone()];
+    let root = || *load::<Root4Data>(&desk.root4, Scope::Global).unwrap();
+    let opening = |stored: u32, now: i64, pages: &[AccountInfo<'static>]| {
+        let root = Root4Data {
+            gates: stored,
+            ..root()
+        };
+        require_group_wait_may_open(&root, GROUPED, pages, || Ok(now)).map_err(ProgramError::from)
+    };
+    let unsettled = refused_with(OrderbookError::GroupWaitUnsettled);
+    assert_eq!(opening(WAITING, LATER, &pages), Ok(()));
+    assert_eq!(
+        opening(WAITING, LATER, &[]),
+        refused_with(OrderbookError::RiskPageMismatch),
+        "every perp market's page is named"
+    );
+
+    desk.put_row(|row| RiskRow {
+        uncovered_shortfall: 5,
+        ..row
+    });
+    assert_eq!(opening(WAITING, LATER, &pages), unsettled);
+    assert_eq!(
+        opening(GROUPED & !PROFIT_WAIT, LATER, &pages),
+        unsettled,
+        "opening the profit wait again opens the group wait"
+    );
+
+    desk.put_row(|row| RiskRow {
+        settled_at: LATER,
+        ..row
+    });
+    assert_eq!(opening(WAITING, LATER + WAIT - 1, &pages), unsettled);
+    assert_eq!(opening(WAITING, LATER + WAIT, &pages), Ok(()));
+
+    desk.put_row(|row| RiskRow { owing: 1, ..row });
+    assert_eq!(opening(WAITING, LATER, &pages), unsettled);
+    desk.put_row(|row| RiskRow {
+        owing: 1,
+        session: SESSION_OPEN,
+        publish_time: LATER,
+        ..row
+    });
+    assert_eq!(opening(WAITING, LATER, &pages), Ok(()));
+
+    desk.put_row(|row| RiskRow {
+        uncovered_shortfall: 5,
+        ..row
+    });
+    for (stored, gates) in [
+        (WAITING, WAITING),
+        (GROUPED, GROUPED),
+        (GROUPED, WAITING),
+        (WAITING, WAITING & !PROFIT_WAIT),
+    ] {
+        let root = Root4Data {
+            gates: stored,
+            ..root()
+        };
+        assert_eq!(
+            require_group_wait_may_open(&root, gates, &[], unread_clock)
+                .map_err(ProgramError::from),
+            Ok(()),
+            "{stored:#x} to {gates:#x}"
+        );
+    }
+}
+
+impl Desk {
+    /// The fee wait of a collection of `asset` at `now`, market 0's page named.
+    fn fees(&self, asset: AssetKind, now: i64) -> core::result::Result<(), ProgramError> {
+        require_fees_free(
+            &self.root4,
+            core::slice::from_ref(&self.page),
+            asset,
+            || Ok(now),
+        )
+        .map_err(ProgramError::from)
+    }
+}
+
+/// The fee seat is paid from every market and pays a capped record, so while the profit
+/// wait is open a collateral collection waits as profit does across the exchange: while a
+/// debt mark stands.
+#[test]
+fn collect_fees_v4_waits_on_a_debt_mark() {
+    let desk = Desk::new(WAITING);
+    desk.put_row(|row| RiskRow {
+        debt_waits: 1,
+        ..row
+    });
+    assert_eq!(
+        desk.fees(AssetKind::Collateral, LATER),
+        refused_with(OrderbookError::ProfitWaiting)
+    );
+}
+
+/// A collateral collection waits the whole wait after the last market settles, and leaves
+/// at its end.
+#[test]
+fn collect_fees_v4_waits_for_the_wait_after_an_incident_clears() {
+    const WAIT: i64 = MIN_PROFIT_WAIT as i64;
+    let desk = Desk::new(WAITING);
+    desk.put_row(|row| RiskRow {
+        settled_at: LATER,
+        ..row
+    });
+    assert_eq!(
+        desk.fees(AssetKind::Collateral, LATER + WAIT - 1),
+        refused_with(OrderbookError::ProfitWaiting)
+    );
+    assert_eq!(desk.fees(AssetKind::Collateral, LATER + WAIT), Ok(()));
+}
+
+/// Spot fees carry no perp profit and leave during any wait.
+#[test]
+fn collect_fees_v4_takes_spot_fees_during_a_wait() {
+    let desk = Desk::new(WAITING);
+    desk.put_row(|row| RiskRow {
+        debt_waits: 1,
+        ..row
+    });
+    assert_eq!(desk.fees(SPOT_ASSET, LATER), Ok(()));
+}
+
+/// With bit 12 clear a collection waits for nothing new, and reads no clock.
+#[test]
+fn collect_fees_v4_with_bit_12_clear_is_unchanged() {
+    let desk = Desk::new(WAITING & !PROFIT_WAIT);
+    desk.put_row(|row| RiskRow {
+        debt_waits: 1,
+        ..row
+    });
+    assert_eq!(
+        require_fees_free(
+            &desk.root4,
+            core::slice::from_ref(&desk.page),
+            AssetKind::Collateral,
+            unread_clock
+        )
+        .map_err(ProgramError::from),
+        Ok(())
+    );
+}
+
+/// The instructions read the clock for these waits only through the checks above, before
+/// any fee leaves and before any gate is stored.
+#[test]
+fn the_fee_and_gate_waits_run_before_their_instructions_write() {
+    let body = |source: &'static str, name: &str| {
+        let body = &source[source.find(name).unwrap()..];
+        &body[..body.find("\n}\n").unwrap()]
+    };
+    let fees = body(
+        include_str!("instructions/v4_treasury.rs"),
+        "pub fn collect_fees_v4(",
+    );
+    let at = |body: &str, call: &str| body.find(call).unwrap_or_else(|| panic!("{call}"));
+    assert!(at(fees, "require_fees_free(") < at(fees, "collect("));
+    let features = body(
+        include_str!("instructions/v4_features.rs"),
+        "pub fn set_features_v4(",
+    );
+    assert!(at(features, "require_group_wait_may_open(") < at(features, "root.gates = gates"));
+}
+
+/// The wait bits of every group.
+const EVERY_GROUP: u8 = 0b111;
+
+impl Desk {
+    /// The wait bit of market 0's group, as its row states it.
+    fn market_group(&self) -> u8 {
+        1 << group_of(self.row().asset_class).unwrap()
+    }
+
+    /// The wait bits of every group but market 0's.
+    fn other_groups(&self) -> u8 {
+        EVERY_GROUP & !self.market_group()
+    }
+
+    /// Seat `seat`'s wait bits in `sidecar`.
+    fn bits(&self, sidecar: &AccountInfo, seat: u32) -> u8 {
+        wait_bits_of(&bytes_of(sidecar)[SidecarData::LEN..], seat).unwrap()
+    }
+
+    /// Seat `seat` bound to the groups of `bits`, as a trade during their waits binds it.
+    fn bind(&self, sidecar: &AccountInfo, seat: u32, bits: u8) {
+        let mut data = sidecar.try_borrow_mut_data().unwrap();
+        set_wait_bits(&mut data[SidecarData::LEN..], seat, bits).unwrap();
+    }
+
+    fn set_gates(&self, gates: u32) {
+        load_mut::<Root4Data>(&self.root4, Scope::Global)
+            .unwrap()
+            .gates = gates;
+    }
+}
+
+/// Under the group wait a seat's profit waits only while a group its seat is bound to
+/// waits, and every seat's waits while a market has an incident open or records a loss,
+/// and for the wait after a record clears. A withdrawal that pays clears the bits of the
+/// groups that no longer wait, and a refusal writes no byte. With bit 15 clear the same
+/// seat waits exchange-wide.
+#[test]
+fn under_the_group_wait_profit_waits_only_for_the_groups_its_seat_is_bound_to() {
+    const WAIT: i64 = MIN_PROFIT_WAIT as i64;
+    const CLEARED: i64 = LATER + 3 * WAIT;
+    let mut desk = Desk::new(GROUPED);
+    let sidecar = desk.pool_on();
+    let mut next = desk.next_owner_without_a_payment();
+    let seat = next.seat;
+    let refused = |next: &mut ViewData, now: i64| {
+        let before = bytes_of(&sidecar);
+        assert_eq!(
+            desk.next_payout(next, &sidecar, 1, now)
+                .map_err(ProgramError::from),
+            refused_with(OrderbookError::ProfitWaiting),
+            "at {now}"
+        );
+        assert_eq!(bytes_of(&sidecar), before, "a refusal wrote the sidecar");
+    };
+    desk.open_the_wait();
+
+    desk.bind(&sidecar, seat, desk.market_group());
+    refused(&mut next, NOW + 10);
+    desk.next_payout(&mut next, &sidecar, 1, NOW + WAIT)
+        .unwrap();
+    assert_eq!(desk.bits(&sidecar, seat), 0, "its group's wait has ended");
+
+    desk.bind(&sidecar, seat, desk.other_groups());
+    desk.next_payout(&mut next, &sidecar, 1, NOW + 10).unwrap();
+    assert_eq!(
+        desk.bits(&sidecar, seat),
+        0,
+        "the groups that do not wait are cleared"
+    );
+
+    desk.set_gates(WAITING);
+    refused(&mut next, NOW + 10);
+    desk.set_gates(GROUPED);
+
+    desk.put_row(|row| RiskRow {
+        oracle_health: ORACLE_SETTLING,
+        incident_open: 1,
+        ..row
+    });
+    refused(&mut next, CLEARED);
+    desk.put_row(|row| RiskRow {
+        uncovered_shortfall: 5,
+        ..row
+    });
+    refused(&mut next, CLEARED);
+
+    let cleared = RiskRow {
+        uncovered_shortfall: 0,
+        ..desk.row()
+    };
+    put_row(&desk.page, ID, &cleared, CLEARED, PageStamp::On).unwrap();
+    refused(&mut next, CLEARED + WAIT - 1);
+    desk.next_payout(&mut next, &sidecar, 1, CLEARED + WAIT)
+        .unwrap();
+}
+
+/// Under the group wait a move from collateral to spot waits only for a seat bound to a
+/// waiting group, and for every seat while a market records a loss; one that passes
+/// clears the bits of the groups that no longer wait. With bit 15 clear it waits
+/// exchange-wide.
+#[test]
+fn transfer_to_spot_waits_only_for_a_bound_seat() {
+    let mut desk = Desk::new(GROUPED);
+    let sidecar = desk.pool_on();
+    let named = [desk.page.clone(), sidecar.clone()];
+    let seat = desk.view.seat;
+    desk.open_the_wait();
+
+    desk.bind(&sidecar, seat, desk.market_group());
+    desk.transfer_refused(false, &named, OrderbookError::ProfitWaiting);
+    desk.bind(&sidecar, seat, desk.other_groups());
+    desk.transfer(NOW, false, MOVED, &named).unwrap();
+    assert_eq!(desk.spot(), MOVED);
+    assert_eq!(desk.bits(&sidecar, seat), 0);
+
+    desk.set_gates(WAITING);
+    desk.transfer_refused(false, &named, OrderbookError::ProfitWaiting);
+    desk.set_gates(GROUPED);
+    desk.put_row(|row| RiskRow {
+        uncovered_shortfall: 5,
+        ..row
+    });
+    desk.transfer_refused(false, &named, OrderbookError::ProfitWaiting);
+}
+
+/// However a seat is given back, by `close_trader_v4`, by `release_empty_seats_v4` or by
+/// a withdrawal of either asset that empties it, its next owner finds no wait bit, whatever
+/// the gates; a seat kept keeps its bits.
+#[test]
+fn a_seat_given_back_has_no_wait_bits() {
+    for way in [
+        GiveBack::Close,
+        GiveBack::Sweep,
+        GiveBack::CollateralWithdrawal,
+        GiveBack::SpotWithdrawal,
+    ] {
+        let mut desk = Desk::new(WAITING);
+        let sidecar = desk.pool_on();
+        let seat = desk.leaving_seat(way, &sidecar);
+        desk.bind(&sidecar, seat, EVERY_GROUP);
+        desk.bind(&sidecar, desk.view.seat, desk.market_group());
+        desk.give_back(way, seat, &sidecar).unwrap();
+        assert_eq!(desk.bits(&sidecar, seat), 0, "given back: {way:?}");
+        assert_eq!(
+            desk.bits(&sidecar, desk.view.seat),
+            desk.market_group(),
+            "a seat kept keeps its bits: {way:?}"
+        );
+    }
 }

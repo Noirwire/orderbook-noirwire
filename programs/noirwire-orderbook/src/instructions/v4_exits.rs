@@ -14,7 +14,7 @@ use crate::instructions::trading::{
 };
 use crate::instructions::v4_inbox::CURSOR_SEED;
 use crate::instructions::v4_loss::{
-    principal_sidecar, require_transfer_free, withdraw_loss, write_principal,
+    principal_sidecar, require_transfer_free, withdraw_loss, write_payment,
 };
 use crate::instructions::v4_reconcile::{book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
@@ -28,6 +28,7 @@ use crate::state::{
     Exchange, ViewData, BOOK_SEED, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, PRICE_SEED, VIEW_SEED,
 };
 use crate::v4::{Root4Data, ROOT4_SEED, SESSIONS};
+use crate::view::seated_index;
 
 /// The accounts of `cancel_order_v4`, `cancel_all_v4` and `sync_view_v4`: those of
 /// `place_order_v4`, with its flags, so no public account's signature list tells a cancel
@@ -200,7 +201,8 @@ pub(crate) fn own_seat_accounts<'a, 'info>(
 /// otherwise), and the seat's principal moves with the money
 /// (`docs/next-layout/08-loss-bounds.md`, 4.1): down as a collateral withdrawal moves it
 /// for a move out of collateral, which is refused while profit waits, and up as a
-/// collateral deposit moves it for a move in.
+/// collateral deposit moves it for a move in. A move out that passes under the group wait
+/// keeps only the seat's wait bits of the groups that wait (`require_transfer_free`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transfer_next(
     exchange: &Exchange,
@@ -216,7 +218,15 @@ pub(crate) fn transfer_next(
     let root = *load::<Root4Data>(root4, Scope::Global)?;
     let (pages, pool_accounts) = split_remaining(remaining, root.home_pages);
     let (sidecar, _) = principal_sidecar(&root, pool_accounts)?;
-    require_transfer_free(&root, pages, transfer.to_collateral, now)?;
+    let keep = require_transfer_free(
+        &root,
+        pages,
+        sidecar,
+        ledger,
+        || seated_index(view, &load_next_ledger_mut(exchange, ledger)?.seats),
+        transfer.to_collateral,
+        now,
+    )?;
     {
         let mut pool = named_pool(pool_accounts, seats_of(ledger)?, false)?;
         let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
@@ -234,13 +244,14 @@ pub(crate) fn transfer_next(
         )?;
     }
     match sidecar {
-        Some(sidecar) => write_principal(
+        Some(sidecar) => write_payment(
             sidecar,
             exchange,
             ledger,
             view.seat,
             transfer.amount,
             transfer.to_collateral,
+            keep,
         ),
         None => Ok(()),
     }

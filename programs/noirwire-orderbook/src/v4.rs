@@ -11,10 +11,12 @@
 use anchor_lang::prelude::*;
 use bytemuck::{Pod, Zeroable};
 use core::cell::Ref;
+pub use noirwire_orderbook_engine::PageStamp;
 use noirwire_orderbook_engine::{
-    each_risk_row, has_market, read_risk_rows, risk_location, risk_pages_of, risk_row,
-    saw_last_pause_change, write_risk_row, EngineError, HouseSeat, RiskRow, RiskTable as PageRows,
-    SizingSettings, GROUPS, HOME_PAGES, HOUSE_OWNER_PREFIX, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
+    each_risk_row, each_row_wait as each_risk_row_wait, has_market, read_risk_rows, risk_location,
+    risk_pages_of, risk_row, saw_last_pause_change, write_risk_row, EngineError, HouseSeat,
+    RiskRow, RiskTable as PageRows, RowWait, SizingSettings, GROUPS, HOME_PAGES,
+    HOUSE_OWNER_PREFIX, MARKET_IDS, RISK_PAGES, RISK_PAGE_SIZE,
 };
 
 use crate::ephemeral;
@@ -195,6 +197,12 @@ pub const HOUSE_FIRST: u32 = 1 << 13;
 /// Bit 14, `wind_down`: the admin may wind a market with a dead feed down (08, 7). It
 /// needs no other bit.
 pub const WIND_DOWN: u32 = 1 << 14;
+/// Bit 15, `group_wait`: a seat's profit waits only while a group it is bound to waits (a
+/// trade binds it to every group waiting then), and every seat's waits while any market
+/// records a loss or has an incident open, or inside the wait after a record (08, 4.2).
+/// It needs `PROFIT_WAIT`, whose wait it scopes; while it is clear the wait is
+/// exchange-wide. Risk pages are stamped only while it is open (`PageStamp`).
+pub const GROUP_WAIT: u32 = 1 << 15;
 /// Every bit of `Root4Data::gates` this build defines.
 pub const FEATURES: u32 = CORE4
     | NEW_CLAIMS
@@ -209,7 +217,8 @@ pub const FEATURES: u32 = CORE4
     | GROUP_CAPS
     | PROFIT_WAIT
     | HOUSE_FIRST
-    | WIND_DOWN;
+    | WIND_DOWN
+    | GROUP_WAIT;
 
 /// `bit` with every bit it depends on, directly or through another.
 pub const fn with_prerequisites(bit: u32) -> u32 {
@@ -222,6 +231,7 @@ pub const fn with_prerequisites(bit: u32) -> u32 {
         SHARED_BUDGET => SHARED_BUDGET | NEW_CLAIMS | CORE4,
         GROUP_CAPS => GROUP_CAPS | SIZING,
         PROFIT_WAIT => PROFIT_WAIT | GROUP_CAPS | SIZING,
+        GROUP_WAIT => GROUP_WAIT | PROFIT_WAIT | GROUP_CAPS | SIZING,
         other => other,
     }
 }
@@ -259,6 +269,16 @@ impl Root4Data {
     /// while it is clear.
     pub fn sizing_on(&self) -> Option<SizingSettings> {
         self.require_open(SIZING).is_ok().then(|| self.sizing())
+    }
+
+    /// The page stamp every risk row write of a call takes: `On` while `GROUP_WAIT` is open
+    /// with its prerequisites, else `Off`.
+    pub fn page_stamp(&self) -> PageStamp {
+        if self.require_open(GROUP_WAIT).is_ok() {
+            PageStamp::On
+        } else {
+            PageStamp::Off
+        }
     }
 
     /// Refuses with `FeatureGateClosed` unless the core switch is on.
@@ -502,6 +522,20 @@ pub fn each_row(
     })
 }
 
+/// `each_row` with every row handed with its page's `wide_at` (`RowWait`), which the
+/// profit wait reads.
+pub fn each_row_wait(
+    pages: &[AccountInfo],
+    created_mask: u64,
+    needed: u64,
+    named: u64,
+    take: impl FnMut(u8, RowWait) -> noirwire_orderbook_engine::EngineResult<()>,
+) -> Result<()> {
+    with_page_slots(pages, needed, named, |slots| {
+        each_risk_row_wait(slots, created_mask, needed, take)
+    })
+}
+
 /// The pages of `needed` and `named` (`named_pages`) by page number, handed to `read`.
 fn with_page_slots(
     pages: &[AccountInfo],
@@ -544,10 +578,28 @@ fn writable_page<'a, 'info>(
     )
 }
 
-/// Writes `row` as `market_id`'s row in `page`, marking it present.
-pub fn put_row(page: &AccountInfo, market_id: u8, row: &RiskRow, now: i64) -> Result<()> {
+/// The page stamp of the root record `root4` (`Root4Data::page_stamp`), for a call that
+/// holds no copy of it.
+pub fn page_stamp_of(root4: &AccountInfo) -> Result<PageStamp> {
+    Ok(load::<Root4Data>(root4, Scope::Global)?.page_stamp())
+}
+
+/// Writes `row` as `market_id`'s row in `page`, marking it present, and stamps the page
+/// under `stamp` against the row it held, none when it held none (`PageStamp::apply`).
+pub fn put_row(
+    page: &AccountInfo,
+    market_id: u8,
+    row: &RiskRow,
+    now: i64,
+    stamp: PageStamp,
+) -> Result<()> {
     let mut data = writable_page(page, market_id)?;
-    write_risk_row(&mut data, market_id, row, now).map_err(engine)
+    let stored = match risk_row(&data, market_id) {
+        Err(EngineError::RiskRowMissing) => RiskRow::default(),
+        held => held.map_err(engine)?,
+    };
+    write_risk_row(&mut data, market_id, row, now).map_err(engine)?;
+    stamp.apply(&mut data, &stored, row, now).map_err(engine)
 }
 
 /// Sets `market_id`'s stored row from the market's own accounts, which no caller may hold
@@ -560,23 +612,26 @@ pub fn mirror_market(
     price_feed: &AccountInfo,
     market_id: u8,
     now: i64,
+    stamp: PageStamp,
 ) -> Result<()> {
     let scope = Scope::Market(market_id);
     let market = load::<MarketData>(market, scope)?;
     let book = load::<BookData>(book, scope)?;
     let feed = load::<PriceData>(price_feed, scope)?;
-    refresh_row(page, market_id, now, |row| {
+    refresh_row(page, market_id, now, stamp, |row| {
         row.mirrored(&market.params, &feed.price, &book.book.header)
             .map_err(engine)
     })
 }
 
 /// Replaces `market_id`'s stored row with `mirror` of it, and leaves the page alone when
-/// that is the row it already holds.
+/// that is the row it already holds. A write stamps the page under `stamp`, read from the
+/// mirrored row before `RiskRow::stamped` moves its `settled_at` (`PageStamp::apply`).
 pub fn refresh_row(
     page: &AccountInfo,
     market_id: u8,
     now: i64,
+    stamp: PageStamp,
     mirror: impl FnOnce(RiskRow) -> Result<RiskRow>,
 ) -> Result<()> {
     let mut data = writable_page(page, market_id)?;
@@ -585,6 +640,9 @@ pub fn refresh_row(
     if refreshed != stored {
         let stamped = refreshed.stamped(&stored, now);
         write_risk_row(&mut data, market_id, &stamped, now).map_err(engine)?;
+        stamp
+            .apply(&mut data, &stored, &refreshed, now)
+            .map_err(engine)?;
     }
     Ok(())
 }

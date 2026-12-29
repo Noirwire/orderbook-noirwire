@@ -12,6 +12,7 @@ use crate::instructions::v4_attached_exits::{
     exits_after, exits_before, order_exits, split_published_heap, ExitsBefore, ExitsCall,
 };
 use crate::instructions::v4_funding::{move_house, settle_market, HouseCount};
+use crate::instructions::v4_loss::profit_wait_of;
 use crate::instructions::v4_sessions::stored_session;
 use crate::instructions::v4_triggers::{published_steps, ExitSpecInput};
 use crate::layout::require_gate;
@@ -110,7 +111,7 @@ pub fn place_order_v4(
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_order_v4")?;
     let specs = order_exits(exits, order.reduce_only)?;
-    let (created_mask, perp_mask, trading, home_pages, extended, heaped) = {
+    let (created_mask, perp_mask, trading, home_pages, extended, heaped, stamp, wait) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !order.reduce_only {
             root.require_core()?;
@@ -132,6 +133,8 @@ pub fn place_order_v4(
             root.home_pages,
             extended,
             published_steps(&root, usize::from(market_id)) != 0,
+            root.page_stamp(),
+            profit_wait_of(&root),
         )
     };
     let (now, mut view, owner) = key_call_of(
@@ -171,6 +174,9 @@ pub fn place_order_v4(
     risk.add_pages(pages, created_mask, needed, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger_account.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    if let Some(store) = overflow.as_mut() {
+        store.set_group_waits(risk.group_waits(perp_mask, now, wait)?);
+    }
     crate::instructions::v4_triggers::open_places(&accounts.root4, market_id, overflow.as_mut())?;
     if order_may_claim(
         &ledger_account.seats,
@@ -285,7 +291,7 @@ pub fn place_order_v4(
         };
         exits_after(exits, heap.as_mut(), exits_call)?;
     }
-    refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+    refresh_row(page_of(pages, market_id)?, market_id, now, stamp, |row| {
         loaded.mirror(row)
     })
 }

@@ -1,6 +1,7 @@
 //! The next layout's treasury: funding the insurance seat, moving fees to it and paying
 //! fees out. Each keeps the admin as its only signer, as on the current layout, and none
-//! reads the feature gates or the pause flag, as on the current layout.
+//! reads the pause flag, as on the current layout. Only a collection of collateral fees
+//! reads a feature gate: the profit wait's.
 
 use anchor_lang::prelude::*;
 
@@ -11,12 +12,13 @@ use crate::errors::{engine, OrderbookError};
 use crate::instructions::trader::AssetKind;
 use crate::instructions::treasury::{collect, move_fees, FeeAccounts, MoveFees};
 use crate::instructions::v4_inbox::CURSOR_SEED;
+use crate::instructions::v4_loss::exchange_waits;
 use crate::instructions::v4_markets::perp_markets_of;
 use crate::instructions::v4_reconcile::{book_insurance, book_outflow, coverage, METER_SEED};
 use crate::layout::require_gate;
-use crate::loader::{load_next_ledger, load_next_ledger_mut};
+use crate::loader::{load, load_next_ledger, load_next_ledger_mut, Scope};
 use crate::state::{Exchange, EXCHANGE_SEED, LEDGER_SEED};
-use crate::v4::ROOT4_SEED;
+use crate::v4::{Root4Data, PROFIT_WAIT, ROOT4_SEED};
 
 /// The accounts of `fund_insurance_v4`: those of `fund_insurance`, then the custody meter.
 #[derive(Accounts)]
@@ -129,14 +131,45 @@ pub struct CollectFeesV4<'info> {
     pub cursor: UncheckedAccount<'info>,
 }
 
+/// Refuses with `ProfitWaiting` a collection of collateral fees while the profit wait is
+/// open and profit waits across the exchange at `now` (`exchange_waits`), read from
+/// `pages`, the risk pages of every perp market the root record names. The fee seat is
+/// paid from every market, so it waits as a seat bound to every group does, whatever bit
+/// 15 says (08, 4.2). Spot fees carry no perp profit, and with the profit wait closed
+/// nothing is read, the clock included.
+pub(crate) fn require_fees_free(
+    root4: &AccountInfo,
+    pages: &[AccountInfo],
+    asset: AssetKind,
+    now: impl FnOnce() -> Result<i64>,
+) -> Result<()> {
+    if !matches!(asset, AssetKind::Collateral) {
+        return Ok(());
+    }
+    let root = load::<Root4Data>(root4, Scope::Global)?;
+    if root.require_open(PROFIT_WAIT).is_err() {
+        return Ok(());
+    }
+    require!(
+        !exchange_waits(&root, pages, now()?)?,
+        OrderbookError::ProfitWaiting
+    );
+    Ok(())
+}
+
 /// `collect_fees` on the next layout: the admin takes collected fees out of the fee seat
 /// and custody, with every perp market's shortfall and source health read from its risk
-/// row. Collateral is refused while any of them records a shortfall or is not healthy. A
-/// collateral payout is booked out of the custody meter, and refused with `CustodyShort`
-/// while custody and the cursor's unswept credit hold less than the meter books.
+/// row. Collateral is refused while any of them records a shortfall or is not healthy,
+/// and, while the profit wait is open, with `ProfitWaiting` while profit waits across the
+/// exchange (`require_fees_free`). A collateral payout is booked out of the custody meter,
+/// and refused with `CustodyShort` while custody and the cursor's unswept credit hold
+/// less than the meter books.
 pub fn collect_fees_v4(ctx: Context<CollectFeesV4>, asset: AssetKind, amount: u64) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "collect_fees_v4")?;
+    require_fees_free(&accounts.root4, ctx.remaining_accounts, asset, || {
+        Ok(Clock::get()?.unix_timestamp)
+    })?;
     let (token_index, _) = asset.resolve(&accounts.exchange);
     let covered = coverage(
         &accounts.exchange,

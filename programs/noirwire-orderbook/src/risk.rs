@@ -1,7 +1,9 @@
 use anchor_lang::prelude::*;
-use noirwire_orderbook_engine::{market_bit, MarketRisk, GROUPS, MARKET_IDS};
+use noirwire_orderbook_engine::{
+    market_bit, wait_scope, GroupWaits, MarketRisk, RowWait, GROUPS, MARKET_IDS,
+};
 
-use crate::errors::OrderbookError;
+use crate::errors::{engine, OrderbookError};
 use crate::loader::{load, load_market_ref, Scope};
 use crate::state::{BookData, MarketData, PriceData, MAX_MARKETS};
 use crate::v4;
@@ -17,6 +19,12 @@ pub struct RiskTable {
     /// Each group's planned gap in basis points, which `add_pages` gives every row it reads;
     /// zero unless the table is built `with_gaps`.
     gaps: [u16; GROUPS],
+    /// Every row `add_pages` read, the traded market's included, as the pages held it
+    /// before the call wrote any, with its page's `wide_at`: what the wait bits of a trade
+    /// are read from (`group_waits`).
+    waits: Vec<RowWait>,
+    /// The markets of `waits`, as a mask.
+    read: u64,
 }
 
 impl Default for RiskTable {
@@ -28,17 +36,20 @@ impl Default for RiskTable {
 impl RiskTable {
     /// The current layout's table, ids 0 to 7.
     pub fn new() -> Self {
-        RiskTable {
-            markets: vec![MarketRisk::NONE; MAX_MARKETS],
-            gaps: [0; GROUPS],
-        }
+        Self::of(MAX_MARKETS)
     }
 
     /// The next layout's table, ids 0 to 55.
     pub fn next_layout() -> Self {
+        Self::of(MARKET_IDS)
+    }
+
+    fn of(ids: usize) -> Self {
         RiskTable {
-            markets: vec![MarketRisk::NONE; MARKET_IDS],
+            markets: vec![MarketRisk::NONE; ids],
             gaps: [0; GROUPS],
+            waits: Vec::new(),
+            read: 0,
         }
     }
 
@@ -78,7 +89,8 @@ impl RiskTable {
     /// from the risk pages in `pages` (see `v4::read_rows`) with the table's planned gaps,
     /// except market `traded` if one is named, whose values the caller sets from its own
     /// accounts and whose row it rewrites. `pages` are exactly the pages of `needed` and of
-    /// `traded`, by rising number.
+    /// `traded`, by rising number. Every row read, `traded`'s included, is kept as the page
+    /// held it for `group_waits`.
     pub fn add_pages(
         &mut self,
         pages: &[AccountInfo],
@@ -90,12 +102,17 @@ impl RiskTable {
         let gaps = self.gaps;
         let mut duplicate = false;
         let mut outside = false;
-        v4::each_row(pages, created_mask, needed, written, |market_id, row| {
+        self.waits.reserve(needed.count_ones() as usize);
+        v4::each_row_wait(pages, created_mask, needed, written, |market_id, wait| {
+            self.waits.push(wait);
+            self.read |= market_bit(market_id).unwrap_or(0);
             if traded == Some(market_id) {
                 return Ok(());
             }
             match self.markets.get_mut(usize::from(market_id)) {
-                Some(slot) if *slot == MarketRisk::NONE => *slot = row.market_risk_gapped(&gaps),
+                Some(slot) if *slot == MarketRisk::NONE => {
+                    *slot = wait.row.market_risk_gapped(&gaps)
+                }
                 Some(_) => duplicate = true,
                 None => outside = true,
             }
@@ -104,6 +121,20 @@ impl RiskTable {
         require!(!outside, OrderbookError::InvalidMarketParams);
         require!(!duplicate, OrderbookError::DuplicateMarket);
         Ok(())
+    }
+
+    /// The wait bits a call that trades writes into every seat it touches
+    /// (`OverflowStore::set_group_waits`, `docs/next-layout/08-loss-bounds.md`, 4.2): each
+    /// group with a perp market unsettled at `now` or inside its wait `wait`
+    /// (`wait_scope`), read from the rows `add_pages` kept, so before the call writes any.
+    /// That needs the row of every market of `perp_mask`; a table short of one binds a
+    /// trade to every group and clears none (`GroupWaits::UNKNOWN`).
+    pub fn group_waits(&self, perp_mask: u64, now: i64, wait: u32) -> Result<GroupWaits> {
+        if self.read & perp_mask != perp_mask {
+            return Ok(GroupWaits::UNKNOWN);
+        }
+        let (_, waiting) = wait_scope(self.waits.iter().copied(), now, wait).map_err(engine)?;
+        Ok(GroupWaits::known(waiting))
     }
 
     pub fn add_remaining(&mut self, remaining: &[AccountInfo]) -> Result<()> {
@@ -312,5 +343,170 @@ mod tests {
         let mut unready = triple(PERP, KIND_PERP, MARK);
         unready[2].bytes()[8] = 0;
         assert_eq!(refusal(unready), error!(OrderbookError::NotReady));
+    }
+
+    mod waits {
+        use anchor_lang::prelude::*;
+        use bytemuck::Zeroable;
+        use noirwire_orderbook_engine::{
+            init_risk_page, BookHeader, GroupWaits, MarketRisk, Price, RiskRow, ORACLE_DISLOCATED,
+        };
+
+        use crate::risk::RiskTable;
+        use crate::state::RollupAccount;
+        use crate::trigger_tests::{market_stamped, perp_params};
+        use crate::v4::{put_row, PageStamp, RiskPageData};
+
+        const NOW: i64 = 1_000_000;
+        const WAIT: u32 = 3_600;
+        /// The oldest moment of `NOW` still inside the wait.
+        const TRAILING: i64 = NOW - WAIT as i64 + 1;
+        const CRYPTO: u8 = 0;
+        const STOCK: u8 = 1;
+        const METAL: u8 = 3;
+        /// Markets 0, 1 and 2, one of each group.
+        const ALL: u64 = 0b111;
+
+        /// Perp market `id`'s row, of asset class `class`, its mark published at `NOW` and
+        /// so fresh until `NOW + 60`, settled since time began.
+        fn perp(id: u8, class: u8) -> RiskRow {
+            let price = Price {
+                price: 1_000,
+                publish_time: NOW,
+                accepted_at: NOW,
+            };
+            let row = RiskRow::default()
+                .mirrored(&perp_params(id), &price, &BookHeader::zeroed())
+                .unwrap();
+            RiskRow {
+                asset_class: class,
+                ..row
+            }
+        }
+
+        fn dislocated(row: RiskRow) -> RiskRow {
+            RiskRow {
+                oracle_health: ORACLE_DISLOCATED,
+                incident_open: 1,
+                ..row
+            }
+        }
+
+        /// Risk page 0 holding `rows`, market `id` at row `id`.
+        fn page(rows: &[RiskRow]) -> AccountInfo<'static> {
+            let page = market_stamped::<RiskPageData>(0, RiskPageData::LEN);
+            init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 0).unwrap();
+            for (id, row) in (0u8..).zip(rows) {
+                put_row(&page, id, row, 0, PageStamp::Off).unwrap();
+            }
+            page
+        }
+
+        /// The table of a call that reads the rows of `needed` among `rows`, `traded`'s
+        /// values taken from its own accounts.
+        fn table(rows: &[RiskRow], needed: u64, traded: Option<u8>) -> RiskTable {
+            let created = (1u64 << rows.len()) - 1;
+            let mut table = RiskTable::next_layout();
+            table
+                .add_pages(&[page(rows)], created, needed, traded)
+                .unwrap();
+            table
+        }
+
+        fn waits_at(rows: &[RiskRow], now: i64) -> GroupWaits {
+            table(rows, ALL, None).group_waits(ALL, now, WAIT).unwrap()
+        }
+
+        /// A trade binds its seats to each group with a perp market unsettled now or inside
+        /// its wait, an incident whose stamp is long past included, whatever group it trades.
+        #[test]
+        fn a_trade_binds_each_group_with_an_unsettled_market_or_one_inside_its_wait() {
+            let rows = [
+                dislocated(perp(0, CRYPTO)),
+                RiskRow {
+                    settled_at: TRAILING,
+                    ..perp(1, STOCK)
+                },
+                RiskRow {
+                    settled_at: TRAILING - 1,
+                    ..perp(2, METAL)
+                },
+            ];
+            assert_eq!(waits_at(&rows, NOW), GroupWaits::known(0b011));
+            assert_eq!(
+                waits_at(&rows, NOW + 1),
+                GroupWaits::known(0b001),
+                "the stocks' wait has passed"
+            );
+        }
+
+        /// A recorded shortfall or a debt mark binds its group however long ago its row was
+        /// stamped.
+        #[test]
+        fn a_record_binds_its_group_however_long_ago_it_was_stamped() {
+            let rows = [
+                perp(0, CRYPTO),
+                RiskRow {
+                    debt_waits: 1,
+                    ..perp(1, STOCK)
+                },
+                RiskRow {
+                    uncovered_shortfall: 5,
+                    ..perp(2, METAL)
+                },
+            ];
+            assert_eq!(waits_at(&rows, NOW), GroupWaits::known(0b110));
+        }
+
+        /// An `owing` mark binds its group from the moment the market's mark may not act,
+        /// read then: no write has to see the feed stop.
+        #[test]
+        fn an_owing_mark_binds_its_group_once_its_mark_may_not_act_with_no_write_between() {
+            let rows = [
+                perp(0, CRYPTO),
+                RiskRow {
+                    owing: 1,
+                    ..perp(1, STOCK)
+                },
+                perp(2, METAL),
+            ];
+            assert_eq!(waits_at(&rows, NOW + 60), GroupWaits::known(0));
+            assert_eq!(waits_at(&rows, NOW + 61), GroupWaits::known(0b010));
+        }
+
+        /// The traded market's row binds as its page holds it, though the table takes the
+        /// market's values from its own accounts.
+        #[test]
+        fn the_traded_markets_own_row_binds_its_group() {
+            let rows = [perp(0, CRYPTO), dislocated(perp(1, STOCK)), perp(2, METAL)];
+            let table = table(&rows, ALL, Some(1));
+            assert_eq!(table.markets[1], MarketRisk::NONE);
+            assert_eq!(
+                table.group_waits(ALL, NOW, WAIT).unwrap(),
+                GroupWaits::known(0b010)
+            );
+        }
+
+        /// A table that did not read every perp market's row knows no group's wait, so a
+        /// trade binds to every group and the call clears no bit; a spot order's table reads
+        /// none. With no perp market nothing waits.
+        #[test]
+        fn a_table_short_of_a_perp_row_binds_every_group_and_clears_none() {
+            let rows = [perp(0, CRYPTO), perp(1, STOCK), perp(2, METAL)];
+            let short = table(&rows, 0b011, None);
+            assert_eq!(
+                short.group_waits(ALL, NOW, WAIT).unwrap(),
+                GroupWaits::UNKNOWN
+            );
+            let spot = RiskTable::next_layout();
+            assert_eq!(
+                spot.group_waits(ALL, NOW, WAIT).unwrap(),
+                GroupWaits::UNKNOWN
+            );
+            assert_eq!(
+                spot.group_waits(0, NOW, WAIT).unwrap(),
+                GroupWaits::known(0)
+            );
+        }
     }
 }

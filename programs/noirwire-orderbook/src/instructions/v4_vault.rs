@@ -29,12 +29,15 @@ use crate::instructions::trading::{
 };
 use crate::instructions::v4_attached_exits::split_published_heap;
 use crate::instructions::v4_funding::{move_house, settle_market, HouseCount};
+use crate::instructions::v4_loss::{bind_to_every_group, profit_wait_of};
 use crate::instructions::v4_sessions::stored_session;
 use crate::instructions::v4_triggers::{open_places, published_steps};
 use crate::layout::require_gate;
 use crate::loader::{finalize, load, load_mut, load_next_ledger_mut, LedgerAccount, Scope};
 use crate::market::{env, exit_env, MarketAccounts};
-use crate::pool::{every_seat_pool, named_pool, seats_of, split_remaining, PoolAccounts};
+use crate::pool::{
+    every_seat_pool, named_pool, seats_of, split_remaining, PoolAccounts, SIDECAR_SEED,
+};
 use crate::risk::RiskTable;
 use crate::state::{
     Exchange, OrderResult, RollupAccount, Statistics, TapeData, BOOK_SEED, EXCHANGE_SEED,
@@ -511,7 +514,10 @@ pub fn vault_request_withdraw_v4(ctx: Context<VaultHolderV4>, shares: u64) -> Re
         .map_err(engine)
 }
 
-/// The accounts of `vault_claim_v4`.
+/// The accounts of `vault_claim_v4`. The sidecar is read and written only once the root
+/// record has turned the pool on, so before that it need not exist and is named read only;
+/// once it is on, the claim writes the claimant's wait bits to it and so names it writable
+/// (`PrincipalUnnamed` otherwise).
 #[derive(Accounts)]
 pub struct VaultClaimV4<'info> {
     pub owner: Signer<'info>,
@@ -523,30 +529,51 @@ pub struct VaultClaimV4<'info> {
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
+    /// CHECK: Read and written only once the pool is on, and then checked by the loader
+    /// against its seeds, tag, size and readiness.
+    #[account(seeds = [SIDECAR_SEED], bump)]
+    pub sidecar: UncheckedAccount<'info>,
 }
 
 /// Everything owed to the signer moves from the escrow seat to `seat`, which must be open,
 /// the signer's own and neither vault seat. Never refused by the cutoff, the door or a
-/// gate; `VaultNothingPending` when nothing is owed.
+/// gate; `VaultNothingPending` when nothing is owed. The claim reads no risk row, so once
+/// the pool is on it binds `seat` to every group, whatever the gates (08, 4.2): its next
+/// withdrawal waits on exactly the groups then waiting.
 pub fn vault_claim_v4(ctx: Context<VaultClaimV4>, seat: u32) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "vault_claim_v4")?;
     let owner = accounts.owner.key().to_bytes();
     let vault_owner = accounts.vault.key().to_bytes();
-    let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
-    let mut core = scratch()?;
-    load_mut::<VaultData>(&accounts.vault, Scope::Global)?
-        .state
-        .claim(
-            &mut core,
-            &mut ledger.engine(),
-            &vault_owner,
-            Trader {
-                seat,
-                owner: &owner,
-            },
-        )
-        .map_err(engine)?;
+    let pooled = load::<Root4Data>(&accounts.root4, Scope::Global)?.home_pages != 0;
+    if pooled {
+        require!(
+            accounts.sidecar.is_writable,
+            OrderbookError::PrincipalUnnamed
+        );
+    }
+    {
+        let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
+        let mut core = scratch()?;
+        load_mut::<VaultData>(&accounts.vault, Scope::Global)?
+            .state
+            .claim(
+                &mut core,
+                &mut ledger.engine(),
+                &vault_owner,
+                Trader {
+                    seat,
+                    owner: &owner,
+                },
+            )
+            .map_err(engine)?;
+    }
+    if pooled {
+        bind_to_every_group(&accounts.sidecar, &accounts.ledger, seat)?;
+    }
     Ok(())
 }
 
@@ -613,7 +640,7 @@ pub fn vault_place_v4(
         .trading_seat(&accounts.bot_key.key.to_bytes())
         .map_err(engine)?;
     let new_order = order.to_engine()?;
-    let (created_mask, perp_mask, trading, home_pages, extended, heaped) = {
+    let (created_mask, perp_mask, trading, home_pages, extended, heaped, stamp, wait) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         if !new_order.reduce_only {
             root.require_core()?;
@@ -632,6 +659,8 @@ pub fn vault_place_v4(
             root.home_pages,
             extended,
             published_steps(&root, usize::from(market_id)) != 0,
+            root.page_stamp(),
+            profit_wait_of(&root),
         )
     };
     let vault_owner = accounts.vault.key().to_bytes();
@@ -671,6 +700,9 @@ pub fn vault_place_v4(
     risk.add_pages(pages, created_mask, needed, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    if let Some(store) = overflow.as_mut() {
+        store.set_group_waits(risk.group_waits(perp_mask, now, wait)?);
+    }
     open_places(&accounts.root4, market_id, overflow.as_mut())?;
     let claims = order_may_claim(
         &ledger.seats,
@@ -739,7 +771,7 @@ pub fn vault_place_v4(
         house_lots,
     )?;
     set_return_data(bytemuck::bytes_of(&placed(client_order_id, &outcome)));
-    refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+    refresh_row(page_of(pages, market_id)?, market_id, now, stamp, |row| {
         loaded.mirror(row)
     })
 }

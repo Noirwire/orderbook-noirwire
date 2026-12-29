@@ -24,6 +24,7 @@ use solana_instructions_sysvar as instructions_sysvar;
 use super::trading::{key_call_of, publish_open_interest, record_fills, result};
 use super::triggers::firing_env;
 use super::v4_funding::{move_house, HouseCount};
+use super::v4_loss::profit_wait_of;
 use crate::ephemeral::{self, PermissionAccounts};
 use crate::errors::{engine, OrderbookError};
 use crate::instruction::SyncPriceV4;
@@ -1125,9 +1126,14 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
         OrderbookError::InvalidSettings
     );
     let now = Clock::get()?.unix_timestamp;
-    let (root, gates) = {
+    let (root, gates, stamp, wait) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
-        (RootFacts::of(&root), root.gates)
+        (
+            RootFacts::of(&root),
+            root.gates,
+            root.page_stamp(),
+            profit_wait_of(&root),
+        )
     };
     let mut ledger = load_next_ledger_mut(&accounts.exchange, &accounts.ledger)?;
     let mut loaded = MarketAccounts::load(
@@ -1159,6 +1165,7 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
         ledger.seats.len(),
     )?;
     let mut store = pool.store()?;
+    store.set_group_waits(risk.group_waits(root.perp_mask, now, wait)?);
     let mut heap_data = ready_heap(&accounts.heap, market_id)?;
     let mut heap = TriggerHeap::open(&mut heap_data).map_err(engine)?;
     let trading = loaded.trading(if gates & CORE4 == 0 {
@@ -1196,7 +1203,7 @@ pub fn fire_triggers_v4(ctx: Context<FireTriggersV4>, market_id: u8, max: u8) ->
         now,
         house_lots,
     )?;
-    refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+    refresh_row(page_of(pages, market_id)?, market_id, now, stamp, |row| {
         loaded.mirror(row)
     })
 }

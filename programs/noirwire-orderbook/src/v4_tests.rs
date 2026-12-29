@@ -257,7 +257,7 @@ mod pages {
     use crate::loader::stated_market_id;
     use crate::state::{MarketData, RollupAccount};
     use crate::trigger_tests::{market_stamped, perp_params};
-    use crate::v4::{named_pages, page_of, put_row, RiskPageData};
+    use crate::v4::{named_pages, page_of, put_row, PageStamp, RiskPageData};
 
     /// Risk page `page`, ready, with no row present.
     fn page(page: u8) -> AccountInfo<'static> {
@@ -431,7 +431,7 @@ mod pages {
                 &BookHeader::zeroed(),
             )
             .unwrap();
-        put_row(&rowed, market_id, &row, 0).unwrap();
+        put_row(&rowed, market_id, &row, 0, PageStamp::Off).unwrap();
         assert_eq!(created(&next, &[root.clone(), rowed.clone()]), Ok(()));
         assert_eq!(
             created(&next, &[rowed, root]),
@@ -572,7 +572,7 @@ mod late_close {
     use crate::market::env;
     use crate::state::{BookData, MarketData, PriceData, RollupAccount, MIN_SEATS};
     use crate::trigger_tests::{market_stamped, perp_params};
-    use crate::v4::{put_row, RiskPageData, SESSIONS};
+    use crate::v4::{put_row, PageStamp, RiskPageData, SESSIONS};
 
     const ID: u8 = 0;
     const PRINTED: i64 = 278 * 3_600;
@@ -657,7 +657,7 @@ mod late_close {
             }
             .mirrored(&params, &observed, &header)
             .unwrap();
-            put_row(&page, ID, &row, 0).unwrap();
+            put_row(&page, ID, &row, 0, PageStamp::Off).unwrap();
             let ledger = ledger_of(MIN_SEATS);
             let seat = {
                 let mut ledger = load_next_ledger_mut(&exchange, &ledger).unwrap();
@@ -712,6 +712,7 @@ mod late_close {
                     principal: u64::MAX,
                     wait: 0,
                     last_unsettled: now,
+                    scope: None,
                 }),
                 valuation_marks: true,
                 ..Hold::default()
@@ -1050,6 +1051,378 @@ fn the_cancels_the_sync_and_the_exit_calls_name_the_accounts_of_an_order_with_it
     );
     assert_eq!(exit.pop(), Some(("heap".to_string(), true)));
     assert_eq!(exit, order, "every exit call");
+}
+
+macro_rules! instruction_sources {
+    ($($file:literal),* $(,)?) => {
+        [$(($file, include_str!(concat!("instructions/", $file)))),*]
+    };
+}
+
+/// The next layout's instruction sources, each with its file name.
+const INSTRUCTION_SOURCES: [(&str, &str); 25] = instruction_sources![
+    "access.rs",
+    "v4_attached_exits.rs",
+    "v4_deposit_claims.rs",
+    "v4_exits.rs",
+    "v4_features.rs",
+    "v4_funding.rs",
+    "v4_inbox.rs",
+    "v4_liquidation.rs",
+    "v4_loss.rs",
+    "v4_margin.rs",
+    "v4_markets.rs",
+    "v4_migration.rs",
+    "v4_pool.rs",
+    "v4_prices.rs",
+    "v4_reconcile.rs",
+    "v4_seats.rs",
+    "v4_sessions.rs",
+    "v4_settings.rs",
+    "v4_shared.rs",
+    "v4_sizing.rs",
+    "v4_trading.rs",
+    "v4_treasury.rs",
+    "v4_triggers.rs",
+    "v4_vault.rs",
+    "v4_wind_down.rs",
+];
+
+/// The body of function `name` in instruction file `file`.
+fn instruction_body(file: &str, name: &str) -> &'static str {
+    let (_, source) = INSTRUCTION_SOURCES
+        .iter()
+        .find(|(named, _)| *named == file)
+        .unwrap();
+    body_of(source, &format!("fn {name}"))
+}
+
+/// The engine's calls that can change a position, as the program makes them.
+const TRADES: [&str; 7] = [
+    "matched(",
+    "place_shared_order(",
+    "fired_exits(",
+    "liquidate(",
+    "place_for_vault(",
+    "settle_wound_down(",
+    "place_order_under(",
+];
+
+/// The functions of `source`, outside its test module, whose code calls `call`.
+fn callers_of(source: &str, call: &str) -> Vec<String> {
+    let code = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
+    let mut function = None;
+    let mut callers = Vec::new();
+    for line in code.lines() {
+        let item = line
+            .strip_prefix("pub(crate) fn ")
+            .or_else(|| line.strip_prefix("pub fn "))
+            .or_else(|| line.strip_prefix("fn "));
+        if let Some(item) = item {
+            function = item.split(['(', '<']).next();
+        }
+        if line.contains(call) && !line.trim_start().starts_with("//") {
+            let name = function.unwrap().to_string();
+            if !callers.contains(&name) {
+                callers.push(name);
+            }
+        }
+    }
+    callers
+}
+
+/// A call that may trade reads every seat whole (`every_seat_pool`, directly or through
+/// `exit_call_accounts`), since a fill may touch any maker. Each one that can change a
+/// position names the wait bits its fills write right after it builds the store and before
+/// it trades; the engine refuses a position change through a store without them. Every
+/// other caller is named here as changing no position, so a new caller is classified
+/// before it ships.
+#[test]
+fn every_call_that_may_trade_names_the_wait_bits_of_its_fills_before_it_trades() {
+    let trading = [
+        ("v4_trading.rs", "place_order_v4"),
+        ("v4_shared.rs", "place_shared_order_v4"),
+        ("v4_triggers.rs", "fire_triggers_v4"),
+        ("v4_liquidation.rs", "liquidated_v4"),
+        ("v4_vault.rs", "vault_place_v4"),
+        ("v4_wind_down.rs", "settled"),
+    ];
+    let unmoved = [
+        ("v4_liquidation.rs", "reconciled_markets"),
+        ("v4_reconcile.rs", "reconcile_scan_v4"),
+        ("v4_triggers.rs", "exit_call_accounts"),
+        ("v4_triggers.rs", "set_trigger_v4"),
+        ("v4_triggers.rs", "cancel_trigger_v4"),
+        ("v4_triggers.rs", "replace_trigger_v4"),
+        ("v4_triggers.rs", "list_exits_v4"),
+        ("v4_triggers.rs", "cancel_exits_v4"),
+    ];
+    let mut callers = Vec::new();
+    for (file, source) in INSTRUCTION_SOURCES {
+        for call in ["every_seat_pool(", "exit_call_accounts("] {
+            for name in callers_of(source, call) {
+                if !callers.contains(&(file, name.clone())) {
+                    callers.push((file, name));
+                }
+            }
+        }
+    }
+    let mut classified: Vec<(&str, String)> = trading
+        .iter()
+        .chain(&unmoved)
+        .map(|(file, name)| (*file, name.to_string()))
+        .collect();
+    callers.sort();
+    classified.sort();
+    assert_eq!(callers, classified, "every caller is classified");
+    for (file, name) in trading {
+        let body = instruction_body(file, name);
+        let stored = body
+            .find("PoolAccounts::store")
+            .or_else(|| body.find("pool.store()"))
+            .unwrap_or_else(|| panic!("{name} builds no store"));
+        let traded = TRADES
+            .iter()
+            .filter_map(|trade| body.find(trade))
+            .min()
+            .unwrap_or_else(|| panic!("{name} never trades"));
+        assert!(
+            body[stored..traded].contains(".set_group_waits("),
+            "{name} names no wait bits between its store and its trade"
+        );
+    }
+    for (file, name) in unmoved {
+        let body = instruction_body(file, name);
+        for trade in TRADES {
+            assert!(!body.contains(trade), "{name} trades through {trade}");
+        }
+    }
+}
+
+/// A fill on a crypto market while a stock market's incident is open, taken through the
+/// steps `place_order_v4` takes in its order: the rows of every perp market read from the
+/// page, the store of every seat, the wait bits read from those rows, then the order.
+mod fills_bind {
+    use bytemuck::Zeroable;
+    use noirwire_orderbook_engine::{
+        deposit, init_risk_page, place_order_under, take_seat, wait_bits_of, Asset, BookHeader,
+        Fills, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow,
+        Side, Trader, Trading, MAX_FILLS, ORACLE_DISLOCATED, PLACE_JOURNAL_EXTRA_ENTRIES,
+    };
+
+    use super::*;
+    use crate::growth_tests::{bytes_of, ledger_of, write};
+    use crate::instructions::v4_loss::MIN_PROFIT_WAIT;
+    use crate::loader::load_next_ledger_mut;
+    use crate::market::{env, MarketAccounts};
+    use crate::pool::{
+        pool_page_len, sidecar_len, write_page_number, PoolAccounts, PoolPageData, SidecarData,
+        POOL_SEED, SIDECAR_SEED,
+    };
+    use crate::risk::RiskTable;
+    use crate::state::{
+        BookData, MarketData, PriceData, RollupAccount, HEADER_LEN, LAYOUT_V4, MIN_SEATS,
+    };
+    use crate::trigger_tests::{market_stamped, perp_params, stamped};
+    use crate::v4::{put_row, PageStamp, RiskPageData};
+
+    const CRYPTO: u8 = 0;
+    const STOCK_ID: u8 = 1;
+    const STOCK: u8 = 1;
+    const PERPS: u64 = 0b11;
+    const NOW: i64 = 278 * 3_600;
+    const MARK: u64 = 1_000;
+    const LOTS: u64 = 10;
+    const FUNDS: u64 = 100_000;
+    const SLOTS: u32 = 64;
+
+    fn mark() -> Price {
+        Price {
+            price: MARK,
+            publish_time: NOW,
+            accepted_at: NOW,
+        }
+    }
+
+    fn pool_page(page: u32) -> AccountInfo<'static> {
+        let len = pool_page_len(SLOTS).unwrap();
+        let info = stamped(PoolPageData::TAG, POOL_SEED, &page.to_le_bytes(), 0, len);
+        write_page_number(&info, page).unwrap();
+        {
+            let mut data = info.try_borrow_mut_data().unwrap();
+            let mut pool = Pool::from_bytes(&mut data[HEADER_LEN..]).unwrap();
+            pool.grow(SLOTS).unwrap();
+            pool.set_limits(u32::MAX, u32::MAX);
+        }
+        info
+    }
+
+    fn sidecar() -> AccountInfo<'static> {
+        let info = stamped(
+            SidecarData::TAG,
+            SIDECAR_SEED,
+            &[],
+            0,
+            sidecar_len(MIN_SEATS).unwrap(),
+        );
+        let seats = u32::try_from(MIN_SEATS).unwrap().to_le_bytes();
+        write(&info, HEADER_LEN, &seats);
+        write(&info, HEADER_LEN + 4, &seats);
+        info
+    }
+
+    /// Crypto market 0 with its accounts, and stock market 1 on the same risk page, its
+    /// row `stock`; the pool is on.
+    struct Floor {
+        exchange: Exchange,
+        ledger: AccountInfo<'static>,
+        market: AccountInfo<'static>,
+        book: AccountInfo<'static>,
+        price: AccountInfo<'static>,
+        page: AccountInfo<'static>,
+        pool: Vec<AccountInfo<'static>>,
+    }
+
+    impl Floor {
+        fn new(stock: RiskRow) -> Floor {
+            let mut exchange = Exchange {
+                layout: LAYOUT_V4,
+                perp_markets: 2,
+                ..live_exchange(Pubkey::new_unique())
+            };
+            exchange.quote.ok_until = i64::MAX;
+            let market = market_stamped::<MarketData>(CRYPTO, MarketData::LEN);
+            {
+                let mut data = load_mut::<MarketData>(&market, Scope::Market(CRYPTO)).unwrap();
+                data.params = perp_params(CRYPTO);
+                data.capacity = 8;
+            }
+            let book = market_stamped::<BookData>(CRYPTO, BookData::LEN);
+            load_mut::<BookData>(&book, Scope::Market(CRYPTO))
+                .unwrap()
+                .book
+                .header = BookHeader {
+                market_id: CRYPTO,
+                last_funding_time: NOW,
+                ..BookHeader::zeroed()
+            };
+            let price = market_stamped::<PriceData>(CRYPTO, PriceData::LEN);
+            load_mut::<PriceData>(&price, Scope::Market(CRYPTO))
+                .unwrap()
+                .price = mark();
+            let page = market_stamped::<RiskPageData>(0, RiskPageData::LEN);
+            init_risk_page(&mut page.try_borrow_mut_data().unwrap(), 0).unwrap();
+            let crypto = RiskRow::default()
+                .mirrored(&perp_params(CRYPTO), &mark(), &BookHeader::zeroed())
+                .unwrap();
+            put_row(&page, CRYPTO, &crypto, 0, PageStamp::Off).unwrap();
+            put_row(&page, STOCK_ID, &stock, 0, PageStamp::Off).unwrap();
+            Floor {
+                exchange,
+                ledger: ledger_of(MIN_SEATS),
+                market,
+                book,
+                price,
+                page,
+                pool: core::iter::once(sidecar())
+                    .chain((1..=8).map(pool_page))
+                    .collect(),
+            }
+        }
+
+        fn funded(&self, key: u8) -> u32 {
+            let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+            let mut engine = ledger.engine();
+            let seat = take_seat(&mut engine, &[key; 32]).unwrap();
+            deposit(&mut engine, seat, Asset::Collateral, FUNDS).unwrap();
+            seat
+        }
+
+        /// One order of seat `seat`, owned by `key`, on market 0 at the mark, as
+        /// `place_order_v4` runs it.
+        fn place(&self, (seat, key): (u32, u8), side: Side, order_type: OrderType) -> u64 {
+            let key = [key; 32];
+            let mut risk = RiskTable::next_layout();
+            risk.add_pages(
+                core::slice::from_ref(&self.page),
+                PERPS,
+                PERPS,
+                Some(CRYPTO),
+            )
+            .unwrap();
+            let (sidecar, pages) = self.pool.split_first().unwrap();
+            let mut pool = PoolAccounts::load_apart(sidecar, pages, MIN_SEATS).unwrap();
+            let mut store = pool.store().unwrap();
+            store.set_group_waits(risk.group_waits(PERPS, NOW, MIN_PROFIT_WAIT).unwrap());
+            let mut ledger = load_next_ledger_mut(&self.exchange, &self.ledger).unwrap();
+            let mut loaded =
+                MarketAccounts::load(&self.market, &self.book, &self.price, CRYPTO).unwrap();
+            risk.set(CRYPTO, loaded.risk()).unwrap();
+            let env = env(&self.exchange, NOW, &risk.markets);
+            let mut entries = vec![JournalEntry::zeroed(); MAX_FILLS + PLACE_JOURNAL_EXTRA_ENTRIES];
+            let mut journal = Journal::new(&mut entries);
+            let mut fills = Fills::new();
+            place_order_under(
+                &mut ledger.engine(),
+                &mut loaded.as_engine(),
+                &mut journal,
+                Some(&mut store),
+                &env,
+                Trader { seat, owner: &key },
+                &NewOrder {
+                    side,
+                    order_type,
+                    price: MARK,
+                    size: LOTS,
+                    secret: [3; 16],
+                    reduce_only: false,
+                    expiry: 0,
+                },
+                MinimumNotional::EveryOrderAtItsPrice,
+                Trading::Open,
+                &mut fills,
+            )
+            .unwrap()
+            .filled
+        }
+
+        fn wait_bits(&self, seat: u32) -> u8 {
+            wait_bits_of(&bytes_of(&self.pool[0])[SidecarData::LEN..], seat).unwrap()
+        }
+    }
+
+    /// Both seats of a fill on the crypto market are bound to the stocks' wait while the
+    /// stock market's incident is open, and to nothing once it is settled and its wait has
+    /// passed. Resting the maker's order binds nothing.
+    #[test]
+    fn place_order_v4_binds_maker_and_taker_of_a_fill_during_a_wait() {
+        let stock = RiskRow {
+            asset_class: STOCK,
+            ..RiskRow::default()
+                .mirrored(&perp_params(STOCK_ID), &mark(), &BookHeader::zeroed())
+                .unwrap()
+        };
+        let open = RiskRow {
+            oracle_health: ORACLE_DISLOCATED,
+            incident_open: 1,
+            ..stock
+        };
+        for (row, bound) in [(open, 0b010), (stock, 0)] {
+            let floor = Floor::new(row);
+            let maker = floor.funded(7);
+            let taker = floor.funded(8);
+            assert_eq!(floor.place((maker, 7), Side::Ask, OrderType::Limit), 0);
+            assert_eq!(floor.wait_bits(maker), 0, "a resting order trades nothing");
+            assert_eq!(
+                floor.place((taker, 8), Side::Bid, OrderType::ImmediateOrCancel),
+                LOTS
+            );
+            assert_eq!(
+                (floor.wait_bits(maker), floor.wait_bits(taker)),
+                (bound, bound)
+            );
+        }
+    }
 }
 
 mod sidecar {

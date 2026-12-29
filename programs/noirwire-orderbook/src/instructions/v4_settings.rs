@@ -15,7 +15,7 @@ use crate::instructions::v4_sizing::check_limits_change;
 use crate::layout::require_gate;
 use crate::loader::{load, load_mut, Scope};
 use crate::state::{Exchange, MarketData, PriceData};
-use crate::v4::{mirror_market, Root4Data};
+use crate::v4::{mirror_market, page_stamp_of, Root4Data};
 
 /// The notice a rise of maintenance takes, in seconds: a day. A rise lands only when its
 /// call is sent again this long after the announcement and after the last pause change of
@@ -60,6 +60,7 @@ pub fn update_market_v4(
         &accounts.price_feed,
         market_id,
         now,
+        page_stamp_of(&accounts.root4)?,
     )
 }
 

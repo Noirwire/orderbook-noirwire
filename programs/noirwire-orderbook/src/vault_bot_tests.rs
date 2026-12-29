@@ -10,13 +10,13 @@ use anchor_lang::prelude::*;
 use anchor_lang::InstructionData;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
-    deposit as engine_deposit, open_vault_seats, take_seat, Asset, Hold, MarketRisk, Trader, Vault,
-    VaultLimits, MARKETS, VAULT_MODE_ALLOWLIST, VAULT_SHARE_MAX,
+    deposit as engine_deposit, open_vault_seats, take_seat, wait_bits_of, Asset, Hold, MarketRisk,
+    Trader, Vault, VaultLimits, MARKETS, VAULT_MODE_ALLOWLIST, VAULT_SHARE_MAX,
 };
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
-    at, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, signer,
+    at, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, signer, write,
 };
 use crate::instructions::trader::{debit_view_held, SeatPool};
 use crate::instructions::trading::TransferInput;
@@ -25,10 +25,13 @@ use crate::instructions::v4_seats::close_next_seat;
 use crate::instructions::v4_vault::VaultData;
 use crate::loader::{load_mut, load_next_ledger_mut, Scope};
 use crate::market::env;
+use crate::pool::{sidecar_len, SidecarData, HOME_PAGES_ON, SIDECAR_SEED};
+use crate::state::RollupAccount;
 use crate::state::{Exchange, TokenInfo, ViewData, LAYOUT_V4, MIN_SEATS};
-use crate::trigger_tests::global;
+use crate::trigger_tests::{global, stamped};
 use crate::v4::{Root4Data, CORE4};
 use crate::view::{seated_index, unseat, use_order_key};
+use crate::withdraw_tests::read_only;
 
 const NOW: i64 = 1_000_000;
 const VAULT_CASH: u64 = 1_000;
@@ -44,6 +47,7 @@ struct Floor {
     root4: AccountInfo<'static>,
     ledger: AccountInfo<'static>,
     vault: AccountInfo<'static>,
+    sidecar: AccountInfo<'static>,
     seat: u32,
     bot_seat: u32,
     holder_seat: u32,
@@ -129,6 +133,13 @@ impl Floor {
             root4,
             ledger,
             vault,
+            sidecar: stamped(
+                SidecarData::TAG,
+                SIDECAR_SEED,
+                &[],
+                0,
+                sidecar_len(MIN_SEATS).unwrap(),
+            ),
             seat,
             bot_seat,
             holder_seat,
@@ -161,14 +172,62 @@ impl Floor {
         claimant: AccountInfo<'static>,
         seat: u32,
     ) -> core::result::Result<(), ProgramError> {
+        self.claim_naming(claimant, seat, read_only(&self.sidecar))
+    }
+
+    /// `vault_claim_v4` into `seat`, the sidecar named as `sidecar`.
+    fn claim_naming(
+        &self,
+        claimant: AccountInfo<'static>,
+        seat: u32,
+        sidecar: AccountInfo<'static>,
+    ) -> core::result::Result<(), ProgramError> {
         let accounts = vec![
             claimant,
             exchange_account(self.exchange.clone()),
             self.vault.clone(),
             self.ledger.clone(),
+            self.root4.clone(),
+            sidecar,
         ];
         run(accounts, crate::instruction::VaultClaimV4 { seat }.data())
     }
+
+    /// The pool turned on, the sidecar's rows set up for the ledger.
+    fn pool_on(&self) {
+        load_mut::<Root4Data>(&self.root4, Scope::Global)
+            .unwrap()
+            .home_pages = HOME_PAGES_ON;
+        let seats = u32::try_from(MIN_SEATS).unwrap();
+        write(&self.sidecar, 16, &seats.to_le_bytes());
+        write(&self.sidecar, 20, &seats.to_le_bytes());
+    }
+
+    fn wait_bits(&self, seat: u32) -> u8 {
+        wait_bits_of(&bytes_of(&self.sidecar)[SidecarData::LEN..], seat).unwrap()
+    }
+}
+
+/// A claim reads no risk row, so once the pool is on it binds the claimant's seat to
+/// every group: its next withdrawal waits on exactly the groups then waiting. It names the
+/// sidecar writable for that (`PrincipalUnnamed` otherwise, writing nothing); before the
+/// pool is on the sidecar is named read only and never read.
+#[test]
+fn vault_claim_v4_binds_the_claimant_to_every_waiting_group() {
+    let floor = Floor::new();
+    floor.pool_on();
+    let before = (floor.custody(), bytes_of(&floor.sidecar));
+    assert_eq!(
+        floor.claim(signer(HOLDER), floor.holder_seat),
+        refused_with(OrderbookError::PrincipalUnnamed)
+    );
+    assert_eq!((floor.custody(), bytes_of(&floor.sidecar)), before);
+    assert_eq!(
+        floor.claim_naming(signer(HOLDER), floor.holder_seat, floor.sidecar.clone()),
+        Ok(())
+    );
+    assert_eq!(floor.wait_bits(floor.holder_seat), 0b111);
+    assert_eq!(floor.wait_bits(floor.bot_seat), 0, "no other seat is bound");
 }
 
 #[test]

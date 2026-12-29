@@ -524,6 +524,12 @@ pub enum OrderbookError {
     ClaimBookCorrupt = 381,
     #[msg("The claim book still owes a claim, the route is open, or a record may still reach it")]
     ClaimBookInUse = 382,
+    #[msg("The group wait cannot open while profit waits across the exchange")]
+    GroupWaitUnsettled = 410,
+    #[msg(
+        "A market's group does not change while the market is unsettled or its profit wait runs"
+    )]
+    GroupChangeUnsettled = 430,
 }
 
 /// Maps each engine error onto the program error of the same name, and fails
@@ -847,6 +853,8 @@ mod tests {
             (OrderbookError::MarginRiseWhilePaused, 326),
             (OrderbookError::MarginRiseNotDue, 327),
             (OrderbookError::MarginRiseNeedsExt, 328),
+            (OrderbookError::GroupWaitUnsettled, 410),
+            (OrderbookError::GroupChangeUnsettled, 430),
         ];
         for (error, number) in numbered {
             assert_eq!(error as u32, number);

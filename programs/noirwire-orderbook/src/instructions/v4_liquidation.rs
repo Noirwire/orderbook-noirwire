@@ -17,7 +17,8 @@ use crate::instructions::trading::{
 use crate::instructions::treasury::{every_perp_market, reconcile};
 use crate::instructions::v4_funding::{move_house, HouseCount};
 use crate::instructions::v4_loss::{
-    cover_room, liquidation_rules, record_cover, record_liquidation, LiquidationLoss,
+    cover_room, liquidation_rules, profit_wait_of, record_cover, record_liquidation,
+    LiquidationLoss,
 };
 use crate::instructions::v4_trading::PlaceOrderV4;
 use crate::layout::require_gate;
@@ -31,7 +32,8 @@ use crate::state::{
     Exchange, MarketData, EXCHANGE_SEED, LEDGER_SEED, MARKET_SEED, RANGE_SEAT_UNITS,
 };
 use crate::v4::{
-    mirror_market, named_pages, page_of, refresh_row, Root4Data, Stats4Data, RISK_SEED, ROOT4_SEED,
+    mirror_market, named_pages, page_of, page_stamp_of, refresh_row, PageStamp, Root4Data,
+    Stats4Data, RISK_SEED, ROOT4_SEED,
 };
 use crate::view::seated_index;
 use noirwire_orderbook_engine::{
@@ -69,16 +71,17 @@ pub fn liquidate_v4(
         client_order_id,
         market_id,
     };
-    let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
-        liquidated_once(
-            liquidation,
-            &LiquidationRequest {
-                target,
-                size,
-                worst_price,
-            },
-        )
-    })?;
+    let (now, stamp, loss) =
+        liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+            liquidated_once(
+                liquidation,
+                &LiquidationRequest {
+                    target,
+                    size,
+                    worst_price,
+                },
+            )
+        })?;
     let page = page_of(ctx.remaining_accounts, market_id)?;
     mirror_market(
         page,
@@ -87,9 +90,10 @@ pub fn liquidate_v4(
         &accounts.price_feed,
         market_id,
         now,
+        stamp,
     )?;
-    record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(ctx.remaining_accounts, now, loss.debt_marks())
+    record_liquidation(page, market_id, now, stamp, &loss)?;
+    mark_debts(ctx.remaining_accounts, now, stamp, loss.debt_marks())
 }
 
 /// `liquidate_range` on the next layout: `liquidate_v4` tried against each seat of the
@@ -111,9 +115,10 @@ pub fn liquidate_range_v4(
         client_order_id,
         market_id,
     };
-    let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
-        swept_range(liquidation, &request.to_engine())
-    })?;
+    let (now, stamp, loss) =
+        liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+            swept_range(liquidation, &request.to_engine())
+        })?;
     let page = page_of(ctx.remaining_accounts, market_id)?;
     mirror_market(
         page,
@@ -122,9 +127,10 @@ pub fn liquidate_range_v4(
         &accounts.price_feed,
         market_id,
         now,
+        stamp,
     )?;
-    record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(ctx.remaining_accounts, now, loss.debt_marks())
+    record_liquidation(page, market_id, now, stamp, &loss)?;
+    mark_debts(ctx.remaining_accounts, now, stamp, loss.debt_marks())
 }
 
 /// The account-wide sweep (docs/next-layout/02-money-margin-and-liquidation.md, 10.8):
@@ -148,9 +154,10 @@ pub fn liquidate_accounts_v4(
         client_order_id,
         market_id,
     };
-    let (now, loss) = liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
-        swept_accounts(liquidation, &request.to_engine())
-    })?;
+    let (now, stamp, loss) =
+        liquidated_v4(accounts, ctx.remaining_accounts, &call, |liquidation| {
+            swept_accounts(liquidation, &request.to_engine())
+        })?;
     let page = page_of(ctx.remaining_accounts, market_id)?;
     mirror_market(
         page,
@@ -159,9 +166,10 @@ pub fn liquidate_accounts_v4(
         &accounts.price_feed,
         market_id,
         now,
+        stamp,
     )?;
-    record_liquidation(page, market_id, now, &loss)?;
-    mark_debts(ctx.remaining_accounts, now, loss.debt_marks())
+    record_liquidation(page, market_id, now, stamp, &loss)?;
+    mark_debts(ctx.remaining_accounts, now, stamp, loss.debt_marks())
 }
 
 /// Marks the rows `marks` names, from the risk pages in `pages`: `debt_waits` on each
@@ -169,7 +177,12 @@ pub fn liquidate_accounts_v4(
 /// the market's mark may not act, and `owing` on each where it left one on a leg that may
 /// still act (`docs/next-layout/08-loss-bounds.md`, 4.5). A page of such a market named
 /// read only is `DebtMarkUnnamed`, before any mark is written.
-pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, marks: DebtMarks) -> Result<()> {
+pub(crate) fn mark_debts(
+    pages: &[AccountInfo],
+    now: i64,
+    stamp: PageStamp,
+    marks: DebtMarks,
+) -> Result<()> {
     let marked = || {
         (0u8..)
             .take(MARKET_IDS)
@@ -182,7 +195,7 @@ pub(crate) fn mark_debts(pages: &[AccountInfo], now: i64, marks: DebtMarks) -> R
         );
     }
     for id in marked() {
-        refresh_row(page_of(pages, id)?, id, now, |row| {
+        refresh_row(page_of(pages, id)?, id, now, stamp, |row| {
             let row = RiskRow {
                 debt_waits: row.debt_waits | u8::from(has_market(marks.debt_waits, id)),
                 ..row
@@ -225,7 +238,7 @@ fn liquidated_v4(
     remaining: &[AccountInfo<'_>],
     call: &KeyedLiquidation,
     liquidate: impl FnOnce(&mut Liquidation<'_, '_, '_, '_>) -> Result<()>,
-) -> Result<(i64, LiquidationLoss)> {
+) -> Result<(i64, PageStamp, LiquidationLoss)> {
     let market_id = call.market_id;
     let root = *load::<Root4Data>(&accounts.root4, Scope::Global)?;
     let home_pages = root.home_pages;
@@ -260,6 +273,9 @@ fn liquidated_v4(
     let risk = liquidation_table(&root, pages, market_id, loaded.risk())?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    if let Some(store) = overflow.as_mut() {
+        store.set_group_waits(risk.group_waits(root.perp_mask, now, profit_wait_of(&root))?);
+    }
     crate::instructions::v4_triggers::open_places(&accounts.root4, market_id, overflow.as_mut())?;
     let env = exit_env(&accounts.exchange, now, &risk.markets);
     let house = HouseCount::before(&accounts.root4, &ledger.seats, overflow.as_ref(), market_id)?;
@@ -297,7 +313,7 @@ fn liquidated_v4(
         now,
         house_lots,
     )?;
-    Ok((now, loss))
+    Ok((now, root.page_stamp(), loss))
 }
 
 /// The risk table a liquidation of `market_id` values its seats with: the market itself as
@@ -326,6 +342,10 @@ fn liquidation_table(
 pub struct CoverShortfallV4<'info> {
     #[account(seeds = [EXCHANGE_SEED], bump = exchange.bump)]
     pub exchange: Account<'info, Exchange>,
+    /// CHECK: Checked by the loader against its seeds, tag, size and readiness. Read for
+    /// the page stamp of the row the cover writes.
+    #[account(seeds = [ROOT4_SEED], bump)]
+    pub root4: UncheckedAccount<'info>,
     /// CHECK: Checked by the loader against its seeds, tag, size and readiness.
     #[account(mut, seeds = [LEDGER_SEED], bump)]
     pub ledger: UncheckedAccount<'info>,
@@ -367,6 +387,7 @@ pub fn cover_shortfall_v4(ctx: Context<CoverShortfallV4>, market_id: u8, seat: u
         &accounts.risk_page,
         market_id,
         Clock::get()?.unix_timestamp,
+        page_stamp_of(&accounts.root4)?,
         recorded,
         tally.insurance_spent,
     )
@@ -404,6 +425,7 @@ pub fn cover_shortfall_range_v4(
         &accounts.risk_page,
         market_id,
         Clock::get()?.unix_timestamp,
+        page_stamp_of(&accounts.root4)?,
         recorded,
         tally.insurance_spent,
     )
@@ -473,8 +495,9 @@ pub fn reconcile_shortfall_v4(ctx: Context<ReconcileShortfallV4>, count: u16) ->
     let (pages, recorded) =
         reconciled_markets(ctx.accounts, ctx.remaining_accounts, u64::MAX, count)?;
     let now = Clock::get()?.unix_timestamp;
+    let stamp = page_stamp_of(&ctx.accounts.root4)?;
     for (market_id, shortfall) in recorded {
-        refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+        refresh_row(page_of(pages, market_id)?, market_id, now, stamp, |row| {
             Ok(with_shortfall(row, shortfall))
         })?;
     }
@@ -514,8 +537,9 @@ pub fn reconcile_shortfall_range_v4(
     let range = ids_between(first, last)?;
     let (pages, recorded) = reconciled_markets(ctx.accounts, ctx.remaining_accounts, range, count)?;
     let now = Clock::get()?.unix_timestamp;
+    let stamp = page_stamp_of(&ctx.accounts.root4)?;
     for (market_id, shortfall) in recorded {
-        refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+        refresh_row(page_of(pages, market_id)?, market_id, now, stamp, |row| {
             Ok(with_shortfall(row, shortfall))
         })?;
     }
@@ -587,7 +611,14 @@ mod tests {
                     &BookHeader::zeroed(),
                 )
                 .unwrap();
-            put_row(&page, market_id, &RiskRow { asset_class, ..row }, 0).unwrap();
+            put_row(
+                &page,
+                market_id,
+                &RiskRow { asset_class, ..row },
+                0,
+                PageStamp::Off,
+            )
+            .unwrap();
         }
         page
     }

@@ -22,7 +22,9 @@ use crate::state::{
     Exchange, MarketData, BOOK_SEED, EXCHANGE_SEED, MARKET_SEED, PERMISSION_SEED, PRICE_SEED,
     TAPE_SEED,
 };
-use crate::v4::{mirror_market, page_of, put_row, read_rows, Root4Data, RISK_SEED, ROOT4_SEED};
+use crate::v4::{
+    mirror_market, page_of, page_stamp_of, put_row, read_rows, Root4Data, RISK_SEED, ROOT4_SEED,
+};
 
 #[cfg(feature = "test-oracle")]
 use crate::instructions::oracle::require_unbound;
@@ -285,6 +287,7 @@ pub fn restrict_market_v4(
         &accounts.price_feed,
         market_id,
         now,
+        page_stamp_of(&accounts.root4)?,
     )
 }
 
@@ -383,6 +386,7 @@ pub fn resume_market_v4(ctx: Context<ResumeMarketV4>, market_id: u8) -> Result<(
         &accounts.price_feed,
         market_id,
         now,
+        page_stamp_of(&accounts.root4)?,
     )
 }
 
@@ -495,6 +499,7 @@ pub fn create_market_v4(
         market_id,
         &row,
         Clock::get()?.unix_timestamp,
+        root.page_stamp(),
     )?;
     root.created_mask |= bit;
     if settings.kind == KIND_PERP {
@@ -565,8 +570,14 @@ pub fn publish_price_v4(
     let mut feed = load_mut::<PriceData>(&accounts.price_feed, scope)?;
     require_unbound(&feed)?;
     engine_publish(&mut feed.price, &market.params, price, publish_time, now).map_err(engine)?;
-    refresh_row(&accounts.risk_page, market_id, now, |row| {
-        row.mirrored(&market.params, &feed.price, &book.book.header)
-            .map_err(engine)
-    })
+    refresh_row(
+        &accounts.risk_page,
+        market_id,
+        now,
+        root.page_stamp(),
+        |row| {
+            row.mirrored(&market.params, &feed.price, &book.book.header)
+                .map_err(engine)
+        },
+    )
 }

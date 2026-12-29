@@ -18,6 +18,7 @@ use crate::ephemeral;
 use crate::errors::{engine, OrderbookError};
 use crate::instructions::trading::{key_call_of, publish_open_interest, record_fills, OrderInput};
 use crate::instructions::v4_funding::{move_house, settle_market, HouseCount};
+use crate::instructions::v4_loss::profit_wait_of;
 use crate::instructions::v4_sessions::stored_session;
 use crate::instructions::v4_triggers::open_places;
 use crate::instructions::v4_vault::VAULT_SEED;
@@ -270,10 +271,16 @@ pub fn place_shared_order_v4(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
     require_gate!(accounts.exchange, "place_shared_order_v4")?;
-    let (created_mask, perp_mask, home_pages) = {
+    let (created_mask, perp_mask, home_pages, stamp, wait) = {
         let root = load::<Root4Data>(&accounts.root4, Scope::Global)?;
         root.require_open(SHARED_BUDGET)?;
-        (root.created_mask, root.perp_mask, root.home_pages)
+        (
+            root.created_mask,
+            root.perp_mask,
+            root.home_pages,
+            root.page_stamp(),
+            profit_wait_of(&root),
+        )
     };
     require!(!accounts.exchange.paused, OrderbookError::ExchangePaused);
     let (now, mut view, owner) = key_call_of(
@@ -321,6 +328,9 @@ pub fn place_shared_order_v4(
     risk.add_pages(pages, created_mask, perp_mask, Some(market_id))?;
     let mut pool = every_seat_pool(home_pages, pool_accounts, ledger_account.seats.len())?;
     let mut overflow = pool.as_mut().map(PoolAccounts::store).transpose()?;
+    if let Some(store) = overflow.as_mut() {
+        store.set_group_waits(risk.group_waits(perp_mask, now, wait)?);
+    }
     open_places(&accounts.root4, market_id, overflow.as_mut())?;
     if order_may_claim(
         &ledger_account.seats,
@@ -393,7 +403,7 @@ pub fn place_shared_order_v4(
             house_lots,
         )?;
     }
-    refresh_row(page_of(pages, market_id)?, market_id, now, |row| {
+    refresh_row(page_of(pages, market_id)?, market_id, now, stamp, |row| {
         loaded.mirror(row)
     })
 }

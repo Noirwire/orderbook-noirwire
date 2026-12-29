@@ -33,8 +33,8 @@ use noirwire_orderbook::state::{
     MAX_STEPS_LIMIT, MIN_SEATS, READY, RESULTS, STATUS_REFUSED, VIEW_SEED,
 };
 use noirwire_orderbook::v4::{
-    put_row, with_prerequisites, RiskPageData, Root4Data, Stats4Data, ATTACHED_EXITS, CORE4,
-    INBOX_CREDIT, NEW_CLAIMS, NEW_FUNDING, SESSIONS, SHARED_BUDGET,
+    put_row, with_prerequisites, PageStamp, RiskPageData, Root4Data, Stats4Data, ATTACHED_EXITS,
+    CORE4, INBOX_CREDIT, NEW_CLAIMS, NEW_FUNDING, SESSIONS, SHARED_BUDGET,
 };
 use noirwire_orderbook::view::record_seat;
 use noirwire_orderbook_engine::{claim_book_len, ClaimBook, CLAIM_CREATE_ENTRIES};
@@ -364,7 +364,7 @@ impl World {
                 &BookHeader::zeroed(),
             )
             .unwrap();
-        put_row(&world.page, ID, &row, 0).unwrap();
+        put_row(&world.page, ID, &row, 0, PageStamp::Off).unwrap();
         world
     }
 
@@ -388,7 +388,7 @@ impl World {
             session_changed_at: NOW,
             ..self.row()
         };
-        put_row(&self.page, ID, &row, 0).unwrap();
+        put_row(&self.page, ID, &row, 0, PageStamp::Off).unwrap();
     }
 
     fn exchange_account(&self) -> AccountInfo<'static> {
@@ -748,7 +748,7 @@ fn a_reconcile_that_clears_a_capped_record_clears_the_mark_on_its_risk_row() {
         loss_capped: 1,
         ..world.row()
     };
-    put_row(&world.page, ID, &capped, 0).unwrap();
+    put_row(&world.page, ID, &capped, 0, PageStamp::Off).unwrap();
 
     let mut accounts = vec![
         world.exchange_account(),
