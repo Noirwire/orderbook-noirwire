@@ -12,9 +12,7 @@
 //! nothing to do) is held to the same rule: nothing was done, so nothing changed.
 //!
 //! A set of exits refused for room keeps the release of the seat's own stale exits by
-//! design; the runs here give it none, so it too must leave every byte. The one exception
-//! is a vault opened with a single free seat, which is refused only after it takes that
-//! seat; its test says why nothing lands.
+//! design; the runs here give it none, so it too must leave every byte.
 
 mod common;
 
@@ -1743,10 +1741,7 @@ fn a_refused_meter_or_sidecar_call_leaves_every_byte() {
     });
 }
 
-/// The one refusal here that does not leave every byte: a vault that finds a single free
-/// seat has taken it before the second take is refused. The call still fails, and the
-/// instruction passes the failure on, so the transaction and the taken seat with it are
-/// discarded.
+/// A vault needs two seats, so a table with a single free one gives it neither.
 #[test]
 fn a_vault_that_finds_one_free_seat_is_refused() {
     let (b, _) = base();
@@ -1759,5 +1754,5 @@ fn a_vault_that_finds_one_free_seat_is_refused() {
     for _ in 1..free {
         r.take([77; 32]).unwrap();
     }
-    assert_eq!(r.vault_seats([78; 32]), Err(E::SeatTableFull));
+    r.refused(E::SeatTableFull, |r| r.vault_seats([78; 32]));
 }

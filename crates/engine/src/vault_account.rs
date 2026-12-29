@@ -228,6 +228,19 @@ pub fn mode_byte(mode: VaultMode) -> u8 {
     }
 }
 
+/// Refuses a free list that ends at its head, before the head is taken. An empty list and
+/// a head that is not free are left for `take_seat` to refuse.
+fn require_second_free_seat(ledger: &LedgerMut<'_>) -> EngineResult<()> {
+    let Some(popped) = ledger.header.free_head.checked_sub(1) else {
+        return Ok(());
+    };
+    let head = ledger.seats.get(index(popped)?);
+    if head.is_some_and(|seat| !seat.is_open() && seat.next_free == 0) {
+        return Err(EngineError::SeatTableFull);
+    }
+    Ok(())
+}
+
 /// The two seats of a new vault, both owned by `vault_owner`, the vault's address: the
 /// trading seat first, then the escrow seat.
 pub fn open_vault_seats(
@@ -237,6 +250,7 @@ pub fn open_vault_seats(
     if *vault_owner == NO_OWNER {
         return Err(EngineError::VaultOwnerInvalid);
     }
+    require_second_free_seat(ledger)?;
     let seat = take_seat(ledger, vault_owner)?;
     let escrow = take_seat(ledger, vault_owner)?;
     Ok((seat, escrow))

@@ -125,7 +125,7 @@ mutation testing measure that.
 | --- | --- | --- | --- | --- | --- | --- |
 | `Vault::bootstrap`, `Vault::request_deposit`, `Vault::cancel_deposit`, `Vault::request_withdraw`, `Vault::claim`, `Vault::seal`, `Vault::set_limits` | `vault.rs` | shares, pending deposits, claims | `vault`, `vault_round_trip` | `vault` | `lean_vault`, `VaultPromises.lean::seal_dust_identity`, `VaultProofs.lean::settle_mint_le` | none |
 | `VaultState::init`, `VaultState::bootstrap`, `VaultState::request_deposit`, `VaultState::cancel_deposit`, `VaultState::request_withdraw`, `VaultState::claim`, `VaultState::close_epoch`, `VaultState::set_limits` | `vault_account.rs` | cash between the seats and the vault | `vault_account::rounding_goes_against_the_caller_and_the_price_never_falls_at_a_close`, `vault_account::the_order_of_requests_changes_no_holder_s_result` | none | `lean_vault_account`, `VaultAccountPromises.lean::apply_ledger` | none |
-| `open_vault_seats` | `vault_account.rs` | opens the vault seat and the escrow seat | `vault_account` | none | `lean_vault_account` | none |
+| `open_vault_seats` | `vault_account.rs` | opens the vault seat and the escrow seat | `vault_account`, `refusal_leaves_bytes::a_vault_that_finds_one_free_seat_is_refused` | none | `lean_vault_account` | none |
 
 ## Deposit inbox and custody counts
 
