@@ -52,7 +52,7 @@ Five limits, stated plainly:
      `cancel_trigger_v4`, `replace_trigger_v4`, `list_exits_v4`, `cancel_exits_v4`)
      name the same public accounts with the same flags: the exchange, the root
      record, the market with its price feed, tape and extension, `Stats4`, and the risk
-     pages of the market and of every perp market. The ledger, book, heap, sidecar and
+     pages of every perp market, or a spot market's own page alone. The ledger, book, heap, sidecar and
      pool pages they also name are sealed. `transfer_between_balances_v4` and the
      withdrawals name no market, so their lists set them apart.
    - The compute budget program's list is public too. The client asks it for nothing
