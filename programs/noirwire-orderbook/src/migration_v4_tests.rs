@@ -1718,8 +1718,23 @@ fn only_the_next_layouts_instructions_reach_a_seats_overflow_or_isolated_bytes()
     }
 }
 
-/// Every engine source file under `dir`, by its path from there, with its comment lines
-/// and the breaks between lines taken out.
+/// `source` without the Kani proof module that ends it, which the program never runs.
+/// Code after that module fails here, so the cut cannot hide it.
+fn without_proofs(source: &str) -> &str {
+    let Some((code, proofs)) = source.split_once("\n#[cfg(kani)]\nmod proofs {\n") else {
+        return source;
+    };
+    assert!(
+        proofs
+            .split_once("\n}\n")
+            .is_some_and(|(_, after)| after.is_empty()),
+        "code follows a proof module"
+    );
+    code
+}
+
+/// Every engine source file under `dir`, by its path from there, with its proof module,
+/// its comment lines and the breaks between lines taken out.
 fn engine_code(dir: &std::path::Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -1732,7 +1747,7 @@ fn engine_code(dir: &std::path::Path) -> Vec<(String, String)> {
             );
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             let source = std::fs::read_to_string(&path).unwrap();
-            let code = source
+            let code = without_proofs(&source)
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.starts_with("//"))
