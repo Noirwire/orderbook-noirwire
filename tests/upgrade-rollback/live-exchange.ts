@@ -163,8 +163,8 @@ export async function requoted(): Promise<bigint> {
   return cancel.cancelled;
 }
 
-/** The long sets its stop loss, for its whole position. */
-export async function stopSet(): Promise<void> {
+/** The long sets its stop loss, for its whole position; `cancelled` is 1 when it replaced one. */
+export async function stopSet(): Promise<Outcome> {
   const stop = await cast.long.client.setTrigger(PERP, {
     kind: TRIGGER_KIND.stopLoss,
     triggerPrice: STOP,
@@ -174,12 +174,14 @@ export async function stopSet(): Promise<void> {
   expect(stop.status, `refused with error ${stop.code}`).to.not.equal(
     RESULT_STATUS.refused,
   );
+  return outcomeOf(stop);
 }
 
-/** The long cancels its stop loss; the cancel's count, 1 when there was one. */
-export async function stopCancelled(): Promise<bigint> {
-  return (await cast.long.client.cancelTrigger(PERP, TRIGGER_KIND.stopLoss))
-    .cancelled;
+/** The long cancels its stop loss; `cancelled` is 1 when there was one. */
+export async function stopCancelled(): Promise<Outcome> {
+  return outcomeOf(
+    await cast.long.client.cancelTrigger(PERP, TRIGGER_KIND.stopLoss),
+  );
 }
 
 /** Whether the trigger book holds the long's stop loss, read through the port. */

@@ -12,8 +12,9 @@
  * 3. This build again, the move frozen and run to its decide step; the saved build
  *    deployed there refuses everything and has no abort; this build again, the abort,
  *    and every account the move created closed.
- * 4. The saved build deployed back after the abort: the same reads and round, and a
- *    stop set and fired on the trigger book the move cleared.
+ * 4. The saved build deployed back after the abort: the same reads and round, a stop
+ *    set straight onto the trigger book the move cleared and fired, and a cancel
+ *    with no stop left that changes nothing.
  * 5. This build again and the whole move: the abort still taken at the decide step,
  *    the switch, then no way back on either build, and the repair forward.
  */
@@ -31,6 +32,7 @@ import {
   POOL_PAGE_NUMBERS,
   RESULT_STATUS,
   SIDE,
+  TRIGGER_RESULT_KIND,
   decodeRoot4,
   marketsWithExt,
   setupLedger,
@@ -141,6 +143,18 @@ async function marketStatusSet(status: number): Promise<void> {
 
 const paused = (on: boolean) =>
   send(rollup, instructions.setPaused(admin.publicKey, on), admin);
+
+/** The whole answer of a trigger call of `kind` that went through and removed or replaced nothing. */
+const triggerDone = (kind: number) => ({
+  filled: 0n,
+  filledNotional: 0n,
+  rested: 0n,
+  cancelled: 0n,
+  fee: 0n,
+  kind,
+  status: RESULT_STATUS.done,
+  code: 0,
+});
 
 /** Every call of the current layout refused with `error`, and the abort unknown: what the previous build answers on any layout but the current one. */
 async function previousBuildRefusesEverything(error: string): Promise<void> {
@@ -313,9 +327,10 @@ describe("an upgrade in place from the build mainnet runs, and the way back from
       await marketStatusSet(MARKET_STATUS.active);
       expect(await round()).to.deep.equal(reference);
       expect(await requoted(), "the earlier build's resting bid").to.equal(1n);
-      expect(await stopCancelled(), "the earlier build's stop loss").to.equal(
-        1n,
-      );
+      expect(
+        (await stopCancelled()).cancelled,
+        "the earlier build's stop loss",
+      ).to.equal(1n);
       await stopSet();
       expect(await stopHeld()).to.equal(true);
       expect(await unlistedMakersRefusal()).to.include("MakerNotListed");
@@ -351,7 +366,10 @@ describe("an upgrade in place from the build mainnet runs, and the way back from
       const openedByThisBuild = cast.takers[cast.takers.length - 1];
       await marketStatusSet(MARKET_STATUS.active);
       expect(await requoted(), "this build's resting bid").to.equal(1n);
-      expect(await stopCancelled(), "this build's stop loss").to.equal(1n);
+      expect(
+        (await stopCancelled()).cancelled,
+        "this build's stop loss",
+      ).to.equal(1n);
       await stopSet();
       const wallet = tokenAccount(openedByThisBuild, mints.nUSD);
       const paid = await balanceOf(wallet);
@@ -434,13 +452,13 @@ describe("an upgrade in place from the build mainnet runs, and the way back from
       expect(await balances()).to.deep.equal(held);
     });
 
-    it("unpauses, finds the dropped stop gone, sets and fires a stop on the cleared trigger book, and trades the round as before", async () => {
+    it("unpauses, sets a stop straight onto the cleared trigger book replacing none, fires it, finds a cancel then changes nothing, and trades the round as before", async () => {
       await paused(false);
-      expect(await stopCancelled(), "the stop the clearing dropped").to.equal(
-        0n,
-      );
+      expect(await stopHeld(), "the stop the clearing dropped").to.equal(false);
       await freshMark(PERP);
-      await stopSet();
+      expect(await stopSet()).to.deep.equal(
+        triggerDone(TRIGGER_RESULT_KIND.setTrigger),
+      );
       expect(await stopHeld()).to.equal(true);
       await marked(STOPPED);
       await send(rollup, instructions.fireTriggers(PERP, 1, [PERP]), stranger);
@@ -448,6 +466,14 @@ describe("an upgrade in place from the build mainnet runs, and the way back from
         0n,
       );
       expect(await stopHeld()).to.equal(false);
+      const fired = await throughThePort(addresses.triggers(PERP));
+      expect(await stopCancelled(), "a cancel with no stop set").to.deep.equal(
+        triggerDone(TRIGGER_RESULT_KIND.cancelTrigger),
+      );
+      expect(
+        (await throughThePort(addresses.triggers(PERP))).equals(fired),
+        "the trigger book unchanged",
+      ).to.equal(true);
       await marked(MARK);
       expect(await round()).to.deep.equal(reference);
       expect(await requoted(), "the bid the stop sold into").to.equal(1n);
