@@ -34,8 +34,6 @@ mutation testing measure that.
   `lean/NoirWire/Module.lean`, about the model only unless a differential test in the same
   cell ties the two.
 - Kani: `path::harness`, the path under `crates/engine/`.
-- `pending` before a file names the file a check is being written in. The checker does not
-  look for it; the row is flipped to the test once it lands.
 - Checks that touch many rows are not repeated in each: `properties` (every invariant after
   every operation of random histories), `differential` (a second Rust model of perp
   matching), `fuzz` (hostile arguments never panic, and a refused call changes nothing),
@@ -110,7 +108,7 @@ mutation testing measure that.
 | --- | --- | --- | --- | --- | --- | --- |
 | `set_exits`, `replace_exit`, `cancel_exit`, `cancel_exits`, `reap_exits`, `check_attached` | `exits.rs` | exit records, which bound how much may close | `exits` | `exits` | `lean_exit_room` (room counting only), `ExitRoom.lean::first_never_refused` | none |
 | `attach_exits` | `exits.rs` | arms exits against fills | `exits`, `rounding_sinks::no_slicing_of_an_orders_fills_changes_what_its_exit_closes` | `exits` | `lean_exit_room` | none |
-| `fire_exits` | `exits.rs` | places closing orders | `exits::a_stop_fires_once_the_mark_crosses_and_closes_the_whole_position_with_the_owners_order` | `exits` | `lean_exit_fire::exit_firing_agrees_with_the_lean_model`, `ExitFire.lean::pass_never_twice`, `ExitFire.lean::armed_within_filled` | pending `tests/exits_kani.rs` |
+| `fire_exits` | `exits.rs` | places closing orders | `exits::a_stop_fires_once_the_mark_crosses_and_closes_the_whole_position_with_the_owners_order`, `trigger_heap_orderings` | `exits` | `lean_exit_fire::exit_firing_agrees_with_the_lean_model`, `ExitFire.lean::pass_never_twice`, `ExitFire.lean::armed_within_filled` | `tests/exits_kani.rs::the_heap_puts_the_entry_that_fires_first_on_top` |
 | `fire_triggers` | `triggers/fire.rs` | places closing orders | `triggers::a_pass_closes_what_the_records_authorize_and_never_more` | none | none | none |
 
 ## Wind-down
