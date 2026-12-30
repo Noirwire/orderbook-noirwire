@@ -53,7 +53,7 @@ ID=$(solana-keygen pubkey .keys/soak-program.json)
 - `soak-gate`, `soak-oracle`, `soak-keeper`, `soak-mint-USDC`: `soak-setup` names them in the exchange; the keeper key owns the keeper's seat and the mint key is the soak's test USDC, which the admin mints.
 - `soak-crank`, `soak-session`, `soak-inbox-credit`: the bots of those names (`soak-bots`). The inbox bot needs a little SOL on Solana for the refunds it pays.
 - `soak-smoke-a`, `soak-smoke-b`: the smoke's two traders (`soak-smoke`); the drills trade as them.
-- `soak-faucet`: the faucet `soak-faucet` names, which funds the sim's takers (`soak-sim`).
+- `soak-faucet`: the faucet `soak-faucet` names, which funds the sim's takers (`soak-sim`). On Solana it also pays the fee and rent that make each sim withdrawer's balance show in the rollup, once per owner, so it holds about 0.0068 SOL there for each withdrawer the sim runs (`WITHDRAWERS`): the rent of the owner's token account when it has none (165 bytes, 0.00203928 SOL), of its balance account (72 bytes, 0.001392 SOL) and of the delegation record and metadata the delegation program keeps for that balance (96 and 125 bytes, 0.00155904 and 0.00176088 SOL), and a 0.000005 SOL fee. The delegation's rent comes back to the faucet only if the balance is undelegated.
 
 ## What it costs
 
@@ -68,10 +68,11 @@ At today's build size, 1,966,976 bytes, `solana rent` on devnet gave 5.07 SOL fo
 | The next layout's accounts: pool pages, heaps, books, tapes, risk pages, eleven markets      | the rollup, paid from the float | about 0.215 at 2,048 seats, 0.348 at the full 34,492 |
 | The deposit inbox and its token account                                                      | Solana                          | about 0.018                                          |
 | The house maker and ten takers: seats, deposits, token accounts, fees                        | Solana                          | about 0.02 each, 0.25 in all                         |
+| The sim's withdrawers: each owner's token account, balance account and its delegation        | Solana, from the faucet         | about 0.0068 each                                    |
 | The bots' fees: their calls on the rollup cost nothing, the inbox bot's refunds pay Solana's | Solana                          | 0.1                                                  |
 | Margin for retries                                                                           | Solana                          | 0.2                                                  |
 
-About 6.5 SOL in all, rounded up; for a full seat table, top the float up by 0.4 instead of 0.25. The program rent comes back only if the admin closes the program, and a closed id can never be used again; the float's rent comes back when the accounts it paid for are closed; the rest is fees or stays in the test wallets.
+About 6.5 SOL in all, rounded up, and 0.0068 more for each withdrawer the sim runs; for a full seat table, top the float up by 0.4 instead of 0.25. The program rent comes back only if the admin closes the program, and a closed id can never be used again; the float's rent comes back when the accounts it paid for are closed; the rest is fees or stays in the test wallets.
 
 The deployer needs the rent plus 1 SOL, and `soak-deploy` refuses below that. While the upload runs the buffer holds as much as the rent, and its SOL moves into the program's data as the deploy ends, so the deployer's need peaks at about one rent. Should the program's data be funded before the buffer is drained, the peak would be twice the rent for a moment, about 10.2 SOL: fund the deployer 11 SOL to cover that too.
 

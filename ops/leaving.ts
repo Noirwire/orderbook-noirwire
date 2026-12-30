@@ -2,14 +2,20 @@
  * The exit back to Solana, shared by the exit and round-trip commands. The
  * program's `withdraw` pays collateral into the owner's token account inside
  * the rollup and stops there; the token program then carries the balance from
- * the rollup to the owner's token account on Solana. Every step is signed by
- * the owner's own key. Nothing here can move tokens for another owner: the
- * program pays out to its owner only, and the token program's withdrawal
- * asks the owner's signature too.
+ * the rollup to the owner's token account on Solana. Every step that moves
+ * tokens is signed by the owner's own key; making the owner's balance show in
+ * the rollup needs only the payer's. Nothing here can move tokens for another
+ * owner: the program pays out to its owner only, and the token program's
+ * withdrawal asks the owner's signature too.
  */
 import { randomBytes } from "crypto";
 import { existsSync } from "fs";
-import { type Connection, type Keypair, PublicKey } from "@solana/web3.js";
+import {
+  type Connection,
+  type Keypair,
+  PublicKey,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, getMint } from "@solana/spl-token";
 import {
   DELEGATION_PROGRAM_ID,
@@ -23,6 +29,7 @@ import {
 import {
   rollupBalanceStep,
   rollupBalanceTransaction,
+  type RollupBalanceStep,
   type TokenInfo,
 } from "../sdk/dist/index.js";
 import {
@@ -188,6 +195,30 @@ export async function seatIsOpen({ on, owner }: Leaving): Promise<boolean> {
 }
 
 /**
+ * The transaction that makes the owner's token account show in the rollup,
+ * for a `create` or `delegate` step, and the keys besides the payer that sign
+ * it: the owner's only where the SDK lists it, since a signature no
+ * instruction asks for is refused before anything is sent.
+ */
+export function rollupBalanceSend(
+  l: Leaving,
+  step: Exclude<RollupBalanceStep, "wait">,
+): { instructions: TransactionInstruction[]; signers: Keypair[] } {
+  const { instructions, signers } = rollupBalanceTransaction(step, {
+    payer: l.payer.publicKey,
+    owner: l.owner.publicKey,
+    mint: l.token.mint,
+    validator: l.on.validator,
+  });
+  return {
+    instructions,
+    signers: signingFor(l).filter((key) =>
+      signers.some((listed) => listed.equals(key.publicKey)),
+    ),
+  };
+}
+
+/**
  * Makes the owner's token account show in the rollup, which the program's
  * withdrawal checks before anything else. A seat funded by another key may
  * have none: the owner then creates its balance on Solana and delegates it
@@ -208,16 +239,12 @@ async function balanceInRollup(l: Leaving): Promise<void> {
       owner.publicKey,
     );
     if (sealed) throw new Error(sealed);
+    const { instructions, signers } = rollupBalanceSend(l, step);
     const signature = await sendOnSolana(
       on.solana,
-      rollupBalanceTransaction(step, {
-        payer: l.payer.publicKey,
-        owner: owner.publicKey,
-        mint: token.mint,
-        validator: on.validator,
-      }).instructions,
+      instructions,
       l.payer,
-      signingFor(l),
+      signers,
     );
     shown("token account", `made in the rollup (${step})`);
     shown("signature", signature);

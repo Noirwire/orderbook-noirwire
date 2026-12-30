@@ -386,6 +386,7 @@ UNIT_TESTS += tests/wind-down.test.ts
 UNIT_TESTS += tests/next-layout-held.test.ts
 UNIT_TESTS += tests/claim-book-budget.test.ts
 UNIT_TESTS += tests/sdk-abi.test.ts
+UNIT_TESTS += tests/rollup-balance-signers.test.ts
 MOCHA := NODE_OPTIONS=--no-experimental-strip-types npx ts-mocha -p ./tsconfig.json
 RUN := node_modules/.bin/ts-node -P tsconfig.json
 # lsof exits non-zero when any one of the ports is free, so its output is what counts.

@@ -2389,7 +2389,6 @@ describe("the rollup token account of a trader, made from the SDK's own builders
     ).to.deep.equal(new Set([payer.toBase58()]));
     expect(signers.map((key) => key.toBase58())).to.deep.equal([
       payer.toBase58(),
-      owner.toBase58(),
     ]);
   });
 

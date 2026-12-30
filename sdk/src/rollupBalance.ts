@@ -45,8 +45,10 @@ export type RollupBalanceAccounts = {
  * The transaction that makes the owner's token account show in the rollup, for
  * a `create` or `delegate` step: the owner's associated token account and
  * ephemeral balance with their rent paid by `payer`, then the delegation to
- * `validator`. `signers` lists who signs it on Solana: the payer, which the
- * instructions require, and the owner too when it is not the payer.
+ * `validator`. `signers` lists who signs it on Solana: the payer alone, the
+ * one account its instructions require to sign. The token program lets any
+ * payer create and delegate any owner's balance, so no step needs the
+ * owner's signature, and web3.js refuses one that no instruction asks for.
  */
 export function rollupBalanceTransaction(
   step: Exclude<RollupBalanceStep, "wait">,
@@ -68,6 +70,6 @@ export function rollupBalanceTransaction(
             delegation,
           ]
         : [delegation],
-    signers: payer.equals(owner) ? [payer] : [payer, owner],
+    signers: [payer],
   };
 }
