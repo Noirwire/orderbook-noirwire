@@ -39,6 +39,7 @@
 #                       the next layout aborted at its decide step and closed, the saved
 #                       build back again, then the whole move; the saved build refuses
 #                       every call while frozen and after the switch
+#   make stress         every stress scenario over SEEDS seeds (200), one row each with its worst seed
 #   make unit           run the tests that need no network
 #   make up             start the local network in the background, wait until it is ready
 #   make down           stop a network started with `make up`
@@ -773,6 +774,7 @@ gate: check-engine check unit
 format:
 	cargo fmt -p noirwire-orderbook
 	cargo fmt -p noirwire-orderbook-engine
+	cargo fmt -p noirwire-orderbook-stress
 	npx prettier --write .
 
 # Needs cargo-audit (cargo install cargo-audit --locked).
@@ -871,6 +873,20 @@ fuzz-exits:
 	cd crates/engine && cargo +nightly fuzz run exits -- -max_total_time=$(FUZZ_SECONDS)
 fuzz-wind-down:
 	cd crates/engine && cargo +nightly fuzz run wind_down -- -max_total_time=$(FUZZ_SECONDS)
+
+# Seeded stress runs of the launch settings through the engine's own calls
+# (crates/stress): calm, crashes at the price bound, a feed gap, a crowd on one side,
+# a funding squeeze and a drain of the house budget, each with its worst seed.
+.PHONY: stress check-stress
+stress: SEEDS ?= 200
+stress:
+	cargo run --locked --release -p noirwire-orderbook-stress -- all $(SEEDS)
+
+# The stress crate on its own: format, lints and its scenario tests.
+check-stress:
+	cargo fmt -p noirwire-orderbook-stress -- --check
+	cargo clippy --locked -p noirwire-orderbook-stress --all-targets -- -D warnings
+	cargo test --locked -p noirwire-orderbook-stress
 
 # Mutation testing and coverage of the newer engine modules, each against the
 # tests that cover it: `make mutants-<module>` and `make coverage-<module>`. A

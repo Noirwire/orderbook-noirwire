@@ -1,0 +1,12 @@
+[package]
+name = "noirwire-orderbook-stress"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+description = "Seeded stress runs of the order book engine under the launch settings."
+
+[dependencies]
+noirwire-orderbook-engine = { path = "../engine" }
+bytemuck = { version = "=1.25.2", default-features = false, features = ["derive", "min_const_generics"] }
+sha2 = "=0.10.9"
