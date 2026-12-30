@@ -16,7 +16,8 @@ export type RollupBalanceStep = "create" | "delegate" | "wait";
  * owner's ephemeral balance on Solana and delegate it, `delegate` one that
  * exists on Solana but was handed back to it, or `wait` for the rollup to show
  * one that is delegated to this rollup already. A balance delegated to
- * another rollup is refused, since only its owner could undo that.
+ * another rollup is refused, since only the rollup that holds the delegation
+ * can undo it: not its owner, and not this rollup.
  */
 export function rollupBalanceStep(
   existsOnSolana: boolean,
