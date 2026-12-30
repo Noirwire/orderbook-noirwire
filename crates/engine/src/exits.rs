@@ -872,16 +872,18 @@ fn ledger_seats(seats: &[Seat]) -> EngineResult<u32> {
 }
 
 /// The refusal new records of `seat` meet for want of room: `wanted.claimed` new slots on
-/// its home page, `wanted.best_effort` best-effort records in the heap beside a ledger of
-/// `ledger` seats, or `wanted.records` new heap records. Records that all go into places
-/// claim no slot and no best-effort room, so neither the page nor the best-effort count
-/// has a say in them.
+/// its home page, with `slot_claims` more slots the call may claim there counted before
+/// them, `wanted.best_effort` best-effort records in the heap beside a ledger of `ledger`
+/// seats, or `wanted.records` new heap records. Records that all go into places claim no
+/// slot and no best-effort room, so neither the page nor the best-effort count has a say
+/// in them.
 fn no_room(
     store: &OverflowStore<'_>,
     heap: &TriggerHeap<'_>,
     seat: u32,
     wanted: Wanted,
     ledger: u32,
+    slot_claims: u32,
 ) -> EngineResult<Option<EngineError>> {
     let Wanted {
         records: armed,
@@ -890,7 +892,12 @@ fn no_room(
     } = wanted;
     let page = match claimed {
         0 => Ok(()),
-        _ => store.home(seat)?.admits::<ExitKind>(claimed, 0),
+        _ => {
+            let slots = slot_claims
+                .checked_add(claimed)
+                .ok_or(EngineError::MathOverflow)?;
+            store.home(seat)?.admits::<ExitKind>(slots, 0)
+        }
     };
     match page {
         Ok(()) => {}
@@ -1132,7 +1139,7 @@ pub fn check_attached(
     };
     let wanted = wanted(&planned, specs.len())?;
     let ledger = ledger_seats(seats)?;
-    if let Some(refusal) = no_room_beside(store, heap, trader.seat, wanted, ledger, slot_claims)? {
+    if let Some(refusal) = no_room(store, heap, trader.seat, wanted, ledger, slot_claims)? {
         return Ok(Err(refusal));
     }
     Ok(Ok(AttachPlan {
@@ -1145,33 +1152,6 @@ pub fn check_attached(
 /// The most slots an order's market slot claims on its home page as it comes into use:
 /// an overflow position's body and its two places.
 const NEW_SLOT_CLAIMS: u32 = 3;
-
-/// `no_room`, with `slot_claims` more slots the call may claim on the home page counted
-/// before the best-effort records' own, when those records claim any.
-fn no_room_beside(
-    store: &OverflowStore<'_>,
-    heap: &TriggerHeap<'_>,
-    seat: u32,
-    wanted: Wanted,
-    ledger: u32,
-    slot_claims: u32,
-) -> EngineResult<Option<EngineError>> {
-    if wanted.claimed != 0 {
-        let page = slot_claims
-            .checked_add(wanted.claimed)
-            .ok_or(EngineError::MathOverflow)?;
-        match store.home(seat)?.admits::<ExitKind>(page, 0) {
-            Ok(()) => {}
-            Err(
-                refusal @ (EngineError::PoolFull
-                | EngineError::PoolReserveOnly
-                | EngineError::PoolKindLimit),
-            ) => return Ok(Some(refusal)),
-            Err(error) => return Err(error),
-        }
-    }
-    no_room(store, heap, seat, wanted, ledger)
-}
 
 /// The lots an order opened that took the seat's position from `before` to `after` on the
 /// side it opens: none of those that only closed the other side.
@@ -1281,7 +1261,7 @@ pub fn attach_exits(
             continue;
         }
         let one = wanted(&[room], 1)?;
-        if let Some(refusal) = no_room(store, heap, trader.seat, one, ledger)? {
+        if let Some(refusal) = no_room(store, heap, trader.seat, one, ledger, 0)? {
             *outcome = Err(refusal);
             continue;
         }
@@ -1604,7 +1584,7 @@ fn made_room(
     let rooms = list_rooms(store, seat_index, list, specs)?;
     let ledger = ledger_seats(seats)?;
     let wanted = wanted(&rooms, specs.len())?;
-    Ok(match no_room(store, heap, seat_index, wanted, ledger)? {
+    Ok(match no_room(store, heap, seat_index, wanted, ledger, 0)? {
         Some(refusal) => Err(refusal),
         None => Ok(rooms),
     })
