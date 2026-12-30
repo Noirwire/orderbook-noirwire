@@ -78,25 +78,25 @@ mutation testing measure that.
 
 | Function | File | Moves | Tests | Fuzz | Lean | Kani |
 | --- | --- | --- | --- | --- | --- | --- |
-| `liquidate` | `liquidation.rs` | takeover, penalty, insurance, shortfall | `perp_rules::s8_a_long_is_taken_over_at_mark_less_the_penalty_up_to_the_requested_size`, `venue_rules::s8_3a_the_penalty_is_split_between_the_insurance_seat_and_the_liquidator`, `liquidation_rounding`, `liquidation_rows`, `open_interest` | `world`, `isolated` | `lean_isolated` (bucket accounting only), `Perp.lean::liquidationSize_restores`, `Perp.lean::penalty_total_le_equity`, pending `lean_perp.rs` | none |
+| `liquidate` | `liquidation.rs` | takeover, penalty, insurance, shortfall | `perp_rules::s8_a_long_is_taken_over_at_mark_less_the_penalty_up_to_the_requested_size`, `venue_rules::s8_3a_the_penalty_is_split_between_the_insurance_seat_and_the_liquidator`, `liquidation_rounding`, `liquidation_rows`, `open_interest` | `world`, `isolated` | `lean_isolated` (bucket accounting only), `lean_perp::liquidation_size_and_penalty_agree_with_the_lean_model`, `Perp.lean::liquidationSize_restores`, `Perp.lean::penalty_total_le_equity` | none |
 | `liquidate_range` | `liquidation.rs` | the same over seats | `liquidation_range::a_range_equals_the_single_calls_on_the_same_world` | none | none | none |
 | `liquidate_accounts` | `liquidation.rs` | the same over markets | `isolated::an_account_wide_sweep_judges_each_bucket_and_the_cross_account_apart`, `liquidate_accounts_calls::a_sweep_takes_every_due_account_and_leaves_the_sound_one`, `liquidate_accounts_calls::a_sweep_stops_at_its_takeover_limit_and_the_next_call_goes_on_from_its_cursor` | none | none | none |
-| `liquidate_with`, `liquidate_range_with` | `loss.rs` | the same under an insurance room and the house | `loss::the_insurance_seat_pays_a_shortfall_only_up_to_the_room`, `loss::penalty_income_in_a_sweep_never_widens_the_room`, `loss::the_houses_take_conserves_money_and_keeps_it_at_maintenance` | `loss`, `world` | pending `lean_loss.rs` | none |
+| `liquidate_with`, `liquidate_range_with` | `loss.rs` | the same under an insurance room and the house | `loss::the_insurance_seat_pays_a_shortfall_only_up_to_the_room`, `loss::penalty_income_in_a_sweep_never_widens_the_room`, `loss::the_houses_take_conserves_money_and_keeps_it_at_maintenance` | `loss`, `world` | `lean_loss::the_loss_bounds_agree_with_the_lean_model` (single calls, not the range), `LossProofs.lean::penalty_within_equity`, `LossProofs.lean::house_pays_at_most_deficit` | none |
 | `liquidate_range_metered` | `loss.rs` | the same, metered | `liquidation_range::a_metered_sweep_stops_where_its_room_ends_and_the_next_call_from_there_finishes_it_as_one_call_would` | none | none | none |
 | `liquidate_accounts_metered` | `loss.rs` | the same, metered | `liquidation_accounts::an_account_wide_pass_equals_the_single_calls_seat_by_seat` | `liquidation_accounts` | none | none |
 | `cover_shortfall` | `seats.rs` | the insurance seat, then the fee seat, pay a flat seat's debt | `perp_rules::s8_a_flat_target_with_negative_equity_is_covered_by_the_insurance_seat`, `reconcile_sweep` | none | `lean_isolated`, `Isolated.lean::cover_bounded` | none |
 | `cover_shortfall_range` | `seats.rs` | the same over seats | `liquidation_range::covering_a_range_equals_the_single_covers_summed` | none | none | none |
-| `cover_shortfall_with` | `loss.rs` | the same under a room | `loss::a_cover_pays_from_the_insurance_seat_only_up_to_the_room` | `loss`, `isolated` | none | none |
+| `cover_shortfall_with` | `loss.rs` | the same under a room | `loss::a_cover_pays_from_the_insurance_seat_only_up_to_the_room` | `loss`, `isolated` | `lean_loss::the_loss_bounds_agree_with_the_lean_model`, `LossProofs.lean::cover_within_record` | none |
 | `cover_shortfall_range_with` | `loss.rs` | the same over seats | `shortfall_range::one_room_is_shared_by_the_range_and_the_insurance_above_it_is_kept`, `shortfall_range::a_range_that_runs_out_of_insurance_pays_in_seat_order_and_keeps_the_rest_recorded`, `shortfall_range::a_range_across_home_pages_pays_each_bucket_on_its_own_page` | `loss` | none | none |
-| `reconcile_shortfall`, `reconcile_shortfall_named` | `seats.rs` | lowers a recorded shortfall | `reconcile_sweep::no_interleaving_lowers_a_record_below_what_flat_seats_owe`, `meter_sweep` | none | none | none |
-| `group_room`, `spent_by_group` | `loss.rs` | the insurance a group may spend | `loss::the_group_room_is_the_share_of_the_fund_before_its_spend_less_what_the_group_spent`, `loss::a_group_never_spends_above_its_cap` | `loss` | pending `lean_loss.rs` | none |
+| `reconcile_shortfall`, `reconcile_shortfall_named` | `seats.rs` | lowers a recorded shortfall | `reconcile_sweep::no_interleaving_lowers_a_record_below_what_flat_seats_owe`, `meter_sweep` | none | `lean_loss::the_loss_bounds_agree_with_the_lean_model` (the reconcile, not the named form), `LossProofs.lean::reconcile_to_owed` | none |
+| `group_room`, `spent_by_group` | `loss.rs` | the insurance a group may spend | `loss::the_group_room_is_the_share_of_the_fund_before_its_spend_less_what_the_group_spent`, `loss::a_group_never_spends_above_its_cap` | `loss` | `lean_loss::the_loss_bounds_agree_with_the_lean_model` (the room, not what a group spent), `LossProofs.lean::spend_never_above_share` | none |
 | `resume_market` | `seats.rs` | market status, held while a shortfall is recorded | `price_source`, `perp_rules` | none | none | none |
 
 ## Funding
 
 | Function | File | Moves | Tests | Fuzz | Lean | Kani |
 | --- | --- | --- | --- | --- | --- | --- |
-| `update_funding` | `funding.rs` | the funding index and carry | `perp_rules::s7_the_step_is_clamped_at_the_mark_of_the_update_and_the_carry_keeps_the_rest`, `perp_rules::s7_longs_pay_and_shorts_receive_when_the_index_rose`, `funding_bounds::s13_8a_the_index_and_carry_add_up_to_the_sum_of_the_steps`, `funding_carry_identity::an_interval_adds_its_step_to_the_carry_and_moves_the_index_by_the_whole_atoms`, `funding_carry_identity::what_the_longs_pay_the_short_receives_however_often_each_settles` | none | `Perp.lean::funding_zero_sum`, `Perp.lean::settle_idempotent`, pending `lean_perp.rs` | none |
+| `update_funding` | `funding.rs` | the funding index and carry | `perp_rules::s7_the_step_is_clamped_at_the_mark_of_the_update_and_the_carry_keeps_the_rest`, `perp_rules::s7_longs_pay_and_shorts_receive_when_the_index_rose`, `funding_bounds::s13_8a_the_index_and_carry_add_up_to_the_sum_of_the_steps`, `funding_carry_identity::an_interval_adds_its_step_to_the_carry_and_moves_the_index_by_the_whole_atoms`, `funding_carry_identity::what_the_longs_pay_the_short_receives_however_often_each_settles` | none | `lean_perp::funding_settlement_agrees_with_the_lean_model` (settling at an index, not the update), `Perp.lean::funding_zero_sum`, `Perp.lean::settle_idempotent` | none |
 | `settle_clock` | `funding_clock.rs` | the index and carry | `funding_conservation` | none | `lean_funding_clock`, `FundingClock.lean::settle_payments_zero` | none |
 | `touch_clock`, `start_clock`, `house_moved` | `funding_clock.rs` | clock state, the house's net lots | `funding_clock::a_call_five_hours_late_writes_the_five_steps_one_at_a_time_would_write`, `closed_sessions`, `funding_conservation` | `world` | `lean_funding_clock` | none |
 | `stop_clock` | `funding_clock.rs` | drops the step in progress | `funding_clock::an_idle_clock_never_holds_a_resume_and_a_running_one_until_it_settles_in_the_pause` | none | none | none |
@@ -110,14 +110,14 @@ mutation testing measure that.
 | --- | --- | --- | --- | --- | --- | --- |
 | `set_exits`, `replace_exit`, `cancel_exit`, `cancel_exits`, `reap_exits`, `check_attached` | `exits.rs` | exit records, which bound how much may close | `exits` | `exits` | `lean_exit_room` (room counting only), `ExitRoom.lean::first_never_refused` | none |
 | `attach_exits` | `exits.rs` | arms exits against fills | `exits`, `rounding_sinks::no_slicing_of_an_orders_fills_changes_what_its_exit_closes` | `exits` | `lean_exit_room` | none |
-| `fire_exits` | `exits.rs` | places closing orders | `exits::a_stop_fires_once_the_mark_crosses_and_closes_the_whole_position_with_the_owners_order` | `exits` | pending `lean_exit_fire.rs` | pending `tests/exits_kani.rs` |
+| `fire_exits` | `exits.rs` | places closing orders | `exits::a_stop_fires_once_the_mark_crosses_and_closes_the_whole_position_with_the_owners_order` | `exits` | `lean_exit_fire::exit_firing_agrees_with_the_lean_model`, `ExitFire.lean::pass_never_twice`, `ExitFire.lean::armed_within_filled` | pending `tests/exits_kani.rs` |
 | `fire_triggers` | `triggers/fire.rs` | places closing orders | `triggers::a_pass_closes_what_the_records_authorize_and_never_more` | none | none | none |
 
 ## Wind-down
 
 | Function | File | Moves | Tests | Fuzz | Lean | Kani |
 | --- | --- | --- | --- | --- | --- | --- |
-| `start_wind_down`, `settle_wound_down`, `wound_down_value` | `wind_down.rs` | closes every position at one price, pays shortfall | `wind_down::a_long_and_a_short_settle_at_the_price_with_their_funding_and_nothing_else`, `wind_down::every_settlement_keeps_money_and_a_second_one_changes_nothing`, `wind_down_edges::a_seat_left_in_debt_is_not_settled_or_charged_a_second_time`, `wind_down_edges::the_room_covers_only_what_the_last_settlement_lost_and_the_rest_is_recorded_there` | pending `wind_down.rs` | none | none |
+| `start_wind_down`, `settle_wound_down`, `wound_down_value` | `wind_down.rs` | closes every position at one price, pays shortfall | `wind_down::a_long_and_a_short_settle_at_the_price_with_their_funding_and_nothing_else`, `wind_down::every_settlement_keeps_money_and_a_second_one_changes_nothing`, `wind_down_edges::a_seat_left_in_debt_is_not_settled_or_charged_a_second_time`, `wind_down_edges::the_room_covers_only_what_the_last_settlement_lost_and_the_rest_is_recorded_there` | `wind_down` | `lean_loss::the_loss_bounds_agree_with_the_lean_model` (settlement, not the start's refusals), `LossProofs.lean::settled_keeps_worth`, `LossProofs.lean::settle_zero_sum` | none |
 
 ## Vault
 
@@ -141,21 +141,20 @@ mutation testing measure that.
 ## Crate-visible functions
 
 Integration tests cannot call these, so each is checked through the public functions above,
-and by a Kani harness next to it where the Kani column names one. The harnesses marked
-pending are being written in the file named.
+and by a Kani harness next to it where the Kani column names one.
 
 | Function | File | Moves | Kani |
 | --- | --- | --- | --- |
 | `credit`, `debit`, `credit_token` | `math.rs` | every balance change, and the balance cap | none |
-| `credit_signed` | `math.rs` | every collateral change | pending `src/math.rs` |
-| `bps_ceil` | `math.rs` | every fee, lock, penalty and gap rounding | pending `src/math.rs` |
-| `settle_slot`, `apply_trade` | `margin.rs` | funding per position; position, quote and realised profit | pending `src/margin.rs` |
+| `credit_signed` | `math.rs` | every collateral change | `src/math.rs::a_signed_credit_lands_exactly_or_changes_nothing`, `src/math.rs::two_signed_credits_that_land_end_where_their_sum_does` |
+| `bps_ceil` | `math.rs` | every fee, lock, penalty and gap rounding | `src/math.rs::a_bps_share_is_refused_only_past_u128`, `src/math.rs::a_bps_share_rounds_up_by_less_than_one_atom` (amounts below 2^32) |
+| `settle_slot`, `apply_trade` | `margin.rs` | funding per position; position, quote and realised profit | `src/margin.rs::settling_funding_moves_quote_the_way_the_index_moved_and_only_once`, `src/margin.rs::settling_a_long_takes_exactly_base_times_the_index_move`, `src/margin.rs::settling_a_short_takes_exactly_base_times_the_index_move` (positions below 2^32 lots), `src/margin.rs::a_fill_moves_the_position_and_its_money_by_price_times_lots` |
 | `settle_positions`, `settle_in_focus` | `margin.rs` | the funding of every position a call reads | none |
-| `split_fee` | `orders.rs` | the fee seat's and the insurance seat's parts of a fee | pending `src/orders.rs` |
+| `split_fee` | `orders.rs` | the fee seat's and the insurance seat's parts of a fee | `src/orders.rs::a_fee_splits_into_two_parts_that_add_up_to_it`, `src/orders.rs::the_insurance_part_of_a_fee_rounds_down_by_less_than_one_atom` (fees below 2^32) |
 | `attempt_place`, `attempt_place_with` | `orders.rs` | the matching call and its undo | none |
 | `release_order`, `release_seat_orders`, `close_order_slot` | `book.rs` | locks and open lots | none |
 | `rest_shared`, `end_shared_order` | `shared_fill.rs` | shared-order accounting | none |
-| `pay_shortfall` | `liquidation.rs` | the insurance seat, then the fee seat, toward a debt | pending `src/liquidation.rs` |
+| `pay_shortfall` | `liquidation.rs` | the insurance seat, then the fee seat, toward a debt | `src/liquidation.rs::a_shortfall_is_paid_insurance_first_and_its_parts_add_up_to_the_debt` |
 | `liquidate_ruled`, `liquidate_range_ruled`, `liquidate_accounts_ruled`, `settle_shortfall` | `liquidation.rs` | takeover and shortfall payment | none |
 | `settle_bucket_shortfall`, `cover_buckets`, `close_buckets` | `isolated.rs` | bucket debt and bucket cash | none |
 | `withdraw_unheld`, `sweep_seats` | `seats.rs` | the body of a withdrawal; the sum of debts | none |
@@ -182,8 +181,7 @@ of shortfall or a share.
 
 | Lean | State |
 | --- | --- |
-| `Perp.lean::settle_claim`, `Perp.lean::settle_idempotent`, `Perp.lean::sumClaims_shift`, `Perp.lean::funding_zero_sum`, `Perp.lean::funding_zero_sum_settled` | model only; the funding differential is pending in `lean_perp.rs` |
-| `Perp.lean::liquidationSize_le`, `Perp.lean::liquidationSize_restores`, `Perp.lean::penalty_le_full`, `Perp.lean::penalty_total_le_equity`, `Perp.lean::countedEquity_afterTakeover`, `Perp.lean::maintenance_afterTakeover` | model only: the engine's `lots_that_restore_margin` and `penalty` are private; pending in `lean_perp.rs` |
+| `Perp.lean::countedEquity_afterTakeover`, `Perp.lean::maintenance_afterTakeover` | proved on the model; `lean_perp` compares the liquidation size and penalty, not the seat the model holds after a takeover |
 | `Perp.lean::collateral_monotone`, `Perp.lean::maintenance_reduce`, `Perp.lean::initial_implies_maintenance`, `Perp.lean::unpriced_leg_never_shields` | proved on the model; `lean_margin` compares the margin and liquidatable answers they are about |
 | `Trace.lean::trace_maker`, `Trace.lean::trace_lifecycle`, `Fairness.lean::place_rename` and the other multi-step theorems of Trace.lean, Fairness.lean, Liveness.lean and Settlement.lean | model only; `lean_model` compares single operations on a spot market with no fee |
 | `ExitRoom.lean::grow_counterexample` | about a condition the engine does not use |
@@ -315,18 +313,21 @@ that adds the test says where it came from.
 
 ## Largest gaps
 
-1. **Funding settlement of positions** (`settle_slot`, `apply_trade`, `update_funding`): the
-   zero-sum and settle-once theorems have no differential test yet, `update_funding` has no
-   fuzz target, and the Kani harnesses are still being written.
-2. **Liquidation size and penalty** (`lots_that_restore_margin`, `penalty`): proved on the
-   model only, checked in Rust by examples.
+1. **Funding index update** (`update_funding`): no fuzz target and no differential test.
+   Settling a position at an index is compared with the model, the update that moves the
+   index is not.
+2. **Liquidation** (`liquidate`): the differential tests leave out the worst-price check,
+   the target's resting orders and the insurance seat's share of the penalty, and
+   `lots_that_restore_margin` and `penalty` have no Kani harness.
 3. **Fees and locks** have no Lean tie: the matching model has neither, so `bid_lock`, the
-   fee per fill, its split and the release of locks rest on examples and the second Rust
-   model.
-4. **Wind-down**: no fuzz target yet and no model, although it closes every position on a
-   market.
+   fee per fill and the release of locks rest on examples and the second Rust model. The
+   split of a fee and the rounding of a share have Kani harnesses.
+4. **Wind-down**: the Lean differential compares settlements on one market of cross-margin
+   seats that stay solvent. Debts, isolated buckets and the start's refusals rest on
+   examples and the fuzz target.
 5. **Shortfall bookkeeping** (`reconcile_shortfall`, `reconcile_shortfall_named`,
-   `scan_shortfall`, `apply_sweep`): no fuzz target and no model.
+   `scan_shortfall`, `apply_sweep`): no fuzz target, and only `reconcile_shortfall` is
+   compared with the model.
 6. **Range and account-wide liquidation without metering** (`liquidate_range`,
    `liquidate_accounts`): neither is fuzzed.
 7. **Custody counts** (`Meter`): examples and one property, no fuzz and no model.
