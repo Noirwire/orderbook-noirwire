@@ -122,7 +122,6 @@ import {
 } from "../ops/handover";
 import {
   exitRequest,
-  handBackStep,
   heldRefusal,
   isStaleMark,
   returnShortfall,
@@ -6447,18 +6446,27 @@ describe("what the exit commands decide, without a network", () => {
       exitRequest({
         KEYFILE: "k.json",
         AMOUNT: "5",
-        METHOD: "undelegate",
+        METHOD: "shuttle",
         FROM: "rollup",
       }),
-    ).to.include({ method: "undelegate", from: "rollup" });
+    ).to.include({ method: "shuttle", from: "rollup" });
     expect(() => exitRequest({ AMOUNT: "5" })).to.throw("Set KEYFILE");
     expect(() => exitRequest({ KEYFILE: "k.json" })).to.throw("Set AMOUNT");
     expect(() =>
       exitRequest({ KEYFILE: "k.json", AMOUNT: "5", METHOD: "bridge" }),
-    ).to.throw("METHOD is bridge; use one of: shuttle, undelegate");
+    ).to.throw("METHOD is bridge; use one of: shuttle. Nothing was sent.");
     expect(() =>
       exitRequest({ KEYFILE: "k.json", AMOUNT: "5", FROM: "vault" }),
     ).to.throw("FROM is vault; use one of: seat, rollup");
+  });
+
+  it("refuses the older two-step exit, which leaves the owner's whole balance undelegated on Solana where anyone can claim it", () => {
+    expect(() =>
+      exitRequest({ KEYFILE: "k.json", AMOUNT: "5", METHOD: "undelegate" }),
+    ).to.throw("METHOD is undelegate; use one of: shuttle. Nothing was sent.");
+    expect(() =>
+      roundTripRequest({ KEYFILE: "k.json", METHOD: "undelegate" }),
+    ).to.throw("METHOD is undelegate; use one of: shuttle. Nothing was sent.");
   });
 
   it("makes a round trip of dust unless an amount is given, and always from the seat", () => {
@@ -6553,25 +6561,6 @@ describe("what the exit commands decide, without a network", () => {
     );
     expect(() => solanaFeePayer(0, false, owner)).to.throw(
       /holds 0 lamports on Solana.*Send it that much SOL.*Nothing was sent/,
-    );
-  });
-
-  it("carries a half-finished older exit on from where it stopped, and never withdraws a different amount", () => {
-    const back = (amount: bigint) => ({ delegated: false, amount });
-    expect(handBackStep(null, 500n, 500n)).to.equal("undelegate");
-    expect(handBackStep({ delegated: true, amount: 0n }, 500n, 500n)).to.equal(
-      "undelegate",
-    );
-    expect(handBackStep(back(500n), 0n, 500n)).to.equal("withdraw");
-    expect(handBackStep(back(900n), 0n, 500n)).to.equal("withdraw");
-    expect(() => handBackStep(back(499n), 0n, 500n)).to.throw(
-      /back on Solana and holds 499 atoms, fewer than the 500/,
-    );
-    expect(() => handBackStep(back(0n), 0n, 500n)).to.throw(
-      /may already have been withdrawn/,
-    );
-    expect(() => handBackStep(null, 499n, 500n)).to.throw(
-      /holds 499 atoms in the rollup, fewer than the 500/,
     );
   });
 

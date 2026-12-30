@@ -248,7 +248,7 @@ make mainnet-round-trip MAINNET_PROGRAM_ID=$ID KEYFILE=.keys/mainnet-maker.json 
 
 It moves 0.01 USDC from Solana into the rollup, deposits it to the maker (which takes the maker's seat, so the amount must be at least the exchange's minimum seat deposit, 0 unless you set one), withdraws it from the seat (which leaves it empty and gives the seat back, so the real deposit below takes a seat again), withdraws it from the seat, sends it on to the maker's USDC account on Solana, prints every signature and both balances, and fails unless the maker ends with at least what it started with. Write the signatures down.
 
-Stop here if it fails. The tokens are not lost: `make mainnet-exit ... KEYFILE=.keys/mainnet-maker.json AMOUNT=0.01 FROM=rollup` finishes a run whose second step failed, and `METHOD=undelegate` is the older two-step route (it sends the owner's whole balance in the rollup). Until one of them completes on mainnet, the maker stays unfunded.
+Stop here if it fails. The tokens are not lost: `make mainnet-exit ... KEYFILE=.keys/mainnet-maker.json AMOUNT=0.01 FROM=rollup` finishes a run whose second step failed. There is no other route out: the token program's older two-step exit, which hands the owner's whole balance back to Solana before withdrawing it, is refused, because between the two steps anyone can delegate that balance to a validator nobody runs and freeze it. Until the exit completes on mainnet, the maker stays unfunded.
 
 Then fund the maker. Send the maker's address 1,000 USDC and 0.05 SOL, then:
 

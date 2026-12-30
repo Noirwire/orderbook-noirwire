@@ -12,8 +12,8 @@
  * little SOL for the moves. On a test network the admin key mints the tokens
  * the owner lacks, as the fund command does; on mainnet nothing is minted.
  *
- * METHOD=shuttle|undelegate picks how the tokens leave the rollup, as in the
- * exit command. The Makefile is the way in (`make rehearsal-round-trip`,
+ * The tokens leave the rollup by the shuttle, as in the exit command. The
+ * Makefile is the way in (`make rehearsal-round-trip`,
  * `make mainnet-round-trip`).
  */
 import { existsSync } from "fs";

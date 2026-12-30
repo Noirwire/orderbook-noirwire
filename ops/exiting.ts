@@ -14,10 +14,12 @@ import { errorCode } from "./upkeep";
 /**
  * How the tokens leave the rollup. `shuttle` is the token program's own
  * withdrawal: it carries exactly the amount out and leaves the owner's
- * balance in the rollup. `undelegate` is its older two steps: it hands the
- * owner's whole balance back to Solana and withdraws that.
+ * balance in the rollup. The token program's older two steps, which hand the
+ * owner's whole balance back to Solana and withdraw it there, are not offered:
+ * between the two the balance sits undelegated on Solana with the funds in it,
+ * and anyone may delegate it to a validator nobody runs, which freezes them.
  */
-export const EXIT_METHODS = ["shuttle", "undelegate"] as const;
+export const EXIT_METHODS = ["shuttle"] as const;
 export type ExitMethod = (typeof EXIT_METHODS)[number];
 
 /** Where the tokens start: the seat's collateral, or what the owner already holds in the rollup. */
@@ -188,31 +190,6 @@ function fail(message: string): never {
 
 /** Where the owner's balance stands on Solana: the balance account's atoms, and whether it is delegated to a rollup. */
 export type BalanceOnSolana = { delegated: boolean; amount: bigint } | null;
-
-/**
- * What the token program's older exit does next, read from the balance on
- * Solana and in the rollup, so a run that stopped half way is carried on
- * rather than begun again: `undelegate` while the balance is in the rollup,
- * `withdraw` once it is back on Solana and undelegated. A balance back on
- * Solana that holds less than asked is refused, since sending nothing is
- * better than withdrawing a different amount.
- */
-export function handBackStep(
-  onSolana: BalanceOnSolana,
-  inRollup: bigint,
-  atoms: bigint,
-): "undelegate" | "withdraw" {
-  if (onSolana && !onSolana.delegated) {
-    if (onSolana.amount >= atoms) return "withdraw";
-    return fail(
-      `The owner's balance is back on Solana and holds ${onSolana.amount} atoms, fewer than the ${atoms} asked for` +
-        (onSolana.amount === 0n ? ": it may already have been withdrawn" : "") +
-        ". Nothing was sent.",
-    );
-  }
-  const refusal = heldRefusal(inRollup, atoms);
-  return refusal ? fail(refusal) : "undelegate";
-}
 
 /** Why the owner's rollup balance cannot be exited, or null: it must hold what is asked. */
 export function heldRefusal(held: bigint, atoms: bigint): string | null {

@@ -18,23 +18,26 @@
  * each transaction signed for Solana), and a run reconciles that record against
  * Solana and the rollup before it builds anything, so a response lost on the
  * way never leads to a second withdrawal for the same exit. A run that stops
- * part way is finished by running it again with the same KEYFILE, AMOUNT and
- * METHOD: it finds what landed and sends only what is left. A send whose
- * outcome cannot be shown asks for EXIT_SENT=landed:<id> or lost:<id> after
- * the operator has looked. Keep the same AMOUNT: a different one is refused
- * while an unfinished exit is recorded.
+ * part way is finished by running it again with the same KEYFILE and AMOUNT:
+ * it finds what landed and sends only what is left. A send whose outcome
+ * cannot be shown asks for EXIT_SENT=landed:<id> or lost:<id> after the
+ * operator has looked. Keep the same AMOUNT: a different one is refused while
+ * an unfinished exit is recorded.
  *
- *   METHOD=shuttle|undelegate  how the tokens leave the rollup. shuttle, the
- *                              default, is the token program's own withdrawal
- *                              and carries exactly AMOUNT. undelegate is its
- *                              older two steps and sends the owner's whole
- *                              balance in the rollup, not only AMOUNT.
+ * The tokens leave the rollup by the token program's own withdrawal, the
+ * shuttle, which carries exactly AMOUNT and leaves the owner's balance
+ * delegated to the rollup. Its older two steps, which hand the whole balance
+ * back to Solana first, are refused (METHOD=shuttle is the only value): the
+ * balance would sit undelegated on Solana, where anyone can delegate it to a
+ * validator nobody runs.
+ *
  *   FROM=seat|rollup           rollup skips the seat's withdrawal, for tokens
  *                              already in the owner's balance in the rollup,
- *                              as after a run whose second step failed. A
- *                              plain re-run of FROM=seat does the same on its
- *                              own where the record shows the seat's
- *                              withdrawal landed.
+ *                              as after a run whose second step failed, and
+ *                              withdraws at once a balance found back on
+ *                              Solana and undelegated. A plain re-run of
+ *                              FROM=seat does the same on its own where the
+ *                              record shows the seat's withdrawal landed.
  *
  * The Makefile is the way in (`make rehearsal-exit`, `make mainnet-exit`).
  */

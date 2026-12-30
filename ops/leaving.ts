@@ -23,7 +23,6 @@ import {
   decodeEphemeralAta,
   deriveEphemeralAta,
   getDelegationRecord,
-  undelegateIx,
   withdrawSpl,
 } from "@magicblock-labs/ephemeral-rollups-sdk";
 import {
@@ -40,7 +39,6 @@ import {
 } from "./deployment";
 import {
   type BalanceOnSolana,
-  handBackStep,
   heldRefusal,
   isStaleMark,
   returnShortfall,
@@ -81,7 +79,6 @@ import {
 } from "./sending";
 import { tokenBalance } from "./tokens";
 
-const HANDED_BACK_WITHIN_MS = 180_000;
 const ARRIVES_WITHIN_MS = 180_000;
 const SHOWN_IN_ROLLUP_WITHIN_MS = 30_000;
 /** Longer than the crank's push interval, so a mark that has just gone stale is waited out. */
@@ -463,7 +460,12 @@ async function throughShuttle(
   return atoms;
 }
 
-/** Withdraws the balance that is back on Solana, all of it, to the owner's token account there. Returns what it withdrew. */
+/**
+ * Withdraws the balance that is back on Solana, all of it, to the owner's
+ * token account there, as soon as it is found: undelegated on Solana it can
+ * be delegated by anyone to a validator nobody runs, which would freeze it.
+ * Returns what it withdrew.
+ */
 async function withdrawnOnSolana(
   l: Leaving,
   atoms: bigint,
@@ -497,49 +499,12 @@ async function withdrawnOnSolana(
 }
 
 /**
- * The token program's two steps: the owner's whole balance is undelegated in
- * the rollup and handed back to Solana, then withdrawn there. It leaves the
- * balance undelegated, which the next exit delegates again. Returns what it
- * withdrew, which is everything the owner held in the rollup.
- */
-async function throughUndelegate(
-  l: Leaving,
-  atoms: bigint,
-  book: Book,
-  before: bigint,
-): Promise<bigint> {
-  const { owner, token, account, rollup } = l;
-  const step = handBackStep(
-    await balanceOnSolana(l),
-    await tokenBalance(rollup, account),
-    atoms,
-  );
-  if (step === "undelegate") {
-    shown(
-      "undelegate",
-      await send(rollup, undelegateIx(owner.publicKey, token.mint), owner),
-    );
-    await until(
-      async () => {
-        const back = await balanceOnSolana(l);
-        return back !== null && !back.delegated;
-      },
-      "the balance to be handed back on Solana",
-      HANDED_BACK_WITHIN_MS,
-      2_000,
-    );
-  } else {
-    shown("undelegate", "not sent: the balance is already back on Solana");
-  }
-  return withdrawnOnSolana(l, atoms, book, before);
-}
-
-/**
  * Takes `atoms` out of the seat, into the owner's token account in the
- * rollup, and on to the owner's token account on Solana, and fails loudly if
- * the Solana balance did not rise by what was sent back. `from` set to
- * `rollup` skips the seat's withdrawal, for tokens that already sit in the
- * owner's balance in the rollup, as after a run whose second step failed.
+ * rollup, and on to the owner's token account on Solana by the shuttle, and
+ * fails loudly if the Solana balance did not rise by what was sent back.
+ * `from` set to `rollup` skips the seat's withdrawal, for tokens that already
+ * sit in the owner's balance in the rollup, as after a run whose second step
+ * failed; it also withdraws a balance found back on Solana and undelegated.
  */
 export async function exitedToSolana(
   l: Leaving,
@@ -581,9 +546,7 @@ export async function exitedToSolana(
     );
     moved = handedBack
       ? await withdrawnOnSolana(l, atoms, book, before)
-      : method === "shuttle"
-        ? await throughShuttle(l, atoms, book, before)
-        : await throughUndelegate(l, atoms, book, before);
+      : await throughShuttle(l, atoms, book, before);
   }
   const arrived = await until(
     async () => {
