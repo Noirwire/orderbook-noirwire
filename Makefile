@@ -21,7 +21,11 @@
 #   make probe-squat    the order book's set-up, then what a transfer of lamports does to a
 #                       view's permission address and to an open view; written under
 #                       target/probes
-#   make test-v4        the same, then the next layout: a second market with a
+#   make probe-balance-claim the order book's set-up, then a wallet seated through a deposit
+#                       key whose own token balance a stranger delegates to a validator nobody
+#                       runs, and an owner's balance a stranger delegates between its
+#                       undelegation and its withdrawal on Solana; written under target/probes
+#   make test-v4       the same, then the next layout: a second market with a
 #                       five-decimal price, valued across both markets through risk rows,
 #                       and markets bound to price accounts of five and three decimals
 #   make test-keeper-pass the next layout's story up to the bots, then every free seat
@@ -196,8 +200,9 @@
 #                          token account in the rollup, sends it on to the owner's token
 #                          account on Solana, prints the Solana balance before and after
 #                          and every signature, and fails unless the balance rose by what
-#                          was sent. METHOD=shuttle (default) or undelegate (the older two
-#                          steps, which send the owner's whole balance in the rollup);
+#                          was sent. The tokens leave by the token program's shuttle, which
+#                          carries exactly AMOUNT (METHOD=undelegate is refused: it left the
+#                          owner's whole balance undelegated on Solana, open to a claim);
 #                          FROM=rollup skips the seat's withdrawal, to finish a run whose
 #                          second step failed (it also carries on a run that stopped after
 #                          the balance came back to Solana, and sends nothing twice). The
@@ -205,10 +210,22 @@
 #                          about 0.01 SOL there, else on a test network by the admin key,
 #                          else the run stops before sending anything and says what to send
 #   make rehearsal-round-trip   KEYFILE=<the owner's key file> [AMOUNT=<tokens, 0.01 by
-#                          default, 2 at the most>] [METHOD=...]: deposits that dust into
-#                          the owner's open seat, exits it as above, and fails unless the
-#                          owner ends with at least what it started with on Solana; on a
-#                          test network the admin key mints what the owner lacks
+#                          default, 2 at the most>]: deposits that dust into the owner's
+#                          open seat, exits it as above, and fails unless the owner ends
+#                          with at least what it started with on Solana; on a test network
+#                          the admin key mints what the owner lacks
+#   make rehearsal-balance-sweep   [OWNERS=<file, one owner's public key a line>]
+#                          [APPLY=yes KEYFILE=<the paying wallet's key file>]: makes and
+#                          delegates to this rollup the USDC balance of every seat owner
+#                          that has none, so no stranger can delegate it elsewhere first
+#                          and leave the seat with nowhere to be paid. Owners come from the
+#                          ledger where the endpoint serves it and from OWNERS, both when
+#                          both are there (the hosted rollup serves the ledger to nobody, so
+#                          on mainnet OWNERS is the list). Prints one line an owner (ours,
+#                          absent, undelegated, delegated elsewhere), the transactions and
+#                          the total SOL; loads no key and sends nothing without APPLY=yes;
+#                          an owner delegated elsewhere is listed as needing rescue and
+#                          nothing is sent for it
 #   make rehearsal-markcheck   the mark check on its own, after launch: reads and prints
 #                          the market's status, the mark, the median of the public
 #                          exchanges' prices, what insurance covers against the open
@@ -318,8 +335,8 @@
 #   make mainnet-update-market, mainnet-set-price-source, mainnet-trigger-books, mainnet-layout,
 #   make mainnet-seat, mainnet-exit, mainnet-round-trip, mainnet-markcheck, mainnet-keeper-deposit,
 #   make mainnet-float-topup, mainnet-pause, mainnet-market-status, mainnet-pool-pages,
-#   make mainnet-next-layout, mainnet-next-admin,
-#   make mainnet-owner-actions   the same twenty-six on mainnet; refused
+#   make mainnet-next-layout, mainnet-next-admin, mainnet-balance-sweep,
+#   make mainnet-owner-actions   the same twenty-seven on mainnet; refused
 #                          unless MAINNET_PROGRAM_ID names the program they send to
 #
 #   make soak-deploy       the soak (guide: docs/SOAK.md): the build mainnet gets, made by
@@ -388,6 +405,7 @@ UNIT_TESTS += tests/next-layout-held.test.ts
 UNIT_TESTS += tests/claim-book-budget.test.ts
 UNIT_TESTS += tests/sdk-abi.test.ts
 UNIT_TESTS += tests/rollup-balance-signers.test.ts
+UNIT_TESTS += tests/balance-sweep.test.ts
 MOCHA := NODE_OPTIONS=--no-experimental-strip-types npx ts-mocha -p ./tsconfig.json
 RUN := node_modules/.bin/ts-node -P tsconfig.json
 # lsof exits non-zero when any one of the ports is free, so its output is what counts.
@@ -429,6 +447,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
 	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
 	rehearsal-next-layout mainnet-next-layout rehearsal-next-admin mainnet-next-admin local-next-admin \
+	rehearsal-balance-sweep mainnet-balance-sweep \
 	mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-sessions mainnet-inbox-credit mainnet-access \
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
@@ -605,6 +624,16 @@ probe-create:
 .PHONY: probe-squat
 probe-squat:
 	$(MAKE) test TESTS=tests/probes/squat-paths.test.ts
+
+# After the order book's set-up, a wallet seated through a deposit key, whose own token
+# balance a stranger then creates and delegates to a validator nobody runs: the SDK
+# refuses the balance and neither the owner's withdrawal nor an order key's pays the
+# seat. Then an owner's balance, undelegated by its owner, delegated by the stranger
+# before the withdrawal on Solana, which fails. Written to target/probes/balance-claim.json.
+# No other target runs it.
+.PHONY: probe-balance-claim
+probe-balance-claim:
+	$(MAKE) test TESTS=tests/probes/balance-claim.test.ts
 
 # The next layout on the local network: a second market whose price feed stores
 # five decimals, trading beside the first, valued through risk rows; then markets
@@ -1227,6 +1256,7 @@ TOOL_market-status := $(RUN) ops/market-status.ts
 TOOL_pool-pages := $(RUN) ops/pool-pages.ts
 TOOL_next-layout := $(RUN) ops/next-layout.ts
 TOOL_next-admin := $(RUN) ops/next-admin.ts
+TOOL_balance-sweep := $(RUN) ops/balance-sweep.ts
 # The program id is the program key's public key. A key that is missing stops
 # the target here: an empty PROGRAM_ID would mean the client's own id.
 PROGRAM_KEY_ID = [ -f $(1) ] || { echo "$(1) is missing: its public key is the program id. Nothing was sent." >&2; exit 1; }; \
@@ -1237,7 +1267,7 @@ rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keepe
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
 	rehearsal-exit rehearsal-round-trip rehearsal-markcheck rehearsal-keeper-deposit rehearsal-float-topup rehearsal-owner-actions \
 	rehearsal-pause rehearsal-market-status rehearsal-trigger-books rehearsal-layout rehearsal-pool-pages \
-	rehearsal-next-layout rehearsal-next-admin: rehearsal-%: sdk-build
+	rehearsal-next-layout rehearsal-next-admin rehearsal-balance-sweep: rehearsal-%: sdk-build
 	@$(call PROGRAM_KEY_ID,$(REHEARSAL_PROGRAM_KEY)); \
 	$(REHEARSAL) $(DEPLOYED_AS) $(TOOL_$*)
 
@@ -1245,7 +1275,7 @@ mainnet-setup mainnet-status mainnet-smoke mainnet-crank mainnet-keeper mainnet-
 	mainnet-propose-admin mainnet-upgrade-authority mainnet-update-market mainnet-set-price-source mainnet-seat \
 	mainnet-exit mainnet-round-trip mainnet-markcheck mainnet-keeper-deposit mainnet-float-topup mainnet-owner-actions \
 	mainnet-pause mainnet-market-status mainnet-trigger-books mainnet-layout mainnet-pool-pages \
-	mainnet-next-layout mainnet-next-admin: mainnet-%: sdk-build
+	mainnet-next-layout mainnet-next-admin mainnet-balance-sweep: mainnet-%: sdk-build
 	@[ -n "$(MAINNET_ROLLUP_URL)" ] && [ -n "$(MAINNET_VALIDATOR)" ] || { echo "Set MAINNET_ROLLUP_URL and MAINNET_VALIDATOR. Nothing was sent." >&2; exit 1; }
 	@$(call PROGRAM_KEY_ID,$(MAINNET_PROGRAM_KEY)); \
 	[ "$(MAINNET_PROGRAM_ID)" = "$$id" ] || { echo "This sends to mainnet, to the program $$id: run it with MAINNET_PROGRAM_ID=$$id. Nothing was sent." >&2; exit 1; }; \
