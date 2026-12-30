@@ -335,7 +335,7 @@ fn send_transfer<'info>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{QuoteGuard, TOKENS};
+    use crate::state::{exchange_with, TOKENS};
 
     const TOKEN_2022_PROGRAM_ID: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
@@ -434,32 +434,6 @@ mod tests {
             custody: associated_token_address(&authority, &mint),
             custody_nonce: nonce,
             custody_bump: bump,
-        }
-    }
-
-    fn exchange_with(tokens: [TokenInfo; TOKENS]) -> Exchange {
-        Exchange {
-            bump: 0,
-            admin: Pubkey::new_unique(),
-            pending_admin: None,
-            gate: Pubkey::new_unique(),
-            oracle: Pubkey::new_unique(),
-            paused: false,
-            max_steps: 1,
-            collateral_token: 0,
-            tokens,
-            perp_markets: 0,
-            max_seats_per_day: 1,
-            seats_day: 0,
-            seats_opened: 0,
-            public_custody: 0,
-            quote: QuoteGuard::unbound(),
-            seat_capacity: 0,
-            layout: 0,
-            min_seat_deposit: 0,
-            pause_changes: 0,
-            pause_gap: 0,
-            pause_changed_at: 0,
         }
     }
 

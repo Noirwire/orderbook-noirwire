@@ -12,14 +12,15 @@ use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{
     deposit as engine_deposit, init_risk_page, move_isolated, place_order_under, risk_row,
     set_margin_mode, start_clock, take_seat, wait_bits_of, Asset, BookHeader, Fills, FundingClock,
-    GroupWaits, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow,
-    Side, Trader, Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_DISLOCATED, ORACLE_HEALTHY,
+    GroupWaits, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price, RiskRow, Side,
+    Trader, Trading, WindDown, GROUPS, MAX_FILLS, ORACLE_DISLOCATED, ORACLE_HEALTHY,
     ORACLE_SETTLING, PLACE_JOURNAL_EXTRA_ENTRIES, SESSION_CLOSED, SESSION_OPEN, STATUS_PAUSED,
 };
 
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
-    account, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, signer, write,
+    account, body_of, bytes_of, exchange_account, ledger_of, live_exchange, pool_page,
+    refused_with, run, sidecar, signer, write,
 };
 use crate::instructions::price_source::rebind_to_feed;
 use crate::instructions::v4_funding::{update_market_ext, MarketExtData, MarketExtSettings};
@@ -33,15 +34,12 @@ use crate::magicblock_oracle::{
     feed_account, ORACLE_ID, ORIGINAL_PRICE_UPDATE_LEN, PRICE_UPDATE_DISCRIMINATOR,
 };
 use crate::market::{env, MarketAccounts};
-use crate::pool::{
-    pool_page_len, sidecar_len, write_page_number, PoolAccounts, PoolPageData, SidecarData,
-    HOME_PAGES_ON, POOL_SEED, SIDECAR_SEED,
-};
+use crate::pool::{PoolAccounts, SidecarData, HOME_PAGES_ON};
 use crate::risk::RiskTable;
 use crate::state::{
-    BookData, Exchange, MarketData, PriceData, RollupAccount, HEADER_LEN, LAYOUT_V4, MIN_SEATS,
+    BookData, Exchange, MarketData, PriceData, RollupAccount, LAYOUT_V4, MIN_SEATS,
 };
-use crate::trigger_tests::{global, market_stamped, perp_params, stamped};
+use crate::trigger_tests::{global, market_stamped, perp_params};
 use crate::v4::{
     put_row, refresh_row, with_prerequisites, PageStamp, RiskPageData, Root4Data, Stats4Data,
     GROUP_CAPS, NEW_FUNDING, PROFIT_WAIT, SESSIONS, SIZING, WIND_DOWN,
@@ -61,7 +59,6 @@ const MARK: u64 = 1_000;
 const PRICE: u64 = 1_020;
 const LOTS: u64 = 10;
 const FUNDS: u64 = 100_000;
-const SLOTS: u32 = 64;
 const ADMIN: Pubkey = Pubkey::new_from_array([0xAD; 32]);
 const ORACLE: Pubkey = Pubkey::new_from_array([0x0C; 32]);
 
@@ -92,35 +89,6 @@ fn observation(key: Pubkey, publish_time: i64) -> AccountInfo<'static> {
 /// The bound oracle account holding an observation published at `publish_time`.
 fn observed(publish_time: i64) -> AccountInfo<'static> {
     observation(ORACLE, publish_time)
-}
-
-/// Pool page `page`, ready, of `SLOTS` slots.
-fn pool_page(page: u32) -> AccountInfo<'static> {
-    let len = pool_page_len(SLOTS).unwrap();
-    let info = stamped(PoolPageData::TAG, POOL_SEED, &page.to_le_bytes(), 0, len);
-    write_page_number(&info, page).unwrap();
-    {
-        let mut data = info.try_borrow_mut_data().unwrap();
-        let mut pool = Pool::from_bytes(&mut data[HEADER_LEN..]).unwrap();
-        pool.grow(SLOTS).unwrap();
-        pool.set_limits(u32::MAX, u32::MAX);
-    }
-    info
-}
-
-/// The sidecar, ready for a ledger of `MIN_SEATS` seats.
-fn sidecar() -> AccountInfo<'static> {
-    let info = stamped(
-        SidecarData::TAG,
-        SIDECAR_SEED,
-        &[],
-        0,
-        sidecar_len(MIN_SEATS).unwrap(),
-    );
-    let seats = u32::try_from(MIN_SEATS).unwrap().to_le_bytes();
-    write(&info, HEADER_LEN, &seats);
-    write(&info, HEADER_LEN + 4, &seats);
-    info
 }
 
 /// Perp market 0 on the next layout with an extension and its row on risk page 0, its mark
@@ -1746,15 +1714,6 @@ fn group_change_is_refused_while_owing_is_set() {
         set_row(&desk, |row| RiskRow { owing: 0, ..row });
         change_class(&desk, STOCK, NOW + WAIT).unwrap();
     }
-}
-
-/// The body of `name` in `source`, up to the end of the item.
-fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source
-        .find(name)
-        .unwrap_or_else(|| panic!("{name} is missing"));
-    let rest = &source[start..];
-    &rest[..rest.find("\n}\n").unwrap()]
 }
 
 #[test]

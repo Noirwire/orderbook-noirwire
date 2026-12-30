@@ -14,7 +14,7 @@ use noirwire_orderbook_engine::{
 use crate::custody::TOKEN_PROGRAM_ID;
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
-    account, at, bytes_of, exchange_account, ledger_of, live_exchange, run, signer, write,
+    account, at, body_of, bytes_of, exchange_account, ledger_of, live_exchange, run, signer, write,
 };
 use crate::instructions::v4_inbox::{INBOX_SEED, INBOX_TAG};
 use crate::instructions::v4_triggers::{heap_capacity_of, heap_len, published_steps, HeapData};
@@ -1628,12 +1628,6 @@ const OVERFLOW_REACHES: [&str; 8] = [
     "move_isolated",
     "Wide",
 ];
-
-fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source.find(name).unwrap();
-    let rest = &source[start..];
-    &rest[..rest.find("\n}\n").unwrap()]
-}
 
 /// The code of `source` the overflow scan reads: all of it but its test module, the
 /// `mod tests` a line `#[cfg(test)]` opens, which must be the file's last item. A test seam,

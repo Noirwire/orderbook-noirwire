@@ -6,7 +6,7 @@ use bytemuck::Zeroable;
 use noirwire_orderbook_engine::{start_clock, FundingClock, MarketParams, PauseRecord, Price};
 
 use crate::errors::OrderbookError;
-use crate::growth_tests::{account, at, live_exchange};
+use crate::growth_tests::{account, at, body_of, live_exchange};
 use crate::instructions::v4_funding::{
     check_ext_settings, move_house, named_ext, settle_market, MarketExtData, MarketExtSettings,
 };
@@ -372,15 +372,6 @@ fn refusal(result: Result<()>) -> Error {
         Ok(()) => panic!("expected a refusal"),
         Err(error) => error,
     }
-}
-
-/// The body of the function `name` in `source`, up to the next item.
-fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source
-        .find(name)
-        .unwrap_or_else(|| panic!("{name} is missing"));
-    let rest = &source[start..];
-    &rest[..rest.find("\n}\n").unwrap()]
 }
 
 /// `first` comes before `then` in the body of `name` in `source`.

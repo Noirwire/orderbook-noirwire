@@ -13,7 +13,7 @@ use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID};
 use noirwire_orderbook_engine::{
     deposit as engine_deposit, liquidate_range, open_reserved_seat, place_order, push_new_seats,
     take_seat, Asset, BookHeader, Env, Fills, Journal, JournalEntry, MarketMut, MarketParams,
-    MarketRisk, NewOrder, Order, OrderType, Price, RangeRequest, Side, Trader, FEE_SEAT,
+    MarketRisk, NewOrder, Order, OrderType, Pool, Price, RangeRequest, Side, Trader, FEE_SEAT,
     INSURANCE_SEAT, KIND_PERP, MARKETS, MAX_FILLS, MAX_OPEN_INTEREST_CAP,
     PLACE_JOURNAL_EXTRA_ENTRIES,
 };
@@ -21,11 +21,19 @@ use noirwire_orderbook_engine::{
 use crate::errors::OrderbookError;
 use crate::instructions::setup::{extension, zero_and_record};
 use crate::loader::active::{load_ledger, load_ledger_mut};
+use crate::pool::{
+    pool_page_len, sidecar_len, write_page_number, PoolPageData, SidecarData, POOL_SEED,
+    SIDECAR_SEED,
+};
 use crate::state::{
     ledger_len, Exchange, Header, LedgerData, QuoteGuard, RollupAccount, TokenInfo, ViewData,
     EXCHANGE_SEED, EXTEND_SEATS_PER_CALL, HEADER_LEN, LAYOUT_V2, LAYOUT_V3, LEDGER_SEED, MAX_SEATS,
     MIN_SEATS, READY, SEAT_LEN, TOKENS,
 };
+use crate::trigger_tests::stamped;
+
+/// The slots of a pool page `pool_page` makes.
+const POOL_SLOTS: u32 = 64;
 
 /// An account at `key`, owned by `owner`, of `len` zero bytes.
 pub(crate) fn account(
@@ -170,6 +178,44 @@ pub(crate) fn run(
 
 pub(crate) fn refused_with(error: OrderbookError) -> core::result::Result<(), ProgramError> {
     Err(ProgramError::Custom(u32::from(error)))
+}
+
+/// The text of the item `name` opens in `source`, up to its closing line.
+pub(crate) fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source
+        .find(name)
+        .unwrap_or_else(|| panic!("{name} is missing"));
+    let rest = &source[start..];
+    &rest[..rest.find("\n}\n").unwrap()]
+}
+
+/// Pool page `page`, ready, of `POOL_SLOTS` slots with no kind limit and no reserve.
+pub(crate) fn pool_page(page: u32) -> AccountInfo<'static> {
+    let len = pool_page_len(POOL_SLOTS).unwrap();
+    let info = stamped(PoolPageData::TAG, POOL_SEED, &page.to_le_bytes(), 0, len);
+    write_page_number(&info, page).unwrap();
+    {
+        let mut data = info.try_borrow_mut_data().unwrap();
+        let mut pool = Pool::from_bytes(&mut data[HEADER_LEN..]).unwrap();
+        pool.grow(POOL_SLOTS).unwrap();
+        pool.set_limits(u32::MAX, u32::MAX);
+    }
+    info
+}
+
+/// The sidecar, ready for a ledger of `MIN_SEATS` seats.
+pub(crate) fn sidecar() -> AccountInfo<'static> {
+    let info = stamped(
+        SidecarData::TAG,
+        SIDECAR_SEED,
+        &[],
+        0,
+        sidecar_len(MIN_SEATS).unwrap(),
+    );
+    let seats = u32::try_from(MIN_SEATS).unwrap().to_le_bytes();
+    write(&info, HEADER_LEN, &seats);
+    write(&info, HEADER_LEN + 4, &seats);
+    info
 }
 
 fn extend_accounts(

@@ -828,6 +828,15 @@ pub(crate) fn test_exchange(layout: u32) -> Exchange {
     }
 }
 
+/// `test_exchange` on layout 0 with `tokens`, for tests.
+#[cfg(test)]
+pub(crate) fn exchange_with(tokens: [TokenInfo; TOKENS]) -> Exchange {
+    Exchange {
+        tokens,
+        ..test_exchange(0)
+    }
+}
+
 pub const SECONDS_PER_DAY: i64 = 86_400;
 
 /// The day the seat counter stands on at `now`, and what it has counted so
@@ -885,32 +894,6 @@ mod tests {
         assert_eq!(stats.fills, 1);
         assert!(stats.count_fill(MAX_MARKETS, 1, 1).is_err());
         assert_eq!(stats.fills, 1, "a fill on no market counts nothing");
-    }
-
-    fn exchange_with(tokens: [TokenInfo; TOKENS]) -> Exchange {
-        Exchange {
-            bump: 0,
-            admin: Pubkey::new_unique(),
-            pending_admin: None,
-            gate: Pubkey::new_unique(),
-            oracle: Pubkey::new_unique(),
-            paused: false,
-            max_steps: 1,
-            collateral_token: 0,
-            tokens,
-            perp_markets: 0,
-            max_seats_per_day: 1,
-            seats_day: 0,
-            seats_opened: 0,
-            public_custody: 0,
-            quote: QuoteGuard::unbound(),
-            seat_capacity: 0,
-            layout: 0,
-            min_seat_deposit: 0,
-            pause_changes: 0,
-            pause_gap: 0,
-            pause_changed_at: 0,
-        }
     }
 
     #[test]

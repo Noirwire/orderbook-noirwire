@@ -8,7 +8,9 @@ use ephemeral_rollups_sdk::consts::{EPHEMERAL_VAULT_ID, MAGIC_PROGRAM_ID, PERMIS
 use noirwire_orderbook_engine::{KIND_PERP, RISK_PAGES, RISK_ROWS_PER_PAGE};
 
 use crate::errors::OrderbookError;
-use crate::growth_tests::{at, exchange_account, live_exchange, refused_with, run, signer};
+use crate::growth_tests::{
+    at, body_of, exchange_account, live_exchange, refused_with, run, signer,
+};
 use crate::instructions::setup::require_finalize_room;
 use crate::instructions::v4_exits::require_cancel_limit;
 use crate::instructions::v4_liquidation::ids_between;
@@ -887,13 +889,6 @@ fn an_exit_is_open_only_while_its_bit_and_every_bit_it_needs_are_set() {
     assert_eq!(with(CORE4 | NEW_CLAIMS).require_open(NEW_CLAIMS), Ok(()));
 }
 
-/// The body of the function `name` in `source`, up to the next item.
-fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source.find(name).unwrap();
-    let rest = &source[start..];
-    &rest[..rest.find("\n}\n").unwrap()]
-}
-
 /// The instructions sysvar of a transaction of `programs` with this data each, while the
 /// one at `current` runs.
 fn transaction_of(programs: &[(Pubkey, Vec<u8>)], current: u16) -> AccountInfo<'static> {
@@ -1206,24 +1201,19 @@ mod fills_bind {
     use bytemuck::Zeroable;
     use noirwire_orderbook_engine::{
         deposit, init_risk_page, place_order_under, take_seat, wait_bits_of, Asset, BookHeader,
-        Fills, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Pool, Price, RiskRow,
-        Side, Trader, Trading, MAX_FILLS, ORACLE_DISLOCATED, PLACE_JOURNAL_EXTRA_ENTRIES,
+        Fills, Journal, JournalEntry, MinimumNotional, NewOrder, OrderType, Price, RiskRow, Side,
+        Trader, Trading, MAX_FILLS, ORACLE_DISLOCATED, PLACE_JOURNAL_EXTRA_ENTRIES,
     };
 
     use super::*;
-    use crate::growth_tests::{bytes_of, ledger_of, write};
+    use crate::growth_tests::{bytes_of, ledger_of, pool_page, sidecar};
     use crate::instructions::v4_loss::MIN_PROFIT_WAIT;
     use crate::loader::load_next_ledger_mut;
     use crate::market::{env, MarketAccounts};
-    use crate::pool::{
-        pool_page_len, sidecar_len, write_page_number, PoolAccounts, PoolPageData, SidecarData,
-        POOL_SEED, SIDECAR_SEED,
-    };
+    use crate::pool::{PoolAccounts, SidecarData};
     use crate::risk::RiskTable;
-    use crate::state::{
-        BookData, MarketData, PriceData, RollupAccount, HEADER_LEN, LAYOUT_V4, MIN_SEATS,
-    };
-    use crate::trigger_tests::{market_stamped, perp_params, stamped};
+    use crate::state::{BookData, MarketData, PriceData, RollupAccount, LAYOUT_V4, MIN_SEATS};
+    use crate::trigger_tests::{market_stamped, perp_params};
     use crate::v4::{put_row, PageStamp, RiskPageData};
 
     const CRYPTO: u8 = 0;
@@ -1234,7 +1224,6 @@ mod fills_bind {
     const MARK: u64 = 1_000;
     const LOTS: u64 = 10;
     const FUNDS: u64 = 100_000;
-    const SLOTS: u32 = 64;
 
     fn mark() -> Price {
         Price {
@@ -1242,33 +1231,6 @@ mod fills_bind {
             publish_time: NOW,
             accepted_at: NOW,
         }
-    }
-
-    fn pool_page(page: u32) -> AccountInfo<'static> {
-        let len = pool_page_len(SLOTS).unwrap();
-        let info = stamped(PoolPageData::TAG, POOL_SEED, &page.to_le_bytes(), 0, len);
-        write_page_number(&info, page).unwrap();
-        {
-            let mut data = info.try_borrow_mut_data().unwrap();
-            let mut pool = Pool::from_bytes(&mut data[HEADER_LEN..]).unwrap();
-            pool.grow(SLOTS).unwrap();
-            pool.set_limits(u32::MAX, u32::MAX);
-        }
-        info
-    }
-
-    fn sidecar() -> AccountInfo<'static> {
-        let info = stamped(
-            SidecarData::TAG,
-            SIDECAR_SEED,
-            &[],
-            0,
-            sidecar_len(MIN_SEATS).unwrap(),
-        );
-        let seats = u32::try_from(MIN_SEATS).unwrap().to_le_bytes();
-        write(&info, HEADER_LEN, &seats);
-        write(&info, HEADER_LEN + 4, &seats);
-        info
     }
 
     /// Crypto market 0 with its accounts, and stock market 1 on the same risk page, its

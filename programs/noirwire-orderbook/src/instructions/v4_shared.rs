@@ -410,11 +410,7 @@ pub fn place_shared_order_v4(
 
 #[cfg(test)]
 mod tests {
-    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
-        let start = source.find(name).unwrap();
-        let rest = &source[start..];
-        &rest[..rest.find("\n}\n").unwrap()]
-    }
+    use crate::growth_tests::body_of;
 
     #[test]
     fn a_shared_order_and_a_vault_order_pass_every_admission_of_an_ordinary_order() {

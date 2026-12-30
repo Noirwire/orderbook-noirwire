@@ -14,8 +14,8 @@ use noirwire_orderbook_engine::{
 use crate::custody::{associated_token_address, TOKEN_PROGRAM_ID};
 use crate::errors::OrderbookError;
 use crate::growth_tests::{
-    account, at, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run, signer,
-    write,
+    account, at, body_of, bytes_of, exchange_account, ledger_of, live_exchange, refused_with, run,
+    signer, write,
 };
 use crate::instructions::v4_inbox::{
     credit_records, deposit_authority, inbox_code, record_deposit, skip_record, BaseDeposit,
@@ -1296,11 +1296,7 @@ fn inbox_credit_reads_gate_bit_8_and_the_pause_flag_and_winding_down_reads_neith
         refused_with(OrderbookError::ExchangePaused)
     );
     let source = include_str!("instructions/v4_inbox.rs");
-    let body = |name: &str| {
-        let start = source.find(name).unwrap();
-        let rest = &source[start..];
-        rest[..rest.find("\n}\n").unwrap()].to_owned()
-    };
+    let body = |name: &str| body_of(source, name);
     assert!(body("pub fn inbox_credit_v4(").contains("require_open(INBOX_CREDIT)?;"));
     for winding_down in [
         "pub fn acknowledge_sweep_v4(",
@@ -1627,15 +1623,6 @@ fn the_principal_the_wait_reads_is_always_the_true_one_whatever_the_bits_did() {
     }
 }
 
-/// The text of the item `name` opens in `source`, up to its closing line.
-fn item<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source
-        .find(name)
-        .unwrap_or_else(|| panic!("{name} is missing"));
-    let rest = &source[start..];
-    &rest[..rest.find("\n}\n").unwrap()]
-}
-
 #[test]
 fn every_flow_into_or_out_of_custody_on_the_next_layout_books_the_meter() {
     let seats = include_str!("instructions/v4_seats.rs");
@@ -1668,7 +1655,7 @@ fn every_flow_into_or_out_of_custody_on_the_next_layout_books_the_meter() {
             "book_insurance(",
         ),
     ] {
-        let body = item(source, name);
+        let body = body_of(source, name);
         assert!(body.contains(moves), "{name} moves no tokens");
         assert!(body.contains(books), "{name} never books the meter");
     }
@@ -1714,7 +1701,7 @@ fn every_outflow_reads_what_covers_the_meter_before_it_pays_and_books_against_it
         (exits, "pub fn withdraw_by_key_v4<", "withdraw_next("),
         (treasury, "pub fn collect_fees_v4(", "collect("),
     ] {
-        let body = item(source, name);
+        let body = body_of(source, name);
         let at = |call: &str| {
             body.find(call)
                 .unwrap_or_else(|| panic!("{name} has no {call}"))
