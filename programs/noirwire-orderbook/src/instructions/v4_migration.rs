@@ -39,6 +39,7 @@ use crate::instructions::v4_funding::{
 use crate::instructions::v4_inbox::{
     cursor_at_inbox, inbox_code, CursorData, CURSOR_SEED, INBOX_SEED,
 };
+use crate::instructions::v4_pool::{grow_page, held_slots};
 use crate::instructions::v4_reconcile::METER_SEED;
 use crate::instructions::v4_triggers::{
     heap_capacity_of, heap_len, publish_heap_capacity, published_steps, HeapData,
@@ -50,10 +51,9 @@ use crate::loader::{
     load_mut, load_triggers_mut, open_book, ready_data, ready_sized_data_mut, Scope,
 };
 use crate::pool::{
-    page_capacity, page_scope, pool_page_len, read_page, read_sidecar, ready_page,
-    require_page_number, seats_of, sidecar_len, sidecar_rows_mut, write_page_number, PoolPageData,
-    SidecarData, CREATE_SLOTS, GROW_SLOTS, HOME_PAGES_ON, MAX_PAGE_SLOTS, POOL_SEED, POOL_TAIL,
-    SIDECAR_SEED,
+    page_scope, pool_page_len, read_page, read_sidecar, ready_page, require_page_number, seats_of,
+    sidecar_len, sidecar_rows_mut, write_page_number, PoolPageData, SidecarData, CREATE_SLOTS,
+    GROW_SLOTS, HOME_PAGES_ON, MAX_PAGE_SLOTS, POOL_SEED, SIDECAR_SEED,
 };
 use crate::state::{
     BookData, Exchange, Header, MarketData, PriceData, RollupAccount, StatsData, TriggerData,
@@ -774,52 +774,6 @@ pub fn migrate_pool_page_v4(ctx: Context<MigratePoolPageV4>, page: u32) -> Resul
     }
     record_mut(&accounts.migration)?
         .record_page(page, capacity, reserve)
-        .map_err(engine)
-}
-
-/// The slots ready pool page `page` holds.
-fn held_slots(account: &AccountInfo, page: u32) -> Result<u32> {
-    let (stated, data) = ready_page(account)?;
-    require!(stated == page, OrderbookError::PoolPageMismatch);
-    page_capacity(&data)
-}
-
-/// `grow_pool_page_v4`'s growth: `step` more slots, the new bytes zeroed, the capacity
-/// raised in the same instruction.
-fn grow_page<'info>(
-    exchange: &Account<'info, Exchange>,
-    page: &AccountInfo<'info>,
-    vault: &AccountInfo<'info>,
-    capacity: u32,
-    step: u32,
-) -> Result<()> {
-    let grown = capacity
-        .checked_add(step)
-        .filter(|grown| *grown <= MAX_PAGE_SLOTS)
-        .ok_or(OrderbookError::InvalidGrowth)?;
-    let len = pool_page_len(grown).ok_or(OrderbookError::MathOverflow)?;
-    ephemeral::grow(
-        exchange,
-        page,
-        vault,
-        len,
-        u32::try_from(len).map_err(|_| OrderbookError::MathOverflow)?,
-    )?;
-    let mut data = page.try_borrow_mut_data()?;
-    require!(data.len() == len, OrderbookError::InvalidGrowth);
-    let first_new = pool_page_len(capacity)
-        .and_then(|old| old.checked_sub(POOL_TAIL))
-        .ok_or(OrderbookError::MathOverflow)?;
-    // Security: the pool reads a slot past its bump as never handed out only when it is
-    // zero, so the new slots and the tail are zeroed here and not left to the rollup.
-    data.get_mut(first_new..)
-        .ok_or(OrderbookError::InvalidGrowth)?
-        .fill(0);
-    let bytes = data
-        .get_mut(HEADER_LEN..)
-        .ok_or(OrderbookError::WrongSize)?;
-    Pool::from_bytes(bytes)
-        .and_then(|mut pool| pool.grow(grown))
         .map_err(engine)
 }
 

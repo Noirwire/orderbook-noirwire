@@ -143,24 +143,45 @@ pub fn grow_pool_page_v4(ctx: Context<GrowPoolPageV4>, page: u32, slots: u16) ->
         (1..=GROW_SLOTS).contains(&slots),
         OrderbookError::InvalidGrowth
     );
-    let capacity = {
-        let (stated, data) = ready_page(&accounts.pool_page)?;
-        require!(stated == page, OrderbookError::PoolPageMismatch);
-        page_capacity(&data)?
-    };
+    let capacity = held_slots(&accounts.pool_page, page)?;
+    grow_page(
+        &accounts.exchange,
+        &accounts.pool_page,
+        &accounts.vault,
+        capacity,
+        u32::from(slots),
+    )
+}
+
+/// The slots ready pool page `page` holds.
+pub(crate) fn held_slots(account: &AccountInfo, page: u32) -> Result<u32> {
+    let (stated, data) = ready_page(account)?;
+    require!(stated == page, OrderbookError::PoolPageMismatch);
+    page_capacity(&data)
+}
+
+/// `grow_pool_page_v4`'s growth: `step` more slots, the new bytes zeroed, the capacity
+/// raised in the same instruction.
+pub(crate) fn grow_page<'info>(
+    exchange: &Account<'info, Exchange>,
+    page: &AccountInfo<'info>,
+    vault: &AccountInfo<'info>,
+    capacity: u32,
+    step: u32,
+) -> Result<()> {
     let grown = capacity
-        .checked_add(u32::from(slots))
+        .checked_add(step)
         .filter(|grown| *grown <= MAX_PAGE_SLOTS)
         .ok_or(OrderbookError::InvalidGrowth)?;
     let len = pool_page_len(grown).ok_or(OrderbookError::MathOverflow)?;
     ephemeral::grow(
-        &accounts.exchange,
-        &accounts.pool_page,
-        &accounts.vault,
+        exchange,
+        page,
+        vault,
         len,
         u32::try_from(len).map_err(|_| OrderbookError::MathOverflow)?,
     )?;
-    let mut data = accounts.pool_page.try_borrow_mut_data()?;
+    let mut data = page.try_borrow_mut_data()?;
     require!(data.len() == len, OrderbookError::InvalidGrowth);
     let first_new = pool_page_len(capacity)
         .and_then(|old| old.checked_sub(POOL_TAIL))
