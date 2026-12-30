@@ -8336,6 +8336,16 @@ describe("the exit's record of what it sent, without a network", () => {
     expect(exitOperation(null, asked).solana).to.deep.equal([]);
   });
 
+  it("sends an unfinished exit of a method that no longer exists to the chain, its record and FROM=rollup, never back to that method", () => {
+    const unfinished = sent({ method: "undelegate", seat: pending });
+    expect(() => exitOperation(unfinished, asked)).to.throw(
+      /operation earlier.*500 atoms by undelegate.*no longer exists.*may have landed.*signatures.*balances.*delete its record file.*FROM=rollup.*Nothing was sent/,
+    );
+    expect(() => exitOperation(unfinished, asked)).to.not.throw(
+      /with that amount and method/,
+    );
+  });
+
   it("tells a seat withdrawal that may have landed from one refused, and says what a re-run does", () => {
     const message = seatWithdrawalUnconfirmed(
       "Timed out waiting for it",

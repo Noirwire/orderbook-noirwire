@@ -118,6 +118,13 @@ export function exitOperation(
   asked: { id: string; owner: string; atoms: bigint; method: string },
 ): ExitOperation {
   if (recorded && sentSomething(recorded)) {
+    if (recorded.method === "undelegate") {
+      throw new Error(
+        `An earlier exit of this owner (operation ${recorded.id}) asked for ${recorded.atoms} atoms by ${recorded.method}, a method that no longer exists, and sent something that may have landed. ` +
+          "Look at the signatures it printed and at the owner's balances on Solana and in the rollup. Then delete its record file, which the exit printed the path of, " +
+          "and if the amount has not arrived on Solana, run this again with FROM=rollup (without it if the seat's withdrawal never landed). Nothing was sent.",
+      );
+    }
     if (
       recorded.atoms !== asked.atoms.toString() ||
       recorded.method !== asked.method
