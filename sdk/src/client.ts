@@ -151,9 +151,10 @@ export type SeatConfirmation = { seated: boolean; view: View };
 
 /**
  * How the next layout values an order-key call on a market, read from the
- * root record: the risk pages of the market and of every perp market, by
- * rising number, whether the market has an extension and a published trigger
- * heap, and every pool page once the pool is on.
+ * root record: the risk pages, by rising number, of every perp market on a
+ * perp market and of the market's own row alone on any other, whether the
+ * market has an extension and a published trigger heap, and every pool page
+ * once the pool is on.
  */
 export type NextLayoutValuation = Pick<
   PlaceOrderV4Call,
@@ -910,11 +911,13 @@ export class TraderClient {
 
   /**
    * How the next layout values a call on `marketId`, from the root record
-   * read now: the risk pages of the market and of every perp market the root
-   * record holds, the market's extension when it has one, and every pool page
-   * once the pool is on. Every call an order key signs names the same, so no
-   * public account's signature list tells an order from a cancel, a sync or
-   * an exit call. None while the exchange has no root record.
+   * read now: on a perp market the risk pages of every perp market the root
+   * record holds, on any other market the page of its own row alone, as an
+   * order there is valued; the market's extension when it has one, and every
+   * pool page once the pool is on. Every call an order key signs on the market
+   * names the same, so no public account's signature list tells an order from
+   * a cancel, a sync or an exit call. None while the exchange has no root
+   * record.
    */
   private async nextLayoutValuation(
     marketId: number,
@@ -927,10 +930,9 @@ export class TraderClient {
     const perps = Array.from({ length: MARKET_IDS }, (_, id) => id).filter(
       (id) => (root.perpMask >> BigInt(id)) & 1n,
     );
+    const valuedOn = perps.includes(marketId) ? perps : [marketId];
     const riskPages = [
-      ...new Set(
-        [marketId, ...perps].map((id) => Math.floor(id / RISK_ROWS_PER_PAGE)),
-      ),
+      ...new Set(valuedOn.map((id) => Math.floor(id / RISK_ROWS_PER_PAGE))),
     ].sort((a, b) => a - b);
     const withExt = marketsWithExt(account.data).includes(marketId);
     const poolPages = root.homePages === 0 ? undefined : POOL_PAGE_NUMBERS;

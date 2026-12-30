@@ -583,6 +583,39 @@ async function sentKeyedCall(
   };
 }
 
+/**
+ * Every account an order-key instruction names, in order and with its flags,
+ * and its data. The order key pays the fee once sent, so only that it signs is
+ * compared.
+ */
+const instructionShape = ({
+  keys: [orderKey, ...accounts],
+  data,
+}: TransactionInstruction) => ({
+  signer: [orderKey.pubkey.toBase58(), orderKey.isSigner],
+  accounts: accounts.map(
+    ({ pubkey, isSigner, isWritable }) =>
+      `${pubkey.toBase58()} ${isSigner} ${isWritable}`,
+  ),
+  data: data.toString("hex"),
+});
+
+/** A trader on the next layout whose root record is `root`, its calls built in their `_v4` forms. */
+function nextLayoutTrader(root: RootRecord) {
+  const keys = OrderKeyManager.fresh(seed());
+  const rollup = new FakeRollup(keys);
+  rollup.root = root;
+  const client = new TraderClient(
+    rollup.connection,
+    rollup.connection,
+    rollup.owner,
+    keys,
+    PROGRAM_ID,
+    { instructions: new NextLayoutCalls(), push: false },
+  );
+  return { keys, rollup, client };
+}
+
 const until = async (condition: () => boolean) => {
   while (!condition()) await sleep(5);
 };
@@ -1587,6 +1620,166 @@ describe("the client, against a fake rollup", () => {
     }
     for (const [name, accounts] of Object.entries(named)) {
       expect(accounts, name).to.deep.equal(named.exitList);
+    }
+    sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("values an order on a spot market against that market's own risk page alone, as place_order_v4 requires, whatever pages the perp markets are on", async () => {
+    const next = new InstructionsV4();
+    const secret = new Uint8Array(16).fill(5);
+    const cases: { perps: number[]; spot: number; riskPages: number[] }[] = [
+      { perps: [0, 9], spot: 2, riskPages: [0] },
+      { perps: [0, 9], spot: 10, riskPages: [1] },
+      { perps: [0, 1], spot: 9, riskPages: [1] },
+    ];
+    for (const { perps, spot, riskPages } of cases) {
+      const { keys, rollup, client } = nextLayoutTrader({
+        perps,
+        extended: [],
+        poolOn: true,
+      });
+      const sent = await sentKeyedCall(rollup, spot, () =>
+        client.placeOrder(spot, { ...bid, secret }),
+      );
+      expect(
+        instructionShape(sent.instruction),
+        `spot market ${spot}, perps ${perps}`,
+      ).to.deep.equal(
+        instructionShape(
+          next.placeOrder(
+            {
+              ...sent.call,
+              riskPages,
+              poolPages: POOL_PAGE_NUMBERS,
+              withExt: false,
+              withHeap: false,
+            },
+            { ...bid, secret, expiry: 0n },
+          ),
+        ),
+      );
+      sameKeys(keys, rollup);
+      client.close();
+    }
+  });
+
+  it("values an order on a perp market against the page of every perp market, its own among them", async () => {
+    const next = new InstructionsV4();
+    const secret = new Uint8Array(16).fill(6);
+    const cases: { perps: number[]; perp: number; riskPages: number[] }[] = [
+      { perps: [0, 9], perp: 0, riskPages: [0, 1] },
+      { perps: [0, 9], perp: 9, riskPages: [0, 1] },
+      { perps: [1, 9, 17], perp: 17, riskPages: [0, 1, 2] },
+    ];
+    for (const { perps, perp, riskPages } of cases) {
+      const { keys, rollup, client } = nextLayoutTrader({
+        perps,
+        extended: [],
+        poolOn: true,
+      });
+      const sent = await sentKeyedCall(rollup, perp, () =>
+        client.placeOrder(perp, { ...bid, secret }),
+      );
+      expect(
+        instructionShape(sent.instruction),
+        `perp market ${perp}, perps ${perps}`,
+      ).to.deep.equal(
+        instructionShape(
+          next.placeOrder(
+            {
+              ...sent.call,
+              riskPages,
+              poolPages: POOL_PAGE_NUMBERS,
+              withExt: false,
+              withHeap: false,
+            },
+            { ...bid, secret, expiry: 0n },
+          ),
+        ),
+      );
+      sameKeys(keys, rollup);
+      client.close();
+    }
+  });
+
+  it("lists, replaces and takes back exits on a spot market with no builders passed, against that market's own risk page alone, as the exit calls require", async () => {
+    const { keys, rollup, client } = trader();
+    rollup.root = { perps: [0, 9], extended: [], poolOn: true };
+    const next = new InstructionsV4();
+    const spot = 10;
+    const spec = EIGHT_EXITS[1];
+    const valued = {
+      riskPages: [1],
+      withExt: false,
+      poolPages: POOL_PAGE_NUMBERS,
+    };
+    const sentOnce = (call: () => Promise<unknown>) =>
+      sentKeyedCall(rollup, spot, call);
+    const list = await sentOnce(() => client.listExits(spot));
+    expect(instructionShape(list.instruction), "list").to.deep.equal(
+      instructionShape(next.listExits({ ...list.call, ...valued })),
+    );
+    const replace = await sentOnce(() => client.replaceExit(spot, 5n, spec));
+    expect(instructionShape(replace.instruction), "replace").to.deep.equal(
+      instructionShape(
+        next.replaceTrigger({ ...replace.call, ...valued }, 5n, spec),
+      ),
+    );
+    const cancel = await sentOnce(() => client.cancelExits(spot));
+    expect(instructionShape(cancel.instruction), "cancel").to.deep.equal(
+      instructionShape(next.cancelExits({ ...cancel.call, ...valued })),
+    );
+    sameKeys(keys, rollup);
+    client.close();
+  });
+
+  it("names the same public accounts in an order, a cancel, a cancel of all, a sync and an exit call on a spot market, with the perp markets on two risk pages, and of the risk pages only the spot market's own", async () => {
+    const { keys, rollup, client } = nextLayoutTrader({
+      perps: [0, 9],
+      extended: [],
+      poolOn: true,
+    });
+    const next = new InstructionsV4();
+    const spot = 10;
+    const sealedAccounts = new Set(
+      [
+        next.addresses.ledger,
+        next.addresses.book(spot),
+        next.next.heap(spot),
+        next.next.sidecar,
+        ...POOL_PAGE_NUMBERS.map((page) => next.next.poolPage(page)),
+      ].map(String),
+    );
+    const riskPageAddresses = new Set(
+      [0, 1, 2].map((page) => String(next.next.riskPage(page))),
+    );
+    const publicAccounts = async (call: () => Promise<unknown>) => {
+      await call();
+      const message = Transaction.from(
+        rollup.sent[rollup.sent.length - 1],
+      ).compileMessage();
+      return message.accountKeys
+        .map((key, index) =>
+          message.isAccountSigner(index)
+            ? "order key"
+            : `${String(key)} ${message.isAccountWritable(index) ? "w" : "-"}`,
+        )
+        .filter((named) => !sealedAccounts.has(named.split(" ")[0]))
+        .sort();
+    };
+    const named = {
+      order: await publicAccounts(() => client.placeOrder(spot, bid)),
+      cancel: await publicAccounts(() => client.cancelOrder(spot, 1n)),
+      cancelAll: await publicAccounts(() => client.cancelAll(spot)),
+      sync: await publicAccounts(() => client.syncView(spot)),
+      exitList: await publicAccounts(() => client.listExits(spot)),
+    };
+    expect(
+      named.order.filter((entry) => riskPageAddresses.has(entry.split(" ")[0])),
+    ).to.deep.equal([`${String(next.next.riskPage(1))} w`]);
+    for (const [name, accounts] of Object.entries(named)) {
+      expect(accounts, name).to.deep.equal(named.order);
     }
     sameKeys(keys, rollup);
     client.close();

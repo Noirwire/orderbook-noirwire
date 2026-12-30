@@ -93,9 +93,9 @@ export type PlaceOrderV4Call = Omit<OrderKeyCall, "riskMarkets"> &
  * call, and the risk pages and extension flag an order on the market takes, which the call
  * names with an order's flags and never reads, so no public account's signature list tells
  * it from an order. Left out, `riskPages` is the page of the market's own row, which is all
- * an order names only while every perp market's row is on that page: a caller names the
- * pages an order names, as `TraderClient` does from the root record
- * (`NextLayoutValuation`).
+ * an order on a spot market names, and all an order on a perp market names only while every
+ * perp market's row is on that page: a caller names the pages an order names, as
+ * `TraderClient` does from the root record (`NextLayoutValuation`).
  */
 export type CancelV4Call = Omit<OrderKeyCall, "riskMarkets"> &
   PoolPart &
