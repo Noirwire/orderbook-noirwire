@@ -9,6 +9,7 @@ import {
   ATTACHED_EXITS,
   CORE4,
   EXCHANGE_LAYOUT_NEXT,
+  FEE_SEAT,
   GROUP_CAPS,
   GROUP_WAIT,
   HOUSE_FIRST,
@@ -727,6 +728,11 @@ function vaultBootstrapOf(settings: Settings, apply: boolean) {
   const funderSeat = Number(
     wholeNumber("FUNDER_SEAT", settings.FUNDER_SEAT, U32_MAX),
   );
+  if (funderSeat === FEE_SEAT || funderSeat === INSURANCE_SEAT) {
+    throw new Error(
+      `FUNDER_SEAT is ${funderSeat}: the fee seat and the insurance seat pay for no bootstrap. Nothing was sent.`,
+    );
+  }
   const bootEquity = aboveZero("BOOT_EQUITY", settings.BOOT_EQUITY, U64_MAX);
   const bootLocked = aboveZero("BOOT_LOCKED", settings.BOOT_LOCKED, U64_MAX);
   if (bootEquity > VAULT_BOOT_EQUITY_MAX) {
@@ -907,8 +913,8 @@ export function riseLine(
 /**
  * How an `update-market` send of `sent` reads back on a market that now holds
  * `read`, with `announced` in its extension, at rollup time `now`: "written"
- * once the market holds every limit sent and no rise of that maintenance stands
- * announced, "announced" once maintenance is below the figure sent and that
+ * once the market holds every limit sent and both announcement fields are zero,
+ * as such a send leaves them, "announced" once maintenance is below the figure sent and that
  * figure stands announced within the last day, as this send announced it, or
  * null. An application finds its own figure announced a day ago or more, so
  * it never reads back as an announcement before it lands.
@@ -922,7 +928,9 @@ export function updateReadsBack(
   const written = (Object.keys(sent) as (keyof CheckedLimits)[]).every(
     (limit) => read[limit] === sent[limit],
   );
-  if (written) return announced.bps === sent.mmBps ? null : "written";
+  if (written) {
+    return announced.bps === 0 && announced.at === 0n ? "written" : null;
+  }
   const announcedNow =
     read.mmBps < sent.mmBps &&
     announced.bps === sent.mmBps &&

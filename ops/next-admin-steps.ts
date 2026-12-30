@@ -258,13 +258,18 @@ const meterNow = async (ctx: AdminContext) =>
   );
 
 /** The ledger where the rollup serves it; a sealed one is null. */
-async function ledgerSeats(ctx: AdminContext) {
+async function ledgerNow(ctx: AdminContext) {
   const ledger = await ctx.on.rollup.getAccountInfo(
     ctx.on.instructions.addresses.ledger,
   );
   return ledger === null
     ? null
-    : decodeLedger(ledger.data, ctx.exchange.layout).seats;
+    : decodeLedger(ledger.data, ctx.exchange.layout);
+}
+
+/** The ledger's seats, null where it is sealed. */
+async function ledgerSeats(ctx: AdminContext) {
+  return (await ledgerNow(ctx))?.seats ?? null;
 }
 
 /** Whether market `marketId` is missing, created but not finalised, or ready. */
@@ -1258,6 +1263,12 @@ const vaultInit: AdminStep<RequestOf<"vault-init">> = {
     }
     if ((await vaultNow(ctx)) !== null) {
       throw new Error("The vault exists already. Nothing was sent.");
+    }
+    const ledger = await ledgerNow(ctx);
+    if (ledger !== null && freeSeats(ledger).length < 2) {
+      throw new Error(
+        "The ledger has fewer than the two free seats a vault takes. Nothing was sent.",
+      );
     }
     const { limits } = request;
     shown(

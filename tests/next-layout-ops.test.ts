@@ -1500,7 +1500,8 @@ describe("the admin command's steps after the switch", () => {
     ).to.equal(null);
     expect(updateReadsBack(sent, sent, announced, now)).to.equal(null);
     const fall = { ...kept, mmBps: 900 };
-    expect(updateReadsBack(fall, fall, announced, now)).to.equal("written");
+    expect(updateReadsBack(fall, fall, announced, now)).to.equal(null);
+    expect(updateReadsBack(fall, fall, none, now)).to.equal("written");
 
     const steps = readFileSync("ops/next-admin-steps.ts", "utf8").replace(
       /\s+/g,
@@ -1518,6 +1519,22 @@ describe("the admin command's steps after the switch", () => {
     ]) {
       expect(update, part).to.include(part);
     }
+  });
+
+  it("reads an update that changes no limit but takes an announced rise back as written only once the announcement has cleared", () => {
+    const at = 1_800_000_000n;
+    const limits = {
+      openInterestCap: 10_000n,
+      positionCap: 2_000n,
+      maxPriceAge: 60n,
+      imBps: 2_000,
+      mmBps: 1_000,
+    };
+    const readsBack = (bps: number, announcedAt: bigint) =>
+      updateReadsBack(limits, limits, { bps, at: announcedAt }, at + 5n);
+    expect(readsBack(1_100, at), "before the clearing").to.equal(null);
+    expect(readsBack(0, at), "a time still stored").to.equal(null);
+    expect(readsBack(0, 0n), "after the clearing").to.equal("written");
   });
 
   it("reads a market's announced rise of maintenance at bytes 136 and 152 of its extension and its last pause change at byte 144", () => {
@@ -2836,22 +2853,40 @@ describe("the admin command's vault steps", () => {
 
   const context = (
     vault: Buffer | null,
-    { gates = VAULT | CORE4, paused = false } = {},
-  ) =>
-    ({
+    {
+      gates = VAULT | CORE4,
+      paused = false,
+      ledger = null as Buffer | null,
+    } = {},
+  ) => {
+    const addresses = new Instructions(PROGRAM_ID).addresses;
+    return {
       signer: admin,
       root: { gates },
-      exchange: { paused },
+      exchange: { paused, layout: EXCHANGE_LAYOUT_NEXT },
       on: {
-        instructions: { programId: PROGRAM_ID },
+        instructions: { programId: PROGRAM_ID, addresses },
         rollup: {
           getAccountInfo: async (address: PublicKey) => {
-            expect(address.toBase58()).to.equal(vaults.vault.toBase58());
-            return vault === null ? null : { data: vault };
+            const data = address.equals(addresses.ledger) ? ledger : vault;
+            return data === null ? null : { data };
           },
         },
       },
-    }) as unknown as AdminContext;
+    } as unknown as AdminContext;
+  };
+
+  /** A ledger of 8 seats whose free list is `seats`, in that order. */
+  function ledgerFreeing(...seats: number[]): Buffer {
+    const data = Buffer.from(ledgerBytes(8, 0));
+    let link = 20;
+    for (const seat of seats) {
+      if (link === 20) data.writeUInt32LE(seat + 1, link);
+      else data.writeUInt16LE(seat + 1, link);
+      link = ledgerLen(seat) + 300;
+    }
+    return data;
+  }
 
   const init = { ACTION: "vault-init", ...limits };
   const mode = (value: string) => ({ ACTION: "vault-mode", MODE: value });
@@ -2947,6 +2982,19 @@ describe("the admin command's vault steps", () => {
     expect(
       await readBack(context(vaultBytes(VAULT_MODE.closed, PublicKey.default))),
     ).to.match(/closed/);
+  });
+
+  it("creates a vault only where a readable ledger has the two free seats it takes", async () => {
+    const { build } = stepFor(init);
+    for (const free of [[], [2]]) {
+      await rejects(
+        build(context(null, { ledger: ledgerFreeing(...free) })),
+        /two free seats.*Nothing was sent\.$/,
+      );
+    }
+    expect(
+      await build(context(null, { ledger: ledgerFreeing(2, 3) })),
+    ).to.deep.equal([vaults.init(admin, parsed)]);
   });
 
   it("sets the door of an existing vault, and reads it back", async () => {
@@ -3096,6 +3144,17 @@ describe("the admin command's vault steps", () => {
         /Nothing was sent\.$/,
       );
     }
+  });
+
+  it("refuses the fee seat and the insurance seat as the seat that pays for a bootstrap", () => {
+    for (const seat of ["0", "1"]) {
+      expect(() =>
+        nextAdminRequest({ ...bootstrapping, FUNDER_SEAT: seat }),
+      ).to.throw(/FUNDER_SEAT is [01].*Nothing was sent\.$/);
+    }
+    expect(() =>
+      nextAdminRequest({ ...bootstrapping, FUNDER_SEAT: "2" }),
+    ).to.not.throw();
   });
 
   it("allows a holder or takes that away, refusing a change that changes nothing and a full table", async () => {
