@@ -4,6 +4,7 @@
  * seats a scan call reads, where the scan stands and whether the layout may
  * be activated.
  */
+import { EXCHANGE_LAYOUT_NEXT, LAYOUT_FROZEN } from "../sdk/dist/index.js";
 import { applyRequested } from "./administering";
 import { isComputeFailure, positiveInteger } from "./upkeep";
 
@@ -126,10 +127,17 @@ export function layoutStatus(
     scan === null
       ? `not started (0 of ${capacity} seats)`
       : `${scan.cursor} of ${capacity} seats read${scan.cursor === capacity ? ", complete" : ""} (the ledger held ${scan.capacity} when it began)`;
+  const doneScan = scan === null ? "none (not needed)" : read;
   if (exchange.layoutState === "live") {
+    return { layout: `${word}, active`, scan: doneScan };
+  }
+  if (exchange.layout === EXCHANGE_LAYOUT_NEXT) {
+    return { layout: `${word}, active: the next layout`, scan: doneScan };
+  }
+  if (exchange.layout === LAYOUT_FROZEN) {
     return {
-      layout: `${word}, active`,
-      scan: scan === null ? "none (not needed)" : `${read}`,
+      layout: `${word}, FROZEN: the move to the next layout is under way`,
+      scan: "none",
     };
   }
   if (exchange.layoutState === "preActivation") {
@@ -142,10 +150,11 @@ export function layoutStatus(
 }
 
 /**
- * Whether the exchange's layout is one the upgrade starts from or has reached:
- * `NWX2` (before it) or `NWX3` (after). Any other word is a stop: this build
- * does not know the seats' bytes, and the migration instructions cannot
- * correct them, so nothing is reported as ready to deploy.
+ * Whether a build may be deployed on the exchange as its layout stands: `NWX2`
+ * (before the upgrade), `NWX3` (after it) and `NWX4` (the next layout) allow
+ * it. `NWM4`, the move frozen mid-way, is a stop. So is any other word: this
+ * build does not know the seats' bytes, and the migration instructions cannot
+ * correct them.
  */
 export function deployReadiness(
   exchange: LayoutExchange & { layout: number },
@@ -163,10 +172,38 @@ export function deployReadiness(
       text: `the layout is ${word}, the layout after the upgrade: the new build is already what this exchange runs`,
     };
   }
+  if (exchange.layout === EXCHANGE_LAYOUT_NEXT) {
+    return {
+      ready: true,
+      text: `the layout is ${word}, the next layout: only a build that runs it may be deployed here, so repair is forward only`,
+    };
+  }
+  if (exchange.layout === LAYOUT_FROZEN) {
+    return {
+      ready: false,
+      text: `STOP, do not deploy: the layout is ${word}, the move to the next layout is frozen mid-way. Finish or abort the move first`,
+    };
+  }
   return {
     ready: false,
     text: `STOP, not ready to deploy: the layout is ${JSON.stringify(word)} (${exchange.layout}), neither NWX2 (before the upgrade) nor NWX3 (after it)`,
   };
+}
+
+/**
+ * Says the deploy line and then reads the rest of the status. A layout that
+ * stops a deploy does not cut the status short: the run fails with the same
+ * line once everything has been read.
+ */
+export async function underDeployLine(
+  exchange: LayoutExchange & { layout: number },
+  say: (line: string) => void,
+  rest: () => Promise<void>,
+): Promise<void> {
+  const readiness = deployReadiness(exchange);
+  say(readiness.text);
+  await rest();
+  if (!readiness.ready) throw new Error(readiness.text);
 }
 
 /** The seats the next scan call asks for: a full call, or what is left of the ledger. */

@@ -120,7 +120,7 @@ import {
   type RestorableStep,
   type SentRecord,
 } from "./launch";
-import { deployReadiness, layoutStatus } from "./layouting";
+import { layoutStatus, underDeployLine } from "./layouting";
 import { shown } from "./leaving";
 import { triggerBookStatus } from "./triggerbooks";
 import {
@@ -1405,9 +1405,21 @@ async function status(on: Target): Promise<void> {
   );
   shown("layout", layout.layout);
   shown("layout scan", layout.scan);
-  const readiness = deployReadiness(exchange);
-  shown("deploy", readiness.text);
-  if (!readiness.ready) throw new Error(readiness.text);
+  await underDeployLine(
+    exchange,
+    (line) => shown("deploy", line),
+    () => exchangeStatus(on, stranger, exchange, clock),
+  );
+}
+
+/** What the status says after its deploy line, on every layout. */
+async function exchangeStatus(
+  on: Target,
+  stranger: Connection,
+  exchange: Exchange,
+  clock: number,
+): Promise<void> {
+  const { addresses } = on.instructions;
   shown(
     "seats a day",
     `${exchange.maxSeatsPerDay}, ${exchange.seatsOpened} opened on day ${exchange.seatsDay}`,

@@ -2,7 +2,9 @@ import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { expect } from "chai";
 import {
   AddressesV4,
+  EXCHANGE_LAYOUT_NEXT,
   InstructionsV4,
+  LAYOUT_FROZEN,
   MAX_FIRES_PER_PASS,
   MAX_SEATS,
   PERP_TRIGGER_BOOK_LEN,
@@ -20,6 +22,7 @@ import {
   layoutStatus,
   nextScanCount,
   scanLedger,
+  underDeployLine,
   type LayoutExchange,
 } from "../ops/layouting";
 import {
@@ -626,7 +629,7 @@ describe("the layout command", () => {
     ).to.include("NOT A LAYOUT");
   });
 
-  it("reports ready to deploy only on NWX2 or NWX3, and says which, and stops on any other layout", () => {
+  it("says which of NWX2 and NWX3 the layout is, and stops on a layout it does not know", () => {
     const before = deployReadiness(base);
     expect(before.ready).to.equal(true);
     expect(before.text).to.equal(
@@ -650,6 +653,75 @@ describe("the layout command", () => {
       expect(unknown.text).to.include("STOP");
       expect(unknown.text).to.include("neither NWX2");
     }
+  });
+
+  const onNextLayout = {
+    ...base,
+    layoutState: "unmigrated" as const,
+    layout: EXCHANGE_LAYOUT_NEXT,
+  };
+  const frozenMidMove = {
+    ...base,
+    layoutState: "unmigrated" as const,
+    layout: LAYOUT_FROZEN,
+    seatCapacity: null,
+  };
+
+  async function statusOf(exchange: LayoutExchange & { layout: number }) {
+    const printed: string[] = [];
+    const failure = await underDeployLine(
+      exchange,
+      (line) => printed.push(line),
+      async () => {
+        printed.push("the rest");
+      },
+    ).then(
+      () => null,
+      (error: Error) => error.message,
+    );
+    return { printed, failure };
+  }
+
+  it("names the next layout and the frozen one in the status command's layout lines", () => {
+    expect(
+      layoutStatus(onNextLayout, { cursor: 2_048, capacity: 2_048 }),
+    ).to.deep.equal({
+      layout: "NWX4, active: the next layout",
+      scan: "2048 of 2048 seats read, complete (the ledger held 2048 when it began)",
+    });
+    expect(layoutStatus(onNextLayout, null).scan).to.equal("none (not needed)");
+    expect(layoutStatus(frozenMidMove, null)).to.deep.equal({
+      layout: "NWM4, FROZEN: the move to the next layout is under way",
+      scan: "none",
+    });
+  });
+
+  it("goes on to print the rest of the status on the next layout", async () => {
+    const { printed, failure } = await statusOf(onNextLayout);
+    expect(failure).to.equal(null);
+    expect(printed).to.deep.equal([
+      "the layout is NWX4, the next layout: only a build that runs it may be deployed here, so repair is forward only",
+      "the rest",
+    ]);
+  });
+
+  it("prints the rest of the status of a frozen exchange and still stops a deploy", async () => {
+    const stop =
+      "STOP, do not deploy: the layout is NWM4, the move to the next layout is frozen mid-way. Finish or abort the move first";
+    expect(await statusOf(frozenMidMove)).to.deep.equal({
+      printed: [stop, "the rest"],
+      failure: stop,
+    });
+  });
+
+  it("prints the rest of the status on a layout it does not know and still stops a deploy", async () => {
+    const { printed, failure } = await statusOf({
+      ...base,
+      layoutState: "unmigrated",
+      layout: 0,
+    });
+    expect(printed[1]).to.equal("the rest");
+    expect(failure).to.include("STOP").and.equal(printed[0]);
   });
 });
 
