@@ -16,17 +16,6 @@ fn risks_without(w: &World, market: usize) -> Vec<MarketRisk> {
     risks
 }
 
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: w.quote_ok,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    }
-}
-
 /// Two perp markets. `holder` is long on market 1 and holds a spot balance, `other`
 /// is long on market 0, and `maker` is short on both.
 struct TwoMarkets {
@@ -69,7 +58,7 @@ fn a_position_on_a_market_the_caller_left_out_refuses_every_decision_that_values
     } = two_markets();
     let before = w.bytes();
     let risks = risks_without(&w, second);
-    let env = env_of(&w, &risks);
+    let env = w.env(&risks);
     let key = w.key(holder);
     let trader = Trader {
         seat: holder,
@@ -142,7 +131,7 @@ fn a_target_valued_on_a_market_left_out_is_nothing_to_liquidate_and_never_an_err
     let keeper = funded(&mut w, 1_000_000);
     let before = w.bytes();
     let risks = risks_without(&w, second);
-    let env = env_of(&w, &risks);
+    let env = w.env(&risks);
     let key = w.key(keeper);
     let request = LiquidationRequest {
         target: holder,

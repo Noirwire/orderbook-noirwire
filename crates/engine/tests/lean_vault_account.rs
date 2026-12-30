@@ -124,17 +124,6 @@ struct Rig {
     shortfall: bool,
 }
 
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    }
-}
-
 fn reply<T>(result: EngineResult<T>, ok: impl FnOnce(T) -> String) -> String {
     match result {
         Ok(value) => ok(value),
@@ -237,7 +226,7 @@ impl Rig {
         let seat = self.funder;
         let owner = self.w.key(seat);
         let risks = self.w.risks();
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
         let funder = Trader {
             seat,
@@ -260,7 +249,7 @@ impl Rig {
         let seat = self.seat_of(owner);
         let signer = key(owner);
         let risks = self.w.risks();
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
         let requester = Trader {
             seat,
@@ -292,7 +281,7 @@ impl Rig {
 
     fn close(&mut self) -> EngineResult<VaultClose> {
         let risks = self.w.risks();
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
         let (vault, core) = (&mut self.vault, &mut self.core);
         vault.close_epoch(core, &mut ledger, None, &env, &VAULT_OWNER)
@@ -320,18 +309,6 @@ impl Rig {
             equity - (required + 9_999) / 10_000
         };
         format!("close {now} {equity} {room}")
-    }
-}
-
-impl LeanProcess {
-    fn ask(&mut self, line: &str) -> Result<(String, String), String> {
-        self.send_line(line)?;
-        let reply = self.read_line()?;
-        if reply.starts_with("error") {
-            return Err(format!("the model did not read {line:?}"));
-        }
-        let state = self.read_line()?;
-        Ok((reply, state))
     }
 }
 
@@ -494,7 +471,7 @@ fn start(binary: &str, case: &Case) -> Result<(LeanProcess, Rig, String), String
         limits_line(&case.limits),
         case.start
     );
-    let (reply, state) = model.ask(&line)?;
+    let (reply, state) = model.answer_and_state(&line)?;
     if reply != "ok" {
         return Err(format!("{line}: model {reply:?}"));
     }
@@ -507,7 +484,7 @@ fn run(binary: &str, case: &Case) -> Result<Rig, String> {
     for (at, step) in case.steps.iter().enumerate() {
         let context = |why: String| format!("step {at} {step:?}: {why}");
         if let Some((line, ours)) = run_engine(&mut rig, step).map_err(context)? {
-            let (theirs, next) = model.ask(&line)?;
+            let (theirs, next) = model.answer_and_state(&line)?;
             if ours != theirs {
                 return Err(context(format!(
                     "{line}: engine {ours:?}, model {theirs:?}"
@@ -947,7 +924,7 @@ fn the_vault_account_agrees_with_the_lean_model_on_its_vectors() {
     let refused = VaultState::zeroed().init((2, 3), &broken, 0);
     let mut model = LeanProcess::start(&binary).unwrap();
     let (reply, _) = model
-        .ask(&format!("init {ENTRIES} {} 0", limits_line(&broken)))
+        .answer_and_state(&format!("init {ENTRIES} {} 0", limits_line(&broken)))
         .unwrap();
     assert_eq!(
         (done(refused), reply),

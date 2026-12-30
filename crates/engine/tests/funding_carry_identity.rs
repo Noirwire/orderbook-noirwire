@@ -8,6 +8,7 @@
 
 mod common;
 
+use common::rig::env_of;
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -99,14 +100,7 @@ fn interval_from(
         asks: &mut [],
         price: &price,
     };
-    let env = Env {
-        now: START,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: &[],
-        hash: sha,
-    };
+    let env = env_of(START, &[]);
     let incident: Incident = bytemuck::Zeroable::zeroed();
     assert_eq!(update_funding(&mut view, &incident, &env), Ok(true));
     (book.funding_index, book.funding_carry)

@@ -61,14 +61,7 @@ fn request(worst_price: u64, max_takeovers: u8) -> AccountsRequest {
 
 fn call(w: &mut World, liquidator: u32, request: &AccountsRequest) -> AccountsOutcome {
     let risks = w.risks();
-    let env = Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = w.env(&risks);
     let key = w.key(liquidator);
     let mut view = w.markets[0].as_mut();
     let mut ledger = ledger(&mut w.header, &mut w.seats);

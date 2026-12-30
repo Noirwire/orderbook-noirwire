@@ -17,6 +17,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::rig::{page, risks_of, store};
 use common::*;
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
@@ -72,49 +73,6 @@ struct Cast {
     bob: u32,
     dave: u32,
     stop: ExitHandle,
-}
-
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice()));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] = core::array::from_fn(|_| supplied.next());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::known(0));
-    store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: w.quote_ok,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    }
 }
 
 fn trader(seat: u32, owner: &[u8; 32]) -> Trader<'_> {
@@ -251,12 +209,7 @@ impl Rig {
     }
 
     fn set_mark(&mut self, m: usize, price: u64) {
-        let now = self.w.now;
-        self.w.markets[m].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(m, price);
     }
 
     fn mark(&self, m: usize) -> Option<u64> {
@@ -278,7 +231,7 @@ impl Rig {
         order: NewOrder,
     ) -> EngineResult<PlaceOutcome> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
         let w = &mut self.w;
@@ -315,7 +268,7 @@ impl Rig {
     ) -> EngineResult<PlaceOutcome> {
         let owner = self.key(seat);
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let w = &mut self.w;
         let mut view = w.markets[m].as_mut();
@@ -370,7 +323,7 @@ impl Rig {
         hold: &Hold<'_>,
     ) -> EngineResult<()> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
         let trader = trader(seat, &owner);
@@ -422,7 +375,7 @@ impl Rig {
         inflow_open: bool,
     ) -> EngineResult<i64> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
         let overflow = pooled.then_some(&mut store);
@@ -438,7 +391,7 @@ impl Rig {
         request: LiquidationRequest,
     ) -> EngineResult<LiquidationOutcome> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let w = &mut self.w;
         let mut view = w.markets[m].as_mut();
@@ -465,7 +418,7 @@ impl Rig {
         request: RangeRequest,
     ) -> EngineResult<RangeOutcome> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let w = &mut self.w;
         let mut view = w.markets[m].as_mut();
@@ -492,7 +445,7 @@ impl Rig {
         range: RangeRequest,
     ) -> EngineResult<AccountsOutcome> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let w = &mut self.w;
         let mut view = w.markets[m].as_mut();
@@ -731,7 +684,7 @@ impl Rig {
 
     fn fire(&mut self, m: usize, max: usize) -> EngineResult<ExitPass> {
         let risks = risks_of(&self.w);
-        let env = env_of(&self.w, &risks);
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
         let w = &mut self.w;

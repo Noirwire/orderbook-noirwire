@@ -8,6 +8,7 @@ mod common;
 
 use bytemuck::Zeroable;
 use common::pool::reserve_mark;
+use common::rig::{env_of, page, risks_of};
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -28,16 +29,6 @@ struct Pooled {
     undo: Vec<BodyUndo>,
 }
 
-/// A page of `slots` slots with no kind limit and no reserve.
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
 fn store<'a>(
     rows: &'a mut [u8],
     pages: &'a mut [Vec<u64>],
@@ -52,26 +43,6 @@ fn store<'a>(
     let mut store = OverflowStore::new(rows, pages, undo).unwrap();
     store.set_group_waits(GroupWaits::known(0));
     store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of(now: i64, risks: &[MarketRisk]) -> Env<'_> {
-    Env {
-        now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
 }
 
 /// Perp markets without fees or funding, so every number below is position arithmetic,
@@ -304,12 +275,7 @@ impl Pooled {
     }
 
     fn set_mark(&mut self, m: usize, price: u64) {
-        let now = self.w.now;
-        self.w.markets[m].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(m, price);
     }
 
     /// Custody against every seat's collateral and positions, inline and overflow, each

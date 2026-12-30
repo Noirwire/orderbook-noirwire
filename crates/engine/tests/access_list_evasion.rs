@@ -3,14 +3,6 @@ mod common;
 use common::*;
 use noirwire_orderbook_engine::*;
 
-fn access(maker_markets: u8, taker_markets: u8, blocked: bool) -> SeatAccess {
-    SeatAccess {
-        maker_markets,
-        taker_markets,
-        blocked,
-    }
-}
-
 fn book_orders(w: &World, m: usize, seat: u32) -> Vec<Order> {
     let state = &w.markets[m];
     [Side::Bid, Side::Ask]

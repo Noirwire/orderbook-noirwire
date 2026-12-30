@@ -74,14 +74,7 @@ fn rows(s: &Setup, closed_at: Option<i64>) -> Vec<MarketRisk> {
 }
 
 fn liquidate_under(s: &mut Setup, market: usize, risks: &[MarketRisk]) -> LiquidationOutcome {
-    let env = Env {
-        now: s.w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: s.w.max_steps,
-        markets: risks,
-        hash: sha,
-    };
+    let env = s.w.env(risks);
     let key = s.w.key(s.keeper);
     let request = LiquidationRequest {
         target: s.long,

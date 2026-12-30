@@ -8,12 +8,6 @@ use common::*;
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
 
-fn funded(w: &mut World, collateral: u64) -> u32 {
-    let seat = w.open();
-    w.deposit(seat, Asset::Collateral, collateral).unwrap();
-    seat
-}
-
 /// The shortfall freeze (RULES 6: a recorded shortfall stops collateral
 /// withdrawals) leaves spot balances of the collateral token out, by design.
 ///

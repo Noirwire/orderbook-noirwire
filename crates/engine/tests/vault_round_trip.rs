@@ -20,17 +20,6 @@ struct Rig {
     core: Box<Vault>,
 }
 
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: w.quote_ok,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    }
-}
-
 impl Rig {
     /// A vault bootstrapped with `equity` atoms for `locked` shares, then given
     /// `donation` atoms, so that a share is worth any ratio of the three.
@@ -60,7 +49,7 @@ impl Rig {
         let key = rig.w.key(operator);
         rig.call(|vault, core, w| {
             let risks = w.risks();
-            let env = env_of(w, &risks);
+            let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let funder = Trader {
                 seat: operator,
@@ -103,7 +92,7 @@ impl Rig {
         let key = self.w.key(seat);
         self.call(|vault, core, w| {
             let risks = w.risks();
-            let env = env_of(w, &risks);
+            let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let requester = Trader { seat, owner: &key };
             vault.request_deposit(
@@ -133,7 +122,7 @@ impl Rig {
         self.w.now = self.vault.next_cutoff;
         self.call(|vault, core, w| {
             let risks = w.risks();
-            let env = env_of(w, &risks);
+            let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             vault.close_epoch(core, &mut ledger, None, &env, &VAULT_OWNER)
         })

@@ -18,17 +18,6 @@ const NO_ROOM: LossRules = LossRules {
     debt_marks: None,
 };
 
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    }
-}
-
 /// Every atom a seat holds or is owed by its open positions, summed over the table:
 /// collateral plus each slot's quote, which a trade moves between two seats and a close
 /// moves into collateral.
@@ -79,7 +68,7 @@ fn liquidate_sized(
     size: u64,
     rules: &LossRules,
 ) -> (LiquidationOutcome, LossTally) {
-    let env = env_of(w, risks);
+    let env = w.env(risks);
     let key = w.key(liquidator);
     let long = base(w, target, m) > 0;
     let request = LiquidationRequest {
@@ -117,7 +106,7 @@ fn liquidate_sized(
 
 fn withdraw_under(w: &mut World, seat: u32, amount: u64, hold: &Hold<'_>) -> EngineResult<()> {
     let risks = w.risks();
-    let env = env_of(w, &risks);
+    let env = w.env(&risks);
     let key = w.key(seat);
     let mut ledger = ledger(&mut w.header, &mut w.seats);
     let done = withdraw_held(
@@ -614,7 +603,7 @@ fn penalty_income_in_a_sweep_never_widens_the_room() {
     buy_from(&mut w, m, bankrupt, maker, MARK, 50);
     w.set_price(m, 820);
     let risks = w.risks();
-    let env = env_of(&w, &risks);
+    let env = w.env(&risks);
     let key = w.key(keeper);
     let request = RangeRequest {
         start: healthy_ish,

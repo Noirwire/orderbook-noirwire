@@ -367,14 +367,7 @@ fn a_range_refuses_a_liquidator_that_is_not_the_owner_of_its_seat() {
     let before = staged.world.bytes();
     let thief = [0xEE; 32];
     let risks = staged.world.risks();
-    let env = Env {
-        now: staged.world.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = staged.world.env(&risks);
     let world = &mut staged.world;
     let mut market = world.markets[staged.market].as_mut();
     let mut ledger = ledger(&mut world.header, &mut world.seats);
@@ -515,14 +508,7 @@ fn on_the_engine<T>(
 ) -> T {
     let key = world.key(liquidator);
     let risks = world.risks();
-    let env = Env {
-        now: world.now,
-        exchange_paused: world.paused,
-        quote_ok: world.quote_ok,
-        max_steps: world.max_steps,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = world.env(&risks);
     let mut view = world.markets[market].as_mut();
     let mut ledger = ledger(&mut world.header, &mut world.seats);
     let mut journal = Journal::new(&mut world.journal);

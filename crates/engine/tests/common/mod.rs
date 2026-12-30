@@ -2,6 +2,7 @@
 
 pub mod lean;
 pub mod pool;
+pub mod rig;
 
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::*;
@@ -153,6 +154,14 @@ pub fn funded(w: &mut World, collateral: u64) -> u32 {
     let seat = w.open();
     w.deposit(seat, Asset::Collateral, collateral).unwrap();
     seat
+}
+
+pub fn access(maker_markets: u8, taker_markets: u8, blocked: bool) -> SeatAccess {
+    SeatAccess {
+        maker_markets,
+        taker_markets,
+        blocked,
+    }
 }
 
 /// `buyer` takes `size` lots from `seller`'s resting ask at `price`.
@@ -568,7 +577,7 @@ impl World {
         self.withdraw_as(seat, self.key(seat), asset, amount)
     }
 
-    fn env<'a>(&self, risks: &'a [MarketRisk]) -> Env<'a> {
+    pub fn env<'a>(&self, risks: &'a [MarketRisk]) -> Env<'a> {
         Env {
             now: self.now,
             exchange_paused: self.paused,
@@ -1430,12 +1439,17 @@ impl World {
     /// Writes the mark directly, stamped with the current time, so a test can stage any
     /// move of the market without the feed's own limits or the reset's status change.
     pub fn set_price(&mut self, market: usize, price: u64) {
+        self.set_mark(market, price);
+        self.check_invariants();
+    }
+
+    /// `set_price` without the invariant check.
+    pub fn set_mark(&mut self, market: usize, price: u64) {
         self.markets[market].price = Price {
             price,
             publish_time: self.now,
             accepted_at: self.now,
         };
-        self.check_invariants();
     }
 
     pub fn snapshot_as(

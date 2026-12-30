@@ -28,6 +28,7 @@ mod common;
 
 use bytemuck::Zeroable;
 use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
+use common::rig::{page, risks_of, store};
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -63,49 +64,6 @@ const ARMED_BY_FILLS: usize = 4;
 const PARKED: usize = 5;
 const REARMED: usize = 6;
 const BEST_EFFORT: usize = 7;
-
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice()));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] = core::array::from_fn(|_| supplied.next());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::known(0));
-    store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
-}
 
 /// A perp with no fee or funding, and bands wide enough for the resting orders to be
 /// filled at any mark the cases reach.
@@ -186,7 +144,7 @@ impl Rig {
         let key = self.w.key(seat);
         let w = &mut self.w;
         let risks = risks_of(w);
-        let env = env_of(w, &risks);
+        let env = w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
         let mut view = w.markets[0].as_mut();
@@ -222,12 +180,7 @@ impl Rig {
     }
 
     fn set_mark(&mut self, price: u64) {
-        let now = self.w.now;
-        self.w.markets[0].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(0, price);
         self.quotes(true);
     }
 
@@ -378,7 +331,7 @@ impl Rig {
     fn fire(&mut self, max: usize) -> ExitPass {
         let w = &mut self.w;
         let risks = risks_of(w);
-        let env = env_of(w, &risks);
+        let env = w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
         let mut view = w.markets[0].as_mut();

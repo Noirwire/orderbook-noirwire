@@ -72,14 +72,7 @@ fn health(w: &World, m: usize) -> u8 {
 /// one side of a wound-down position is settled and the other is not.
 fn withdraw_mid_wind_down(w: &mut World, seat: u32, amount: u64) -> EngineResult<()> {
     let risks = w.risks();
-    let env = Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = w.env(&risks);
     let key = w.key(seat);
     let mut ledger = ledger(&mut w.header, &mut w.seats);
     withdraw_held(

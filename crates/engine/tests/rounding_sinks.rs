@@ -8,6 +8,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::rig::{env_of, page, risks_of, store};
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -177,17 +178,6 @@ struct VaultRig {
     core: Box<Vault>,
 }
 
-fn vault_env<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
-}
-
 impl VaultRig {
     /// A vault open to anyone on a fee-free perp with a tick of one, bootstrapped with
     /// `boot` atoms for `boot` shares.
@@ -216,7 +206,7 @@ impl VaultRig {
         let mut core = Box::new(Vault::new(0, 0, 0, 0, VAULT_SHARE_MAX).unwrap());
         let key = w.key(operator);
         let risks = w.risks();
-        let env = vault_env(&w, &risks);
+        let env = env_of(w.now, &risks);
         vault
             .bootstrap(
                 &mut core,
@@ -239,7 +229,7 @@ impl VaultRig {
     fn deposit(&mut self, seat: u32, amount: u64) {
         let key = self.w.key(seat);
         let risks = self.w.risks();
-        let env = vault_env(&self.w, &risks);
+        let env = env_of(self.w.now, &risks);
         let w = &mut self.w;
         self.vault
             .request_deposit(
@@ -270,7 +260,7 @@ impl VaultRig {
             market.price.publish_time = now;
         }
         let risks = self.w.risks();
-        let env = vault_env(&self.w, &risks);
+        let env = env_of(self.w.now, &risks);
         let w = &mut self.w;
         let closed = self
             .vault
@@ -556,14 +546,7 @@ fn liquidate_with_the_house(
     house: u32,
 ) -> (LiquidationOutcome, LossTally) {
     let risks = w.risks();
-    let env = Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = w.env(&risks);
     let key = w.key(keeper);
     let request = LiquidationRequest {
         target,
@@ -674,30 +657,6 @@ struct Exits {
     heap: Vec<u8>,
 }
 
-fn page() -> Vec<u64> {
-    let slots = 32u32;
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice()));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] = core::array::from_fn(|_| supplied.next());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::known(0));
-    store
-}
-
 fn take_share(trigger: u64, share_bps: u16) -> ExitSpec {
     ExitSpec {
         kind: EXIT_TAKE_PROFIT,
@@ -732,7 +691,7 @@ impl Exits {
         let mut r = Exits {
             w,
             rows: vec![0; EXIT_SEATS * SIDECAR_ROW_LEN],
-            pages: (0..HOME_PAGES).map(|_| page()).collect(),
+            pages: (0..HOME_PAGES).map(|_| page(32)).collect(),
             undo: vec![BodyUndo::zeroed(); OVERFLOW_UNDO_ENTRIES],
             heap,
         };
@@ -743,17 +702,8 @@ impl Exits {
         (r, owner, seller)
     }
 
-    fn risks(&self) -> Vec<MarketRisk> {
-        let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-        for market in &self.w.markets {
-            risks[usize::from(market.params.market_id)] =
-                MarketRisk::new(&market.params, &market.price, &market.book);
-        }
-        risks
-    }
-
     fn mark(&self) -> Option<u64> {
-        self.risks()[0].usable_mark(self.w.now)
+        risks_of(&self.w)[0].usable_mark(self.w.now)
     }
 
     fn check(&self) {
@@ -768,16 +718,9 @@ impl Exits {
 
     fn place(&mut self, seat: u32, order: NewOrder) -> PlaceOutcome {
         let key = self.w.key(seat);
-        let risks = self.risks();
+        let risks = risks_of(&self.w);
         let w = &mut self.w;
-        let env = Env {
-            now: w.now,
-            exchange_paused: false,
-            quote_ok: true,
-            max_steps: 8,
-            markets: &risks,
-            hash: sha,
-        };
+        let env = env_of(w.now, &risks);
         let placed = {
             let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
             let mut heap = TriggerHeap::open(&mut self.heap).unwrap();

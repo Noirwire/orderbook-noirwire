@@ -14,12 +14,6 @@ use noirwire_orderbook_engine::*;
 /// less the 300 of taker fee the fee seat holds and pays first (RULES 8.5).
 const UNCOVERED: i128 = 39_500;
 
-fn funded(w: &mut World, collateral: u64) -> u32 {
-    let seat = w.open();
-    w.deposit(seat, Asset::Collateral, collateral).unwrap();
-    seat
-}
-
 fn shared_custody(w: &World) -> i128 {
     w.custody_collateral + w.custody_spot[0] as i128
 }

@@ -200,21 +200,9 @@ impl Rig {
     }
 }
 
-impl LeanProcess {
-    fn ask(&mut self, line: &str) -> Result<(String, String), String> {
-        self.send_line(line)?;
-        let reply = self.read_line()?;
-        if reply.starts_with("error") {
-            return Err(format!("the model did not read {line:?}"));
-        }
-        let state = self.read_line()?;
-        Ok((reply, state))
-    }
-}
-
 /// Sends `line` and checks the reply against `ours`; returns the model's state.
 fn send(model: &mut LeanProcess, line: &str, ours: &str) -> Result<String, String> {
-    let (reply, state) = model.ask(line)?;
+    let (reply, state) = model.answer_and_state(line)?;
     if reply != ours {
         return Err(format!("{line}: engine {ours:?}, model {reply:?}"));
     }

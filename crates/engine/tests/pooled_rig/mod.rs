@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use super::common::rig::{env_of, page, risks_of, store_with, wide_in};
 use super::common::*;
 use bytemuck::Zeroable;
 use noirwire_orderbook_engine::*;
@@ -15,48 +16,6 @@ pub struct Rig {
     /// The wait bits every call writes into the seats it touches; none leaves the store
     /// without them.
     pub waits: Option<GroupWaits>,
-}
-
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] =
-        core::array::from_fn(|_| supplied.next().flatten());
-    OverflowStore::new(rows, pages, undo).unwrap()
-}
-
-pub fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of(now: i64, risks: &[MarketRisk]) -> Env<'_> {
-    Env {
-        now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
 }
 
 impl Rig {
@@ -91,12 +50,7 @@ impl Rig {
     }
 
     pub fn set_mark(&mut self, market: usize, price: u64) {
-        let now = self.w.now;
-        self.w.markets[market].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(market, price);
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -114,10 +68,7 @@ impl Rig {
     ) -> EngineResult<T> {
         let before = self.snapshot();
         let result = {
-            let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
-            if let Some(waits) = self.waits {
-                store.set_group_waits(waits);
-            }
+            let mut store = store_with(&mut self.rows, &mut self.pages, &mut self.undo, self.waits);
             call(&mut self.w, &mut store)
         };
         if result.is_err() {
@@ -379,20 +330,12 @@ impl Rig {
     }
 
     pub fn house_lots(&mut self, record: HouseSeat, market: usize) -> i64 {
-        let store = store(&mut self.rows, &mut self.pages, &mut self.undo);
+        let store = store_with(&mut self.rows, &mut self.pages, &mut self.undo, None);
         house_lots(&self.w.seats, Some(&store), record, market as u8).unwrap()
     }
 
     pub fn wide(&self, seat: u32) -> Wide {
-        let mut rows = self.rows.clone();
-        let mut pages = self.pages.clone();
-        let mut undo = self.undo.clone();
-        let store = store(&mut rows, &mut pages, &mut undo);
-        let stored = self.w.seats[seat as usize];
-        Wide {
-            overflow: store.load(seat, &stored).unwrap(),
-            ..Wide::inline(stored)
-        }
+        wide_in(&self.w, &self.rows, &self.pages, &self.undo, seat)
     }
 
     pub fn open_seats(&self) -> Vec<u32> {

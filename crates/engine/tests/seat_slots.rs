@@ -34,14 +34,6 @@ fn weak_long(w: &mut World, m: usize, maker: u32, size: u64) -> u32 {
 
 type Damage = Box<dyn Fn(&mut World)>;
 
-fn access(maker_markets: u8, taker_markets: u8, blocked: bool) -> SeatAccess {
-    SeatAccess {
-        maker_markets,
-        taker_markets,
-        blocked,
-    }
-}
-
 #[test]
 fn a_fresh_list_hands_out_the_lowest_seat_first_and_a_full_table_refuses() {
     let mut w = World::new(5, 8);

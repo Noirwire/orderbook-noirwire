@@ -6,6 +6,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::rig::{env_of, page, risks_of, store, wide_in};
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -33,50 +34,6 @@ struct Iso {
     steps: u32,
     /// `Env::exchange_paused` of a move.
     paused: bool,
-}
-
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] =
-        core::array::from_fn(|_| supplied.next().flatten());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::known(0));
-    store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of(now: i64, risks: &[MarketRisk]) -> Env<'_> {
-    Env {
-        now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
 }
 
 /// Five times leverage, 2,000 bps of initial margin and 500 of maintenance, a 10 bps
@@ -142,12 +99,7 @@ impl Iso {
     }
 
     fn set_mark(&mut self, m: usize, price: u64) {
-        let now = self.w.now;
-        self.w.markets[m].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(m, price);
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -552,16 +504,7 @@ impl Iso {
     }
 
     fn wide(&self, seat: u32) -> Wide {
-        let mut rows = self.rows.clone();
-        let mut pages = self.pages.clone();
-        let mut undo = self.undo.clone();
-        let store = store(&mut rows, &mut pages, &mut undo);
-        let stored = self.w.seats[seat as usize];
-        let overflow = store.load(seat, &stored).unwrap();
-        Wide {
-            overflow,
-            ..Wide::inline(stored)
-        }
+        wide_in(&self.w, &self.rows, &self.pages, &self.undo, seat)
     }
 
     fn cash(&self, seat: u32, m: usize) -> i64 {

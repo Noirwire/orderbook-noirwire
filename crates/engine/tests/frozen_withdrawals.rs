@@ -97,14 +97,7 @@ fn withdraw_under(
     amount: u64,
     hold: &Hold<'_>,
 ) -> EngineResult<()> {
-    let env = Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: rows,
-        hash: sha,
-    };
+    let env = w.env(rows);
     let key = w.key(seat);
     let before = w.bytes();
     let done = withdraw_held(
@@ -244,14 +237,7 @@ fn the_debit_a_move_or_a_vault_cash_move_makes_values_no_frozen_mark() {
     d.w.now += SILENT;
     let rows = d.closed();
     let key = d.w.key(d.seat);
-    let env = Env {
-        now: d.w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: d.w.max_steps,
-        markets: &rows,
-        hash: sha,
-    };
+    let env = d.w.env(&rows);
     let before = d.w.bytes();
     assert_eq!(
         withdraw(

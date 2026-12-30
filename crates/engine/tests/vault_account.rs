@@ -32,17 +32,6 @@ struct Rig {
     operator: u32,
 }
 
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: w.quote_ok,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    }
-}
-
 impl Rig {
     /// A vault on a world with one perp market, its operator funded with `operator_cash`,
     /// bootstrapped with `BOOT` atoms for `BOOT` locked shares.
@@ -78,7 +67,7 @@ impl Rig {
         let key = self.w.key(seat);
         self.checked(|vault, core, w| {
             let risks = w.risks();
-            let env = env_of(w, &risks);
+            let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let funder = Trader { seat, owner: &key };
             vault.bootstrap(
@@ -98,7 +87,7 @@ impl Rig {
         let key = self.w.key(seat);
         self.checked(|vault, core, w| {
             let risks = w.risks();
-            let env = env_of(w, &risks);
+            let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             let requester = Trader { seat, owner: &key };
             vault.request_deposit(
@@ -139,7 +128,7 @@ impl Rig {
     fn close(&mut self) -> EngineResult<VaultClose> {
         self.checked(|vault, core, w| {
             let risks = w.risks();
-            let env = env_of(w, &risks);
+            let env = w.env(&risks);
             let mut ledger = ledger(&mut w.header, &mut w.seats);
             vault.close_epoch(core, &mut ledger, None, &env, &VAULT_OWNER)
         })
@@ -463,7 +452,7 @@ fn a_vault_seat_is_never_a_requester_or_a_claimant() {
     let key = rig.w.key(holder);
     let stolen = rig.checked(|vault, core, w| {
         let risks = w.risks();
-        let env = env_of(w, &risks);
+        let env = w.env(&risks);
         let mut ledger = ledger(&mut w.header, &mut w.seats);
         let requester = Trader {
             seat: other,

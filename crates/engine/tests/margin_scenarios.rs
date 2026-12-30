@@ -11,9 +11,10 @@
 mod common;
 mod pooled_rig;
 
+use common::rig::risks_of;
 use common::*;
 use noirwire_orderbook_engine::*;
-use pooled_rig::{risks_of, Rig};
+use pooled_rig::Rig;
 
 const PLENTY: u64 = 100_000_000;
 const ISO: usize = 0;

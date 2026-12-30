@@ -7,6 +7,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::rig::{page, risks_of, store, wide_in};
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -44,39 +45,6 @@ struct Rig {
     /// Whether order and liquidation calls open places (`OverflowStore::open_places`), as
     /// the program does while attached exits are open.
     places: bool,
-}
-
-/// A page of `slots` slots with no kind limit and no reserve.
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice()));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] = core::array::from_fn(|_| supplied.next());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::known(0));
-    store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
 }
 
 /// A perp without fees or funding, so every number below is position arithmetic.
@@ -185,7 +153,7 @@ impl Rig {
         let key = self.w.key(seat);
         let w = &mut self.w;
         let risks = risks_of(w);
-        let env = env_of(w, &risks);
+        let env = w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         if self.places {
             store.open_places();
@@ -238,7 +206,7 @@ impl Rig {
         let risks = risks_of(w);
         let env = Env {
             max_steps,
-            ..env_of(w, &risks)
+            ..w.env(&risks)
         };
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         if self.places {
@@ -271,7 +239,7 @@ impl Rig {
         let key = self.w.key(seat);
         let w = &mut self.w;
         let risks = risks_of(w);
-        let env = env_of(w, &risks);
+        let env = w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut view = w.markets[m].as_mut();
         let mut ledger = ledger(&mut w.header, &mut w.seats);
@@ -325,7 +293,7 @@ impl Rig {
         };
         let w = &mut self.w;
         let risks = risks_of(w);
-        let env = env_of(w, &risks);
+        let env = w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         if self.places {
             store.open_places();
@@ -350,12 +318,7 @@ impl Rig {
     }
 
     fn set_mark(&mut self, m: usize, price: u64) {
-        let now = self.w.now;
-        self.w.markets[m].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(m, price);
     }
 
     fn mark(&self, m: usize) -> Option<u64> {
@@ -550,7 +513,7 @@ impl Rig {
         }
         let env = Env {
             max_steps: call.max_steps,
-            ..env_of(w, &risks)
+            ..w.env(&risks)
         };
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut heap = TriggerHeap::open(&mut self.heap).unwrap();
@@ -597,15 +560,7 @@ impl Rig {
 
     /// The seat with its positions in the pool.
     fn wide(&self, seat: u32) -> Wide {
-        let mut rows = self.rows.clone();
-        let mut pages = self.pages.clone();
-        let mut undo = self.undo.clone();
-        let store = store(&mut rows, &mut pages, &mut undo);
-        let stored = self.w.seats[seat as usize];
-        Wide {
-            overflow: store.load(seat, &stored).unwrap(),
-            ..Wide::inline(stored)
-        }
+        wide_in(&self.w, &self.rows, &self.pages, &self.undo, seat)
     }
 
     /// The bodies of the seat's positions in the pool, in its chain's order.
@@ -942,17 +897,6 @@ impl Default for Call {
 fn list_at(bytes: &[u8], head: usize, count: usize) -> (Option<ExitHandle>, u8) {
     let stored = u64::from_le_bytes(bytes[head..head + 8].try_into().unwrap());
     (handle_from_stored(stored), bytes[count])
-}
-
-fn env_of<'a>(w: &World, risks: &'a [MarketRisk]) -> Env<'a> {
-    Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
 }
 
 /// Seat 2 long `LOTS` on market 0 at the mark from seat 3, and seat 4, the bidder that
@@ -1310,7 +1254,7 @@ fn a_stop_never_fires_for_the_next_owner_of_its_seat() {
     let collateral = r.w.seats[a as usize].collateral as u64;
     {
         let risks = risks_of(&r.w);
-        let env = env_of(&r.w, &risks);
+        let env = r.w.env(&risks);
         let mut ledger = ledger(&mut r.w.header, &mut r.w.seats);
         withdraw(
             &mut ledger,
@@ -1869,7 +1813,7 @@ fn a_seat_that_lists_an_exit_is_neither_released_nor_closed_until_the_exit_is_go
     let collateral = r.w.seats[a as usize].collateral as u64;
     {
         let risks = risks_of(&r.w);
-        let env = env_of(&r.w, &risks);
+        let env = r.w.env(&risks);
         let mut store = store(&mut r.rows, &mut r.pages, &mut r.undo);
         let mut ledger = ledger(&mut r.w.header, &mut r.w.seats);
         withdraw(

@@ -204,14 +204,7 @@ impl Rig {
         A: FnMut(&Due, &Fills, &PlaceOutcome),
     {
         let risks = self.w.risks();
-        let env = Env {
-            now: self.w.now,
-            exchange_paused: self.w.paused,
-            quote_ok: self.w.quote_ok,
-            max_steps: self.w.max_steps,
-            markets: &risks,
-            hash: sha,
-        };
+        let env = self.w.env(&risks);
         let mut view = self.w.markets[0].as_mut();
         let mut led = ledger(&mut self.w.header, &mut self.w.seats);
         let mut journal = Journal::new(&mut self.w.journal);

@@ -10,12 +10,6 @@ use common::*;
 use noirwire_orderbook_engine::EngineError as E;
 use noirwire_orderbook_engine::*;
 
-fn funded(w: &mut World, collateral: u64) -> u32 {
-    let seat = w.open();
-    w.deposit(seat, Asset::Collateral, collateral).unwrap();
-    seat
-}
-
 /// Opens a long of `size` lots at the mark of 1000 for `seat`, `other` taking
 /// the other side. Returns the taker fee paid.
 fn open_long(w: &mut World, m: usize, seat: u32, other: u32, size: u64) {

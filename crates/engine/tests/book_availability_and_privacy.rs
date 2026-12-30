@@ -19,26 +19,8 @@ const DEPLOY_CAPACITY: usize = ORDERS_PER_SIDE;
 
 fn deployment_perp(market_id: u8) -> MarketParams {
     MarketParams {
-        tick: 100,
-        base_lot: 1_000_000,
-        min_size: 1,
-        min_notional: 1_000_000,
-        band_bps: 400,
-        im_bps: 1_000,
-        mm_bps: 500,
-        taker_fee_bps: 5,
-        liq_penalty_bps: 200,
-        funding_cap_bps: 100,
-        max_move_bps: 250,
-        max_open_orders: 32,
-        max_price_age: 10,
-        funding_interval: 60,
-        min_publish_gap: 1,
-        open_interest_cap: 10_000_000,
-        liq_buffer_bps: 100,
-        liq_insurance_share_bps: 5_000,
-        fee_insurance_share_bps: 5_000,
-        ..perp_params(market_id)
+        position_cap: MAX_OPEN_INTEREST_CAP,
+        ..deployed_perp(market_id)
     }
 }
 
@@ -48,12 +30,6 @@ fn deployment_world(seats: usize) -> (World, usize) {
     let m = w.add_market(deployment_perp(0));
     w.set_price(m, DEPLOY_MARK);
     (w, m)
-}
-
-fn funded_seat(w: &mut World, collateral: u64) -> u32 {
-    let seat = w.open();
-    w.deposit(seat, Asset::Collateral, collateral).unwrap();
-    seat
 }
 
 /// The smallest size whose notional at `price` reaches the market's minimum.
@@ -83,7 +59,7 @@ fn far_away_orders_from_64_seats_lock_every_better_price_out_of_the_book() {
     let deposit = per_seat_margin + 40_000;
     let mut total_margin: i128 = 0;
     for _ in 0..attackers {
-        let seat = funded_seat(&mut w, deposit);
+        let seat = funded(&mut w, deposit);
         for _ in 0..16 {
             let rested = w
                 .place(m, seat, limit(Side::Bid, far_bid, bid_lots))
@@ -104,7 +80,7 @@ fn far_away_orders_from_64_seats_lock_every_better_price_out_of_the_book() {
         "about 215 nUSD of margin in all"
     );
 
-    let taker = funded_seat(&mut w, 100_000_000);
+    let taker = funded(&mut w, 100_000_000);
     let lowest_ask = DEPLOY_MARK - DEPLOY_MARK * 400 / 10_000;
     let reach = w
         .place(m, taker, ioc(Side::Ask, lowest_ask, bid_lots))
@@ -115,7 +91,7 @@ fn far_away_orders_from_64_seats_lock_every_better_price_out_of_the_book() {
         Err(E::PriceOutsideBand)
     );
 
-    let maker = funded_seat(&mut w, 100_000_000);
+    let maker = funded(&mut w, 100_000_000);
     let best_bid = w
         .place(m, maker, limit(Side::Bid, DEPLOY_MARK - 100, 10))
         .unwrap();
@@ -143,12 +119,12 @@ fn far_away_orders_from_64_seats_lock_every_better_price_out_of_the_book() {
 #[test]
 fn accepted_limit_one_seats_dead_orders_cost_the_next_taker_at_most_two_empty_attempts() {
     let (mut w, m) = deployment_world(16);
-    let honest_maker = funded_seat(&mut w, 100_000_000);
+    let honest_maker = funded(&mut w, 100_000_000);
     let honest_bid = DEPLOY_MARK - 1_000;
     w.place(m, honest_maker, limit(Side::Bid, honest_bid, 100))
         .unwrap();
 
-    let attacker = funded_seat(&mut w, 10_000_000);
+    let attacker = funded(&mut w, 10_000_000);
     let attacker_equity = w.equity(attacker);
     let junk_price = honest_bid + 100;
     let junk = expiring(limit(Side::Bid, junk_price, min_lots(junk_price)), w.now);
@@ -167,7 +143,7 @@ fn accepted_limit_one_seats_dead_orders_cost_the_next_taker_at_most_two_empty_at
     );
     w.now += 1;
 
-    let seller = funded_seat(&mut w, 100_000_000);
+    let seller = funded(&mut w, 100_000_000);
     for dead_left in [DEPLOY_STEPS, 0] {
         let empty = w.place(m, seller, ioc(Side::Ask, honest_bid, 100)).unwrap();
         assert_eq!(
@@ -232,11 +208,11 @@ fn accepted_limit_post_only_probes_read_the_best_ask_inside_the_band_and_nothing
     let mut readings = Vec::new();
     for resting_size in [min_lots(hidden_ask), 400] {
         let (mut w, m) = deployment_world(8);
-        let maker = funded_seat(&mut w, 100_000_000);
+        let maker = funded(&mut w, 100_000_000);
         w.place(m, maker, limit(Side::Ask, hidden_ask, resting_size))
             .unwrap();
         let book_before = w.markets[m].resting(Side::Ask);
-        let prober = funded_seat(&mut w, 2_000_000);
+        let prober = funded(&mut w, 2_000_000);
         let collateral = w.collateral(prober);
         let fill_seq = w.markets[m].book.next_fill_seq;
 
@@ -258,11 +234,11 @@ fn accepted_limit_post_only_probes_read_the_best_ask_inside_the_band_and_nothing
     assert_eq!(readings[0], readings[1], "the probes do not read the size");
 
     let (mut w, m) = deployment_world(8);
-    let maker = funded_seat(&mut w, 100_000_000);
+    let maker = funded(&mut w, 100_000_000);
     let band_edge = DEPLOY_MARK + DEPLOY_MARK * 400 / 10_000;
     let far_ask = band_edge + 1_000;
     w.place(m, maker, limit(Side::Ask, far_ask, 40)).unwrap();
-    let prober = funded_seat(&mut w, 2_000_000);
+    let prober = funded(&mut w, 2_000_000);
     let (learned, _) = probe_best_ask(&mut w, m, prober);
     assert_eq!(learned, None, "a best ask beyond the band is not found");
     let past_the_edge = band_edge + 100;
@@ -295,8 +271,8 @@ fn printed(w: &World) -> Vec<(u64, Side)> {
 #[test]
 fn accepted_limit_open_interest_against_the_tape_shows_opening_or_closing_but_not_who() {
     let (mut w, m) = deployment_world(10);
-    let long = funded_seat(&mut w, 100_000_000);
-    let short = funded_seat(&mut w, 100_000_000);
+    let long = funded(&mut w, 100_000_000);
+    let short = funded(&mut w, 100_000_000);
     w.place(m, short, limit(Side::Ask, DEPLOY_MARK, 50))
         .unwrap();
     w.place(m, long, ioc(Side::Bid, DEPLOY_MARK, 50)).unwrap();
@@ -315,7 +291,7 @@ fn accepted_limit_open_interest_against_the_tape_shows_opening_or_closing_but_no
     );
     assert_eq!((w.slot(short, m).base, w.slot(long, m).base), (-30, 30));
 
-    let newcomer = funded_seat(&mut w, 100_000_000);
+    let newcomer = funded(&mut w, 100_000_000);
     w.place(m, short, limit(Side::Bid, DEPLOY_MARK, 10))
         .unwrap();
     w.place(m, newcomer, limit(Side::Bid, DEPLOY_MARK, 10))

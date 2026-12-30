@@ -247,14 +247,7 @@ fn place_within(
 ) -> EngineResult<PlaceOutcome> {
     let key = w.key(seat);
     let risks = w.risks();
-    let env = Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: w.quote_ok,
-        max_steps: w.max_steps,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = w.env(&risks);
     let mut view = w.markets[m].as_mut();
     let mut ledger = ledger(&mut w.header, &mut w.seats);
     let mut journal = Journal::new(&mut w.journal);

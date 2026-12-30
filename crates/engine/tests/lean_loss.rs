@@ -62,8 +62,9 @@
 mod common;
 
 use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
+use common::rig::env_of;
 use common::{buy_from, free_perp, funded, margins, perp_world, MARK};
-use common::{ledger, sha, World, START};
+use common::{ledger, World, START};
 use noirwire_orderbook_engine::{
     check_group_change, check_margin_change, cover_shortfall_with, group_room, liquidate_with,
     margin_deficit, settle_wound_down, start_wind_down, DeadFeed, EngineError, Exposure, Journal,
@@ -74,7 +75,7 @@ use noirwire_orderbook_engine::{
     close_seat_pooled, deposit, group_of, init_risk_page, principal_after_deposit,
     principal_after_withdrawal, principal_of, risk_page_header, set_principal, set_wait_bits,
     settlement_debt_marks, take_seat, wait_bits_of, wait_scope, withdraw, withdraw_held, Asset,
-    Env, Hold, LedgerHeader, LossRules, MarketRisk, PageStamp, PlannedGaps, ProfitWait, RiskRow,
+    Hold, LedgerHeader, LossRules, MarketRisk, PageStamp, PlannedGaps, ProfitWait, RiskRow,
     RowWait, Seat, Trader, WaitScope, GROUPS, MARKETS, MIN_GAP_BPS, ORACLE_DISLOCATED,
     ORACLE_HEALTHY, ORACLE_SETTLING, OWING_LAPSE, RESERVED_SEATS, RISK_PAGE_SIZE,
     RISK_ROWS_PER_PAGE, SESSION_CLOSED, SESSION_OPEN, SIDECAR_ROW_LEN, STATUS_ACTIVE,
@@ -605,7 +606,7 @@ impl Engine {
     /// `withdraw_v4` makes it once the profit wait is on.
     fn try_withdraw(&mut self, s: usize, amount: u64) -> bool {
         let risks = self.risks();
-        let env = env(self.now, &risks);
+        let env = env_of(self.now, &risks);
         let hold = Hold {
             scoped: true,
             profit_wait: Some(self.hold(s)),
@@ -739,7 +740,7 @@ impl Engine {
     /// A spot withdrawal: `withdraw_held` holds none, the seat's own checks remain.
     fn spot_out(&mut self, s: usize, amount: u64) -> bool {
         let risks = self.risks();
-        let env = env(self.now, &risks);
+        let env = env_of(self.now, &risks);
         let hold = Hold {
             scoped: true,
             profit_wait: Some(self.hold(s)),
@@ -776,7 +777,7 @@ impl Engine {
         let before = self.seat(s).collateral;
         let principal = self.principal(s);
         let risks = self.risks();
-        let env = env(self.now, &risks);
+        let env = env_of(self.now, &risks);
         let (seat, key) = (self.index[s], self.keys[s]);
         let saved = self.seats.clone();
         {
@@ -1163,17 +1164,6 @@ impl Engine {
             ));
         }
         fields.join(" ")
-    }
-}
-
-fn env(now: i64, markets: &[MarketRisk]) -> Env<'_> {
-    Env {
-        now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets,
-        hash: sha,
     }
 }
 
@@ -2244,7 +2234,7 @@ fn liquidate_by(
     rules: &LossRules,
 ) -> (LiquidationOutcome, LossTally) {
     let risks = w.risks();
-    let env = env(w.now, &risks);
+    let env = env_of(w.now, &risks);
     let key = w.key(keeper);
     let long = w.slot(target, m).base > 0;
     let request = LiquidationRequest {

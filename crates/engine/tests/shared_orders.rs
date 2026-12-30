@@ -21,14 +21,7 @@ fn place_shared(
 ) -> EngineResult<PlaceOutcome> {
     let before = w.bytes();
     let risks = w.risks();
-    let env = Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: w.quote_ok,
-        max_steps: w.max_steps,
-        markets: &risks,
-        hash: sha,
-    };
+    let env = w.env(&risks);
     let key = w.key(seat);
     let state = &mut w.markets[market];
     let mut view = state.as_mut();

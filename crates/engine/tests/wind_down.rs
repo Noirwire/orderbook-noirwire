@@ -7,6 +7,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::rig::{env_of, page, risks_of, store_with, wide_in};
 use common::*;
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
@@ -26,48 +27,12 @@ fn params(id: u8, fee_bps: u16) -> MarketParams {
     params
 }
 
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
 fn store<'a>(
     rows: &'a mut [u8],
     pages: &'a mut [Vec<u64>],
     undo: &'a mut [BodyUndo],
 ) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] =
-        core::array::from_fn(|_| supplied.next().flatten());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::UNKNOWN);
-    store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of(now: i64, risks: &[MarketRisk]) -> Env<'_> {
-    Env {
-        now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
+    store_with(rows, pages, undo, Some(GroupWaits::UNKNOWN))
 }
 
 /// `mark` moved by `offset_bps` toward the price, rounded toward the mark, so always
@@ -220,12 +185,7 @@ impl Desk {
 
     /// The last accepted mark of `m`, published now.
     fn set_mark(&mut self, m: usize, price: u64) {
-        let now = self.w.now;
-        self.w.markets[m].price = Price {
-            price,
-            publish_time: now,
-            accepted_at: now,
-        };
+        self.w.set_mark(m, price);
     }
 
     /// The feed of market `WOUND` as the program reads it: silent since its mark, which
@@ -328,16 +288,7 @@ impl Desk {
     }
 
     fn wide(&self, seat: u32) -> Wide {
-        let mut rows = self.rows.clone();
-        let mut pages = self.pages.clone();
-        let mut undo = self.undo.clone();
-        let store = store(&mut rows, &mut pages, &mut undo);
-        let stored = self.w.seats[seat as usize];
-        Wide {
-            seat: stored,
-            overflow: store.load(seat, &stored).unwrap(),
-            traded: false,
-        }
+        wide_in(&self.w, &self.rows, &self.pages, &self.undo, seat)
     }
 
     fn open_seats(&self) -> Vec<u32> {

@@ -259,14 +259,7 @@ fn liquidated(
     let long = w.seats[target as usize]
         .slot(market)
         .is_ok_and(|slot| slot.base > 0);
-    let env = Env {
-        now: w.now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    };
+    let env = w.env(risks);
     let result = {
         let mut view = w.markets[market].as_mut();
         let mut seats = ledger(&mut w.header, &mut w.seats);

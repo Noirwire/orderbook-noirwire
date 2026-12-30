@@ -673,18 +673,6 @@ fn spec_of(seat: &Seat) -> SeatSpec {
     }
 }
 
-impl LeanProcess {
-    fn ask(&mut self, line: &str) -> Result<(String, String), String> {
-        self.send_line(line)?;
-        let reply = self.read_line()?;
-        if reply.starts_with("error") {
-            return Err(format!("the model did not read {line:?}"));
-        }
-        let state = self.read_line()?;
-        Ok((reply, state))
-    }
-}
-
 fn run(binary: &str, steps: &[Step]) -> Result<Rig, String> {
     let mut model = LeanProcess::start(binary)?;
     let mut rig = Rig::new();
@@ -692,7 +680,7 @@ fn run(binary: &str, steps: &[Step]) -> Result<Rig, String> {
         let Some((line, ours)) = run_engine(&mut rig, step) else {
             continue;
         };
-        let (theirs, state) = model.ask(&line)?;
+        let (theirs, state) = model.answer_and_state(&line)?;
         if ours != theirs {
             return Err(format!(
                 "step {at} {line}: engine {ours:?}, model {theirs:?}"

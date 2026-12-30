@@ -36,7 +36,8 @@ mod common;
 
 use bytemuck::Zeroable;
 use common::lean::{lean_config, model_binary, ClassCounts, LeanProcess};
-use common::{ioc, ledger, limit, perp_params, sha, World};
+use common::rig::{env_of, page, risks_of, store, wide_in};
+use common::{ioc, ledger, limit, perp_params, World};
 use noirwire_orderbook_engine::*;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -62,50 +63,6 @@ fn params(id: usize) -> MarketParams {
     params.liq_insurance_share_bps = 0;
     params.fee_insurance_share_bps = 0;
     params
-}
-
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
-fn store<'a>(
-    rows: &'a mut [u8],
-    pages: &'a mut [Vec<u64>],
-    undo: &'a mut [BodyUndo],
-) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] =
-        core::array::from_fn(|_| supplied.next().flatten());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::known(0));
-    store
-}
-
-fn risks_of(w: &World) -> Vec<MarketRisk> {
-    let mut risks = vec![MarketRisk::NONE; MARKET_IDS];
-    for market in &w.markets {
-        risks[usize::from(market.params.market_id)] =
-            MarketRisk::new(&market.params, &market.price, &market.book);
-    }
-    risks
-}
-
-fn env_of(now: i64, risks: &[MarketRisk]) -> Env<'_> {
-    Env {
-        now,
-        exchange_paused: false,
-        quote_ok: true,
-        max_steps: 8,
-        markets: risks,
-        hash: sha,
-    }
 }
 
 fn bit(flag: bool) -> u8 {
@@ -433,16 +390,7 @@ impl Rig {
     }
 
     fn wide(&self, seat: u32) -> Wide {
-        let mut rows = self.rows.clone();
-        let mut pages = self.pages.clone();
-        let mut undo = self.undo.clone();
-        let store = store(&mut rows, &mut pages, &mut undo);
-        let stored = self.w.seats[seat as usize];
-        let overflow = store.load(seat, &stored).unwrap();
-        Wide {
-            overflow,
-            ..Wide::inline(stored)
-        }
+        wide_in(&self.w, &self.rows, &self.pages, &self.undo, seat)
     }
 
     /// Every open seat's collateral, bucket cash and quotes.
@@ -714,23 +662,11 @@ fn run_step(rig: &mut Rig, step: &Step, before: &Account) -> Result<Vec<(String,
     }
 }
 
-impl LeanProcess {
-    fn ask(&mut self, line: &str) -> Result<(String, String), String> {
-        self.send_line(line)?;
-        let reply = self.read_line()?;
-        if reply.starts_with("error") {
-            return Err(format!("the model did not read {line:?}"));
-        }
-        let state = self.read_line()?;
-        Ok((reply, state))
-    }
-}
-
 fn run_case(binary: &str, setup: &Setup, steps: &[Step]) -> Result<(), String> {
     let mut rig = Rig::new(setup);
     let mut model = LeanProcess::start(binary)?;
     let acct = rig.acct_line();
-    let (_, state) = model.ask(&acct)?;
+    let (_, state) = model.answer_and_state(&acct)?;
     let engine = rig.account().state_line();
     if engine != state {
         return Err(format!("{acct}: engine {engine:?}, model {state:?}"));
@@ -742,7 +678,7 @@ fn run_case(binary: &str, setup: &Setup, steps: &[Step]) -> Result<(), String> {
         let after = rig.account();
         let mut last = String::new();
         for (line, ours) in &lines {
-            let (theirs, state) = model.ask(line)?;
+            let (theirs, state) = model.answer_and_state(line)?;
             if *ours != theirs {
                 return Err(format!(
                     "step {at} {step:?}: {line}: engine {ours:?}, model {theirs:?}"

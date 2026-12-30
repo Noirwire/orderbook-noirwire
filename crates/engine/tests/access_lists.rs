@@ -13,14 +13,6 @@ use noirwire_orderbook_engine::*;
 const COLLATERAL: u64 = 1_000_000;
 const ALL_PERPS: u8 = 0b11;
 
-fn access(maker_markets: u8, taker_markets: u8, blocked: bool) -> SeatAccess {
-    SeatAccess {
-        maker_markets,
-        taker_markets,
-        blocked,
-    }
-}
-
 /// Every resting order of `seat` on market `m`, bids then asks.
 fn orders_of(w: &World, m: usize, seat: u32) -> Vec<Order> {
     let state = &w.markets[m];

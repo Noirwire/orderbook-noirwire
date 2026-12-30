@@ -74,14 +74,7 @@ fn ruled_call(
     rules: &LossRules,
     afford: &mut dyn FnMut(SeatWork) -> bool,
 ) -> EngineResult<(AccountsOutcome, LossTally)> {
-    let env = Env {
-        now: w.now,
-        exchange_paused: w.paused,
-        quote_ok: true,
-        max_steps: w.max_steps,
-        markets: risks,
-        hash: sha,
-    };
+    let env = w.env(risks);
     let key = w.key(liquidator);
     let request = AccountsRequest {
         range: RangeRequest {
@@ -212,14 +205,7 @@ fn ruled_singles(w: &mut World, liquidator: u32, ruled: &Ruled) {
     for target in 0..w.seats.len() as u32 {
         for market in 0..MARKETS {
             let risks = w.risks();
-            let env = Env {
-                now: w.now,
-                exchange_paused: w.paused,
-                quote_ok: true,
-                max_steps: w.max_steps,
-                markets: &risks,
-                hash: sha,
-            };
+            let env = w.env(&risks);
             let request = LiquidationRequest {
                 target,
                 size: u64::MAX,

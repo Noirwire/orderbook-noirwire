@@ -7,9 +7,10 @@ mod common;
 mod pooled_rig;
 
 use bytemuck::Zeroable;
+use common::rig::risks_of;
 use common::*;
 use noirwire_orderbook_engine::*;
-use pooled_rig::{risks_of, Rig};
+use pooled_rig::Rig;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::cell::Cell;

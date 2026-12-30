@@ -1,5 +1,7 @@
 //! The child process every Lean comparison test talks to: a line goes in, answer lines
-//! come out. Each test keeps its own `ask`, which knows how many lines an answer has.
+//! come out. A model that answers with one line and then its state is read with
+//! `answer_and_state`; any other test keeps its own `ask`, which knows how many lines an
+//! answer has.
 
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::io::{BufRead, BufReader, Write};
@@ -44,6 +46,18 @@ impl LeanProcess {
             return Err("the model ended without answering".to_string());
         }
         Ok(reply.trim_end().to_string())
+    }
+
+    /// Sends `line` and reads the answer and the state line after it. An answer that starts
+    /// with `error` is the model saying it could not read the line.
+    pub fn answer_and_state(&mut self, line: &str) -> Result<(String, String), String> {
+        self.send_line(line)?;
+        let reply = self.read_line()?;
+        if reply.starts_with("error") {
+            return Err(format!("the model did not read {line:?}"));
+        }
+        let state = self.read_line()?;
+        Ok((reply, state))
     }
 }
 

@@ -5,6 +5,7 @@
 mod common;
 
 use bytemuck::Zeroable;
+use common::rig::{page, store_with};
 use common::*;
 use noirwire_orderbook_engine::*;
 
@@ -169,28 +170,12 @@ fn a_range_with_no_room_is_paid_by_the_fee_seat_alone() {
 const BUCKET_DEBT: u64 = 460;
 const DEBTORS: usize = 10;
 
-fn page(slots: u32) -> Vec<u64> {
-    let bytes = Pool::byte_len(slots as usize).unwrap();
-    let mut storage = vec![0u64; bytes / 8];
-    let mut pool = Pool::from_bytes(bytemuck::cast_slice_mut(&mut storage)).unwrap();
-    pool.grow(slots).unwrap();
-    pool.set_limits(u32::MAX, u32::MAX);
-    storage
-}
-
 fn store<'a>(
     rows: &'a mut [u8],
     pages: &'a mut [Vec<u64>],
     undo: &'a mut [BodyUndo],
 ) -> OverflowStore<'a> {
-    let mut supplied = pages
-        .iter_mut()
-        .map(|page| Some(bytemuck::cast_slice_mut::<u64, u8>(page.as_mut_slice())));
-    let pages: [Option<&mut [u8]>; HOME_PAGES] =
-        core::array::from_fn(|_| supplied.next().flatten());
-    let mut store = OverflowStore::new(rows, pages, undo).unwrap();
-    store.set_group_waits(GroupWaits::UNKNOWN);
-    store
+    store_with(rows, pages, undo, Some(GroupWaits::UNKNOWN))
 }
 
 #[derive(Clone)]
@@ -230,14 +215,7 @@ impl Pooled {
     fn open_isolated_long(&mut self, seat: u32, maker: u32) {
         let key = self.w.key(seat);
         let risks = self.w.risks();
-        let env = Env {
-            now: self.w.now,
-            exchange_paused: false,
-            quote_ok: true,
-            max_steps: 8,
-            markets: &risks,
-            hash: sha,
-        };
+        let env = self.w.env(&risks);
         {
             let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
             let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
@@ -261,14 +239,7 @@ impl Pooled {
     fn place(&mut self, seat: u32, order: NewOrder) {
         let key = self.w.key(seat);
         let risks = self.w.risks();
-        let env = Env {
-            now: self.w.now,
-            exchange_paused: false,
-            quote_ok: true,
-            max_steps: 8,
-            markets: &risks,
-            hash: sha,
-        };
+        let env = self.w.env(&risks);
         let mut store = store(&mut self.rows, &mut self.pages, &mut self.undo);
         let mut view = self.w.markets[M].as_mut();
         let mut ledger = ledger(&mut self.w.header, &mut self.w.seats);
@@ -290,11 +261,7 @@ impl Pooled {
 
     fn wind_down_at(&mut self, price: u64, maker: u32) {
         let marked = self.w.now;
-        self.w.markets[M].price = Price {
-            price: 880,
-            publish_time: marked,
-            accepted_at: marked,
-        };
+        self.w.set_mark(M, 880);
         self.w.now += 3_600;
         let feed = DeadFeed {
             now: self.w.now,

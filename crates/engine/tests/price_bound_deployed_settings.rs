@@ -10,33 +10,13 @@ use noirwire_orderbook_engine::*;
 
 const DEPLOYED_CAP: u64 = 10_000_000;
 
-fn funded(w: &mut World, collateral: u64) -> u32 {
-    let seat = w.open();
-    w.deposit(seat, Asset::Collateral, collateral).unwrap();
-    seat
-}
-
 fn deployed_perp() -> MarketParams {
-    let mut params = perp_params(0);
-    params.tick = 100;
-    params.base_lot = 1_000_000;
-    params.min_size = 1;
-    params.min_notional = 1_000_000;
-    params.band_bps = 400;
-    params.im_bps = 1_000;
-    params.mm_bps = 500;
-    params.taker_fee_bps = 5;
-    params.liq_penalty_bps = 200;
-    params.funding_cap_bps = 50;
-    params.max_move_bps = 250;
-    params.max_open_orders = 32;
-    params.max_price_age = 10;
-    params.funding_interval = 60;
-    params.min_publish_gap = 1;
-    params.open_interest_cap = DEPLOYED_CAP;
-    params.liq_buffer_bps = 100;
-    params.liq_insurance_share_bps = 5_000;
-    params.fee_insurance_share_bps = 5_000;
+    let params = MarketParams {
+        funding_cap_bps: 50,
+        open_interest_cap: DEPLOYED_CAP,
+        position_cap: MAX_OPEN_INTEREST_CAP,
+        ..common::deployed_perp(0)
+    };
     params.check().unwrap();
     params
 }
