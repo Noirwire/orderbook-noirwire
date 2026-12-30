@@ -510,10 +510,12 @@ Whether it is safe depends on where the exchange stands. `make mainnet-next-layo
 
 | Exchange | Previous (`NWX3`) binary |
 | --- | --- |
-| Current layout, new build deployed, never frozen | Safe: the new build changes no account's layout until the freeze. Rehearse it by hand (step 3 above): no target does. |
+| Current layout, new build deployed, never frozen | Safe: the new build changes no account's layout until the freeze. `make test-upgrade-rollback` runs it. |
 | Frozen (`NWM4`) | Never. The earlier build knows neither this layout nor the abort. Abort first (step 13 of the move). |
 | Current layout again, after an abort | Safe. First, still on the new build, close what the move created (`make mainnet-next-layout MAINNET_PROGRAM_ID=$ID CLOSE=yes APPLY=yes`): the earlier build has no instruction that closes it, so the rent would stay in those accounts. Take profits and stop losses the move dropped stay dropped. |
 | Next layout active (after step 12 of the move) | Never. Repair is forward only. |
+
+The two safe rows keep every account intact, but the deployed build reads MagicBlock's price account only at its old length of 134 bytes, and MagicBlock now serves 144. Back on that build, no perp market can update its mark again, which is the trading stop this upgrade fixes. Treat going back as a way to keep funds and state safe while a forward fix is built, not as a way to keep trading. `make test-upgrade-rollback UPGRADE_FROM=<the deployed commit's test-network build>` runs every row on a local network; its markets are priced by the test oracle key, so it does not show the price account limit.
 
 For a later upgrade from one next-layout build to another, also read the conditions under "Before a build that changes where a waiting exit is held" below and under `ACTION=loss-settings` (bits 12 and 15).
 

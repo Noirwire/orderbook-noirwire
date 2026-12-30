@@ -33,6 +33,12 @@
 #                       the market and the USDC guard rebound to MagicBlock's oracle as
 #                       the mainnet targets do it, trading resumed, then the access
 #                       lists' audit
+#   make test-upgrade-rollback the build mainnet runs (UPGRADE_FROM=<its .so>) set up and
+#                       traded on, this build deployed over it on the current layout and
+#                       the saved build deployed back, this build again with the move to
+#                       the next layout aborted at its decide step and closed, the saved
+#                       build back again, then the whole move; the saved build refuses
+#                       every call while frozen and after the switch
 #   make unit           run the tests that need no network
 #   make up             start the local network in the background, wait until it is ready
 #   make down           stop a network started with `make up`
@@ -414,7 +420,7 @@ WAIT_FOR_STACK = for _ in $$(seq 1 180); do \
 	done; \
 	grep -q "$(STACK_READY)" $(STACK_LOG) || { cat $(STACK_LOG) >&2; exit 1; }
 
-.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-migration-8192 next-layout-preflight test-wire probe-create test-v4 test-keeper-pass test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
+.PHONY: help install build build-mainnet check-mainnet pinned-anchor local-solana fresh up down test test-audit test-migration test-migration-8192 test-upgrade-rollback next-layout-preflight test-wire probe-create test-v4 test-keeper-pass test-upgrade unit check check-engine gate format audit lean kani coverage-pool mutants-pool fuzz-pool sdk sdk-build mcp image-amd64 image-arm64 image-digest clean \
 	local-setup local-status local-smoke local-access local-fund local-faucet local-oracle devnet-setup devnet-status devnet-smoke \
 	rehearsal-setup rehearsal-status rehearsal-smoke rehearsal-crank rehearsal-keeper rehearsal-sessions rehearsal-inbox-credit rehearsal-drills rehearsal-access rehearsal-fund rehearsal-faucet \
 	rehearsal-propose-admin rehearsal-upgrade-authority rehearsal-update-market rehearsal-set-price-source rehearsal-seat \
@@ -710,6 +716,26 @@ test-upgrade: fresh unit
 	trap 'kill $$stack 2>/dev/null || true; wait $$stack 2>/dev/null || true' EXIT; \
 	$(WAIT_FOR_STACK); \
 	UPGRADE_SO=$(CURDIR)/$(PROGRAM_SO) $(MOCHA) -t 600000 tests/upgrade.test.ts
+
+# The upgrade in stages of docs/LAUNCH.md from the build mainnet runs on the current
+# layout, and the way back from every state its "Going back to the previous binary"
+# names (tests/upgrade-rollback.test.ts). The network starts with that build at the
+# program's address, as for test-upgrade, with no price accounts: the market is priced
+# by the oracle key, so UPGRADE_FROM must be that commit's test-network build. The move
+# creates the next layout's accounts at the exchange's expense, so the story gets
+# test-migration's float.
+ifneq ($(filter test-upgrade-rollback,$(MAKECMDGOALS)),)
+ifeq ($(wildcard $(UPGRADE_FROM)),)
+$(error Set UPGRADE_FROM to the earlier build's program file)
+endif
+endif
+test-upgrade-rollback: STACK_SO = $(abspath $(UPGRADE_FROM))
+test-upgrade-rollback: fresh unit
+	( $(STACK) ) > $(STACK_LOG) 2>&1 & stack=$$!; \
+	trap 'kill $$stack 2>/dev/null || true; wait $$stack 2>/dev/null || true' EXIT; \
+	$(WAIT_FOR_STACK); \
+	STORY_EXCHANGE_FLOAT_SOL=$(V4_EXCHANGE_FLOAT_SOL) UPGRADE_SO=$(CURDIR)/$(PROGRAM_SO) \
+	UPGRADE_FROM_SO=$(abspath $(UPGRADE_FROM)) $(MOCHA) -t 600000 tests/upgrade-rollback.test.ts
 
 # The client's instruction builders against the program's interface file and
 # a recorded snapshot of their accounts and bytes; the client against a fake
