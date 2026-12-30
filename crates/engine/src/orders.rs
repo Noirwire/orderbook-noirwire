@@ -2018,3 +2018,64 @@ pub fn cancel_all(
     market.book.ask_count = ask_count;
     Ok(cancelled)
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_kind() -> MarketKind {
+        if kani::any() {
+            MarketKind::Spot
+        } else {
+            MarketKind::Perp
+        }
+    }
+
+    /// Any fee, at any insurance share, splits into a fee seat part and an insurance part
+    /// that add up to it exactly, and a spot fee gives insurance nothing. Nothing panics:
+    /// a refusal is `MathOverflow`, for a fee times the share past `u128`, or
+    /// `InvariantBroken`, for a share whose part would pass the fee.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_fee_splits_into_two_parts_that_add_up_to_it() {
+        let mut params = MarketParams::zeroed();
+        params.fee_insurance_share_bps = kani::any();
+        let kind = any_kind();
+        let fee: u128 = kani::any();
+        match split_fee(&params, kind, fee) {
+            Ok((to_fee_seat, to_insurance)) => {
+                assert!(to_fee_seat.checked_add(to_insurance) == Some(fee));
+                assert!(kind == MarketKind::Perp || to_insurance == 0);
+                kani::cover!(to_fee_seat > 0 && to_insurance > 0, "both seats get a part");
+                kani::cover!(kind == MarketKind::Spot && fee > 0, "a spot fee");
+            }
+            Err(error) => {
+                let overflow = error == EngineError::MathOverflow;
+                assert!(overflow || error == EngineError::InvariantBroken);
+                kani::cover!(overflow, "a scaled fee past u128 is refused");
+                kani::cover!(!overflow, "a part that would pass the fee is refused");
+            }
+        }
+    }
+
+    /// At a share of at most 10,000 bps, which every market's settings check, no fee below
+    /// 2^32 atoms is refused, and its insurance part is the share rounded down, less than
+    /// one atom below the exact share, so the fee seat keeps the remainder. The bound keeps
+    /// the proof within minutes, as for `bps_ceil`.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn the_insurance_part_of_a_fee_rounds_down_by_less_than_one_atom() {
+        let mut params = MarketParams::zeroed();
+        params.fee_insurance_share_bps = kani::any();
+        kani::assume(u128::from(params.fee_insurance_share_bps) <= BPS_DENOMINATOR);
+        let fee = u128::from(kani::any::<u32>());
+        let Ok((_, to_insurance)) = split_fee(&params, MarketKind::Perp, fee) else {
+            unreachable!()
+        };
+        let exact = fee * u128::from(params.fee_insurance_share_bps);
+        let scaled = BPS_DENOMINATOR * to_insurance;
+        assert!(scaled <= exact);
+        assert!(exact - scaled < BPS_DENOMINATOR);
+        kani::cover!(scaled < exact, "the fee seat keeps a remainder");
+    }
+}

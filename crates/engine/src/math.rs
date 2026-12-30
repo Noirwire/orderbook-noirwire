@@ -106,3 +106,107 @@ pub(crate) fn credit_signed(balance: &mut i64, amount: i128) -> EngineResult<()>
     *balance = i64_from(after)?;
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A share of any `bps` of any amount is refused, as `MathOverflow`, exactly when the
+    /// amount times the bps, rounded up, passes `u128`; every other amount gets a share.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_bps_share_is_refused_only_past_u128() {
+        let amount: u128 = kani::any();
+        let bps: u16 = kani::any();
+        let rounded = amount
+            .checked_mul(u128::from(bps))
+            .and_then(|exact| exact.checked_add(BPS_ROUND_UP));
+        match bps_ceil(amount, bps) {
+            Ok(_) => {
+                assert!(rounded.is_some());
+                kani::cover!(
+                    amount > u128::from(u64::MAX),
+                    "a share of an amount past u64"
+                );
+            }
+            Err(error) => {
+                assert!(error == EngineError::MathOverflow);
+                assert!(rounded.is_none());
+                kani::cover!(true, "a scaled amount past u128 is refused");
+            }
+        }
+    }
+
+    /// A share of any `bps` of any amount below 2^32 atoms is the exact share rounded up,
+    /// against the payer: never below it and less than one atom above it. The bound keeps
+    /// the proof within minutes: the checker relates the division to a product, and at
+    /// 2^36 atoms it does not finish in five.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_bps_share_rounds_up_by_less_than_one_atom() {
+        let amount = u128::from(kani::any::<u32>());
+        let bps: u16 = kani::any();
+        let Ok(share) = bps_ceil(amount, bps) else {
+            unreachable!()
+        };
+        let exact = amount * u128::from(bps);
+        let scaled = BPS_DENOMINATOR * share;
+        assert!(scaled >= exact);
+        assert!(scaled - exact < BPS_DENOMINATOR);
+        kani::cover!(scaled == exact, "a share with no remainder");
+        kani::cover!(scaled > exact, "a share rounded up");
+    }
+
+    /// A signed credit of any amount to any balance lands exactly, or is refused and
+    /// changes nothing: past the collateral cap on either side it is
+    /// `BalanceCapExceeded`, and a sum past `i128` is `MathOverflow`.
+    #[kani::proof]
+    fn a_signed_credit_lands_exactly_or_changes_nothing() {
+        let start: i64 = kani::any();
+        let amount: i128 = kani::any();
+        let sum = i128::from(start).checked_add(amount);
+        let mut balance = start;
+        match credit_signed(&mut balance, amount) {
+            Ok(()) => {
+                assert!(sum == Some(i128::from(balance)));
+                assert!(balance.unsigned_abs() <= BALANCE_CAP);
+                kani::cover!(amount > 0, "a credit lands");
+                kani::cover!(amount < 0, "a debit lands");
+            }
+            Err(error) => {
+                assert!(balance == start);
+                match sum {
+                    Some(sum) => {
+                        assert!(error == EngineError::BalanceCapExceeded);
+                        assert!(sum.unsigned_abs() > u128::from(BALANCE_CAP));
+                        kani::cover!(sum > 0, "refused above the cap");
+                        kani::cover!(sum < 0, "refused below the cap");
+                    }
+                    None => {
+                        assert!(error == EngineError::MathOverflow);
+                        kani::cover!(true, "a sum past i128 is refused");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two signed credits that both land leave the balance where one credit of their sum
+    /// does, so splitting a credit never changes where the balance ends.
+    #[kani::proof]
+    fn two_signed_credits_that_land_end_where_their_sum_does() {
+        let start: i64 = kani::any();
+        let (first, second): (i128, i128) = (kani::any(), kani::any());
+        let mut stepped = start;
+        if credit_signed(&mut stepped, first).is_ok() && credit_signed(&mut stepped, second).is_ok()
+        {
+            let Some(total) = first.checked_add(second) else {
+                unreachable!()
+            };
+            let mut once = start;
+            assert!(credit_signed(&mut once, total).is_ok());
+            assert!(once == stepped);
+            kani::cover!(first > 0 && second < 0, "a credit, then a debit");
+        }
+    }
+}

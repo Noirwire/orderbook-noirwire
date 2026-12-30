@@ -874,3 +874,187 @@ mod tests {
         assert_eq!(empty.liquidation_mark(NOW, false), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::state::Seat;
+    use bytemuck::Zeroable;
+
+    fn any_slot() -> PerpSlot {
+        PerpSlot {
+            base: kani::any(),
+            quote: kani::any(),
+            funding_checkpoint: kani::any(),
+            open_bid_lots: kani::any(),
+            open_ask_lots: kani::any(),
+        }
+    }
+
+    /// Settling any position at any funding index moves the checkpoint to the index and
+    /// changes nothing but `quote`, the way RULES 7 says: as the index rises a long pays
+    /// and a short receives, as it falls the reverse, and a flat slot or an unmoved index
+    /// pays nothing. Settling again at the same index changes nothing, so no move of the
+    /// index is charged twice. A quote past `i64` is refused as `MathOverflow` and changes
+    /// nothing.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn settling_funding_moves_quote_the_way_the_index_moved_and_only_once() {
+        let before = any_slot();
+        let index: i64 = kani::any();
+        let mut slot = before;
+        match settle_slot(&mut slot, index) {
+            Ok(()) => {
+                assert!(slot.funding_checkpoint == index);
+                let untouched = PerpSlot {
+                    quote: before.quote,
+                    funding_checkpoint: before.funding_checkpoint,
+                    ..slot
+                };
+                assert!(untouched == before);
+                let rose = index > before.funding_checkpoint;
+                let fell = index < before.funding_checkpoint;
+                let (long, short) = (before.base > 0, before.base < 0);
+                if (rose && long) || (fell && short) {
+                    assert!(slot.quote < before.quote);
+                }
+                if (rose && short) || (fell && long) {
+                    assert!(slot.quote > before.quote);
+                }
+                if before.base == 0 || index == before.funding_checkpoint {
+                    assert!(slot.quote == before.quote);
+                }
+                let settled = slot;
+                assert!(settle_slot(&mut slot, index) == Ok(()));
+                assert!(slot == settled);
+                kani::cover!(rose && long, "a long pays as the index rises");
+                kani::cover!(rose && short, "a short receives as the index rises");
+                kani::cover!(fell && long, "a long receives as the index falls");
+            }
+            Err(error) => {
+                assert!(error == EngineError::MathOverflow);
+                assert!(slot == before);
+                kani::cover!(true, "a quote past i64 is refused");
+            }
+        }
+    }
+
+    /// The amount settled is `base * (index - checkpoint)`, exactly, with no rounding:
+    /// for a position of `size` lots, long or short as `short` says, at any checkpoint,
+    /// index and quote. `size` stays below 2^32 lots, more than any position the open
+    /// interest cap allows (at most 2^24 lots); over all of `i64` the checker relates two
+    /// signed products of 128 bits and does not finish in minutes.
+    fn settles_exactly(short: bool) {
+        let size = i64::from(kani::any::<u32>());
+        let before = PerpSlot {
+            base: if short { -size } else { size },
+            ..any_slot()
+        };
+        let index: i64 = kani::any();
+        let moved = i128::from(index) - i128::from(before.funding_checkpoint);
+        let owed = i128::from(before.base).checked_mul(moved);
+        let mut slot = before;
+        if settle_slot(&mut slot, index).is_ok() {
+            let Some(owed) = owed else { unreachable!() };
+            assert!(i128::from(slot.quote) == i128::from(before.quote) - owed);
+            kani::cover!(owed != 0, "a position pays or receives");
+        }
+    }
+
+    /// `settles_exactly` for a long.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn settling_a_long_takes_exactly_base_times_the_index_move() {
+        settles_exactly(false);
+    }
+
+    /// `settles_exactly` for a short.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn settling_a_short_takes_exactly_base_times_the_index_move() {
+        settles_exactly(true);
+    }
+
+    /// One fill on a seat's position, of any size either way at any price, in cross or in
+    /// isolated margin: `base` moves by the lots, and the position's `quote` and the money
+    /// it lands in (collateral, or the bucket's cash) together move by `price * lots`,
+    /// with no rounding; once `base` is back to zero all of it is in the money and `quote`
+    /// is zero. Nothing else moves but the slot's generation, which rises by one when the
+    /// position ends or flips. A refusal is `MathOverflow` or `BalanceCapExceeded`.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_fill_moves_the_position_and_its_money_by_price_times_lots() {
+        let mut seat = Seat::zeroed();
+        seat.slot_markets[0] = 1;
+        seat.perp[0] = any_slot();
+        seat.collateral = kani::any();
+        let mut wide = Wide::inline(seat);
+        let isolated: bool = kani::any();
+        if isolated {
+            wide.seat.isolated = 1;
+            wide.overflow.modes = 1;
+            wide.overflow.cash[0] = kani::any();
+        }
+        let money = |wide: &Wide| {
+            if isolated {
+                wide.overflow.cash[0]
+            } else {
+                wide.seat.collateral
+            }
+        };
+        let before = wide;
+        let lots: i128 = kani::any();
+        let price: u64 = kani::any();
+        let cost = i128::from(price).checked_mul(lots);
+        match apply_trade(&mut wide, 0, lots, price) {
+            Ok(()) => {
+                let Some(cost) = cost else { unreachable!() };
+                let (was, now) = (before.seat.perp[0], wide.seat.perp[0]);
+                assert!(i128::from(now.base) == i128::from(was.base) + lots);
+                let held = i128::from(now.quote) + i128::from(money(&wide));
+                assert!(held == i128::from(was.quote) - cost + i128::from(money(&before)));
+                assert!(now.base != 0 || now.quote == 0);
+                assert!(now.base == 0 || money(&wide) == money(&before));
+                let rest = PerpSlot {
+                    base: was.base,
+                    quote: was.quote,
+                    ..now
+                };
+                assert!(rest == was);
+                let mut others = wide;
+                others.seat.perp[0] = was;
+                others.seat.generation_ext = before.seat.generation_ext;
+                others.seat.generation_low = before.seat.generation_low;
+                if isolated {
+                    others.overflow.cash[0] = before.overflow.cash[0];
+                } else {
+                    others.seat.collateral = before.seat.collateral;
+                }
+                others.traded = before.traded;
+                assert!(others == before);
+                let ended = was.base != 0 && (now.base == 0 || (was.base > 0) != (now.base > 0));
+                assert!(wide.seat.generation(0) == u32::from(ended));
+                assert!(wide.traded);
+                kani::cover!(
+                    isolated && now.base == 0 && was.base != 0,
+                    "a bucket closes"
+                );
+                kani::cover!(
+                    !isolated && now.base == 0 && was.base != 0,
+                    "a cross position closes"
+                );
+                kani::cover!(ended && now.base != 0, "a position flips");
+                kani::cover!(!ended && now.base != 0, "a position grows or shrinks");
+            }
+            Err(error) => {
+                assert!(
+                    error == EngineError::MathOverflow || error == EngineError::BalanceCapExceeded
+                );
+                kani::cover!(
+                    error == EngineError::BalanceCapExceeded,
+                    "a close past the cap"
+                );
+            }
+        }
+    }
+}

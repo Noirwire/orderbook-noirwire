@@ -1610,3 +1610,91 @@ fn add_takeover(total: &mut RangeOutcome, taken: &LiquidationOutcome) -> EngineR
         .ok_or(overflow)?;
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::journal::JournalEntry;
+    use crate::state::{BALANCE_CAP, SEAT_OPEN};
+    use bytemuck::Zeroable;
+
+    const TARGET: u32 = 2;
+
+    fn seat_with(collateral: i64, open: bool) -> Seat {
+        let mut seat = Seat::zeroed();
+        seat.collateral = collateral;
+        if open {
+            seat.status = SEAT_OPEN;
+        }
+        seat
+    }
+
+    fn any_collateral() -> i64 {
+        let collateral: i64 = kani::any();
+        kani::assume(collateral.unsigned_abs() <= BALANCE_CAP);
+        collateral
+    }
+
+    /// What a payer seat can give: its collateral above zero, when the seat is open.
+    fn above_zero(seat: &Seat) -> u64 {
+        if seat.is_open() {
+            u64::try_from(seat.collateral).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// A flat target's debt of any size is paid by the insurance seat up to what it may
+    /// insure and holds above zero, then by the fee seat up to what it holds above zero,
+    /// and what neither pays stays with the target: the three parts add up to the debt,
+    /// each payer's collateral falls by exactly what it paid, the target's rises by the
+    /// sum, and no collateral is made or lost. A payer that is not open pays nothing.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_shortfall_is_paid_insurance_first_and_its_parts_add_up_to_the_debt() {
+        let owed: u64 = kani::any();
+        kani::assume(owed <= BALANCE_CAP);
+        let insurable: u64 = kani::any();
+        let debtor = seat_with(-(owed as i64), true);
+        let fee_seat = seat_with(any_collateral(), kani::any());
+        let insurance = seat_with(any_collateral(), kani::any());
+        let mut seats = [fee_seat, insurance, debtor];
+        let mut entries = [JournalEntry::zeroed(); LIQUIDATION_JOURNAL_ENTRIES];
+        let mut journal = Journal::new(&mut entries);
+        let mut tx = Tx {
+            seats: &mut seats,
+            journal: &mut journal,
+            overflow: None,
+        };
+        let paid = pay_shortfall(&mut tx, owed, insurable, |tx, amount| {
+            credit_signed(&mut tx.seat_mut(TARGET)?.collateral, amount)
+        });
+        let Ok(paid) = paid else { unreachable!() };
+        assert!(paid.insurance == owed.min(insurable).min(above_zero(&insurance)));
+        assert!(paid.fee_seat == (owed - paid.insurance).min(above_zero(&fee_seat)));
+        assert!(paid.insurance + paid.fee_seat + paid.uncovered == owed);
+        let [fee_after, insurance_after, debtor_after] = seats;
+        assert!(
+            i128::from(insurance_after.collateral)
+                == i128::from(insurance.collateral) - i128::from(paid.insurance)
+        );
+        assert!(
+            i128::from(fee_after.collateral)
+                == i128::from(fee_seat.collateral) - i128::from(paid.fee_seat)
+        );
+        assert!(i128::from(debtor_after.collateral) == -i128::from(paid.uncovered));
+        kani::cover!(
+            paid.insurance > 0 && paid.fee_seat > 0 && paid.uncovered > 0,
+            "insurance, then the fee seat, and the rest uncovered"
+        );
+        kani::cover!(
+            paid.insurance == insurable && insurable < owed && above_zero(&insurance) > insurable,
+            "insurance stops at what it may insure"
+        );
+        kani::cover!(
+            !insurance.is_open() && paid.fee_seat > 0,
+            "a closed insurance seat pays nothing"
+        );
+        kani::cover!(owed > 0 && paid.insurance == owed, "insurance pays it all");
+    }
+}
